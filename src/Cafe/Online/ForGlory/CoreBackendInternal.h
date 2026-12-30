@@ -600,6 +600,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern uint16_t g_relayPortOverride;
 	extern uint16_t g_maxPingMs;
 	extern bool g_relayOnly;
+	extern bool g_directOnly;
 	extern std::array<uint8_t, 32> g_activeManifestSha256;
 	extern bool g_activeManifestExplicitlySet;
 	extern std::string g_currentScene;
@@ -868,11 +869,15 @@ namespace ForGloryOnline::CoreBackend::Detail
 	// Unlocked async GET /v1/relays refresher (called outside g_mtx to satisfy G8.9 lock discipline).
 	void RefreshKnownRelaysAsync();
 	// Pure helper building ordered backup relays excluding the active primary relay.
+	// Prioritizes MatchFound warm-standby endpoints, then same-region standby entries,
+	// then same-region alternates, then other-region fallbacks.
 	std::vector<wiiunet::RelayRegionEndpoint> BuildBackupRelaysList(
 		const std::vector<wiiunet::RelayRegionEndpoint>& known,
 		std::string_view primaryHost,
 		uint16_t primaryPort,
-		size_t maxBackups = 2u);
+		size_t maxBackups = 2u,
+		std::string_view primaryRegion = {},
+		const std::vector<wiiunet::RelayRegionEndpoint>& matchBackups = {});
 	// Deterministically populates per-slot direct P2P ConnectTokens from MatchFound/Handover
 	// fields (BrawlOnline #109 multi-IP CGNAT & 3P/4P same-NAT isolation).
 	void PopulatePeerConnectTokens(uint32_t matchId,
@@ -889,6 +894,13 @@ namespace ForGloryOnline::CoreBackend::Detail
 	std::string SnapshotNetplayNetworkCidr();
 	uint32_t SnapshotInternetLocalIpv4Be() noexcept;
 	uint64_t SnapshotLastRouterOpenerUs() noexcept;
+
+	struct ParsedRelayPolicySetting
+	{
+		bool relayOnly = false;
+		bool directOnly = false;
+	};
+	ParsedRelayPolicySetting ParseRelayPolicySetting(const char* rawPolicyEnv, bool relayOnlyEnv) noexcept;
 
 	// Pure pre-match RelayClient configuration builder shared by Smash4PeerTransport and unit tests.
 	wiiunet::RelayConfig BuildPreMatchRelayConfig(const BrawlOnlineCore::MatchHandover& ho,

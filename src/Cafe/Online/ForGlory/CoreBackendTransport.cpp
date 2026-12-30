@@ -39,6 +39,7 @@ namespace ForGloryOnline::CoreBackend
 
 			wiiunet::RelayPolicy ResolveEffectivePreMatchRelayPolicy(
 				bool relayOnly,
+				bool directOnly,
 				bool anyDirect,
 				bool hasRelayEndpoint,
 				uint32_t relayExpiryS,
@@ -46,7 +47,7 @@ namespace ForGloryOnline::CoreBackend
 			{
 				if (relayOnly || !anyDirect)
 					return wiiunet::RelayPolicy::kRelayOnly;
-				if (!hasRelayEndpoint || IsRelayTokenDefinitivelyExpired(relayExpiryS, nowEpochS))
+				if (directOnly || !hasRelayEndpoint || IsRelayTokenDefinitivelyExpired(relayExpiryS, nowEpochS))
 					return wiiunet::RelayPolicy::kDirectOnly;
 				return wiiunet::RelayPolicy::kAuto;
 			}
@@ -444,6 +445,7 @@ namespace ForGloryOnline::CoreBackend
 			m_cfg.relayExpiryS = relayExpiryS;
 			m_cfg.connectToken = connectToken;
 			m_cfg.relayOnly = plan.relay_only;
+			m_cfg.directOnly = g_directOnly && !plan.relay_only;
 			m_cfg.listenPort = (g_sharedMmGameplayPort != 0u) ? g_sharedMmGameplayPort : 0u;
 			m_cfg.matchIdStr = std::to_string(m_cfg.sessionId);
 			m_cfg.localPeerKey.clear();
@@ -538,11 +540,21 @@ namespace ForGloryOnline::CoreBackend
 				(g_hasStoredAssignment && g_storedAssignment.match_id == plan.match_id)
 					? &g_storedAssignment
 					: nullptr;
+			if (matchingAssignment && !matchingAssignment->region.empty())
+				m_cfg.relayRegion = matchingAssignment->region;
+			std::vector<wiiunet::RelayRegionEndpoint> planBackups;
+			planBackups.reserve(plan.backup_relays.size());
+			for (const auto& bk : plan.backup_relays)
+			{
+				if (!bk.host.empty() && bk.port != 0u)
+					planBackups.push_back(wiiunet::RelayRegionEndpoint{m_cfg.relayRegion, bk.host, bk.port, true});
+			}
 			const uint16_t reservedPort =
 				(m_cfg.listenPort != 0u) ? m_cfg.listenPort : (portRes ? portRes->Port() : 0u);
 			NatTraversal::GlobalNatTraversal().ApplyToWiiuNetConfig(
 				m_cfg, matchingAssignment, reservedPort, /*releaseProbe6Socket=*/false);
-			m_cfg.backupRelays = BuildBackupRelaysList(SnapshotKnownRelays(), m_cfg.relayHost, m_cfg.relayPort, 2u);
+			m_cfg.backupRelays = BuildBackupRelaysList(
+				SnapshotKnownRelays(), m_cfg.relayHost, m_cfg.relayPort, 2u, m_cfg.relayRegion, planBackups);
 			m_cfg.preOpenedRouterUs = m_cfg.relayOnly ? 0u : SnapshotLastRouterOpenerUs();
 
 			if (m_cfg.peers.empty() && m_cfg.relayPeerTargets.empty() && m_cfg.relayHost.empty())
@@ -562,6 +574,7 @@ namespace ForGloryOnline::CoreBackend
 			wiiunet::RelayConfig rcfg{};
 			rcfg.relay_host = ho.relayHost;
 			rcfg.relay_port = ho.relayPort;
+			rcfg.relay_region = ho.region;
 			rcfg.match_id = ho.relayRoomId ? ho.relayRoomId : 1u;
 			rcfg.relay_token = ho.relayToken;
 			rcfg.relay_expiry_s = ho.relayExpiryS;
@@ -578,7 +591,15 @@ namespace ForGloryOnline::CoreBackend
 			rcfg.enable_low_port_punch = !ho.relayOnly;
 			rcfg.enable_port_stride_prediction = !ho.relayOnly;
 			rcfg.pre_opened_router_us = ho.relayOnly ? 0u : SnapshotLastRouterOpenerUs();
-			rcfg.backup_relays = BuildBackupRelaysList(SnapshotKnownRelays(), ho.relayHost, ho.relayPort, 2u);
+			std::vector<wiiunet::RelayRegionEndpoint> hoBackups;
+			hoBackups.reserve(ho.backupRelays.size());
+			for (const auto& bk : ho.backupRelays)
+			{
+				if (!bk.host.empty() && bk.port != 0u)
+					hoBackups.push_back(wiiunet::RelayRegionEndpoint{ho.region, bk.host, bk.port, true});
+			}
+			rcfg.backup_relays = BuildBackupRelaysList(
+				SnapshotKnownRelays(), ho.relayHost, ho.relayPort, 2u, ho.region, hoBackups);
 
 			Rollback::WiiuNetConfig bindProbeCfg{};
 			bindProbeCfg.relayHost = ho.relayHost;
@@ -714,7 +735,7 @@ namespace ForGloryOnline::CoreBackend
 			const bool hasRelayEndpoint =
 				(!rcfg.relay_host.empty() && rcfg.relay_port != 0u) || !rcfg.backup_relays.empty();
 			rcfg.policy = ResolveEffectivePreMatchRelayPolicy(
-				ho.relayOnly, anyDirect, hasRelayEndpoint, ho.relayExpiryS, nowEpochS);
+				ho.relayOnly, ho.directOnly, anyDirect, hasRelayEndpoint, ho.relayExpiryS, nowEpochS);
 			if (rcfg.policy == wiiunet::RelayPolicy::kDirectOnly && hasRelayEndpoint &&
 			    IsRelayTokenDefinitivelyExpired(ho.relayExpiryS, nowEpochS))
 			{
@@ -757,11 +778,19 @@ namespace ForGloryOnline::CoreBackend
 			}
 			const uint32_t nowEpochS = WallEpochNowSeconds();
 			const uint64_t nowMs = MonotonicNowMs();
-			const auto backups = BuildBackupRelaysList(SnapshotKnownRelays(), ho.relayHost, ho.relayPort, 2u);
+			std::vector<wiiunet::RelayRegionEndpoint> hoBackups;
+			hoBackups.reserve(ho.backupRelays.size());
+			for (const auto& bk : ho.backupRelays)
+			{
+				if (!bk.host.empty() && bk.port != 0u)
+					hoBackups.push_back(wiiunet::RelayRegionEndpoint{ho.region, bk.host, bk.port, true});
+			}
+			const auto backups = BuildBackupRelaysList(
+				SnapshotKnownRelays(), ho.relayHost, ho.relayPort, 2u, ho.region, hoBackups);
 			const bool hasRelayEndpoint =
 				(!ho.relayHost.empty() && ho.relayPort != 0u) || !backups.empty();
 			const wiiunet::RelayPolicy expectedPolicy = ResolveEffectivePreMatchRelayPolicy(
-				ho.relayOnly, anyDirect, hasRelayEndpoint, ho.relayExpiryS, nowEpochS);
+				ho.relayOnly, ho.directOnly, anyDirect, hasRelayEndpoint, ho.relayExpiryS, nowEpochS);
 
 			std::shared_ptr<wiiunet::RelayClient> existing;
 			std::shared_ptr<wiiunet::RelayClient> staleToClose;
@@ -1006,15 +1035,23 @@ namespace ForGloryOnline::CoreBackend
 				}
 				plan.peers.push_back(std::move(hp));
 			}
+			for (const auto& bk : ho.backupRelays)
+			{
+				if (!bk.host.empty() && bk.port != 0u)
+					plan.backup_relays.push_back(smash4_online::HandoverBackupRelay{bk.host, bk.port});
+			}
 			const bool ok = ConfigureFromPlan(plan, ho.relayExpiryS, ho.connectToken, gcSlotMask, portRes, errOut);
 			if (ok)
 			{
 				std::lock_guard lk(m_mtx);
 				if (!ho.matchId.empty())
 					m_cfg.matchIdStr = ho.matchId;
+				if (!ho.region.empty())
+					m_cfg.relayRegion = ho.region;
 				if (ho.localPort != 0u)
 					m_cfg.listenPort = ho.localPort;
 				m_cfg.relayRoomId = (ho.relayRoomId != 0u) ? ho.relayRoomId : m_cfg.sessionId;
+				m_cfg.directOnly = (ho.directOnly || g_directOnly) && !m_cfg.relayOnly;
 				if (!ho.relayOnly)
 				{
 					const bool isDirectOrRoom =
@@ -1101,7 +1138,15 @@ namespace ForGloryOnline::CoreBackend
 						m_cfg.peerConnectTokens);
 					(void)NatTraversal::GlobalNatTraversal().ApplyConnectOrderToWiiuNetConfig(
 						m_cfg, m_cfg.matchIdStr, selfEp, remoteEps);
-					m_cfg.backupRelays = BuildBackupRelaysList(SnapshotKnownRelays(), m_cfg.relayHost, m_cfg.relayPort, 2u);
+					std::vector<wiiunet::RelayRegionEndpoint> hoBackups;
+					hoBackups.reserve(ho.backupRelays.size());
+					for (const auto& bk : ho.backupRelays)
+					{
+						if (!bk.host.empty() && bk.port != 0u)
+							hoBackups.push_back(wiiunet::RelayRegionEndpoint{m_cfg.relayRegion, bk.host, bk.port, true});
+					}
+					m_cfg.backupRelays = BuildBackupRelaysList(
+						SnapshotKnownRelays(), m_cfg.relayHost, m_cfg.relayPort, 2u, m_cfg.relayRegion, hoBackups);
 					m_cfg.preOpenedRouterUs = SnapshotLastRouterOpenerUs();
 				}
 			}
@@ -1192,7 +1237,7 @@ namespace ForGloryOnline::CoreBackend
 						}
 					}
 					return ResolveEffectivePreMatchRelayPolicy(
-						cfg.relayOnly, hasAnyDirect, hasRelayEp, cfg.relayExpiryS, nowS);
+						cfg.relayOnly, cfg.directOnly, hasAnyDirect, hasRelayEp, cfg.relayExpiryS, nowS);
 				};
 				if (!m_cfg.relayOnly)
 				{
@@ -1258,7 +1303,7 @@ namespace ForGloryOnline::CoreBackend
 					}
 				}
 				const wiiunet::RelayPolicy expectedPol = ResolveEffectivePreMatchRelayPolicy(
-					cfgCopy.relayOnly, hasAnyDirect, hasRelayEp, cfgCopy.relayExpiryS, WallEpochNowSeconds());
+					cfgCopy.relayOnly, cfgCopy.directOnly, hasAnyDirect, hasRelayEp, cfgCopy.relayExpiryS, WallEpochNowSeconds());
 				cfgCopy.adoptedRelay = TakePersistentPreMatchRelay(
 					expectedMatchId, cfgCopy.localSlot, cfgCopy.numPlayers, expectedPol);
 				if (!cfgCopy.adoptedRelay && !cfgCopy.relayOnly)

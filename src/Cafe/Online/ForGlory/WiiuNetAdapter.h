@@ -177,6 +177,7 @@ namespace Rollback
 		std::vector<wiiunet::RelayPeerTarget> relayPeerTargets;
 		std::string relayHost;
 		uint16_t relayPort = 0u;
+		std::string relayRegion;
 		std::vector<wiiunet::RelayRegionEndpoint> backupRelays;
 		uint64_t relayToken = 0u;
 		uint64_t connectToken = 0u;
@@ -186,6 +187,7 @@ namespace Rollback
 		uint16_t mmObservedPort = 0u;
 		std::array<uint64_t, wiiunet::kMaxPlayers> peerConnectTokens{};
 		bool relayOnly = false;
+		bool directOnly = false;
 		bool carrierChangedPortDslite = false;
 		bool peerFirstHoldback = false; // ConnectOrder (#990) failed-connect P2P order reversal holdback
 		uint32_t peerFirstWaitMs = 1000u;

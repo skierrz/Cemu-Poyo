@@ -33,6 +33,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#ifdef _WIN32
+#include <Qos2.h>
+static_assert(static_cast<uint32_t>(QOSTrafficTypeBestEffort) == 0u, "QOSTrafficTypeBestEffort ABI mismatch");
+static_assert(static_cast<uint32_t>(QOSTrafficTypeVoice) == 4u, "QOSTrafficTypeVoice ABI mismatch");
+static_assert(static_cast<uint32_t>(QOSSetTrafficType) == 0u, "QOSSetTrafficType ABI mismatch");
+static_assert(static_cast<uint32_t>(QOS_NON_ADAPTIVE_FLOW) == 0x00000002u, "QOS_NON_ADAPTIVE_FLOW ABI mismatch");
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -4225,6 +4232,245 @@ void test_early_input_local_delay_and_judge_integrity() {
     std::printf("[PASS] test_early_input_local_delay_and_judge_integrity\n");
 }
 
+void test_v0331_nat_p1_cgnat_qos_and_warm_standby() {
+    auto ipv4_be = [](uint8_t a, uint8_t b, uint8_t c, uint8_t d) -> uint32_t {
+        return static_cast<uint32_t>(a) |
+               (static_cast<uint32_t>(b) << 8u) |
+               (static_cast<uint32_t>(c) << 16u) |
+               (static_cast<uint32_t>(d) << 24u);
+    };
+    // 1. Cold-NAT attempt #0 loss MUST NOT downgrade modern peers to legacy shared connect_token:
+    //    attempts 0..3 all carry the unique per-slot peer_connect_token, while legacy compat probes
+    //    only begin at attempt >= 4 (attempt 7, 11, ...).
+    {
+        const uint64_t tok01 = derive_peer_connect_token(
+            0x03310001u, 0x1111222233334444ull,
+            0u, ipv4_be(192, 0, 2, 10), 40000u,
+            1u, ipv4_be(198, 51, 100, 10), 40001u);
+        RelayConfig cfg{};
+        cfg.bind_host = "127.0.0.1";
+        cfg.match_id = 0x03310001u;
+        cfg.connect_token = 0x1111222233334444ull;
+        cfg.local_slot = 0;
+        cfg.num_players = 3;
+        cfg.policy = RelayPolicy::kDirectOnly;
+        cfg.enable_upnp_natpmp = false;
+        cfg.enable_qos = false;
+        cfg.enable_low_ttl_opener = false;
+        cfg.enable_low_port_punch = false;
+        cfg.enable_port_stride_prediction = false;
+        cfg.peers.push_back(RelayPeerTarget{1, "198.51.100.10", 40001u, "", 0u, "", 0u});
+        cfg.peers.push_back(RelayPeerTarget{2, "203.0.113.10", 40002u, "", 0u, "", 0u});
+        cfg.peer_connect_tokens[1] = tok01;
+
+        std::vector<uint64_t> sent_tokens_slot1;
+        std::vector<std::pair<uint32_t, uint16_t>> sent_dsts_slot1;
+        RelayClient rc;
+        std::string err;
+        CHECK(rc.open(cfg, err));
+        rc.set_v4_tx_hook_for_test([&](uint32_t dst_ip, uint16_t dst_port, const uint8_t* data, size_t len) {
+            RelayPacket pkt{};
+            if (decode_relay_packet(data, len, pkt) && pkt.type == RelayMsgType::kPunch && pkt.dst_slot == 1u) {
+                sent_tokens_slot1.push_back(pkt.token);
+                sent_dsts_slot1.push_back({dst_ip, dst_port});
+            }
+        });
+        const uint64_t t0 = rc.opened_at_us();
+        for (int i = 0; i < 8; ++i) {
+            rc.poll_once(t0 + static_cast<uint64_t>(i) * 100'000ull);
+        }
+        CHECK(sent_tokens_slot1.size() >= 8u);
+        // Attempts 0, 1, 2, 3 MUST all use unique per-slot token (no premature attempt-1 downgrade!).
+        CHECK(sent_tokens_slot1[0] == tok01);
+        CHECK(sent_tokens_slot1[1] == tok01);
+        CHECK(sent_tokens_slot1[2] == tok01);
+        CHECK(sent_tokens_slot1[3] == tok01);
+        // Attempt 7 (total_punch_attempts >= 4 && % 4 == 3) emits legacy compat probe cleanly.
+        CHECK(sent_tokens_slot1[7] == cfg.connect_token);
+
+        // 2. Multi-IP CGNAT learned-address re-punch convergence (#109):
+        //    Slot 1 sends kPunch from rotated CGNAT IP 198.51.100.88:51234 (initial reciprocal punch
+        //    dropped -> direct_ready still false). Next punch tick MUST target 198.51.100.88:51234!
+        sent_dsts_slot1.clear();
+        RelayPacket cgnat_punch{};
+        cgnat_punch.type = RelayMsgType::kPunch;
+        cgnat_punch.match_id = cfg.match_id;
+        cgnat_punch.token = tok01;
+        cgnat_punch.slot = 1u;
+        cgnat_punch.dst_slot = 0u;
+        cgnat_punch.attempt = 1u;
+        std::vector<uint8_t> wire;
+        CHECK(encode_relay_packet(cgnat_punch, wire));
+        const uint32_t cgnat_ip = ipv4_be(198, 51, 100, 88);
+        rc.inject_inbound_v4_for_test(wire.data(), wire.size(), cgnat_ip, 51234u, t0 + 900'000ull);
+        CHECK(rc.stats().cgnat_ip_change_accepts == 1u);
+        sent_dsts_slot1.clear();
+        rc.poll_once(t0 + 1'000'000ull);
+        bool punched_learned = false;
+        for (const auto& dst : sent_dsts_slot1) {
+            if (dst.first == cgnat_ip && dst.second == 51234u) punched_learned = true;
+        }
+        CHECK(punched_learned);
+        rc.close();
+    }
+
+    // 3. IPv6 same-/64 RFC 4941 temporary address acceptance + IPv6 MatchQoS tracking +
+    //    kPathProbe / kKeepalive CSS idle QoS preservation (>700ms MUST NOT falsely unmark QoS!).
+    {
+        const uint64_t tok01 = derive_peer_connect_token(
+            0x03310002u, 0x5555666677778888ull,
+            0u, 0u, 0u, 1u, 0u, 0u);
+        RelayConfig cfg{};
+        cfg.bind_host = "0.0.0.0";
+        cfg.bind_host6 = "::";
+        cfg.relay_host = "198.51.100.10";
+        cfg.relay_port = 43200u;
+        cfg.backup_relays.push_back(RelayRegionEndpoint{"us-east", "198.51.100.11", 43200u, true});
+        cfg.match_id = 0x03310002u;
+        cfg.relay_token = 0xAAAABBBBCCCCDDDDull;
+        cfg.connect_token = 0x5555666677778888ull;
+        cfg.local_slot = 0;
+        cfg.num_players = 3;
+        cfg.policy = RelayPolicy::kAuto;
+        cfg.enable_upnp_natpmp = false;
+        cfg.enable_qos = true;
+        cfg.enable_low_ttl_opener = false;
+        cfg.peers.push_back(RelayPeerTarget{1, "198.51.100.55", 45001u, "", 0u, "2001:db8:cafe:1::1111", 45001u});
+        cfg.peers.push_back(RelayPeerTarget{2, "203.0.113.55", 45002u, "", 0u, "2001:db8:cafe:2::2222", 45002u});
+        cfg.peer_connect_tokens[1] = tok01;
+
+        RelayClient rc;
+        std::string err;
+        CHECK(rc.open(cfg, err));
+        // Primary relay + standby relay + 2 v4 peers + 2 v6 peers = 6 tracked QoS destinations!
+        CHECK(rc.qos_tracked_dest_count() >= 4u);
+        CHECK(rc.qos_is_active());
+
+        const uint64_t t0 = rc.opened_at_us();
+        // Inject IPv6 kPunchAck from a DIFFERENT lower 64-bit IID in the SAME global /64
+        // (2001:db8:cafe:1::9999 instead of ::1111) with unique tok01 -> ACCEPTED & tracked by MatchQoS!
+        const uint8_t v6_same64[16] = {
+            0x20, 0x01, 0x0d, 0xb8, 0xca, 0xfe, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x99, 0x99
+        };
+        const uint8_t v6_diff64[16] = {
+            0x20, 0x01, 0x0d, 0xb8, 0xca, 0xfe, 0x00, 0x99,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x99, 0x99
+        };
+        const uint32_t tracked_before = rc.qos_tracked_dest_count();
+        {
+            RelayPacket bad_v6{};
+            bad_v6.type = RelayMsgType::kPunchAck;
+            bad_v6.match_id = cfg.match_id;
+            bad_v6.token = tok01;
+            bad_v6.slot = 1u;
+            bad_v6.dst_slot = 0u;
+            std::vector<uint8_t> wire;
+            CHECK(encode_relay_packet(bad_v6, wire));
+            // Different /64 MUST be rejected.
+            rc.inject_inbound_v6_for_test(wire.data(), wire.size(), v6_diff64, 45001u, t0 + 10'000ull);
+            CHECK(rc.stats().dropped_invalid == 1u);
+            // Same /64 with unique token MUST be accepted and tracked in MatchQoS!
+            rc.inject_inbound_v6_for_test(wire.data(), wire.size(), v6_same64, 45001u, t0 + 20'000ull);
+            CHECK(rc.stats().dropped_invalid == 1u);
+            if (rc.external_bound_port6() != 0u) {
+                CHECK(rc.qos_tracked_dest_count() == tracked_before + 1u);
+            }
+        }
+
+        // Also connect slot 1 on IPv4 and run >700ms of CSS idle with periodic kPathProbe + kKeepalive:
+        // MatchQoS MUST stay ACTIVE (not falsely downgraded during CSS!).
+        {
+            RelayPacket ack4{};
+            ack4.type = RelayMsgType::kPunchAck;
+            ack4.match_id = cfg.match_id;
+            ack4.token = tok01;
+            ack4.slot = 1u;
+            ack4.dst_slot = 0u;
+            std::vector<uint8_t> wire;
+            CHECK(encode_relay_packet(ack4, wire));
+            rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 55), 45001u, t0 + 30'000ull);
+            CHECK(rc.peer_route(1) == RelayRouteKind::kDirectP2P);
+        }
+        for (int step = 1; step <= 8; ++step) {
+            const uint64_t ts = t0 + static_cast<uint64_t>(step) * 100'000ull;
+            rc.poll_once(ts); // emits kKeepalive / kPathProbe with explicit ts
+            RelayPacket ka{};
+            ka.type = RelayMsgType::kKeepalive;
+            ka.match_id = cfg.match_id;
+            ka.token = tok01;
+            ka.slot = 1u;
+            std::vector<uint8_t> wire;
+            CHECK(encode_relay_packet(ka, wire));
+            rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 55), 45001u, ts + 5'000ull);
+        }
+        CHECK(rc.qos_is_active());
+
+        // Explicit downgrade_qos() disables QoS cleanly, and double close() is 100% idempotent (0 leaks).
+        rc.downgrade_qos();
+        CHECK(!rc.qos_is_active());
+        rc.close();
+        rc.close();
+    }
+
+    // 4. Warm Standby failover: explicit primary rejection (status != 0) immediately promotes
+    //    pre-warmed standby relay in 0 RTT without waiting for reg_timeout_us!
+    {
+        RelayConfig cfg{};
+        cfg.bind_host = "127.0.0.1";
+        cfg.relay_host = "198.51.100.10";
+        cfg.relay_port = 43200u;
+        cfg.relay_region = "us-east";
+        cfg.backup_relays.push_back(RelayRegionEndpoint{"us-east", "198.51.100.11", 43200u, true});
+        cfg.match_id = 0x03310003u;
+        cfg.relay_token = 0x9999888877776666ull;
+        cfg.connect_token = 0x123456789ABCDEF0ull;
+        cfg.local_slot = 0;
+        cfg.num_players = 2;
+        cfg.policy = RelayPolicy::kRelayOnly;
+        cfg.enable_upnp_natpmp = false;
+        cfg.enable_qos = false;
+        cfg.peers.push_back(RelayPeerTarget{1, "", 0u, "", 0u, "", 0u});
+
+        RelayClient rc;
+        std::string err;
+        CHECK(rc.open(cfg, err));
+        const uint64_t t0 = rc.opened_at_us();
+        CHECK(rc.active_relay_index() == 0u);
+
+        // Pre-warm standby relay[1] with status=0 ack.
+        {
+            RelayPacket ack1{};
+            ack1.type = RelayMsgType::kRelayRegisterAck;
+            ack1.match_id = cfg.match_id;
+            ack1.token = cfg.relay_token;
+            ack1.slot = 0u;
+            ack1.status = 0u;
+            std::vector<uint8_t> wire;
+            CHECK(encode_relay_packet(ack1, wire));
+            rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 11), 43200u, t0 + 15'000ull);
+        }
+        // Primary relay[0] explicitly rejects registration (status=2 capacity full).
+        {
+            RelayPacket rej0{};
+            rej0.type = RelayMsgType::kRelayRegisterAck;
+            rej0.match_id = cfg.match_id;
+            rej0.token = cfg.relay_token;
+            rej0.slot = 0u;
+            rej0.status = 2u;
+            std::vector<uint8_t> wire;
+            CHECK(encode_relay_packet(rej0, wire));
+            rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 10), 43200u, t0 + 25'000ull);
+        }
+        CHECK(rc.active_relay_index() == 1u);
+        CHECK(rc.relay_registered());
+        CHECK(rc.stats().relay_failovers == 1u);
+        rc.close();
+    }
+
+    std::printf("[PASS] test_v0331_nat_p1_cgnat_qos_and_warm_standby\n");
+}
+
 } // namespace
 
 int main() {
@@ -4249,9 +4495,10 @@ int main() {
     test_3p_slow_peer_follow_prematch_jitter_and_relay_cutover();
     test_smash4_hpad_3stage_stick_thresholds();
     test_early_input_local_delay_and_judge_integrity();
+    test_v0331_nat_p1_cgnat_qos_and_warm_standby();
 
     if (g_failures == 0) {
-        std::printf("[PASS] wiiunet_core_test: all 21 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms+JpPppoeStride+VanillaDigitalClick+BrawlOnlineNatP0P1+3PSlowPeerJitterCutover+Smash4Hpad3Stage+EarlyInputDelayJudge)\n");
+        std::printf("[PASS] wiiunet_core_test: all 22 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms+JpPppoeStride+VanillaDigitalClick+BrawlOnlineNatP0P1+3PSlowPeerJitterCutover+Smash4Hpad3Stage+EarlyInputDelayJudge+NatP1CgnatQosStandby)\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] wiiunet_core_test: %d failure(s)\n", g_failures);

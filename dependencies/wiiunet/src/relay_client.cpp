@@ -108,7 +108,10 @@ struct MatchQoS {
     using SetMediaStreamingFn = HRESULT(WINAPI*)(BOOL);
 
     static constexpr UINT32 kQosTrafficTypeBestEffort = 0u;
-    static constexpr UINT32 kQosTrafficTypeVoice = 3u;
+    // Verified against Windows SDK <Qos2.h>:
+    //   0=BestEffort, 1=Background, 2=ExcellentEffort, 3=AudioVideo, 4=Voice, 5=Control.
+    // BrawlOnline MatchQoS uses QOSTrafficTypeVoice (4) for DSCP 56 / WMM AC_VO priority.
+    static constexpr UINT32 kQosTrafficTypeVoice = 4u;
     static constexpr UINT32 kQosSetTrafficType = 0u;
     static constexpr DWORD kQosNonAdaptiveFlow = 0x00000002u;
 
@@ -124,23 +127,38 @@ struct MatchQoS {
     bool media_mode_enabled = false;
 #endif
 
-    static bool is_zero_or_loopback_v4(uint32_t ip_be) noexcept {
-        return ip_be == 0u || ((ntohl(ip_be) >> 24) == 127u);
+    static bool env_qos_enabled() noexcept {
+        auto is_zero = [](const char* v) noexcept { return v && v[0] == '0' && v[1] == '\0'; };
+        if (is_zero(std::getenv("FORGLORY_MATCH_QOS")) || is_zero(std::getenv("SM4SHNET_MATCH_QOS"))) {
+            return false;
+        }
+        return true;
     }
 
-    static bool is_zero_or_loopback_v6(const in6_addr& a) noexcept {
+    static bool is_non_unicast_or_loopback_v4(uint32_t ip_be) noexcept {
+        const uint32_t host = ntohl(ip_be);
+        const uint32_t first_octet = (host >> 24) & 0xFFu;
+        return ip_be == 0u || first_octet == 0u || first_octet == 127u || first_octet >= 224u;
+    }
+
+    static bool is_non_unicast_or_loopback_v6(const sockaddr_in6& dst) noexcept {
+        const auto* b = reinterpret_cast<const uint8_t*>(&dst.sin6_addr);
         bool all_zero = true;
         bool is_lo = true;
-        const auto* b = reinterpret_cast<const uint8_t*>(&a);
         for (size_t i = 0u; i < 16u; ++i) {
             if (b[i] != 0u) all_zero = false;
             if (i < 15u ? (b[i] != 0u) : (b[i] != 1u)) is_lo = false;
         }
-        return all_zero || is_lo;
+        if (all_zero || is_lo) return true;
+        if (b[0] == 0xFFu) return true; // IPv6 multicast ff00::/8
+        // Link-local fe80::/10 without an explicit scope ID fails QOSAddSocketToFlow.
+        if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0x80u && dst.sin6_scope_id == 0u) return true;
+        return false;
     }
 
     void enable_for_wan(UdpSock sock4, UdpSock sock6, uint64_t now_us) {
         cleanup();
+        if (!env_qos_enabled()) return;
         if (sock4 == kBadSock && sock6 == kBadSock) return;
         marked_sock = sock4;
         marked_sock6 = sock6;
@@ -205,7 +223,7 @@ struct MatchQoS {
     void track_dest_v4(const sockaddr_in& dst) {
         if (marked_sock == kBadSock || dst.sin_family != AF_INET) return;
         const uint16_t port = ntohs(dst.sin_port);
-        if (port == 0u || is_zero_or_loopback_v4(dst.sin_addr.s_addr)) return;
+        if (port == 0u || is_non_unicast_or_loopback_v4(dst.sin_addr.s_addr)) return;
         std::array<uint8_t, 16> key{};
         std::memcpy(key.data(), &dst.sin_addr.s_addr, 4u);
         for (const auto& f : flows) {
@@ -220,12 +238,12 @@ struct MatchQoS {
         tf.ip = key;
         tf.port = port;
 #ifdef _WIN32
-        if (qos_handle && fn_add && marked_sock != INVALID_SOCKET) {
+        if (!downgraded && qos_handle && fn_add && marked_sock != INVALID_SOCKET) {
             ULONG fid = 0;
-            sockaddr_in copy = dst;
-            const UINT32 ttype = downgraded ? kQosTrafficTypeBestEffort : kQosTrafficTypeVoice;
+            sockaddr_storage copy{};
+            std::memcpy(&copy, &dst, sizeof(dst));
             if (fn_add(qos_handle, marked_sock, reinterpret_cast<PSOCKADDR>(&copy),
-                       ttype, kQosNonAdaptiveFlow, &fid)) {
+                       kQosTrafficTypeVoice, kQosNonAdaptiveFlow, &fid)) {
                 tf.flow_id = fid;
             }
         }
@@ -236,7 +254,7 @@ struct MatchQoS {
     void track_dest_v6(const sockaddr_in6& dst) {
         if (marked_sock6 == kBadSock || dst.sin6_family != AF_INET6) return;
         const uint16_t port = ntohs(dst.sin6_port);
-        if (port == 0u || is_zero_or_loopback_v6(dst.sin6_addr)) return;
+        if (port == 0u || is_non_unicast_or_loopback_v6(dst)) return;
         std::array<uint8_t, 16> key{};
         std::memcpy(key.data(), &dst.sin6_addr, 16u);
         for (const auto& f : flows) {
@@ -251,12 +269,12 @@ struct MatchQoS {
         tf.ip = key;
         tf.port = port;
 #ifdef _WIN32
-        if (qos_handle && fn_add && marked_sock6 != INVALID_SOCKET) {
+        if (!downgraded && qos_handle && fn_add && marked_sock6 != INVALID_SOCKET) {
             ULONG fid = 0;
-            sockaddr_in6 copy = dst;
-            const UINT32 ttype = downgraded ? kQosTrafficTypeBestEffort : kQosTrafficTypeVoice;
+            sockaddr_storage copy{};
+            std::memcpy(&copy, &dst, sizeof(dst));
             if (fn_add(qos_handle, marked_sock6, reinterpret_cast<PSOCKADDR>(&copy),
-                       ttype, kQosNonAdaptiveFlow, &fid)) {
+                       kQosTrafficTypeVoice, kQosNonAdaptiveFlow, &fid)) {
                 tf.flow_id = fid;
             }
         }
@@ -269,6 +287,17 @@ struct MatchQoS {
     void note_rx(uint64_t now_us) noexcept { tracker.note_rx(now_us); }
     bool is_active() const noexcept { return tracker.active && !downgraded; }
     uint32_t tracked_dest_count() const noexcept { return static_cast<uint32_t>(flows.size()); }
+    uint32_t qwave_flow_count() const noexcept {
+#ifdef _WIN32
+        uint32_t n = 0u;
+        for (const auto& f : flows) {
+            if (f.flow_id != 0u) ++n;
+        }
+        return n;
+#else
+        return 0u;
+#endif
+    }
 
     bool check_unmark(uint64_t now_us) {
         const auto trig = tracker.evaluate(now_us);
@@ -286,10 +315,12 @@ struct MatchQoS {
             UINT32 be = kQosTrafficTypeBestEffort;
             for (auto& f : flows) {
                 if (f.flow_id == 0u) continue;
+                bool updated = false;
                 if (fn_set_flow) {
-                    (void)fn_set_flow(qos_handle, f.flow_id, kQosSetTrafficType,
-                                      sizeof(be), &be, 0, nullptr);
-                } else if (fn_remove && f.sock != INVALID_SOCKET) {
+                    updated = fn_set_flow(qos_handle, f.flow_id, kQosSetTrafficType,
+                                          sizeof(be), &be, 0, nullptr) != FALSE;
+                }
+                if (!updated && fn_remove && f.sock != INVALID_SOCKET) {
                     (void)fn_remove(qos_handle, f.sock, f.flow_id, 0);
                     f.flow_id = 0u;
                 }
@@ -306,7 +337,12 @@ struct MatchQoS {
     }
 
     void cleanup() {
-        downgrade_flow();
+        if (marked_sock != kBadSock) {
+            (void)udp::clear_dscp_qos(marked_sock, false);
+        }
+        if (marked_sock6 != kBadSock) {
+            (void)udp::clear_dscp_qos(marked_sock6, true);
+        }
 #ifdef _WIN32
         if (qos_handle && fn_remove) {
             for (auto& f : flows) {
@@ -1326,6 +1362,7 @@ struct RelayClient::Impl {
         bool ttl2_opener_sent = false;
         uint64_t ttl2_opener_sent_us = 0u;
         uint16_t v4_punch_attempts = 0u;
+        uint32_t total_punch_attempts = 0u;
         uint32_t bg_punch_count = 0u;
         bool bg_ttl2_reopen_pending = false;
         bool dslite_hold_active = false;
@@ -1602,6 +1639,7 @@ struct RelayClient::Impl {
     bool sender_matches_slot_v6_locked(int claimed_slot,
                                        const sockaddr_in6& from6,
                                        bool is_data,
+                                       uint64_t now_us,
                                        bool used_unique_token) const {
         if (claimed_slot < 0 || claimed_slot >= cfg.num_players || claimed_slot == cfg.local_slot) {
             return false;
@@ -1628,9 +1666,31 @@ struct RelayClient::Impl {
             }
         }
 
-        if (pb.has_ipv6_candidate &&
-            std::memcmp(&from6.sin6_addr, &pb.ipv6_candidate.sin6_addr, 16u) != 0) {
-            return false;
+        const bool ip_matches_known =
+            (pb.has_ipv6_candidate &&
+             std::memcmp(&from6.sin6_addr, &pb.ipv6_candidate.sin6_addr, 16u) == 0) ||
+            (pb.last_direct6_rx_us != 0u &&
+             std::memcmp(&from6.sin6_addr, &pb.direct6_addr.sin6_addr, 16u) == 0);
+        if (pb.has_ipv6_candidate && !ip_matches_known) {
+            // RFC 4941 IPv6 temporary-address rotation / multi-IID acceptance: allow a different
+            // lower 64-bit IID within the SAME global-unicast /64 prefix ONLY when the caller
+            // already authenticated the ConnectToken, slot token is unique (2P or per-slot token),
+            // source is valid global unicast not shared with another slot, and no fresh active
+            // direct IPv6 route (<= 500 ms) is being hijacked mid-match.
+            const auto* src_b = reinterpret_cast<const uint8_t*>(&from6.sin6_addr);
+            const auto* cand_b = reinterpret_cast<const uint8_t*>(&pb.ipv6_candidate.sin6_addr);
+            const bool same_slash64 = (std::memcmp(src_b, cand_b, 8u) == 0);
+            const bool valid_global_v6 = !is_loopback_sockaddr6(from6) &&
+                                         (src_b[0] & 0xE0u) == 0x20u; // 2000::/3 global unicast
+            const uint64_t expected_tok = direct_token_for_slot_locked(claimed_slot);
+            const bool slot_tok_unique = (cfg.num_players == 2) || used_unique_token;
+            const bool route_idle_or_new =
+                !pb.direct6_ready || pb.last_direct6_rx_us == 0u ||
+                (now_us >= pb.last_direct6_rx_us && (now_us - pb.last_direct6_rx_us) > 500'000ull);
+            if (!same_slash64 || !valid_global_v6 || expected_tok == 0u ||
+                ip_shared_with_other_slot || !slot_tok_unique || !route_idle_or_new) {
+                return false;
+            }
         }
         if (!pb.has_ipv6_candidate && ip_shared_with_other_slot && !is_loopback_sockaddr6(from6)) {
             return false;
@@ -1802,6 +1862,7 @@ struct RelayClient::Impl {
         stats.relay_registered = relay_registered;
         stats.active_relay_index = static_cast<uint32_t>(active_relay_idx);
         ++stats.relay_failovers;
+        qos.track_dest_v4(relays[new_idx].addr);
         if (!relays[new_idx].registered) {
             send_register_to_relay_locked(new_idx, now_us);
         }
@@ -2258,10 +2319,11 @@ struct RelayClient::Impl {
         punch.type = RelayMsgType::kPunch;
         punch.match_id = cfg.match_id;
         punch.token = direct_token_for_slot_locked(s);
-        // 0.3.18 backward compatibility: when a per-slot token is configured and the peer has
-        // not yet proven whether it speaks per-slot tokens (0.3.19+) or shared connect_token
-        // (0.3.18), probe with per-slot on even attempts (attempt 0 first) and shared on odd
-        // attempts so direct P2P succeeds immediately against both peer versions.
+        // Backward compatibility with legacy shared-token peers: keep the unique per-slot
+        // token on the first 4 punch attempts (0..3) so normal cold-NAT loss of attempt #0
+        // NEVER downgrades two modern peers to shared legacy mode (which would disable 3P/4P
+        // multi-IP CGNAT acceptance). After 4 unanswered attempts, probe the legacy token
+        // once every 4th attempt (attempts 7, 11, 15, ...).
         if (pb.pairwise_direct_token == 0u &&
             !pb.peer_uses_unique_token && !pb.peer_uses_legacy_token &&
             !pb.direct_ready && !pb.direct6_ready &&
@@ -2269,7 +2331,8 @@ struct RelayClient::Impl {
             cfg.peer_connect_tokens[static_cast<size_t>(s)] != 0u &&
             cfg.connect_token != 0u &&
             cfg.peer_connect_tokens[static_cast<size_t>(s)] != cfg.connect_token &&
-            (pb.v4_punch_attempts & 1u) != 0u) {
+            pb.total_punch_attempts >= 4u &&
+            (pb.total_punch_attempts % 4u) == 3u) {
             punch.token = cfg.connect_token;
         }
         punch.slot = static_cast<uint8_t>(cfg.local_slot);
@@ -2280,6 +2343,7 @@ struct RelayClient::Impl {
         if (!encode_relay_packet_stack(punch, wire.data(), wire_len)) return false;
 
         bool sent_any = false;
+        bool sent_kpunch = false;
         if (need_v4 && pb.direct_ready) {
             // Direct endpoint already proven reachable (e.g., held on relay due to RTT hysteresis):
             // send a single clean RTT probe directly without spraying extra NAT ports.
@@ -2287,6 +2351,7 @@ struct RelayClient::Impl {
             send_ext_raw(pb.direct_addr, wire.data(), wire_len, true, now_us);
             ++stats.punch_tx_packets;
             sent_any = true;
+            sent_kpunch = true;
             need_v4 = false;
         }
         if (need_v6 && pb.direct6_ready) {
@@ -2294,6 +2359,7 @@ struct RelayClient::Impl {
             send_ext6_raw(pb.direct6_addr, wire.data(), wire_len, true, now_us);
             ++stats.punch_tx_packets;
             sent_any = true;
+            sent_kpunch = true;
             need_v6 = false;
         }
 
@@ -2359,11 +2425,20 @@ struct RelayClient::Impl {
                     sent_any_low_ports = true;
                 }
                 if (v4_sent < kMaxIpv4PerTick) {
+                    // Multi-IP CGNAT convergence (#109): if we already received an authenticated
+                    // peer punch from a learned CGNAT address (pb.direct_addr != pb.ext_candidate)
+                    // and bidirectional direct_ready has not completed yet (e.g. initial reciprocal
+                    // punch lost), punch the learned direct_addr directly so CGNAT converges cleanly.
+                    const bool punch_learned_cgnat =
+                        !pb.direct_ready && pb.seen_peer_punch && pb.last_direct_rx_us != 0u &&
+                        !udp::sockaddr_ipv4_equal(pb.direct_addr, pb.ext_candidate);
+                    const sockaddr_in& primary_dst = punch_learned_cgnat ? pb.direct_addr : pb.ext_candidate;
                     record_punch_tx(pb, punch_attempt, now_us);
-                    send_ext_raw(pb.ext_candidate, wire.data(), wire_len, true, now_us);
+                    send_ext_raw(primary_dst, wire.data(), wire_len, true, now_us);
                     ++stats.punch_tx_packets;
                     ++v4_sent;
                     sent_any = true;
+                    sent_kpunch = true;
                 }
 
                 // If LAN candidate is also eligible, send it on alternating ticks while staying <= 2 pkts/tick.
@@ -2373,10 +2448,12 @@ struct RelayClient::Impl {
                     ++stats.punch_tx_packets;
                     ++v4_sent;
                     sent_any = true;
+                    sent_kpunch = true;
                     allow_lan_punch = false;
                 }
 
                 // Use remaining 1-packet slot for paced extra NAT probes (low-port, stride, or birthday).
+                // Pass is_peer_tx=false for blind speculative probes so closed ports never arm QoS silence unmark.
                 if (v4_sent < kMaxIpv4PerTick) {
                     const bool have_low = (pb.low_ports_remaining > 0u && cfg.enable_low_port_punch && is_wan_v4);
                     const bool have_pred = !plan.predicted_ports.empty();
@@ -2390,7 +2467,7 @@ struct RelayClient::Impl {
                         const uint8_t zero = 0u;
                         sockaddr_in low_dst = pb.ext_candidate;
                         low_dst.sin_port = htons(lp);
-                        send_ext_raw(low_dst, &zero, 1u);
+                        send_ext_raw(low_dst, &zero, 1u, /*is_peer_tx=*/false, now_us);
                         ++stats.low_port_punch_packets;
                         ++v4_sent;
                         sent_any = true;
@@ -2399,7 +2476,7 @@ struct RelayClient::Impl {
                         ++pb.stride_port_cursor;
                         sockaddr_in pred_dst = pb.ext_candidate;
                         pred_dst.sin_port = htons(pred_port);
-                        send_ext_raw(pred_dst, wire.data(), wire_len);
+                        send_ext_raw(pred_dst, wire.data(), wire_len, /*is_peer_tx=*/false, now_us);
                         ++stats.stride_punch_packets;
                         ++stats.punch_tx_packets;
                         ++v4_sent;
@@ -2409,7 +2486,7 @@ struct RelayClient::Impl {
                         ++pb.birthday_port_cursor;
                         sockaddr_in bday_dst = pb.ext_candidate;
                         bday_dst.sin_port = htons(bday_port);
-                        send_ext_raw(bday_dst, wire.data(), wire_len);
+                        send_ext_raw(bday_dst, wire.data(), wire_len, /*is_peer_tx=*/false, now_us);
                         ++stats.stride_punch_packets;
                         ++stats.punch_tx_packets;
                         ++v4_sent;
@@ -2422,7 +2499,7 @@ struct RelayClient::Impl {
                         const uint8_t zero = 0u;
                         sockaddr_in low_dst = pb.ext_candidate;
                         low_dst.sin_port = htons(lp);
-                        send_ext_raw(low_dst, &zero, 1u);
+                        send_ext_raw(low_dst, &zero, 1u, /*is_peer_tx=*/false, now_us);
                         ++stats.low_port_punch_packets;
                         ++v4_sent;
                         sent_any = true;
@@ -2434,17 +2511,22 @@ struct RelayClient::Impl {
         }
         if (allow_lan_punch && !hold_v4_dslite && v4_sent < kMaxIpv4PerTick) {
             record_punch_tx(pb, punch_attempt, now_us);
-            send_ext_raw(pb.lan_candidate, wire.data(), wire_len);
+            send_ext_raw(pb.lan_candidate, wire.data(), wire_len, true, now_us);
             ++stats.punch_tx_packets;
             ++v4_sent;
             sent_any = true;
+            sent_kpunch = true;
         }
         if (need_v6) {
             // IPv6 bypasses DS-Lite AFTR and IPv4 TTL=2 lead completely; always punch immediately!
             record_punch_tx(pb, punch_attempt, now_us);
-            send_ext6_raw(pb.ipv6_candidate, wire.data(), wire_len);
+            send_ext6_raw(pb.ipv6_candidate, wire.data(), wire_len, true, now_us);
             ++stats.punch_tx_packets;
             sent_any = true;
+            sent_kpunch = true;
+        }
+        if (sent_kpunch) {
+            ++pb.total_punch_attempts;
         }
         return sent_any;
     }
@@ -2547,6 +2629,20 @@ struct RelayClient::Impl {
                     if (rs.last_rtt_probe_tx_us == 0u) {
                         send_probe_to_relay_locked(static_cast<size_t>(ridx), now_us);
                         rs.last_rtt_probe_tx_us = now_us;
+                    }
+                }
+            } else if (ridx >= 0 && pkt.slot == cfg.local_slot && pkt.status != 0u) {
+                // Explicit rejection from a configured relay (e.g. capacity full / auth mismatch):
+                // mark it dead and immediately promote a warm backup relay instead of stalling.
+                RelayEndpointState& rs = relays[static_cast<size_t>(ridx)];
+                rs.registered = false;
+                rs.dead = true;
+                ++stats.dropped_invalid;
+                if (static_cast<size_t>(ridx) == active_relay_idx) {
+                    relay_registered = false;
+                    stats.relay_registered = false;
+                    if (relays.size() >= 2u) {
+                        failover_to_backup_relay_locked(now_us);
                     }
                 }
             } else {
@@ -2668,6 +2764,7 @@ struct RelayClient::Impl {
                 PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
                 if (pb.active) {
                     note_peer_token_mode_locked(static_cast<int>(pkt.slot), used_unique_tok, used_legacy_tok, pkt.token);
+                    qos.note_rx(now_us);
                     if (should_update_direct_addr(pb, from, now_us)) {
                         if (cgnat_ip_change) note_cgnat_ip_change_locked(static_cast<int>(pkt.slot), pb, from);
                         pb.direct_addr = from;
@@ -2752,6 +2849,7 @@ struct RelayClient::Impl {
                 PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
                 if (pb.active && pb.direct_ready) {
                     note_peer_token_mode_locked(static_cast<int>(pkt.slot), used_unique_tok, used_legacy_tok, pkt.token);
+                    qos.note_rx(now_us);
                     if (should_update_direct_addr(pb, from, now_us)) {
                         if (cgnat_ip_change) note_cgnat_ip_change_locked(static_cast<int>(pkt.slot), pb, from);
                         pb.direct_addr = from;
@@ -2882,6 +2980,159 @@ struct RelayClient::Impl {
         }
 
         default:
+            break;
+        }
+    }
+
+    void process_inbound_v6_datagram_locked(const uint8_t* data,
+                                            size_t len,
+                                            const sockaddr_in6& from6,
+                                            uint64_t now_us,
+                                            std::array<uint8_t, kRelayMaxDatagramBytes>& tx_wire,
+                                            size_t& tx_len) {
+        if (!data || len == 0u) return;
+        if (len == 1u && data[0] == 0u) return;
+
+        RelayPacketView pkt{};
+        if (!decode_relay_packet_view(data, len, pkt) || pkt.match_id != cfg.match_id) {
+            ++stats.dropped_invalid;
+            return;
+        }
+        if (pkt.type == RelayMsgType::kKeepalive) {
+            bool used_unique6 = false;
+            bool used_legacy6 = false;
+            if (pkt.slot < cfg.num_players && pkt.slot != cfg.local_slot &&
+                direct_token_matches_slot_locked(static_cast<int>(pkt.slot), pkt.token, used_unique6, used_legacy6) &&
+                sender_matches_slot_v6_locked(static_cast<int>(pkt.slot), from6, true, now_us, used_unique6)) {
+                PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
+                if (pb.active && pb.direct6_ready) {
+                    note_peer_token_mode_locked(static_cast<int>(pkt.slot), used_unique6, used_legacy6, pkt.token);
+                    qos.note_rx(now_us);
+                    pb.direct6_addr = from6;
+                    pb.last_direct6_rx_us = now_us;
+                    pb.path_state.on_rx6(now_us);
+                    qos.track_dest_v6(from6);
+                }
+            } else {
+                ++stats.dropped_invalid;
+            }
+            return;
+        }
+        bool used_unique6 = false;
+        bool used_legacy6 = false;
+        if (pkt.dst_slot != cfg.local_slot ||
+            pkt.slot >= cfg.num_players || pkt.slot == cfg.local_slot ||
+            !direct_token_matches_slot_locked(static_cast<int>(pkt.slot), pkt.token, used_unique6, used_legacy6) ||
+            !sender_matches_slot_v6_locked(static_cast<int>(pkt.slot), from6,
+                                           pkt.type == RelayMsgType::kDirectData, now_us, used_unique6)) {
+            ++stats.dropped_invalid;
+            return;
+        }
+        PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
+        if (!pb.active) return;
+        note_peer_token_mode_locked(static_cast<int>(pkt.slot), used_unique6, used_legacy6, pkt.token);
+        const uint64_t slot_tok6 = direct_token_for_slot_locked(static_cast<int>(pkt.slot));
+
+        switch (pkt.type) {
+        case RelayMsgType::kPunch: {
+            qos.note_rx(now_us);
+            ++stats.punch_rx_packets;
+            pb.seen_peer_punch6 = true;
+            pb.direct6_addr = from6;
+            pb.last_direct6_rx_us = now_us;
+            pb.path_state.on_rx6(now_us);
+            qos.track_dest_v6(from6);
+            if (pb.seen_peer_punch6_ack) pb.direct6_ready = true;
+            RelayPacket ack{};
+            ack.type = RelayMsgType::kPunchAck;
+            ack.match_id = cfg.match_id;
+            ack.token = slot_tok6;
+            ack.slot = static_cast<uint8_t>(cfg.local_slot);
+            ack.dst_slot = pkt.slot;
+            ack.attempt = pkt.attempt;
+            if (encode_relay_packet_stack(ack, tx_wire.data(), tx_len)) {
+                send_ext6_raw(from6, tx_wire.data(), tx_len, true, now_us);
+                ++stats.punch_tx_packets;
+            }
+            if (!pb.direct6_ready && !pb.seen_peer_punch6_ack &&
+                (pb.last_recip_punch6_us == 0u ||
+                 (now_us >= pb.last_recip_punch6_us && (now_us - pb.last_recip_punch6_us) >= 50'000ull))) {
+                const uint16_t recip_attempt = punch_attempt++;
+                RelayPacket rp{};
+                rp.type = RelayMsgType::kPunch;
+                rp.match_id = cfg.match_id;
+                rp.token = slot_tok6;
+                rp.slot = static_cast<uint8_t>(cfg.local_slot);
+                rp.dst_slot = pkt.slot;
+                rp.attempt = recip_attempt;
+                if (encode_relay_packet_stack(rp, tx_wire.data(), tx_len)) {
+                    record_punch_tx(pb, recip_attempt, now_us);
+                    send_ext6_raw(from6, tx_wire.data(), tx_len, true, now_us);
+                    ++stats.punch_tx_packets;
+                }
+                pb.last_recip_punch6_us = now_us;
+            }
+            break;
+        }
+        case RelayMsgType::kPunchAck:
+            qos.note_rx(now_us);
+            ++stats.punch_rx_packets;
+            pb.seen_peer_punch6_ack = true;
+            record_punch_ack_rtt(pb, pkt.attempt, true, now_us);
+            pb.direct6_addr = from6;
+            pb.direct6_ready = true;
+            pb.last_direct6_rx_us = now_us;
+            pb.path_state.on_rx6(now_us);
+            qos.track_dest_v6(from6);
+            break;
+        case RelayMsgType::kPathProbe:
+            qos.note_rx(now_us);
+            pb.direct6_addr = from6;
+            pb.last_direct6_rx_us = now_us;
+            qos.track_dest_v6(from6);
+            ++pb.direct6_rx_consec;
+            if (pb.seen_peer_punch6_ack || pb.direct6_rx_consec >= 2u || (pkt.flags & 2u) != 0u) {
+                pb.direct6_ready = true;
+            }
+            pb.path_state.on_rx6(now_us);
+            pb.path_state.on_path_note((pkt.flags & 1u) != 0u, (pkt.flags & 2u) != 0u, now_us);
+            if (pb.path_state.update(now_us, pb.direct6_ready)) {
+                ++stats.ipv6_path_switches;
+            }
+            break;
+        case RelayMsgType::kDirectData:
+            if (!s4nt_sender_slot_matches(pkt.payload_ptr, pkt.payload_len, pkt.slot)) {
+                ++stats.dropped_invalid;
+                break;
+            }
+            qos.note_rx(now_us);
+            pb.direct6_addr = from6;
+            pb.last_direct6_rx_us = now_us;
+            qos.track_dest_v6(from6);
+            ++pb.direct6_rx_consec;
+            if (pb.seen_peer_punch6_ack || pb.direct6_rx_consec >= 2u) {
+                pb.direct6_ready = true;
+            }
+            pb.path_state.on_rx6(now_us);
+            ++stats.ipv6_direct_rx_packets;
+            if (LoopWatch* lw = loop_watch.load(std::memory_order_acquire)) {
+                lw->record_net_rx(now_us);
+            }
+            {
+                int disc_slot = -1;
+                if (extract_s4nt_disconnect_slot(pkt.payload_ptr, pkt.payload_len, pkt.slot, disc_slot)) {
+                    if (disc_slot >= 0 && disc_slot < cfg.num_players && disc_slot != cfg.local_slot) {
+                        peers[static_cast<size_t>(disc_slot)].disconnected = true;
+                    }
+                    if (disc_slot != static_cast<int>(pkt.slot)) pb.disconnected = false;
+                } else {
+                    pb.disconnected = false;
+                }
+            }
+            deliver_to_bridge_locked(static_cast<int>(pkt.slot), pkt.payload_ptr, pkt.payload_len);
+            break;
+        default:
+            ++stats.dropped_invalid;
             break;
         }
     }
@@ -3196,14 +3447,14 @@ struct RelayClient::Impl {
                     probe.flags = pb.path_state.local_hears_mask(now_us);
                     if (encode_relay_packet_stack(probe, tx_wire.data(), tx_len)) {
                         if (pb.direct_ready) {
-                            send_ext_raw(pb.direct_addr, tx_wire.data(), tx_len);
+                            send_ext_raw(pb.direct_addr, tx_wire.data(), tx_len, true, now_us);
                         } else if (pb.has_ext_candidate) {
-                            send_ext_raw(pb.ext_candidate, tx_wire.data(), tx_len);
+                            send_ext_raw(pb.ext_candidate, tx_wire.data(), tx_len, true, now_us);
                         }
                         if (pb.direct6_ready) {
-                            send_ext6_raw(pb.direct6_addr, tx_wire.data(), tx_len);
+                            send_ext6_raw(pb.direct6_addr, tx_wire.data(), tx_len, true, now_us);
                         } else {
-                            send_ext6_raw(pb.ipv6_candidate, tx_wire.data(), tx_len);
+                            send_ext6_raw(pb.ipv6_candidate, tx_wire.data(), tx_len, true, now_us);
                         }
                     }
                 }
@@ -3239,15 +3490,15 @@ struct RelayClient::Impl {
                 ka.slot = static_cast<uint8_t>(cfg.local_slot);
                 if (encode_relay_packet_stack(ka, tx_wire.data(), tx_len)) {
                     if (pb.route == RelayRouteKind::kDirectIPv6 && ext_sock6 != kBadSock && pb.direct6_ready) {
-                        send_ext6_raw(pb.direct6_addr, tx_wire.data(), tx_len);
+                        send_ext6_raw(pb.direct6_addr, tx_wire.data(), tx_len, true, now_us);
                     } else if (pb.route == RelayRouteKind::kDirectP2P && pb.direct_ready) {
-                        send_ext_raw(pb.direct_addr, tx_wire.data(), tx_len);
+                        send_ext_raw(pb.direct_addr, tx_wire.data(), tx_len, true, now_us);
                     } else {
                         if (pb.direct_ready) {
-                            send_ext_raw(pb.direct_addr, tx_wire.data(), tx_len);
+                            send_ext_raw(pb.direct_addr, tx_wire.data(), tx_len, true, now_us);
                         }
                         if (ext_sock6 != kBadSock && pb.direct6_ready) {
-                            send_ext6_raw(pb.direct6_addr, tx_wire.data(), tx_len);
+                            send_ext6_raw(pb.direct6_addr, tx_wire.data(), tx_len, true, now_us);
                         }
                     }
                 }
@@ -3284,148 +3535,7 @@ struct RelayClient::Impl {
                     break;
                 }
                 if (n == 0) continue;
-                if (n == 1 && buf[0] == 0u) continue;
-
-                RelayPacketView pkt{};
-                if (!decode_relay_packet_view(buf.data(), static_cast<size_t>(n), pkt) || pkt.match_id != cfg.match_id) {
-                    ++stats.dropped_invalid;
-                    continue;
-                }
-                if (pkt.type == RelayMsgType::kKeepalive) {
-                    bool used_unique6 = false;
-                    bool used_legacy6 = false;
-                    if (pkt.slot < cfg.num_players && pkt.slot != cfg.local_slot &&
-                        direct_token_matches_slot_locked(static_cast<int>(pkt.slot), pkt.token, used_unique6, used_legacy6) &&
-                        sender_matches_slot_v6_locked(static_cast<int>(pkt.slot), from6, true, used_unique6)) {
-                        PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
-                        if (pb.active && pb.direct6_ready) {
-                            note_peer_token_mode_locked(static_cast<int>(pkt.slot), used_unique6, used_legacy6, pkt.token);
-                            pb.direct6_addr = from6;
-                            pb.last_direct6_rx_us = now_us;
-                            pb.path_state.on_rx6(now_us);
-                            qos.track_dest_v6(from6);
-                        }
-                    } else {
-                        ++stats.dropped_invalid;
-                    }
-                    continue;
-                }
-                bool used_unique6 = false;
-                bool used_legacy6 = false;
-                if (pkt.dst_slot != cfg.local_slot ||
-                    pkt.slot >= cfg.num_players || pkt.slot == cfg.local_slot ||
-                    !direct_token_matches_slot_locked(static_cast<int>(pkt.slot), pkt.token, used_unique6, used_legacy6) ||
-                    !sender_matches_slot_v6_locked(static_cast<int>(pkt.slot), from6,
-                                                   pkt.type == RelayMsgType::kDirectData, used_unique6)) {
-                    ++stats.dropped_invalid;
-                    continue;
-                }
-                PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
-                if (!pb.active) continue;
-                note_peer_token_mode_locked(static_cast<int>(pkt.slot), used_unique6, used_legacy6);
-                const uint64_t slot_tok6 = direct_token_for_slot_locked(static_cast<int>(pkt.slot));
-
-                switch (pkt.type) {
-                case RelayMsgType::kPunch: {
-                    qos.note_rx(now_us);
-                    ++stats.punch_rx_packets;
-                    pb.seen_peer_punch6 = true;
-                    pb.direct6_addr = from6;
-                    pb.last_direct6_rx_us = now_us;
-                    pb.path_state.on_rx6(now_us);
-                    qos.track_dest_v6(from6);
-                    if (pb.seen_peer_punch6_ack) pb.direct6_ready = true;
-                    RelayPacket ack{};
-                    ack.type = RelayMsgType::kPunchAck;
-                    ack.match_id = cfg.match_id;
-                    ack.token = slot_tok6;
-                    ack.slot = static_cast<uint8_t>(cfg.local_slot);
-                    ack.dst_slot = pkt.slot;
-                    ack.attempt = pkt.attempt;
-                    if (encode_relay_packet_stack(ack, tx_wire.data(), tx_len)) {
-                        send_ext6_raw(from6, tx_wire.data(), tx_len, true, now_us);
-                        ++stats.punch_tx_packets;
-                    }
-                    if (!pb.direct6_ready && !pb.seen_peer_punch6_ack &&
-                        (pb.last_recip_punch6_us == 0u ||
-                         (now_us >= pb.last_recip_punch6_us && (now_us - pb.last_recip_punch6_us) >= 50'000ull))) {
-                        const uint16_t recip_attempt = punch_attempt++;
-                        RelayPacket rp{};
-                        rp.type = RelayMsgType::kPunch;
-                        rp.match_id = cfg.match_id;
-                        rp.token = slot_tok6;
-                        rp.slot = static_cast<uint8_t>(cfg.local_slot);
-                        rp.dst_slot = pkt.slot;
-                        rp.attempt = recip_attempt;
-                        if (encode_relay_packet_stack(rp, tx_wire.data(), tx_len)) {
-                            record_punch_tx(pb, recip_attempt, now_us);
-                            send_ext6_raw(from6, tx_wire.data(), tx_len, true, now_us);
-                            ++stats.punch_tx_packets;
-                        }
-                        pb.last_recip_punch6_us = now_us;
-                    }
-                    break;
-                }
-                case RelayMsgType::kPunchAck:
-                    qos.note_rx(now_us);
-                    ++stats.punch_rx_packets;
-                    pb.seen_peer_punch6_ack = true;
-                    record_punch_ack_rtt(pb, pkt.attempt, true, now_us);
-                    pb.direct6_addr = from6;
-                    pb.direct6_ready = true;
-                    pb.last_direct6_rx_us = now_us;
-                    pb.path_state.on_rx6(now_us);
-                    qos.track_dest_v6(from6);
-                    break;
-                case RelayMsgType::kPathProbe:
-                    pb.direct6_addr = from6;
-                    pb.last_direct6_rx_us = now_us;
-                    qos.track_dest_v6(from6);
-                    ++pb.direct6_rx_consec;
-                    if (pb.seen_peer_punch6_ack || pb.direct6_rx_consec >= 2u || (pkt.flags & 2u) != 0u) {
-                        pb.direct6_ready = true;
-                    }
-                    pb.path_state.on_rx6(now_us);
-                    pb.path_state.on_path_note((pkt.flags & 1u) != 0u, (pkt.flags & 2u) != 0u, now_us);
-                    if (pb.path_state.update(now_us, pb.direct6_ready)) {
-                        ++stats.ipv6_path_switches;
-                    }
-                    break;
-                case RelayMsgType::kDirectData:
-                    if (!s4nt_sender_slot_matches(pkt.payload_ptr, pkt.payload_len, pkt.slot)) {
-                        ++stats.dropped_invalid;
-                        break;
-                    }
-                    qos.note_rx(now_us);
-                    pb.direct6_addr = from6;
-                    pb.last_direct6_rx_us = now_us;
-                    qos.track_dest_v6(from6);
-                    ++pb.direct6_rx_consec;
-                    if (pb.seen_peer_punch6_ack || pb.direct6_rx_consec >= 2u) {
-                        pb.direct6_ready = true;
-                    }
-                    pb.path_state.on_rx6(now_us);
-                    ++stats.ipv6_direct_rx_packets;
-                    if (LoopWatch* lw = loop_watch.load(std::memory_order_acquire)) {
-                        lw->record_net_rx(now_us);
-                    }
-                    {
-                        int disc_slot = -1;
-                        if (extract_s4nt_disconnect_slot(pkt.payload_ptr, pkt.payload_len, pkt.slot, disc_slot)) {
-                            if (disc_slot >= 0 && disc_slot < cfg.num_players && disc_slot != cfg.local_slot) {
-                                peers[static_cast<size_t>(disc_slot)].disconnected = true;
-                            }
-                            if (disc_slot != static_cast<int>(pkt.slot)) pb.disconnected = false;
-                        } else {
-                            pb.disconnected = false;
-                        }
-                    }
-                    deliver_to_bridge_locked(static_cast<int>(pkt.slot), pkt.payload_ptr, pkt.payload_len);
-                    break;
-                default:
-                    ++stats.dropped_invalid;
-                    break;
-                }
+                process_inbound_v6_datagram_locked(buf.data(), static_cast<size_t>(n), from6, now_us, tx_wire, tx_len);
             }
         }
 
@@ -3928,6 +4038,23 @@ void RelayClient::inject_inbound_v4_for_test(const uint8_t* data,
     impl_->update_routes_locked(now_us);
 }
 
+void RelayClient::inject_inbound_v6_for_test(const uint8_t* data,
+                                             size_t len,
+                                             const uint8_t src_ipv6[16],
+                                             uint16_t src_port,
+                                             uint64_t now_us) {
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->opened || !data || len == 0u || !src_ipv6) return;
+    sockaddr_in6 from6{};
+    from6.sin6_family = AF_INET6;
+    std::memcpy(&from6.sin6_addr, src_ipv6, 16u);
+    from6.sin6_port = htons(src_port);
+    std::array<uint8_t, kRelayMaxDatagramBytes> tx_wire{};
+    size_t tx_len = 0u;
+    impl_->process_inbound_v6_datagram_locked(data, len, from6, now_us, tx_wire, tx_len);
+    impl_->update_routes_locked(now_us);
+}
+
 uint64_t RelayClient::opened_at_us() const {
     std::lock_guard lock(impl_->mutex);
     return impl_->open_us;
@@ -4064,6 +4191,11 @@ bool RelayClient::qos_is_active() const {
 uint32_t RelayClient::qos_tracked_dest_count() const {
     std::lock_guard lock(impl_->mutex);
     return impl_->qos.tracked_dest_count();
+}
+
+uint32_t RelayClient::qos_qwave_flow_count() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->qos.qwave_flow_count();
 }
 
 bool RelayClient::switch_relay(const std::string& host,

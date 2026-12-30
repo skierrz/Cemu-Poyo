@@ -684,6 +684,7 @@ namespace Rollback
 			rcfg.external_port = m_cfg.listenPort;
 			rcfg.relay_host = m_cfg.relayHost;
 			rcfg.relay_port = m_cfg.relayPort;
+			rcfg.relay_region = m_cfg.relayRegion;
 			rcfg.backup_relays = m_cfg.backupRelays;
 			rcfg.match_id = m_cfg.relayRoomId ? m_cfg.relayRoomId : m_cfg.sessionId;
 			rcfg.relay_token = m_cfg.relayToken;
@@ -771,7 +772,7 @@ namespace Rollback
 
 			if (m_cfg.relayOnly || !hasAnyDirectPeer)
 				rcfg.policy = wiiunet::RelayPolicy::kRelayOnly;
-			else if (!hasRelayEndpoint)
+			else if (m_cfg.directOnly || !hasRelayEndpoint)
 				rcfg.policy = wiiunet::RelayPolicy::kDirectOnly;
 			else
 				rcfg.policy = wiiunet::RelayPolicy::kAuto;
