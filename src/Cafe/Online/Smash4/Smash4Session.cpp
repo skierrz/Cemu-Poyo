@@ -5279,7 +5279,7 @@ namespace Smash4Online
 					{
 						g_pendingCssSfx.store(3u, std::memory_order_release);
 						const std::string dlcNotice =
-							"Ranked requires Smash 4 USA DLC for the full tournament stage list. Unranked, Direct, and Rooms work without DLC.";
+							"Ranked requires Smash 4 USA DLC\nfor the full tournament stage list.\nUnranked, Direct, and Rooms work without DLC.";
 						QueueNativePopup(0u, dlcNotice, 0u, NativePopupPurpose::OnlineMenuNotice);
 						cemuLog_log(LogType::Force, "[Smash4OnlineUI] Refused launcher Ranked handoff: missing Smash 4 USA DLC");
 					}
