@@ -22059,24 +22059,26 @@ namespace
 	{
 		// ---- 1. Competitive Stock TIME! tiebreak policy & Replay/Spectate sim_version parity ----
 		{
-			// Ranked, Unranked, Direct, and Room Sets (Bo3+ 1v1 or Teams) enable tiebreak;
-			// Room 4P FFA, Free-Play Rooms, and Offline Local Smash keep retail Sudden Death intact.
+			// Enabled across ALL modes (Ranked, Unranked, Direct, ALL Friend Rooms incl. Bo1/Free-Play
+			// and FFA, and Offline Local Smash); only exact stock+integer-% ties and 0-stock double KOs
+			// enter Sudden Death.
 			BFG_CHECK(Smash4Online::ShouldUseCompetitiveTimeoutTiebreak(true, true, false, false, 0u, false, 2u));
 			BFG_CHECK(Smash4Online::ShouldUseCompetitiveTimeoutTiebreak(true, false, false, true, 0u, false, 2u));
 			BFG_CHECK(Smash4Online::ShouldUseCompetitiveTimeoutTiebreak(true, false, false, true, 0u, true, 4u));
 			BFG_CHECK(Smash4Online::ShouldUseCompetitiveTimeoutTiebreak(true, false, true, false, 3u, false, 2u));
 			BFG_CHECK(Smash4Online::ShouldUseCompetitiveTimeoutTiebreak(true, false, true, false, 5u, true, 4u));
-			BFG_CHECK(!Smash4Online::ShouldUseCompetitiveTimeoutTiebreak(true, false, true, false, 3u, false, 4u));
-			BFG_CHECK(!Smash4Online::ShouldUseCompetitiveTimeoutTiebreak(true, false, true, false, 0u, false, 2u));
-			BFG_CHECK(!Smash4Online::ShouldUseCompetitiveTimeoutTiebreak(false, false, false, false, 0u, false, 2u));
+			BFG_CHECK(Smash4Online::ShouldUseCompetitiveTimeoutTiebreak(true, false, true, false, 3u, false, 4u));
+			BFG_CHECK(Smash4Online::ShouldUseCompetitiveTimeoutTiebreak(true, false, true, false, 0u, false, 2u));
+			BFG_CHECK(Smash4Online::ShouldUseCompetitiveTimeoutTiebreak(false, false, false, false, 0u, false, 2u));
 
-			// Replay playback gates on sim_version >= 4 so 0.3.25..0.3.29 replays stay bit-exact.
+			// Replay playback gates ONLY legacy sim_version <= 3 replays so 0.3.25..0.3.29 stay bit-exact;
+			// all live matches (online & offline local Smash) and sim_version >= 4 replays return true.
 			BFG_CHECK(Smash4Online::ShouldApplyCompetitiveTimeoutTiebreakNow(true, false, 0u));
-			BFG_CHECK(!Smash4Online::ShouldApplyCompetitiveTimeoutTiebreakNow(false, false, 0u));
+			BFG_CHECK(Smash4Online::ShouldApplyCompetitiveTimeoutTiebreakNow(false, false, 0u));
 			BFG_CHECK(!Smash4Online::ShouldApplyCompetitiveTimeoutTiebreakNow(true, true, 2u));
 			BFG_CHECK(!Smash4Online::ShouldApplyCompetitiveTimeoutTiebreakNow(true, true, 3u));
 			BFG_CHECK(Smash4Online::ShouldApplyCompetitiveTimeoutTiebreakNow(true, true, 4u));
-			BFG_CHECK(!Smash4Online::ShouldApplyCompetitiveTimeoutTiebreakNow(false, true, 4u));
+			BFG_CHECK(Smash4Online::ShouldApplyCompetitiveTimeoutTiebreakNow(false, true, 4u));
 		}
 
 		// ---- 2. Supernova Bayonetta Stage Clause (Vanilla Ranked 1v1 G1 + G2+ + Bayo Ditto + Switch-Off) ----

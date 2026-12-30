@@ -243,7 +243,7 @@ namespace Smash4Online
 			out.autoSkipResults = true;
 			out.saltyRunback = false;
 			out.rankedMode = false;
-			out.competitiveTimeoutTiebreak = bl("competitiveTimeoutTiebreak", bl("rankedMode", false));
+			out.competitiveTimeoutTiebreak = bl("competitiveTimeoutTiebreak", true);
 			out.startNetSession = false;
 			if (ruleOverridesOut)
 			{

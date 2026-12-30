@@ -11527,39 +11527,31 @@ namespace Smash4Online
 	}
 
 	// Competitive Stock-mode TIME! tiebreak policy (0.3.30):
-	// Ranked 1v1/2v2, Unranked 1v1/2v2, Direct 1v1/2v2, and competitive Room Sets (Bo3+ 1v1 or Teams)
-	// award tied-stock TIME! matches to the lower displayed integer percent instead of entering
-	// Sudden Death; exact stock + integer-percent ties, double KOs, casual FFA, Free-Play Rooms,
-	// and Offline Local Smash keep retail Sudden Death untouched.
+	// Enabled across ALL modes (Ranked, Unranked, Direct, ALL Friend Rooms including Bo1/Free-Play
+	// and FFA, and Offline Local Smash) so tied-stock TIME! matches award the win to the lower
+	// displayed integer percent instead of entering retail Sudden Death. Exact same-stock +
+	// exact same-integer-percent ties and 0-stock double KOs still fall through cleanly to
+	// Sudden Death.
 	inline constexpr bool ShouldUseCompetitiveTimeoutTiebreak(
-		bool isOnlineMatch,
-		bool isRanked,
-		bool inRoom,
-		bool isCompetitiveQueueOrDirect,
-		uint8_t roomBestOf,
-		bool teamBattle,
-		uint8_t activePlayerCount) noexcept
+		bool /*isOnlineMatch*/,
+		bool /*isRanked*/,
+		bool /*inRoom*/,
+		bool /*isCompetitiveQueueOrDirect*/,
+		uint8_t /*roomBestOf*/,
+		bool /*teamBattle*/,
+		uint8_t /*activePlayerCount*/) noexcept
 	{
-		if (!isOnlineMatch)
-			return false;
-		if (isRanked)
-			return true;
-		if (!inRoom && isCompetitiveQueueOrDirect)
-			return true;
-		if (inRoom && roomBestOf >= 3u && (activePlayerCount == 2u || teamBattle))
-			return true;
-		return false;
+		return true;
 	}
 
-	// Replay playback gates competitive Stock TIME! tiebreak on sim_version >= 4 so legacy
-	// 0.3.25..0.3.29 replays (sim_version <= 3) stay bit-exact on Sudden Death playback.
+	// Replay playback gates Stock TIME! tiebreak ONLY on legacy sim_version < 4 so saved
+	// 0.3.25..0.3.29 replays stay bit-exact; all live matches (online & offline local Smash)
+	// and sim_version >= 4 replays apply the tiebreak unconditionally.
 	inline constexpr bool ShouldApplyCompetitiveTimeoutTiebreakNow(
-		bool setupCompetitiveTimeout,
+		bool /*setupCompetitiveTimeout*/,
 		bool isReplayPlayback,
 		uint32_t replaySimVersion) noexcept
 	{
-		if (!setupCompetitiveTimeout)
-			return false;
 		if (isReplayPlayback)
 			return replaySimVersion >= kMinReplaySimVersionForV0330PreFrame0Prng;
 		return true;

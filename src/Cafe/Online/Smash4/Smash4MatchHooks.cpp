@@ -2106,27 +2106,28 @@ namespace Smash4Online::Detail
 	// 0.3.30 Competitive Stock-mode TIME! tiebreak (USA v304 BattleController::ComputeMatchRanks 0x02FD4A48):
 	// Runs right after retail ranking inside BattleController::OnMatchEnd (0x02FD6420), strictly
 	// BEFORE BattleController::NeedsSuddenDeath (0x02FD1934) and MatchResult::FinalizeWinner (0x02FD5158).
-	// When stocks are tied on TIME! (endReason == 1) in Ranked / competitive modes, awards the win to
-	// the lower displayed integer percent (or lower summed surviving team percent in 2v2 Teams) inside
-	// CoW-tracked MatchResult MEM2 so retail Smash 4 cleanly skips Sudden Death across both peers,
-	// replays (sim_version >= 4), live spectate, and Ranked Elo reporting.
+	// When stocks are tied on TIME! (endReason == 1) in ANY live mode (Online or Offline Local Smash)
+	// or sim_version >= 4 replay, awards the win to the lower displayed integer percent (or lower
+	// summed surviving team percent in 2v2 Teams) inside CoW-tracked MatchResult MEM2 so retail Smash 4
+	// cleanly skips Sudden Death across peers, replays (sim_version >= 4), live spectate, and local play.
 	PoyoBridge::GuestHookAction HookComputeMatchRanks(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		const uint32_t bcPtr = ctx.gpr[3];
 		PoyoBridge::CallOriginal(ctx);
 #if defined(ENABLE_4GLORY_PLUGIN)
-		if (g_state.load(std::memory_order_relaxed) != State::InMatchRollback || bcPtr < 0x10000000u)
+		if (bcPtr < 0x10000000u)
 			return PoyoBridge::GuestHookAction::Return;
 
-		bool applyTiebreak = false;
+		bool applyTiebreak = true;
+		if (Rollback::IsReplayPlaybackActive())
 		{
-			const bool isReplay = Rollback::IsReplayPlaybackActive();
-			const uint32_t replaySimVer = isReplay ? GetActiveReplaySimVersion() : smash4_online::kSm4RepSimVersion;
-			std::lock_guard lk(g_mtx);
-			applyTiebreak = ShouldApplyCompetitiveTimeoutTiebreakNow(
-				g_activeSetup.competitiveTimeoutTiebreak || g_activeSetup.rankedMode,
-				isReplay,
-				replaySimVer);
+			const uint32_t replaySimVer = GetActiveReplaySimVersion();
+			bool setupFlag = true;
+			{
+				std::lock_guard lk(g_mtx);
+				setupFlag = g_activeSetup.competitiveTimeoutTiebreak || g_activeSetup.rankedMode;
+			}
+			applyTiebreak = ShouldApplyCompetitiveTimeoutTiebreakNow(setupFlag, true, replaySimVer);
 		}
 		if (!applyTiebreak)
 			return PoyoBridge::GuestHookAction::Return;
