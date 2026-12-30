@@ -1039,12 +1039,15 @@ namespace Smash4Online
 	void SetRoomBarFocus(bool focused, int idx)
 	{
 		std::lock_guard lk(g_mtx);
+		if (!focused && g_roomBarFocused)
+			ArmModalCloseDrainAllChannels();
 		g_roomBarFocused = focused;
 		if (focused)
 			g_roomBarFocusIdx = std::clamp(idx, 0, 7);
 		g_roomKickHoldFrames = 0;
 		g_roomKickHoldSlot = -1;
 		g_modalCrossSourceDeduper.Reset();
+		BumpFilterSnapEpoch();
 	}
 
 

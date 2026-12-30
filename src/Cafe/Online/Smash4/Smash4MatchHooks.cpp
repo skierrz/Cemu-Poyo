@@ -3231,6 +3231,7 @@ namespace Smash4Online
 		g_localSourceExplicitlyChosen.store(false, std::memory_order_release);
 		g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::Vpad), std::memory_order_release);
 		g_activeLocalGcPort.store(0u, std::memory_order_release);
+		g_modalCloseDrainMask.store(0u, std::memory_order_release);
 
 		// Install hooks (MainLoopSeam, ShouldRunMidFrameCatchupUpdate, and SceneChange use leaf=false).
 		PoyoBridge::RegisterGuestHook(0x033F3868u, &HookMainLoopSeam, nullptr, false);

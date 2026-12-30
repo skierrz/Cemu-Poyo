@@ -238,6 +238,54 @@ namespace Smash4Spectate
 	bool ShouldMuteAudioForCatchup() noexcept;
 	bool ShouldSkipPresentForCatchup() noexcept;
 
+	// Pure host-audio mute policy for live spectate: keeps host TV/Pad audio muted throughout
+	// cold boot (Title/Menu/CSS/BaseSnapshot), stage load before Frame 0, between-game resets,
+	// stream-end hold, buffering pauses, and fast-forward catch-up, unmuting strictly during
+	// active live 1x gameplay without touching guest SoundSettingsPlugin / Mute Music state.
+	inline constexpr bool ShouldMuteHostAudioForSpectateState(
+		bool enabled,
+		bool baseSnapshotReady,
+		bool matchLaunchedForCurrentFile,
+		bool matchSimStarted,
+		bool gameFinished,
+		bool isBuffering,
+		bool fastForwardCatchup) noexcept
+	{
+		if (!enabled)
+			return false;
+		if (!baseSnapshotReady || !matchLaunchedForCurrentFile || !matchSimStarted || gameFinished)
+			return true;
+		return isBuffering || fastForwardCatchup;
+	}
+
+	// Pure predicate for showing the top-right kBehindLive ("GO LIVE -Xs" / "CATCHING UP") pill.
+	// Prevents dead-zone no-op "GO LIVE -2s" buttons when bufferedAheadFrames is already within
+	// the live-edge cushion (<= kSpectateDefaultLiveBufferFrames).
+	inline constexpr bool ShouldShowBehindLivePill(
+		bool effectiveCatchingUp,
+		bool userDroppedCatchUp,
+		uint32_t bufferedAheadFrames,
+		float liveLagSeconds,
+		float behindThresholdSec = 4.0f) noexcept
+	{
+		if (effectiveCatchingUp)
+			return true;
+		if (userDroppedCatchUp && bufferedAheadFrames > smash4_online::kSpectateDefaultLiveBufferFrames)
+			return true;
+		return liveLagSeconds > behindThresholdSec;
+	}
+
+	// Pure Latte swap-present predicate for live spectate catch-up: when Rollback spectate
+	// playback is active, g_resimulating == true frames never submit GX2SwapScanBuffers /
+	// itHLESwapScanBuffer, so every swap reaching LatteRenderTarget is an intentional stride
+	// frame that MUST present instead of being dropped by the next CPU frame's skipPresent flag.
+	inline constexpr bool ShouldPresentSpectateSwapInLatte(
+		bool spectateRollbackActive,
+		bool skipPresentAtomicFlag) noexcept
+	{
+		return spectateRollbackActive ? true : !skipPresentAtomicFlag;
+	}
+
 	// Drives comm.json watching, .sm4live tailing, jitter pacing, set transitions, and status.json writes.
 	// Invoked on g_idleLoopFiber[0] inside Smash4Online::OnFrameBoundary().
 	void OnFrameBoundary(int32_t& coreIndex);

@@ -521,6 +521,7 @@ namespace Smash4Online::Detail
 
 	std::array<SourceInputState, 3> g_srcInput{}; // 0=VPAD, 1=KPAD, 2=GC
 	std::atomic<uint8_t> g_resetInputEdgesMask{ 0u };
+	std::atomic<uint32_t> g_modalCloseDrainMask{ 0u };
 	ModalInputCrossSourceDeduper g_modalCrossSourceDeduper{};
 
 	// Layer C: Search/mode HUD + Direct/Room code prompt state

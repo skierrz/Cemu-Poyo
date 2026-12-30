@@ -596,6 +596,15 @@ bool LaunchSettings::IsForGloryEnabled()
 	return false;
 }
 
+bool LaunchSettings::IsForGloryOfflineOnlyLaunch()
+{
+	return ForGloryOnline::Hygiene::IsExplicitOfflineOnlyLaunchEnv(
+		s_replay_file.has_value() || s_spectate_file.has_value(),
+		std::getenv("FORGLORY_ONLINE"),
+		std::getenv("FORGLORY_MATCHMAKING"),
+		std::getenv("FORGLORY_BOOT_TO_ONLINE"));
+}
+
 bool LaunchSettings::ShouldPinOnlineConsoleLanguage()
 {
 	return ForGloryOnline::Hygiene::ShouldPinOnlineConsoleLanguageToEnglish(

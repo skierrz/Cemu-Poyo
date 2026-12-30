@@ -621,44 +621,6 @@ namespace ForGloryOnline::Extensions
 			return smash4_online::HookAction::kRunOriginal;
 		}
 
-		// Clean-room fallback for FFLGetAdditionalInfo (USA v304 0x0377DC00) when native FFLManager
-		// (*(be32*)0x1044D348) is NULL (no Nintendo FFLRes*.dat in mlc01) and dataSource == 4 (BUFFER).
-		// Delegates untouched to native nn_ffl whenever FFLManager != 0.
-		smash4_online::HookAction HookFflGetAdditionalInfoFallback(smash4_online::GuestCallContext& ctx, void* user) noexcept
-		{
-			auto* host = static_cast<ExtensionsHost*>(user);
-			if (!host || !ctx.gpr || ctx.gpr[4] != 4u)
-				return smash4_online::HookAction::kRunOriginal;
-
-			if (!host->mem().is_accessible(smash4_online::kAddrFflManagerPtr, 4u))
-				return smash4_online::HookAction::kRunOriginal;
-			const uint32_t fflMgr = host->mem().read_be32(smash4_online::kAddrFflManagerPtr);
-			if (fflMgr != 0u)
-				return smash4_online::HookAction::kRunOriginal;
-
-			const uint32_t outVa = ctx.gpr[3];
-			const uint32_t bufVa = ctx.gpr[5];
-			const uint32_t idx = ctx.gpr[6] & 0xFFFFu;
-			const uint64_t srcVa64 = static_cast<uint64_t>(bufVa) +
-			                         static_cast<uint64_t>(idx) * static_cast<uint64_t>(smash4_online::kFflStoreDataSize);
-			if (outVa == 0u || bufVa == 0u || srcVa64 > 0xFFFFFFFFull)
-				return smash4_online::HookAction::kRunOriginal;
-
-			std::array<uint8_t, smash4_online::kFflStoreDataSize> ffl{};
-			if (!host->mem().read_bytes(static_cast<uint32_t>(srcVa64), ffl.data(), ffl.size()))
-				return smash4_online::HookAction::kRunOriginal;
-
-			std::array<uint8_t, smash4_online::kFflAdditionalInfoSize> info{};
-			if (!smash4_online::decode_ffl_store_data_to_additional_info(ffl.data(), ffl.size(), info.data(), info.size()))
-				return smash4_online::HookAction::kRunOriginal;
-
-			if (!host->mem().write_bytes(outVa, info.data(), info.size()))
-				return smash4_online::HookAction::kRunOriginal;
-
-			ctx.gpr[3] = 0u; // FFL_RESULT_OK
-			return smash4_online::HookAction::kReturn;
-		}
-
 		struct ExtensionsState
 		{
 			ExtensionsHost host;
@@ -1209,27 +1171,29 @@ namespace ForGloryOnline::Extensions
 				hasFflRes ? 1 : 0, st.mountedFflDbPaths.size(), ShouldForceDefaultMiiAppearance() ? 1 : 0);
 		}
 
-		// Install sig4-verified FFLGetAdditionalInfo (0x0377DC00) BYOF fallback hook (no-op when FFLManager != 0).
-		if (st.host.verify_sig4(smash4_online::kVaFflGetAdditionalInfo, smash4_online::kSig4FflGetAdditionalInfo))
-		{
-			(void)st.host.register_hook(
-				smash4_online::kVaFflGetAdditionalInfo,
-				&HookFflGetAdditionalInfoFallback,
-				&st.host,
-				0u);
-		}
-
-		// Install game-native Smash 4 Trophy Mii FFL fallback (11 sig4-verified hooks strictly gated
-		// on *(be32*)0x1044D348 == 0; yields untouched to native nn_ffl whenever NAND FFLRes*.dat exists).
+		// Install game-native Smash 4 Trophy Mii FFL fallback (14 sig4-verified hooks: 11 render +
+		// 3 pure-data Smash Tour / Mii Picker hooks [FFLGetStoreData, FFLUpdateMiddleDB,
+		// FFLGetAdditionalInfo ds=1/2/4], strictly gated on *(be32*)0x1044D348 == 0; yields untouched
+		// to native nn_ffl whenever NAND FFLRes*.dat exists). If Trophy VFS extraction fails, fall
+		// back cleanly to the 3 pure-data hooks so Smash Tour & Mii Picker still never crash.
 		// Always arm the lock-free Mii offscreen bake window observer for BOTH native nn_ffl and fallback.
 		{
 			st.miiOffscreenBakeUntilMs.store(0u, std::memory_order_release);
 			std::string trophyErr;
 			const bool trophyOk = st.miiTrophyFallback.install_hooks(&trophyErr);
+			bool dataFallbackOk = trophyOk;
+			if (!trophyOk)
+			{
+				std::string dataErr;
+				dataFallbackOk = st.miiTrophyFallback.install_data_only_fallback_hooks(&dataErr);
+				if (!dataFallbackOk && !dataErr.empty())
+					trophyErr += "; dataFallback=" + dataErr;
+			}
 			cemuLog_log(LogType::Force,
-				"[ForGlory:Ext] MiiTrophyFFL fallback: armed={} detail={}",
+				"[ForGlory:Ext] MiiTrophyFFL fallback: armed={} dataFallback={} detail={}",
 				trophyOk ? 1 : 0,
-				trophyOk ? "ready (3 official Trophy heads from /vol/content)" : trophyErr);
+				dataFallbackOk ? 1 : 0,
+				trophyOk ? "ready (3 official Trophy heads + Smash Tour FFL data fallback)" : trophyErr);
 			if (st.host.verify_sig4(kVaMiiHudBust, kSigMiiHudBust))
 			{
 				(void)st.host.register_hook(

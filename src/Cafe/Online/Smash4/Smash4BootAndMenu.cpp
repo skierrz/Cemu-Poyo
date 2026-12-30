@@ -952,6 +952,8 @@ namespace Smash4Online::Detail
 			}
 		}
 #endif
+		if (vtable == 0x1010E208u && globalButtonId == 1u && LaunchSettings::IsForGloryOfflineOnlyLaunch())
+			return true;
 		if (ShouldPromptConnectToOnlineOnMainMenuClick(vtable, globalButtonId, g_hasNativePopup, /*maintenanceActive=*/false))
 			return true;
 		if (vtable == 0x1010F20Cu && (globalButtonId == 13u || IsDisabledOnlineButtonId(globalButtonId)))
@@ -1039,6 +1041,21 @@ namespace Smash4Online::Detail
 		// (*(0x102F7348) -> +0x04 -> +0x84) whenever the player confirms an Online menu tile.
 		if (vtable == 0x1010F20Cu || vtable == 0x1010F05Cu || (vtable == 0x1010E208u && globalButtonId == 1u))
 			(void)SyncActiveLocalPadFromRetailUiPadManager();
+
+		// 0a-offline. When explicitly launched in Offline Mode (FORGLORY_ONLINE=0), clicking Online
+		//             on the Main Menu shows a clean native notice instead of entering dead online menus.
+		if (vtable == 0x1010E208u && globalButtonId == 1u && LaunchSettings::IsForGloryOfflineOnlyLaunch())
+		{
+			CancelMenuViewDecisionAndFade(ctx, viewThis);
+			g_pendingCssSfx.store(3u, std::memory_order_release);
+			QueueNativePopup(
+				0u,
+				"Launched in Offline Mode.\nStart online from the 4Glory Launcher to play online.",
+				0u,
+				NativePopupPurpose::OnlineMenuNotice);
+			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Main Menu Online clicked in Offline Mode -> native notice popup");
+			return true;
+		}
 
 		// 0b. Native "Connect to 4Glory?" (Yes/No) confirmation when clicking Online (btnId=1)
 		//     on the Main Menu (MenuViewMainScene 0x1010E208). Boot-to-Online and Launcher
@@ -1226,6 +1243,8 @@ namespace Smash4Online::Detail
 			}
 		}
 #endif
+		if (!isDeniedTile && vtable == 0x1010E208u && globalButtonId == 1u && LaunchSettings::IsForGloryOfflineOnlyLaunch())
+			isDeniedTile = true;
 		if (!isDeniedTile && vtable == 0x1010F20Cu && IsDisabledOnlineButtonId(globalButtonId))
 			isDeniedTile = true;
 
@@ -1297,6 +1316,7 @@ namespace Smash4Online::Detail
 				g_returningFromRoomMatch = false;
 				g_activeSearchMode = BrawlOnlineCore::SearchMode::Unranked;
 				g_activeConnectCode.clear();
+				ArmModalCloseDrainIfPromptOpenLocked();
 				g_codePrompt = CodePromptKind::None;
 				g_codePromptError.clear();
 				g_cssBoundLumenTexts.clear();
@@ -1331,6 +1351,7 @@ namespace Smash4Online::Detail
 				g_returningFromRoomMatch = false;
 				g_activeSearchMode = BrawlOnlineCore::SearchMode::Ranked;
 				g_activeConnectCode.clear();
+				ArmModalCloseDrainIfPromptOpenLocked();
 				g_codePrompt = CodePromptKind::None;
 				g_codePromptError.clear();
 				g_cssBoundLumenTexts.clear();

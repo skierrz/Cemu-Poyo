@@ -3437,23 +3437,36 @@ namespace ForGloryOnline::CoreBackend
 		Detail::PublishKnownRelaysLeaf({});
 		Detail::PublishNetplayNetworkLeaf({});
 		Detail::g_lastRoomPlayerCount = 0u;
-		(void)Detail::g_mmSock.ConfigureEndpoint(Detail::g_mmHost, Detail::g_mmPort);
-		(void)Detail::g_mmSock.EnsureOpen();
+		const bool isReplayOrSpectateEnv =
+			ForGloryOnline::Hygiene::IsTruthyEnvValue(std::getenv("FORGLORY_SPECTATE")) ||
+			ForGloryOnline::Hygiene::IsTruthyEnvValue(std::getenv("FORGLORY_REPLAY_FILE")) ||
+			ForGloryOnline::Hygiene::IsTruthyEnvValue(std::getenv("SM4SHNET_REPLAY_FILE"));
+		const bool offlineOnlyLaunch = ForGloryOnline::Hygiene::IsExplicitOfflineOnlyLaunchEnv(
+			isReplayOrSpectateEnv,
+			std::getenv("FORGLORY_ONLINE"),
+			std::getenv("FORGLORY_MATCHMAKING"),
+			std::getenv("FORGLORY_BOOT_TO_ONLINE"));
+		if (!offlineOnlyLaunch)
 		{
-			NatTraversal::NatTraversalConfig natCfg{};
-			natCfg.mmHost = Detail::g_mmHost;
-			natCfg.mmPort = Detail::g_mmPort;
-			natCfg.relayOnly = Detail::g_relayOnly;
-			natCfg.enableNatTraversal = true;
-			natCfg.preferredProbe6LocalPort = Detail::g_mmSock.LocalPort();
-			natCfg.probe6ClientId = Detail::g_clientId;
-			NatTraversal::GlobalNatTraversal().Init(natCfg);
+			(void)Detail::g_mmSock.ConfigureEndpoint(Detail::g_mmHost, Detail::g_mmPort);
+			(void)Detail::g_mmSock.EnsureOpen();
+			{
+				NatTraversal::NatTraversalConfig natCfg{};
+				natCfg.mmHost = Detail::g_mmHost;
+				natCfg.mmPort = Detail::g_mmPort;
+				natCfg.relayOnly = Detail::g_relayOnly;
+				natCfg.enableNatTraversal = true;
+				natCfg.preferredProbe6LocalPort = Detail::g_mmSock.LocalPort();
+				natCfg.probe6ClientId = Detail::g_clientId;
+				NatTraversal::GlobalNatTraversal().Init(natCfg);
+			}
+			Detail::ConfigureMmClientLocked();
 		}
-		Detail::ConfigureMmClientLocked();
 		Detail::g_lastPresenceTxMs = 0u;
 		Detail::g_lastPresenceState = 0xFFu;
 		Detail::g_initialized = true;
-		Detail::TickPresenceHeartbeatLocked(true);
+		if (!offlineOnlyLaunch)
+			Detail::TickPresenceHeartbeatLocked(true);
 		Detail::WriteGameStatusLocked(true);
 
 		// Configure invisible E2EE chat client (loads/creates chat-identity.key + chat-hidden.json,
@@ -3464,16 +3477,22 @@ namespace ForGloryOnline::CoreBackend
 		std::string chatBaseUrl;
 		std::string clientVer;
 		bool startChatTransport = false;
-		Detail::ConfigureChatClientSnapshotLocked(
-			chatOnlineDir, chatUid, chatPlayKey, chatBaseUrl, clientVer, startChatTransport);
+		if (!offlineOnlyLaunch)
+		{
+			Detail::ConfigureChatClientSnapshotLocked(
+				chatOnlineDir, chatUid, chatPlayKey, chatBaseUrl, clientVer, startChatTransport);
+		}
 		lk.unlock();
-		ForGloryOnline::GlobalChatClient().SetLogCallback(&Detail::EmitLog);
-		ForGloryOnline::GlobalChatClient().Configure(
-			chatOnlineDir, chatUid, chatPlayKey, chatBaseUrl, clientVer, startChatTransport);
-		Detail::FlushPendingRankedPollCancelUnlocked();
-		RefreshOfficialRulesetsAsync(/*force=*/false);
-		RefreshServerStatusAsync(/*force=*/false);
-		Detail::RefreshKnownRelaysAsync();
+		if (!offlineOnlyLaunch)
+		{
+			ForGloryOnline::GlobalChatClient().SetLogCallback(&Detail::EmitLog);
+			ForGloryOnline::GlobalChatClient().Configure(
+				chatOnlineDir, chatUid, chatPlayKey, chatBaseUrl, clientVer, startChatTransport);
+			Detail::FlushPendingRankedPollCancelUnlocked();
+			RefreshOfficialRulesetsAsync(/*force=*/false);
+			RefreshServerStatusAsync(/*force=*/false);
+			Detail::RefreshKnownRelaysAsync();
+		}
 	}
 
 	void Shutdown()

@@ -380,6 +380,7 @@ namespace Smash4Online
 			{
 				std::lock_guard lk(g_mtx);
 				rttMs = g_pingCheckMeasuredMs;
+				ArmModalCloseDrainIfPromptOpenLocked();
 				g_codePrompt = CodePromptKind::None;
 				g_codePromptError.clear();
 				g_filterSnapEpoch.fetch_add(1u, std::memory_order_release);
@@ -590,8 +591,10 @@ namespace Smash4Online
 		if (MaybePromptMaintenanceIfBlocked(/*allowRefresh=*/true))
 		{
 			std::lock_guard lk(g_mtx);
+			ArmModalCloseDrainIfPromptOpenLocked();
 			g_codePrompt = CodePromptKind::None;
 			g_codePromptError.clear();
+			g_filterSnapEpoch.fetch_add(1u, std::memory_order_release);
 			return;
 		}
 		if (optionIndex == 0)
@@ -604,6 +607,7 @@ namespace Smash4Online
 				envCode = dc;
 			{
 				std::lock_guard lk(g_mtx);
+				ArmModalCloseDrainIfPromptOpenLocked();
 				g_codePrompt = CodePromptKind::None;
 				g_codePromptError.clear();
 				g_onlineCssSession = true;
@@ -650,6 +654,7 @@ namespace Smash4Online
 			// Create Room -> open 4-Panel Room CSS immediately & post ROOM_CREATE (public, slots 1-2 open, 3-4 closed)
 			{
 				std::lock_guard lk(g_mtx);
+				ArmModalCloseDrainIfPromptOpenLocked();
 				g_codePrompt = CodePromptKind::None;
 				g_codePromptError.clear();
 				g_onlineCssSession = true;
@@ -721,8 +726,10 @@ namespace Smash4Online
 			if (MaybePromptMaintenanceIfBlocked(/*allowRefresh=*/true))
 			{
 				std::lock_guard lk(g_mtx);
+				ArmModalCloseDrainIfPromptOpenLocked();
 				g_codePrompt = CodePromptKind::None;
 				g_codePromptError.clear();
+				g_filterSnapEpoch.fetch_add(1u, std::memory_order_release);
 				return;
 			}
 			auto norm = BrawlOnlineCore::NormalizeConnectCode(code);
@@ -756,6 +763,7 @@ namespace Smash4Online
 			}
 			{
 				std::lock_guard lk(g_mtx);
+				ArmModalCloseDrainIfPromptOpenLocked();
 				g_codePrompt = CodePromptKind::None;
 				g_codePromptError.clear();
 				g_keypadSuggestionFull.clear();
@@ -776,8 +784,10 @@ namespace Smash4Online
 			if (MaybePromptMaintenanceIfBlocked(/*allowRefresh=*/true))
 			{
 				std::lock_guard lk(g_mtx);
+				ArmModalCloseDrainIfPromptOpenLocked();
 				g_codePrompt = CodePromptKind::None;
 				g_codePromptError.clear();
+				g_filterSnapEpoch.fetch_add(1u, std::memory_order_release);
 				return;
 			}
 			if (IsForGloryMode() && BrawlOnlineCore::IsAvailable() && g_coreInited &&
@@ -799,6 +809,7 @@ namespace Smash4Online
 			{
 				std::lock_guard lk(g_mtx);
 				g_deferredQueue.Clear();
+				ArmModalCloseDrainIfPromptOpenLocked();
 				g_codePrompt = CodePromptKind::None;
 				g_codePromptError.clear();
 				g_activeSearchMode = BrawlOnlineCore::SearchMode::Teams;
@@ -884,6 +895,7 @@ namespace Smash4Online
 	void CancelCodePrompt()
 	{
 		std::lock_guard lk(g_mtx);
+		ArmModalCloseDrainIfPromptOpenLocked();
 		g_codePrompt = CodePromptKind::None;
 		g_codePromptError.clear();
 		g_modalCrossSourceDeduper.Reset();
@@ -1393,15 +1405,38 @@ namespace Smash4Online
 			const bool barFocused = snap.barFocused;
 			const CodePromptKind prompt = snap.prompt;
 
+			const uint32_t srcIdx = std::min<uint32_t>(static_cast<uint32_t>(src), 2u);
+			auto& st = g_srcInput[srcIdx];
+
 			if (!onCss && prompt == CodePromptKind::None)
 			{
 				CloseCssMiiSpecialsPickerIfOpen();
+				if (ShouldDrainModalCloseReleaseFrame(st.lastFrameConsumedByModal, hold, release))
+				{
+					zeroAll();
+					return true;
+				}
+				if (g_nativePopupDrainRelease.load(std::memory_order_acquire))
+				{
+					if (hold == 0u)
+					{
+						g_nativePopupDrainRelease.store(false, std::memory_order_release);
+						if (release != 0u)
+						{
+							zeroAll();
+							return true;
+						}
+					}
+					else
+					{
+						zeroAll();
+						return true;
+					}
+				}
 				return false;
 			}
 
 			// Per-source edge/repeat tracking so idle VPAD polling never swallows KPAD/GC rising edges!
-			const uint32_t srcIdx = std::min<uint32_t>(static_cast<uint32_t>(src), 2u);
-			auto& st = g_srcInput[srcIdx];
 			const uint8_t bit = static_cast<uint8_t>(1u << srcIdx);
 			const uint64_t frameNow = Rollback::GetBootSwapCount();
 			const bool newFrame = (frameNow != st.lastTickFrame);
@@ -2575,6 +2610,13 @@ namespace Smash4Online
 			return true;
 		}
 		const MenuFilterSnapshot snap = SnapshotMenuFilterState(curState);
+		if (snap.prompt == CodePromptKind::None &&
+		    ConsumeModalCloseReleaseDrainAtomic(LocalPadSource::Vpad, channel, hold, release))
+		{
+			hold = trig = release = 0u;
+			lx = ly = rx = ry = 0.0f;
+			return true;
+		}
 		const bool inStageStrike = (curState == State::StageStriking) || g_inOnlineStageStrike.load(std::memory_order_acquire);
 		const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
 		const bool isLaunching = (curState == State::LaunchingMatch);
@@ -2670,6 +2712,13 @@ namespace Smash4Online
 		uint32_t ch = toCanonical(hold);
 		uint32_t ct = toCanonical(trig);
 		uint32_t cr = toCanonical(release);
+		if (snap.prompt == CodePromptKind::None &&
+		    ConsumeModalCloseReleaseDrainAtomic(LocalPadSource::Kpad, channel, ch, cr))
+		{
+			hold = trig = release = 0u;
+			lx = ly = rx = ry = 0.0f;
+			return true;
+		}
 		const bool activeInputNow = HasActiveCanonicalInput(ch, lx, ly, rx, ry);
 		const bool gcActiveNow = (activeB.source == LocalPadSource::GameCube) &&
 		                         ((g_activePhysicalGcInputMask.load(std::memory_order_acquire) & (1u << activeB.gcPort)) != 0u);
@@ -2823,6 +2872,17 @@ namespace Smash4Online
 		}
 
 		const MenuFilterSnapshot snap = SnapshotMenuFilterState(curState);
+		if (snap.prompt == CodePromptKind::None)
+		{
+			const uint32_t gcDigitalHold = connected ? static_cast<uint32_t>(pad.buttons & 0x0FFFu) : 0u;
+			if (ConsumeModalCloseReleaseDrainAtomic(
+			        LocalPadSource::GameCube, static_cast<int>(globalPort), gcDigitalHold, 0u))
+			{
+				if (connected)
+					pad = GameCube::PadStatus::Neutral(pad.type, pad.rumblePower);
+				return;
+			}
+		}
 		const bool inStageStrike = (curState == State::StageStriking) || g_inOnlineStageStrike.load(std::memory_order_acquire);
 		const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
 		const bool blockOthers = ShouldFilterGcAdapterBlockSecondaryPorts(

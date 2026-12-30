@@ -3903,7 +3903,8 @@ namespace Rollback
 
 		// Active rollback session: 1-frame pipelined GPU sync on rendered frames (wait only for previous
 		// rendered frame unless a GPU->guest-RAM write occurred; RestoreToFrame drains fully before rewind).
-		if (!g_resimulating.load(std::memory_order_relaxed))
+		const bool prevFrameWasResim = g_resimulating.load(std::memory_order_relaxed);
+		if (!prevFrameWasResim)
 		{
 			const uint64_t tg0 = NowNs();
 			if (TCL::Rollback_ConsumeFrameHasGpuGuestWrite())
@@ -3957,6 +3958,11 @@ namespace Rollback
 							targetUs,
 							HighResPacingTimer::kDefaultPacingSpinTailUs,
 							&g_boundaryShuttingDown);
+					}
+					if (ShouldDrainGpuBeforeEnteringResim(prevFrameWasResim, pace.nextResimulating, g_prevRenderedHostMarker))
+					{
+						TCL::Rollback_WaitGpuIdle(false);
+						g_prevRenderedHostMarker = 0;
 					}
 					g_resimulating.store(pace.nextResimulating, std::memory_order_release);
 					return;
@@ -4429,6 +4435,11 @@ namespace Rollback
 						continue;
 				}
 
+				if (ShouldDrainGpuBeforeEnteringResim(prevFrameWasResim, nextResim, g_prevRenderedHostMarker))
+				{
+					TCL::Rollback_WaitGpuIdle(false);
+					g_prevRenderedHostMarker = 0;
+				}
 				g_resimulating.store(nextResim, std::memory_order_release);
 				return;
 			}

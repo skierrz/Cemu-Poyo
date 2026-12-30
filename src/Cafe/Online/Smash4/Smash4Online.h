@@ -2914,6 +2914,58 @@ namespace Smash4Online
 		GameCube = 2,
 	};
 
+	// Per-pad-channel modal-close release drain bitmask (17 bits):
+	//   bits 0..1  = VPAD channels 0..1
+	//   bits 2..8  = KPAD channels 0..6
+	//   bits 9..16 = GameCube adapter global ports 0..7
+	// Armed atomically BEFORE clearing g_codePrompt -> CodePromptKind::None on EVERY modal close
+	// path (controller B/A/START, ImGui Escape, mouse click, or programmatic close) so dismissing
+	// any custom modal on ANY menu (Online Menu, Main Menu, CSS, SSS) consumes held buttons and
+	// release edges cleanly across VPAD, KPAD, and 1000 Hz GC HPAD polling with zero double-back.
+	inline constexpr uint32_t kAllModalCloseDrainMask = (1u << 17u) - 1u;
+
+	inline constexpr uint32_t ModalCloseDrainBit(LocalPadSource src, int channelOrPort) noexcept
+	{
+		switch (src)
+		{
+		case LocalPadSource::Vpad:
+			return (channelOrPort >= 0 && channelOrPort < 2)
+				? (1u << static_cast<uint32_t>(channelOrPort))
+				: 0u;
+		case LocalPadSource::Kpad:
+			return (channelOrPort >= 0 && channelOrPort < 7)
+				? (1u << (2u + static_cast<uint32_t>(channelOrPort)))
+				: 0u;
+		case LocalPadSource::GameCube:
+			return (channelOrPort >= 0 && channelOrPort < 8)
+				? (1u << (9u + static_cast<uint32_t>(channelOrPort)))
+				: 0u;
+		default:
+			return 0u;
+		}
+	}
+
+	// Pure single-step state transition for a pad channel's modal-close release drain bit.
+	// - Bit unset: returns false immediately (zero steady-state overhead).
+	// - Any digital button still held (hold != 0): keeps bit set and returns true (suppresses input).
+	// - All digital buttons released (hold == 0): clears bit and returns (release != 0),
+	//   suppressing falling-edge release frames while unpressed channels clear silently with zero lag.
+	inline constexpr bool ConsumeModalCloseReleaseDrainBit(
+		uint32_t& drainMask,
+		LocalPadSource src,
+		int channelOrPort,
+		uint32_t hold,
+		uint32_t release) noexcept
+	{
+		const uint32_t bit = ModalCloseDrainBit(src, channelOrPort);
+		if (bit == 0u || (drainMask & bit) == 0u)
+			return false;
+		if (hold != 0u)
+			return true;
+		drainMask &= ~bit;
+		return (release != 0u);
+	}
+
 	// In 4Glory crossplay mode (Smash4CrossplayHpad), every human slot uses canonical
 	// HPAD GC mode (padSlot = 9 + slot, gcSlotMask bit set) regardless of whether the
 	// local host uses a GameCube adapter, GamePad (VPAD), Pro Controller, or keyboard

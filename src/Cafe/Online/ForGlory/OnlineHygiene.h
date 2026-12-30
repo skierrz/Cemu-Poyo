@@ -2925,6 +2925,25 @@ namespace ForGloryOnline::Hygiene
 		return true;
 	}
 
+	// True when the launcher or user explicitly launched Cemu in strict offline-only mode
+	// (FORGLORY_ONLINE=0 with matchmaking and boot-to-online disabled and not replay/spectate).
+	// In this mode local Smash 4 modes, Mii Trophy FFL fallback, SaveUnlock, SoundSettings,
+	// and OfflineInputDelay stay fully functional while ZERO outbound MM/NAT/HTTP/Chat network
+	// services start.
+	inline constexpr bool IsExplicitOfflineOnlyLaunchEnv(
+		bool isReplayOrSpectate,
+		const char* envForGloryOnline,
+		const char* envForGloryMatchmaking,
+		const char* envForGloryBootToOnline) noexcept
+	{
+		if (isReplayOrSpectate)
+			return false;
+		if (!IsExplicitlyFalseEnvValue(envForGloryOnline))
+			return false;
+		return !IsTruthyEnvValue(envForGloryMatchmaking) &&
+		       !IsTruthyEnvValue(envForGloryBootToOnline);
+	}
+
 	inline constexpr uint32_t ResolvePersistedConsoleLanguageRaw(
 		uint32_t currentLangRaw,
 		bool isOnlinePinned,

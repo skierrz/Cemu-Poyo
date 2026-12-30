@@ -17,6 +17,7 @@
 #include "Cafe/OS/libs/erreula/erreula.h"
 #include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/Online/Smash4/Smash4Spectate.h"
+#include "Cafe/Rollback/Rollback.h"
 #include "input/InputManager.h"
 #include "Cafe/OS/libs/swkbd/swkbd.h"
 
@@ -726,8 +727,10 @@ void LatteRenderTarget_itHLESwapScanBuffer()
 	LattePerformanceMonitor_frameEnd();
 	FrameBenchmarkHelper::FrameEnd();
 	LatteGPUState.frameCounter++;
-	const bool skipSpectatePresent = Smash4Spectate::ShouldSkipPresentForCatchup();
-	g_renderer->SwapBuffers(!skipSpectatePresent, !skipSpectatePresent);
+	const bool presentFrame = Smash4Spectate::ShouldPresentSpectateSwapInLatte(
+		Rollback::IsSpectatePlaybackActive(),
+		Smash4Spectate::ShouldSkipPresentForCatchup());
+	g_renderer->SwapBuffers(presentFrame, presentFrame);
 
 	catchOpenGLError();
 	performanceMonitor.gpuTime_frameTime.beginMeasuring();

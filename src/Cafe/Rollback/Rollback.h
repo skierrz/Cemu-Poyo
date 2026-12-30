@@ -423,6 +423,20 @@ namespace Rollback
 		return out;
 	}
 
+	// Pure predicate governing GPU idle drain before transitioning into a g_resimulating == true
+	// fast-forward burst (live spectate catch-up or replay seek/fast-forward). Because resim
+	// frames skip host GPU waits while guest NU::CommandManager continues writing MEM2 Display
+	// Lists, draining the previously submitted rendered frame before entering resim prevents
+	// Latte_ThreadEntry from parsing overwritten Display Lists (GPU command buffer error) and
+	// guarantees the rendered stride frame finishes presenting before fast-forward resumes.
+	inline constexpr bool ShouldDrainGpuBeforeEnteringResim(
+		bool prevFrameWasResim,
+		bool nextFrameIsResim,
+		uint64_t prevRenderedHostMarker) noexcept
+	{
+		return nextFrameIsResim && (!prevFrameWasResim || prevRenderedHostMarker != 0u);
+	}
+
 	struct SpectatePlaybackSource
 	{
 		bool (*tryGetGcInput)(int32_t port, GameCube::PadStatus& out) noexcept = nullptr;

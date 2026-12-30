@@ -1822,6 +1822,7 @@ namespace Smash4Online
 				cemuLog_log(LogType::Force,
 					"[Smash4OnlineUI] Auto-dismissing WithFriendsMenu (scene='{}', vtbl=0x{:08x}, viewId={}, state={})",
 					g_currentScene, activeVtbl, activeViewId, static_cast<int>(out.state));
+				ArmModalCloseDrainIfPromptOpenLocked();
 				g_codePrompt = CodePromptKind::None;
 				g_codePromptError.clear();
 				BumpFilterSnapEpoch();
@@ -2933,8 +2934,10 @@ namespace Smash4Online
 				g_pingCheckMyAnswer = accept ? 1u : 2u;
 				if (!accept || g_pingCheckPeerAnswer != 0u)
 				{
+					ArmModalCloseDrainIfPromptOpenLocked();
 					g_codePrompt = CodePromptKind::None;
 					g_codePromptError.clear();
+					BumpFilterSnapEpoch();
 				}
 				else
 				{
@@ -2946,8 +2949,10 @@ namespace Smash4Online
 			}
 			else
 			{
+				ArmModalCloseDrainIfPromptOpenLocked();
 				g_codePrompt = CodePromptKind::None;
 				g_codePromptError.clear();
+				BumpFilterSnapEpoch();
 				if (!accept)
 				{
 					g_onlineCssLock = false;
@@ -4964,6 +4969,7 @@ namespace Smash4Online
 					    g_codePrompt == CodePromptKind::RankedPingPopup ||
 					    (g_codePrompt == CodePromptKind::DirectConnectCode && g_keypadOpenedFromCss))
 					{
+						ArmModalCloseDrainIfPromptOpenLocked();
 						g_codePrompt = CodePromptKind::None;
 						g_codePromptError.clear();
 					}
@@ -5008,6 +5014,7 @@ namespace Smash4Online
 						g_inTwosPartyMode = false;
 						g_activeSearchMode = reenterMode;
 						g_activeConnectCode = (reenterMode == BrawlOnlineCore::SearchMode::Direct) ? reenterCode : std::string{};
+						ArmModalCloseDrainIfPromptOpenLocked();
 						g_codePrompt = CodePromptKind::None;
 						g_codePromptError.clear();
 						g_cssBoundLumenTexts.clear();
@@ -5221,6 +5228,7 @@ namespace Smash4Online
 						g_roomBarFocused = false;
 						g_roomLocalReady = false;
 						g_returningFromRoomMatch = false;
+						ArmModalCloseDrainIfPromptOpenLocked();
 						g_codePrompt = CodePromptKind::None;
 					}
 					curState = GetState();
@@ -5290,6 +5298,7 @@ namespace Smash4Online
 							g_inTwosPartyMode = false;
 							g_directRandomStagePoolKey.clear();
 							g_activeConnectCode = (lmode == BrawlOnlineCore::SearchMode::Direct) ? lcode : std::string{};
+							ArmModalCloseDrainIfPromptOpenLocked();
 							g_codePrompt = CodePromptKind::None;
 							g_codePromptError.clear();
 							g_cssBoundLumenTexts.clear();
@@ -5408,6 +5417,7 @@ namespace Smash4Online
 								g_cssAutoJoinedThisEntry = false;
 								g_inRoomSessionMode = false;
 								g_inTwosPartyMode = false;
+								ArmModalCloseDrainIfPromptOpenLocked();
 								g_codePrompt = CodePromptKind::None;
 								if (needAutoQueueCssRebuild)
 								{
@@ -7511,6 +7521,7 @@ namespace Smash4Online
 
 	void Shutdown()
 	{
+		g_modalCloseDrainMask.store(0u, std::memory_order_release);
 		Smash4Spectate::Shutdown();
 		Smash4Spectate::RegisterBufferingRepaintCallback(nullptr);
 		SendShutdownDisconnectBurst();

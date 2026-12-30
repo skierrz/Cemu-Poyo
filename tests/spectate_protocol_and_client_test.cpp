@@ -4911,6 +4911,124 @@ namespace
 		ForGloryOnline::CoreBackend::SetActive(false);
 		fs::remove_all(tmpDir, ec);
 	}
+
+	void TestV0330SpectateGoLiveAndBootAudioSuppression()
+	{
+		std::cout << "[Test] 0.3.30 Spectate: boot/between-game audio suppression, GO LIVE dead-zone guard, stride-present & GPU drain\n";
+
+		// 1. Pure host-audio mute policy across all spectate lifecycle phases.
+		CHECK(!Smash4Spectate::ShouldMuteHostAudioForSpectateState(false, false, false, false, false, false, false));
+		CHECK(Smash4Spectate::ShouldMuteHostAudioForSpectateState(true, /*baseSnap=*/false, false, false, false, false, false));
+		CHECK(Smash4Spectate::ShouldMuteHostAudioForSpectateState(true, true, /*launched=*/false, false, false, false, false));
+		CHECK(Smash4Spectate::ShouldMuteHostAudioForSpectateState(true, true, true, /*simStarted=*/false, false, false, false));
+		CHECK(Smash4Spectate::ShouldMuteHostAudioForSpectateState(true, true, true, true, /*finished=*/true, false, false));
+		CHECK(Smash4Spectate::ShouldMuteHostAudioForSpectateState(true, true, true, true, false, /*buffering=*/true, false));
+		CHECK(Smash4Spectate::ShouldMuteHostAudioForSpectateState(true, true, true, true, false, false, /*catchup=*/true));
+		// Only unmuted during active live 1x gameplay!
+		CHECK(!Smash4Spectate::ShouldMuteHostAudioForSpectateState(true, true, true, true, false, false, false));
+
+		// 2. Pure "GO LIVE" pill dead-zone guard: never show a no-op "GO LIVE -2s" when already <= 180f cushion.
+		CHECK(!Smash4Spectate::ShouldShowBehindLivePill(false, /*userDropped=*/true, /*ahead=*/120u, 2.0f));
+		CHECK(!Smash4Spectate::ShouldShowBehindLivePill(false, /*userDropped=*/true, /*ahead=*/180u, 3.0f));
+		CHECK(Smash4Spectate::ShouldShowBehindLivePill(false, /*userDropped=*/true, /*ahead=*/181u, 3.02f));
+		CHECK(Smash4Spectate::ShouldShowBehindLivePill(/*catchingUp=*/true, false, 150u, 2.5f));
+		CHECK(Smash4Spectate::ShouldShowBehindLivePill(false, false, 241u, 4.02f));
+
+		// 3. Pure Latte swap-present & GPU idle drain predicates (fixes frozen screen + 0x1357abc0 GPU cmd error).
+		CHECK(Smash4Spectate::ShouldPresentSpectateSwapInLatte(/*spectateRollbackActive=*/true, /*skipPresent=*/true));
+		CHECK(Smash4Spectate::ShouldPresentSpectateSwapInLatte(/*spectateRollbackActive=*/true, /*skipPresent=*/false));
+		CHECK(!Smash4Spectate::ShouldPresentSpectateSwapInLatte(/*spectateRollbackActive=*/false, /*skipPresent=*/true));
+		CHECK(Smash4Spectate::ShouldPresentSpectateSwapInLatte(/*spectateRollbackActive=*/false, /*skipPresent=*/false));
+
+		CHECK(Rollback::ShouldDrainGpuBeforeEnteringResim(/*prevWasResim=*/false, /*nextIsResim=*/true, 0u));
+		CHECK(Rollback::ShouldDrainGpuBeforeEnteringResim(/*prevWasResim=*/true, /*nextIsResim=*/true, 42u));
+		CHECK(!Rollback::ShouldDrainGpuBeforeEnteringResim(/*prevWasResim=*/true, /*nextIsResim=*/true, 0u));
+		CHECK(!Rollback::ShouldDrainGpuBeforeEnteringResim(/*prevWasResim=*/false, /*nextIsResim=*/false, 42u));
+		CHECK(!Rollback::ShouldDrainGpuBeforeEnteringResim(/*prevWasResim=*/true, /*nextIsResim=*/false, 42u));
+
+		// 4. End-to-end Smash4Spectate boot audio mute -> live 1x unmute -> GO LIVE no-op guard -> shutdown unmute.
+		const fs::path tmpDir = fs::temp_directory_path() / "cemu_spectate_0330_golive_audio_test";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+
+		const fs::path commPath = tmpDir / "comm.json";
+		const fs::path g1Path = tmpDir / "game1.sm4live";
+		WriteAllBytes(g1Path, BuildSm4LiveBytes(330001u, 1u, 300u, /*includeEnd=*/false, 0x33000001ULL));
+		{
+			picojson::object root;
+			root["mode"] = picojson::value("mirror");
+			root["commandId"] = picojson::value("cmd-0330");
+			root["streamOver"] = picojson::value(false);
+			root["closeOnEnd"] = picojson::value(true);
+			picojson::array q;
+			picojson::object q0;
+			q0["path"] = picojson::value(g1Path.string());
+			q0["cut"] = picojson::value(false);
+			q.emplace_back(std::move(q0));
+			root["queue"] = picojson::value(std::move(q));
+			WriteAllText(commPath, picojson::value(root).serialize());
+		}
+
+		// Cold boot: muted immediately on Init and stays muted before BaseSnapshot & before BattleScene::OnSimStart!
+		Smash4Spectate::InitWithCommPathForTest(commPath);
+		CHECK(Smash4Spectate::IsHostAudioMutedForTest());
+		CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/false, /*inMatch=*/false));
+		CHECK(Smash4Spectate::IsHostAudioMutedForTest());
+		bool launched = false;
+		CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/false, &launched));
+		CHECK(launched);
+		CHECK(Smash4Spectate::IsHostAudioMutedForTest());
+
+		// BattleScene::OnSimStart with 300f buffered (5.0s, < 360f auto-catchup) -> plays live 1x and UNMUTES!
+		Smash4Spectate::OnMatchSimStarted();
+		CHECK(!Smash4Spectate::IsHostAudioMutedForTest());
+
+		// Click "GO LIVE" at ~299f ahead (> 180f cushion): IMMEDIATELY flips overlay to catchingUp=true,
+		// mutes audio during fast-forward, catches up to <= 180f, and unmutes cleanly on arrival!
+		Smash4Spectate::RequestCatchUpToLive();
+		{
+			const auto ovImmediate = Smash4Spectate::GetOverlaySnapshot();
+			CHECK(ovImmediate.catchingUp);
+			CHECK(ovImmediate.phase == Smash4Spectate::UiPillPhase::kBehindLive);
+		}
+		bool sawCatchupMuted = false;
+		bool reachedLive = false;
+		for (int i = 0; i < 140; ++i)
+		{
+			CHECK(Smash4Spectate::PollOnceForTest(true, true));
+			const auto ov = Smash4Spectate::GetOverlaySnapshot();
+			if (ov.catchingUp)
+			{
+				if (Smash4Spectate::IsHostAudioMutedForTest())
+					sawCatchupMuted = true;
+			}
+			else
+			{
+				reachedLive = (ov.phase == Smash4Spectate::UiPillPhase::kLive);
+				break;
+			}
+		}
+		CHECK(sawCatchupMuted);
+		CHECK(reachedLive);
+		CHECK(!Smash4Spectate::IsHostAudioMutedForTest());
+
+		// If user cancels catch-up while already within <= 180f cushion, next step clears userDroppedCatchUp
+		// so the overlay stays LIVE instead of flashing a broken clickable "GO LIVE -2s" dead button.
+		Smash4Spectate::CancelCatchUpAndWatchHere();
+		CHECK(Smash4Spectate::PollOnceForTest(true, true));
+		{
+			const auto ov = Smash4Spectate::GetOverlaySnapshot();
+			CHECK(ov.phase == Smash4Spectate::UiPillPhase::kLive);
+			CHECK(!ov.userDroppedCatchUp);
+			const auto pill = Smash4SpectateOverlay::BuildPillTextPlan(ov);
+			CHECK(!pill.clickableGoLive);
+		}
+
+		Smash4Spectate::Shutdown();
+		CHECK(!Smash4Spectate::IsHostAudioMutedForTest());
+		fs::remove_all(tmpDir, ec);
+	}
 } // namespace
 
 int main()
@@ -4934,6 +5052,7 @@ int main()
 	TestSpectatePolishP0P1P2Regressions();
 	TestSpectateBoUiBlindReviewRegressions();
 	TestPrivateRoomWatchDecoupledUpload();
+	TestV0330SpectateGoLiveAndBootAudioSuppression();
 
 #if defined(_WIN32)
 	::WSACleanup();

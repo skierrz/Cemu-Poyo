@@ -21817,6 +21817,100 @@ namespace
 
 		std::printf("  [PASS] Suite 88: 0.3.30 Bug #395/#373/#393 & Yonaga G2+ Mii CharPick Fixes\n");
 	}
+
+	void TestV0330ModalCloseDrainAndOfflineOnlyMode()
+	{
+		// 1. Target 1 (With Friends & all custom modals B double-back):
+		//    Verify ModalCloseDrainBit covers all 17 distinct pad channels (VPAD 0..1, KPAD 0..6, GC 0..7)
+		//    with zero overlap and fail-closed out-of-range handling.
+		{
+			uint32_t seenMask = 0u;
+			for (int ch = 0; ch < 2; ++ch)
+			{
+				const uint32_t bit = Smash4Online::ModalCloseDrainBit(Smash4Online::LocalPadSource::Vpad, ch);
+				BFG_CHECK(bit != 0u && (seenMask & bit) == 0u);
+				seenMask |= bit;
+			}
+			for (int ch = 0; ch < 7; ++ch)
+			{
+				const uint32_t bit = Smash4Online::ModalCloseDrainBit(Smash4Online::LocalPadSource::Kpad, ch);
+				BFG_CHECK(bit != 0u && (seenMask & bit) == 0u);
+				seenMask |= bit;
+			}
+			for (int port = 0; port < 8; ++port)
+			{
+				const uint32_t bit = Smash4Online::ModalCloseDrainBit(Smash4Online::LocalPadSource::GameCube, port);
+				BFG_CHECK(bit != 0u && (seenMask & bit) == 0u);
+				seenMask |= bit;
+			}
+			BFG_CHECK(seenMask == Smash4Online::kAllModalCloseDrainMask);
+			BFG_CHECK(Smash4Online::ModalCloseDrainBit(Smash4Online::LocalPadSource::Vpad, -1) == 0u);
+			BFG_CHECK(Smash4Online::ModalCloseDrainBit(Smash4Online::LocalPadSource::Vpad, 2) == 0u);
+			BFG_CHECK(Smash4Online::ModalCloseDrainBit(Smash4Online::LocalPadSource::Kpad, 7) == 0u);
+			BFG_CHECK(Smash4Online::ModalCloseDrainBit(Smash4Online::LocalPadSource::GameCube, 8) == 0u);
+		}
+
+		// 2. Simulate dismissing With Friends with B on GC Port 2 (1000 Hz same-frame sub-polls + multi-frame hold),
+		//    VPAD ch 0 (mapped controller/keyboard), and KPAD ch 3 (Pro/Wiimote):
+		//    - Held B MUST be suppressed across all sub-polls & frames until physical release.
+		//    - Falling-edge release (hold == 0, release == B) MUST also be suppressed on VPAD/KPAD.
+		//    - Unpressed channels clear silently on their first poll with zero dropped next press.
+		//    - Next intentional B press AFTER release passes through cleanly (allowing normal back-out!).
+		{
+			uint32_t drainMask = Smash4Online::kAllModalCloseDrainMask;
+			constexpr uint32_t kBtnB = 0x4000u;
+
+			// GC Port 2 holding B across 16 same-frame sub-polls + 3 frames: every poll suppressed!
+			for (int poll = 0; poll < 19; ++poll)
+			{
+				BFG_CHECK(Smash4Online::ConsumeModalCloseReleaseDrainBit(
+					drainMask, Smash4Online::LocalPadSource::GameCube, 2, 0x0200u /*BTN_B*/, 0u));
+			}
+			// Physical release on GC Port 2 -> bit clears and neutral poll passes through!
+			BFG_CHECK(!Smash4Online::ConsumeModalCloseReleaseDrainBit(
+				drainMask, Smash4Online::LocalPadSource::GameCube, 2, 0u, 0u));
+			BFG_CHECK((drainMask & Smash4Online::ModalCloseDrainBit(Smash4Online::LocalPadSource::GameCube, 2)) == 0u);
+			// Next intentional B press on GC Port 2 passes straight through!
+			BFG_CHECK(!Smash4Online::ConsumeModalCloseReleaseDrainBit(
+				drainMask, Smash4Online::LocalPadSource::GameCube, 2, 0x0200u, 0u));
+
+			// VPAD ch 0 holding B (e.g. Keyboard Escape mapped to VPAD B) -> held frames + release frame suppressed!
+			BFG_CHECK(Smash4Online::ConsumeModalCloseReleaseDrainBit(
+				drainMask, Smash4Online::LocalPadSource::Vpad, 0, kBtnB, 0u));
+			BFG_CHECK(Smash4Online::ConsumeModalCloseReleaseDrainBit(
+				drainMask, Smash4Online::LocalPadSource::Vpad, 0, kBtnB, 0u));
+			// Falling-edge release frame (hold=0, release=B): MUST be suppressed AND clear the bit!
+			BFG_CHECK(Smash4Online::ConsumeModalCloseReleaseDrainBit(
+				drainMask, Smash4Online::LocalPadSource::Vpad, 0, 0u, kBtnB));
+			BFG_CHECK((drainMask & Smash4Online::ModalCloseDrainBit(Smash4Online::LocalPadSource::Vpad, 0)) == 0u);
+			// Subsequent fresh B press passes through cleanly!
+			BFG_CHECK(!Smash4Online::ConsumeModalCloseReleaseDrainBit(
+				drainMask, Smash4Online::LocalPadSource::Vpad, 0, kBtnB, 0u));
+
+			// KPAD ch 3 unpressed when modal closed -> clears silently with zero lag!
+			BFG_CHECK(!Smash4Online::ConsumeModalCloseReleaseDrainBit(
+				drainMask, Smash4Online::LocalPadSource::Kpad, 3, 0u, 0u));
+			BFG_CHECK((drainMask & Smash4Online::ModalCloseDrainBit(Smash4Online::LocalPadSource::Kpad, 3)) == 0u);
+			BFG_CHECK(!Smash4Online::ConsumeModalCloseReleaseDrainBit(
+				drainMask, Smash4Online::LocalPadSource::Kpad, 3, kBtnB, 0u));
+		}
+
+		// 3. Target 3C (Genuine offline launch env policy):
+		//    IsExplicitOfflineOnlyLaunchEnv returns true strictly for explicit offline-only launch
+		//    (FORGLORY_ONLINE=0 with matchmaking and boot-to-online off and not replay/spectate).
+		{
+			using ForGloryOnline::Hygiene::IsExplicitOfflineOnlyLaunchEnv;
+			BFG_CHECK(IsExplicitOfflineOnlyLaunchEnv(false, "0", "0", "0"));
+			BFG_CHECK(IsExplicitOfflineOnlyLaunchEnv(false, "false", nullptr, nullptr));
+			BFG_CHECK(!IsExplicitOfflineOnlyLaunchEnv(false, "1", "0", "0"));
+			BFG_CHECK(!IsExplicitOfflineOnlyLaunchEnv(false, nullptr, nullptr, nullptr));
+			BFG_CHECK(!IsExplicitOfflineOnlyLaunchEnv(false, "0", "1", "0"));
+			BFG_CHECK(!IsExplicitOfflineOnlyLaunchEnv(false, "0", "0", "1"));
+			BFG_CHECK(!IsExplicitOfflineOnlyLaunchEnv(/*isReplayOrSpectate=*/true, "0", "0", "0"));
+		}
+
+		std::printf("  [PASS] Suite 89: 0.3.30 Modal-Close Drain (All 17 Pad Channels) & Offline-Only Env Policy\n");
+	}
 } // namespace
 
 int main()
@@ -22084,10 +22178,13 @@ int main()
 		std::printf("[87/88] TestV0330SoundSettingsAndMusicOffIpc...\n");
 		std::fflush(stdout);
 		TestV0330SoundSettingsAndMusicOffIpc();
-		std::printf("[88/88] TestV0330CssCrashPausePhotoCustomFightersAndG2Mii...\n");
+		std::printf("[88/89] TestV0330CssCrashPausePhotoCustomFightersAndG2Mii...\n");
 		std::fflush(stdout);
 		TestV0330CssCrashPausePhotoCustomFightersAndG2Mii();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 88 SUITES PASSED\n");
+		std::printf("[89/89] TestV0330ModalCloseDrainAndOfflineOnlyMode...\n");
+		std::fflush(stdout);
+		TestV0330ModalCloseDrainAndOfflineOnlyMode();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 89 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

@@ -680,6 +680,7 @@ namespace Smash4Online::Detail
 	extern thread_local bool g_inPanelTextWrite;
 	extern std::array<SourceInputState, 3> g_srcInput;
 	extern std::atomic<uint8_t> g_resetInputEdgesMask;
+	extern std::atomic<uint32_t> g_modalCloseDrainMask;
 	extern ModalInputCrossSourceDeduper g_modalCrossSourceDeduper;
 
 	extern BrawlOnlineCore::SearchMode g_activeSearchMode;
@@ -689,6 +690,37 @@ namespace Smash4Online::Detail
 	extern bool g_pendingDirectPromptOnCss;
 	extern std::chrono::steady_clock::time_point g_searchStartedAt;
 	extern CodePromptKind g_codePrompt;
+
+	// Arms per-channel release draining across all VPAD/KPAD/GC channels BEFORE clearing
+	// g_codePrompt -> CodePromptKind::None (or closing a custom modal/focus mode) so held
+	// dismiss buttons (e.g. B on With Friends) can never leak into underlying Smash 4 menus.
+	inline void ArmModalCloseDrainAllChannels() noexcept
+	{
+		g_modalCloseDrainMask.store(kAllModalCloseDrainMask, std::memory_order_release);
+	}
+
+	inline void ArmModalCloseDrainIfPromptOpenLocked() noexcept
+	{
+		if (g_codePrompt != CodePromptKind::None)
+			g_modalCloseDrainMask.store(kAllModalCloseDrainMask, std::memory_order_release);
+	}
+
+	inline bool ConsumeModalCloseReleaseDrainAtomic(
+		LocalPadSource src,
+		int channelOrPort,
+		uint32_t hold,
+		uint32_t release) noexcept
+	{
+		const uint32_t bit = ModalCloseDrainBit(src, channelOrPort);
+		if (bit == 0u)
+			return false;
+		if ((g_modalCloseDrainMask.load(std::memory_order_acquire) & bit) == 0u)
+			return false;
+		if (hold != 0u)
+			return true;
+		g_modalCloseDrainMask.fetch_and(~bit, std::memory_order_acq_rel);
+		return (release != 0u);
+	}
 	extern std::string g_codePromptError;
 	extern std::string g_quickChatBanner;
 	extern std::chrono::steady_clock::time_point g_quickChatUntil;

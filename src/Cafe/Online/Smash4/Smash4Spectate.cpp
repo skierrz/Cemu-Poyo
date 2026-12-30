@@ -64,6 +64,10 @@ namespace Smash4Spectate
 			bool muted = false;
 			int32_t savedTvVol = 50;
 			int32_t savedPadVol = 0;
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+			IAudioAPI* appliedTvPtr = nullptr;
+			IAudioAPI* appliedPadPtr = nullptr;
+#endif
 
 			bool IsMuted() const noexcept
 			{
@@ -71,35 +75,60 @@ namespace Smash4Spectate
 				return muted;
 			}
 
-			void SetMuted(bool wantMuted) noexcept
+			void ApplyLocked() noexcept
 			{
-				std::lock_guard lk(mtx);
-				if (muted == wantMuted)
-					return;
-				muted = wantMuted;
 #if !defined(CEMU_SPECTATE_HEADLESS_TEST)
 				std::shared_lock lock(g_audioMutex);
-				if (wantMuted)
+				if (muted)
 				{
-					if (g_tvAudio)
+					IAudioAPI* tvNow = g_tvAudio.get();
+					if (tvNow && tvNow != appliedTvPtr)
 					{
-						savedTvVol = g_tvAudio->GetVolume();
-						g_tvAudio->SetVolume(0);
+						savedTvVol = tvNow->GetVolume();
+						tvNow->SetVolume(0);
+						appliedTvPtr = tvNow;
 					}
-					if (g_padAudio)
+					else if (tvNow && tvNow->GetVolume() != 0)
 					{
-						savedPadVol = g_padAudio->GetVolume();
-						g_padAudio->SetVolume(0);
+						tvNow->SetVolume(0);
+					}
+					IAudioAPI* padNow = g_padAudio.get();
+					if (padNow && padNow != appliedPadPtr)
+					{
+						savedPadVol = padNow->GetVolume();
+						padNow->SetVolume(0);
+						appliedPadPtr = padNow;
+					}
+					else if (padNow && padNow->GetVolume() != 0)
+					{
+						padNow->SetVolume(0);
 					}
 				}
 				else
 				{
-					if (g_tvAudio)
-						g_tvAudio->SetVolume(savedTvVol);
-					if (g_padAudio)
-						g_padAudio->SetVolume(savedPadVol);
+					IAudioAPI* tvNow = g_tvAudio.get();
+					if (tvNow && tvNow == appliedTvPtr)
+						tvNow->SetVolume(savedTvVol);
+					appliedTvPtr = nullptr;
+					IAudioAPI* padNow = g_padAudio.get();
+					if (padNow && padNow == appliedPadPtr)
+						padNow->SetVolume(savedPadVol);
+					appliedPadPtr = nullptr;
 				}
 #endif
+			}
+
+			void SetMuted(bool wantMuted) noexcept
+			{
+				std::lock_guard lk(mtx);
+				if (muted == wantMuted)
+				{
+					if (muted)
+						ApplyLocked();
+					return;
+				}
+				muted = wantMuted;
+				ApplyLocked();
 			}
 		};
 		HostAudioMuteGuard g_hostAudioMute{};
@@ -470,9 +499,12 @@ namespace Smash4Spectate
 			{
 				g_sp.overlay.phase = UiPillPhase::kBuffering;
 			}
-			else if (effectiveCatchingUp ||
-			         (g_sp.userDroppedCatchUp && dec.live_lag_seconds >= 1.0f) ||
-			         dec.live_lag_seconds > kBehindLivePillThresholdSec)
+			else if (ShouldShowBehindLivePill(
+			             effectiveCatchingUp,
+			             g_sp.userDroppedCatchUp,
+			             st.buffered_ahead_frames,
+			             dec.live_lag_seconds,
+			             kBehindLivePillThresholdSec))
 			{
 				g_sp.overlay.phase = UiPillPhase::kBehindLive;
 			}
@@ -947,6 +979,12 @@ namespace Smash4Spectate
 			const bool drainingCutFile = curCutNow && outDec.hold_playback && outDec.buffered_ahead_frames > 0u;
 			const bool isBufferingNow = outDec.hold_playback && !drainingCutFile;
 
+			if (g_sp.userDroppedCatchUp &&
+			    outDec.buffered_ahead_frames <= smash4_online::kSpectateDefaultLiveBufferFrames)
+			{
+				g_sp.userDroppedCatchUp = false;
+			}
+
 			if (g_sp.forceCatchUp &&
 			    (isBufferingNow || outDec.buffered_ahead_frames <= smash4_online::kSpectateDefaultLiveBufferFrames))
 			{
@@ -970,10 +1008,28 @@ namespace Smash4Spectate
 			}
 			else
 			{
+				const auto stStep = g_sp.client.status();
+				const bool hasNextStep = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
+				const bool gameFinishedStep = IsCurrentSpectateGameFinished(
+					g_sp.matchLaunchedForCurrentFile,
+					stStep.phase,
+					curCutNow,
+					stStep.buffered_ahead_frames,
+					g_sp.baseSnapshotReady,
+					stStep.header_armed,
+					g_sp.comm.streamOver,
+					hasNextStep);
 				const bool muteForBuffering = isBufferingNow &&
 					(outDec.phase == smash4_online::SpectatePlaybackPhase::kBufferingInitial ||
 					 outDec.phase == smash4_online::SpectatePlaybackPhase::kUnderrunBuffering);
-				g_hostAudioMute.SetMuted(muteForBuffering);
+				g_hostAudioMute.SetMuted(ShouldMuteHostAudioForSpectateState(
+					g_sp.enabled,
+					g_sp.baseSnapshotReady,
+					g_sp.matchLaunchedForCurrentFile,
+					g_sp.matchSimStarted,
+					gameFinishedStep,
+					muteForBuffering,
+					/*fastForwardCatchup=*/false));
 				g_sp.catchupFrameCounter = 0u;
 				skipPresentNow = false;
 				g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
@@ -1884,6 +1940,9 @@ namespace Smash4Spectate
 		g_activeMatchPlaybackAtomic.store(false, std::memory_order_release);
 		g_muteAudioCatchupAtomic.store(false, std::memory_order_release);
 		g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
+		// Suppress Title / Main Menu / CSS / stage-load SFX and BGM throughout spectate cold boot.
+		// Unmuted strictly once live 1x match gameplay begins (preserving SoundSettingsPlugin).
+		g_hostAudioMute.SetMuted(true);
 #if !defined(CEMU_SPECTATE_HEADLESS_TEST)
 		cemuLog_log(LogType::Force, "[Smash4Spectate] Live spectate mode armed (comm='{}')", commPath.string());
 #endif
@@ -2040,9 +2099,11 @@ namespace Smash4Spectate
 		if (!IsEnabled())
 			return;
 
-		// Before BaseSnapshot is captured, fast-boot straight to CSS (bypassing Online menu).
+		// Before BaseSnapshot is captured, fast-boot straight to CSS (bypassing Online menu)
+		// and keep host TV/Pad audio muted so Title/Menu/CSS SFX & BGM never bleed during boot.
 		if (!Rollback::HasBaseSnapshot())
 		{
+			g_hostAudioMute.SetMuted(true);
 			if (!Smash4Online::Detail::g_bootJoinCurtainActive.load(std::memory_order_acquire) &&
 			    !Smash4Online::Detail::g_inMeleeScene.load(std::memory_order_acquire))
 			{
@@ -2138,6 +2199,11 @@ namespace Smash4Spectate
 			{
 				StepPlaybackFrameLocked(lk, /*allowBufferWait=*/true, needDisengage, dec);
 			}
+			else
+			{
+				// Keep host audio muted while waiting for S4SH header, between games, or loading BattleScene.
+				g_hostAudioMute.SetMuted(true);
+			}
 
 			UpdateOverlaySnapshotLocked(dec);
 
@@ -2162,7 +2228,8 @@ namespace Smash4Spectate
 
 		if (needDisengage)
 		{
-			g_hostAudioMute.SetMuted(false);
+			// Keep host audio muted across between-game BaseSnapshot resets (only unmute on close/shutdown).
+			g_hostAudioMute.SetMuted(!needCloseApp);
 			Rollback::SetSpectatePlayback(false, 0u, 0u, {});
 			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
 		}
@@ -2278,7 +2345,22 @@ namespace Smash4Spectate
 			if (!g_sp.enabled)
 				return;
 			g_sp.userDroppedCatchUp = false;
-			g_sp.forceCatchUp = true;
+			const auto st = g_sp.client.status();
+			if (st.buffered_ahead_frames > smash4_online::kSpectateDefaultLiveBufferFrames)
+			{
+				g_sp.forceCatchUp = true;
+				g_sp.overlay.catchingUp = true;
+				g_sp.overlay.userDroppedCatchUp = false;
+				g_sp.overlay.phase = UiPillPhase::kBehindLive;
+			}
+			else
+			{
+				g_sp.forceCatchUp = false;
+				g_sp.overlay.catchingUp = false;
+				g_sp.overlay.userDroppedCatchUp = false;
+				if (g_sp.overlay.phase == UiPillPhase::kBehindLive)
+					g_sp.overlay.phase = UiPillPhase::kLive;
+			}
 			g_sp.statusDirty = true;
 			WriteStatusJsonLocked(true);
 		}
@@ -2297,7 +2379,8 @@ namespace Smash4Spectate
 		g_sp.overlay.userDroppedCatchUp = true;
 		g_sp.overlay.muteAudio = false;
 		g_sp.overlay.presentStride = 1u;
-		g_hostAudioMute.SetMuted(false);
+		if (g_sp.matchSimStarted)
+			g_hostAudioMute.SetMuted(false);
 		g_muteAudioCatchupAtomic.store(false, std::memory_order_release);
 		g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
 #if !defined(CEMU_SPECTATE_HEADLESS_TEST)
@@ -2519,6 +2602,7 @@ namespace Smash4Spectate
 		}
 		else
 		{
+			g_hostAudioMute.SetMuted(true);
 			dec = g_sp.client.evaluate_live_edge();
 		}
 		UpdateOverlaySnapshotLocked(dec);
