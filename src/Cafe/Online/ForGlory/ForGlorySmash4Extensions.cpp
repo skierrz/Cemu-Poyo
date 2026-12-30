@@ -1573,23 +1573,9 @@ namespace ForGloryOnline::Extensions
 		const auto& boundary = ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary();
 		const uint64_t clampedLen = std::min<uint64_t>(len, kSystemDataSize - filePos);
 		const uint64_t writeEnd = filePos + clampedLen;
-		constexpr uint64_t kProfilesSpanStart = 0x027388ull;
-		constexpr uint64_t kProfilesSpanEnd = 0x027388ull + 0x1E7800ull;
-		const bool touchesProfiles = (filePos < kProfilesSpanEnd) && (writeEnd > kProfilesSpanStart);
-
 		bool notifyLocalSwitchFlush = false;
 		{
-			// Serialize against SyncModRulesetOnlineGate so a concurrent SetOnlineMode(false)
-			// before live sys_buf restoration never drops [0x1074..0x1097] disk protection or
-			// records still-overlaid switches into baseline_save_.
 			std::lock_guard lk(st.saveRestoreMtx);
-			const bool onlineNow = boundary.IsOnlineMode();
-			const bool hasLiveOverlay = st.modRuleset.has_live_sys_buf_overlay();
-			const bool protectModRuleset =
-				ForGloryOnline::Hygiene::ShouldProtectModRulesetDiskWrite(
-					onlineNow,
-					st.modRuleset.is_overlay_active(),
-					hasLiveOverlay);
 			const uint64_t curEpoch = boundary.GetSnapshotRestoreEpoch();
 			PendingSaveRestore restore{ data, curEpoch, {} };
 			auto snapshotSpan = [&](uint32_t spanStart, uint32_t spanEnd) {
@@ -1604,6 +1590,15 @@ namespace ForGloryOnline::Extensions
 			for (const auto& span : kUnlockProtectedSpans)
 				snapshotSpan(span.start, span.end);
 			snapshotSpan(kMiiFightersProtectedSpan.start, kMiiFightersProtectedSpan.end);
+
+			// Serialized with SyncModRulesetOnlineGate under saveRestoreMtx so a concurrent
+			// SetOnlineMode(false) before live sys_buf restore never drops [0x1074..0x1097]
+			// protection or records overlaid switches into baseline_save_.
+			const bool onlineNow = boundary.IsOnlineMode();
+			const bool hasLiveOverlay = st.modRuleset.has_live_sys_buf_overlay();
+			const bool protectModRuleset =
+				ForGloryOnline::Hygiene::ShouldProtectModRulesetDiskWrite(
+					onlineNow, st.modRuleset.is_overlay_active(), hasLiveOverlay);
 			if (protectModRuleset)
 			{
 				snapshotSpan(kModRulesetProtectedSpan.start, kOptionsNoticeFlagsOff + 4u);
@@ -1617,7 +1612,9 @@ namespace ForGloryOnline::Extensions
 
 			// Track writes touching the 120-profile NameTag / KeyConfig region (0x027388..0x20EB88)
 			// so OnSaveDataWriteEnd can emit controls-dirty.signal for launcher/cloud sync (zero coreinit_FS diff).
-			if (touchesProfiles)
+			constexpr uint64_t kProfilesSpanStart = 0x027388ull;
+			constexpr uint64_t kProfilesSpanEnd = 0x027388ull + 0x1E7800ull;
+			if ((filePos < kProfilesSpanEnd) && (writeEnd > kProfilesSpanStart))
 			{
 				st.pendingProfileWriteTokens.insert(token);
 				st.pendingProfileWriteCount.store(static_cast<uint32_t>(st.pendingProfileWriteTokens.size()), std::memory_order_release);
