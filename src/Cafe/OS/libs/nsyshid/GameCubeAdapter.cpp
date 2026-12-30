@@ -216,16 +216,23 @@ namespace nsyshid
 			return false;
 		}
 
+		bool g_providerReportHookActive = false;
+
 		void SyncProviderReportHookLocked()
 		{
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
 			if (IsPhysicalGcUsbDisabledByEnv())
 				return;
+			const bool want = g_hpadHookInstalled || (g_netReportHook.load(std::memory_order_acquire) != nullptr);
+			// Avoid constructing InputManager::instance() lazily during static/process teardown
+			// (e.g. --version -> ~RollbackNet -> SetNetReportHook(nullptr)) when no hook was ever installed.
+			if (!want && !g_providerReportHookActive)
+				return;
 			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 			{
 				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-				const bool want = g_hpadHookInstalled || (g_netReportHook.load(std::memory_order_acquire) != nullptr);
 				prov->set_report_hook(want ? &GameCubeAdapterDevice::OnHardwareGCReport : nullptr);
+				g_providerReportHookActive = want;
 			}
 #endif
 		}

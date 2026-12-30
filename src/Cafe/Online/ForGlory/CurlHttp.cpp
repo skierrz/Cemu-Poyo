@@ -313,7 +313,7 @@ Response Transfer::Perform(const Request& req)
 	};
 	set(CURLOPT_ERRORBUFFER, static_cast<char*>(errorText));
 	set(CURLOPT_URL, req.url.c_str());
-	set(CURLOPT_PROTOCOLS_STR, "http,https");
+	set(CURLOPT_PROTOCOLS_STR, isLoopback ? "http,https" : "https");
 	set(CURLOPT_DISALLOW_USERNAME_IN_URL, 1L);
 	set(CURLOPT_SSL_VERIFYPEER, 1L);
 	set(CURLOPT_SSL_VERIFYHOST, 2L);

@@ -141,6 +141,18 @@ if (MSVC)
 	# enable additional optimization flags for release builds
 	add_compile_options($<$<CONFIG:Release,RelWithDebInfo>:/Oi>) # enable intrinsic functions
 	add_compile_options($<$<CONFIG:Release,RelWithDebInfo>:/Ot>) # favor speed
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+	# Strip local source/build/vcpkg paths from __FILE__ and debug metadata in Release builds
+	# so native Linux/macOS builds match Windows and never embed local home directory paths.
+	add_compile_options(
+		"$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CONFIG:Release,RelWithDebInfo>>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}=cemu-poyo>"
+		"$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CONFIG:Release,RelWithDebInfo>>:-ffile-prefix-map=${CMAKE_BINARY_DIR}=cemu-build>"
+	)
+	if(DEFINED VCPKG_INSTALLED_DIR AND NOT "${VCPKG_INSTALLED_DIR}" STREQUAL "")
+		add_compile_options(
+			"$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CONFIG:Release,RelWithDebInfo>>:-ffile-prefix-map=${VCPKG_INSTALLED_DIR}=cemu-vcpkg>"
+		)
+	endif()
 endif()
 
 if(CMAKE_GENERATOR STREQUAL "Xcode")
@@ -658,11 +670,12 @@ if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 		wiiunet::smash4_compat
 		brawlonline::picojson
 		brawlonline::monocypher
-		ws2_32
-		winhttp
-		bcrypt
-		advapi32
 	)
+	if(WIN32)
+		target_link_libraries(CemuPerfHitchTelemetryTest PRIVATE ws2_32 winhttp bcrypt advapi32)
+	else()
+		target_link_libraries(CemuPerfHitchTelemetryTest PRIVATE CURL::libcurl)
+	endif()
 	if(MSVC)
 		set_property(TARGET CemuPerfHitchTelemetryTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
@@ -772,7 +785,7 @@ if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 	if(MSVC)
 		set_property(TARGET CemuVctrlAndControlsRegressionTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
-	add_test(NAME CemuVctrlAndControlsRegression COMMAND CemuVctrlAndControlsRegressionTest)
+	add_test(NAME CemuVctrlAndControlsRegression COMMAND CemuVctrlAndControlsRegressionTest WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
 	add_executable(CemuZeroBleedAnd4xmRegressionTest
 		tests/zerobleed_and_4xm_regression_test.cpp
@@ -787,7 +800,7 @@ if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 	if(MSVC)
 		set_property(TARGET CemuZeroBleedAnd4xmRegressionTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
-	add_test(NAME CemuZeroBleedAnd4xmRegression COMMAND CemuZeroBleedAnd4xmRegressionTest)
+	add_test(NAME CemuZeroBleedAnd4xmRegression COMMAND CemuZeroBleedAnd4xmRegressionTest WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
 	add_executable(CemuNativeTagMultiportTest
 		tests/native_tag_multiport_test.cpp
@@ -1003,11 +1016,12 @@ if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 		wiiunet::smash4_compat
 		brawlonline::picojson
 		brawlonline::monocypher
-		ws2_32
-		winhttp
-		bcrypt
-		advapi32
 	)
+	if(WIN32)
+		target_link_libraries(CemuInputPacingUxTest PRIVATE ws2_32 winhttp bcrypt advapi32)
+	else()
+		target_link_libraries(CemuInputPacingUxTest PRIVATE CURL::libcurl)
+	endif()
 	if(MSVC)
 		set_property(TARGET CemuInputPacingUxTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()

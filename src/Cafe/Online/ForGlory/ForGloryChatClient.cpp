@@ -719,7 +719,13 @@ std::string ChatClient::BuildHelloJson()
 	o["type"] = picojson::value("hello");
 	o["user"] = picojson::value(user);
 	o["appVersion"] = picojson::value(m_appVersion);
+#if defined(_WIN32)
 	o["platform"] = picojson::value("win");
+#elif defined(__APPLE__)
+	o["platform"] = picojson::value("mac");
+#else
+	o["platform"] = picojson::value("linux");
+#endif
 	if (!m_identityHex.empty())
 		o["chatKey"] = picojson::value(m_identityHex);
 	return picojson::value(o).serialize();

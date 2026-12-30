@@ -18954,8 +18954,8 @@ namespace
 		};
 		const std::string savedRanked = getEnvCopy("FORGLORY_RANKED_ENABLED");
 		const std::string savedDisableChat = getEnvCopy("FORGLORY_DISABLE_CHAT");
-		_putenv_s("FORGLORY_RANKED_ENABLED", "1");
-		_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+		TestEnv::Set("FORGLORY_RANKED_ENABLED", "1");
+		TestEnv::Set("FORGLORY_DISABLE_CHAT", "1");
 
 		auto drainMm = [&]() -> int {
 			int count = 0;
@@ -19180,8 +19180,8 @@ namespace
 		wiiunet::udp::close_sock(mockMm);
 		CB::Shutdown();
 		CB::SetActive(false);
-		_putenv_s("FORGLORY_RANKED_ENABLED", savedRanked.c_str());
-		_putenv_s("FORGLORY_DISABLE_CHAT", savedDisableChat.c_str());
+		TestEnv::Set("FORGLORY_RANKED_ENABLED", savedRanked.c_str());
+		TestEnv::Set("FORGLORY_DISABLE_CHAT", savedDisableChat.c_str());
 		fs::remove_all(tmpDir, ec);
 		std::printf("  [PASS] Suite 80: 0.3.28 Bug #350 Ranked Bo3 Pass-Through StartSearch Fail-Closed\n");
 	}
@@ -19190,7 +19190,6 @@ namespace
 	//           generation fencing + stale delta clearing, profile fallback, and <100ms shutdown safety).
 	void TestV0328Bug359RankedCssEloRefresh()
 	{
-#if defined(_WIN32)
 		namespace Detail = ForGloryOnline::CoreBackend::Detail;
 
 		const fs::path tmpDir = fs::temp_directory_path() / "forglory_v0328_bug359_ranked_elo_test";
@@ -19201,19 +19200,18 @@ namespace
 			std::ofstream ofs(tmpDir / "user.json", std::ios::out | std::ios::binary | std::ios::trunc);
 			ofs << R"({"uid":"35900000-1111-2222-3333-444444444444","playKey":"pk-test-359-0123456789abcdef","connectCode":"JAVI#794","displayName":"javi"})";
 		}
-		_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+		TestEnv::Set("FORGLORY_DISABLE_CHAT", "1");
 
-		WSADATA wsa{};
-		(void)::WSAStartup(MAKEWORD(2, 2), &wsa);
+		wiiunet::udp::ensure_wsa();
 
-		SOCKET httpListen = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-		BFG_CHECK(httpListen != INVALID_SOCKET);
+		wiiunet::udp::UdpSock httpListen = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		BFG_CHECK(httpListen != wiiunet::udp::kBadSock);
 		sockaddr_in haddr{};
 		haddr.sin_family = AF_INET;
 		haddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 		haddr.sin_port = 0;
 		BFG_CHECK(::bind(httpListen, reinterpret_cast<const sockaddr*>(&haddr), sizeof(haddr)) == 0);
-		int hlen = sizeof(haddr);
+		wiiunet::udp::SockLen hlen = sizeof(haddr);
 		BFG_CHECK(::getsockname(httpListen, reinterpret_cast<sockaddr*>(&haddr), &hlen) == 0);
 		const uint16_t httpPort = ntohs(haddr.sin_port);
 		BFG_CHECK(::listen(httpListen, 16) == 0);
@@ -19246,14 +19244,13 @@ namespace
 				timeval tv{};
 				tv.tv_sec = 0;
 				tv.tv_usec = 20000;
-				const int ready = ::select(0, &rfds, nullptr, nullptr, &tv);
+				const int ready = ::select(static_cast<int>(httpListen) + 1, &rfds, nullptr, nullptr, &tv);
 				if (ready <= 0)
 					continue;
-				SOCKET cli = ::accept(httpListen, nullptr, nullptr);
-				if (cli == INVALID_SOCKET)
+				wiiunet::udp::UdpSock cli = ::accept(httpListen, nullptr, nullptr);
+				if (cli == wiiunet::udp::kBadSock)
 					continue;
-				DWORD rto = 1000u;
-				::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+				SetRecvTimeoutMs(cli, 1000);
 				std::string raw;
 				char buf[2048];
 				for (;;)
@@ -19416,8 +19413,8 @@ namespace
 					"Content-Type: application/json\r\n"
 					"Connection: close\r\n"
 					"Content-Length: " + std::to_string(respBody.size()) + "\r\n\r\n" + respBody;
-				(void)::send(cli, httpResp.data(), static_cast<int>(httpResp.size()), 0);
-				::closesocket(cli);
+				(void)::send(cli, httpResp.data(), static_cast<int>(httpResp.size()), wiiunet::udp::kSendNoSigPipeFlags);
+				wiiunet::udp::close_sock(cli);
 			}
 		});
 
@@ -19954,14 +19951,11 @@ namespace
 
 		srv.stop.store(true, std::memory_order_release);
 		srv.cv.notify_all();
-		::closesocket(httpListen);
+		wiiunet::udp::close_sock(httpListen);
 		if (httpThread.joinable())
 			httpThread.join();
 		fs::remove_all(tmpDir, ec);
-		std::printf("  [PASS] Suite 76: 0.3.28 Bug #359 Ranked CSS ELO Refresh, Backoff Polling, Generation Fence & Fast Shutdown\n");
-#else
-		std::printf("  [SKIP] Suite 81: WinHTTP loopback test skipped on non-Win32\n");
-#endif
+		std::printf("  [PASS] Suite 81: 0.3.28 Bug #359 Ranked CSS ELO Refresh, Backoff Polling, Generation Fence & Fast Shutdown\n");
 	}
 
 	void TestV0328Game1FinalStagePickOrStrike()
