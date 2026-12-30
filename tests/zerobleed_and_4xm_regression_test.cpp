@@ -5030,6 +5030,89 @@ namespace
 				"Launcher IPC allowed once set ends or peer disconnects");
 		}
 	}
+
+	void TestSuite33_BattleLoaderPreStageInitPrngSealing()
+	{
+		std::printf("[Suite 33] BattleLoader State5/State7/Stage::vt+0x74 PRNG sealing (Dream Land 64 Normal & Omega)\n");
+
+		// 1. Verified USA v304 VAs and exact 4-word big-endian signatures
+		CHECK(Smash4Online::Addresses::kVaBattleLoaderState5 == 0x02863804u, "BattleLoader::State5 VA");
+		CHECK(Smash4Online::Addresses::kVaBattleLoaderState7 == 0x02863834u, "BattleLoader::State7 VA");
+		CHECK(Smash4Online::Addresses::kVaBattleLoaderState7PreStageInit == 0x028648D8u, "BattleLoader::State7_PreStageInit VA");
+		CHECK(Smash4Online::Addresses::kVaPupupuland64InitVt74 == 0x023F4068u, "Pupupuland64::initVt74 VA");
+		CHECK(Smash4Online::Addresses::kVaPupupuland64EndInitVt74 == 0x023CA6E4u, "Pupupuland64End::initVt74 VA");
+		CHECK(Smash4Online::Addresses::kSig4BattleLoaderState5[0] == 0x7C0802A6u &&
+		      Smash4Online::Addresses::kSig4BattleLoaderState5[1] == 0x90010004u &&
+		      Smash4Online::Addresses::kSig4BattleLoaderState5[2] == 0x9421FFF8u &&
+		      Smash4Online::Addresses::kSig4BattleLoaderState5[3] == 0x8183037Cu,
+		      "BattleLoader::State5 USA v304 sig4");
+		CHECK(Smash4Online::Addresses::kSig4BattleLoaderState7[0] == 0x9421FEA0u &&
+		      Smash4Online::Addresses::kSig4BattleLoaderState7[1] == 0xBE410108u &&
+		      Smash4Online::Addresses::kSig4BattleLoaderState7[2] == 0xDBC10140u &&
+		      Smash4Online::Addresses::kSig4BattleLoaderState7[3] == 0xDBE10150u,
+		      "BattleLoader::State7 USA v304 sig4");
+		CHECK(Smash4Online::Addresses::kSig4BattleLoaderState7PreStageInit[0] == 0x80FE0000u &&
+		      Smash4Online::Addresses::kSig4BattleLoaderState7PreStageInit[1] == 0x80670000u &&
+		      Smash4Online::Addresses::kSig4BattleLoaderState7PreStageInit[2] == 0x8103111Cu &&
+		      Smash4Online::Addresses::kSig4BattleLoaderState7PreStageInit[3] == 0x81280074u,
+		      "BattleLoader::State7_PreStageInit USA v304 sig4");
+
+		// 2. Replay sim_version compat gate (0.3.25 v2 & 0.3.26..0.3.29 v3 bypass; 0.3.30+ v4 seal)
+		CHECK(Smash4Online::kMinReplaySimVersionForV0330PreFrame0Prng == 4u, "v0.3.30 replay sim_version threshold == 4");
+		CHECK(!Smash4Online::ShouldApplyV0330PreFrame0PrngHardening(false, true, 0u), "replay sim_version=0 bypasses v0.3.30 reseeds");
+		CHECK(!Smash4Online::ShouldApplyV0330PreFrame0PrngHardening(false, true, 1u), "replay sim_version=1 bypasses v0.3.30 reseeds");
+		CHECK(!Smash4Online::ShouldApplyV0330PreFrame0PrngHardening(false, true, 2u), "0.3.25 replay sim_version=2 bypasses v0.3.30 reseeds");
+		CHECK(!Smash4Online::ShouldApplyV0330PreFrame0PrngHardening(false, true, 3u), "0.3.26..0.3.29 replay sim_version=3 bypasses v0.3.30 reseeds");
+		CHECK(!Smash4Online::ShouldApplyV0330PreFrame0PrngHardening(true, true, 3u), "replay mode precedence overrides online flag for sim_version=3");
+		CHECK(Smash4Online::ShouldApplyV0330PreFrame0PrngHardening(false, true, 4u), "0.3.30 replay sim_version=4 applies v0.3.30 reseeds");
+		CHECK(Smash4Online::ShouldApplyV0330PreFrame0PrngHardening(false, true, 5u), "future replay sim_version>=4 applies v0.3.30 reseeds");
+		CHECK(Smash4Online::ShouldApplyV0330PreFrame0PrngHardening(true, false, 0u), "Online & Live Spectate unconditionally apply v0.3.30 reseeds");
+		CHECK(!Smash4Online::ShouldApplyV0330PreFrame0PrngHardening(false, false, 0u), "Offline match never applies v0.3.30 reseeds");
+
+		// 3. All 6 pre-Frame-0 salted seeds pairwise distinct & non-zero (including adversarial seed == salt)
+		{
+			const uint64_t seed = 0x123456789ABCDEF0ULL;
+			const std::array<uint64_t, 6> salts = {
+				Smash4Online::kSaltAcLoadComplete,
+				Smash4Online::kSaltAcTick1,
+				Smash4Online::kSaltAcTick3,
+				Smash4Online::kSaltBattleLoaderState5,
+				Smash4Online::kSaltBattleLoaderState7,
+				Smash4Online::kSaltStageInitVt74,
+			};
+			std::array<uint64_t, 6> derived{};
+			for (size_t i = 0u; i < salts.size(); ++i)
+			{
+				derived[i] = Smash4Online::ComputeSaltedPreFrame0PrngSeed(seed, salts[i]);
+				CHECK(derived[i] != 0ull && derived[i] != seed, "salted seed non-zero and differs from base");
+				CHECK(Smash4Online::ComputeSaltedPreFrame0PrngSeed(salts[i], salts[i]) != 0ull,
+					"adversarial matchSeed == salt remains non-zero");
+			}
+			for (size_t i = 0u; i < salts.size(); ++i)
+			{
+				for (size_t j = i + 1u; j < salts.size(); ++j)
+				{
+					CHECK(derived[i] != derived[j], "all 6 pre-Frame-0 salted seeds pairwise distinct");
+				}
+			}
+		}
+
+		// 4. DesyncReportWriter JSON serialization of battleLoaderState5, battleLoaderState7, stageInitVt74
+		{
+			ForGloryOnline::DesyncReport::DesyncReportPayload payload{};
+			payload.matchId = "test-dl64-pf0";
+			payload.stageId = 48u;
+			payload.stageForm = 1u;
+			payload.preFrame0Forensics.available = true;
+			payload.preFrame0Forensics.battleLoaderState5 = { true, 0u, 2u, 0x11223344u, 0x55667788u, 0x99AABBCCu, 0xDDEEFF00u };
+			payload.preFrame0Forensics.battleLoaderState7 = { true, 0u, 3u, 0x22334455u, 0x66778899u, 0xAABBCCDDu, 0xEEFF0011u };
+			payload.preFrame0Forensics.stageInitVt74 = { true, 0u, 3u, 0x33445566u, 0x778899AAu, 0xBBCCDDEEu, 0xFF001122u };
+			const std::string json = ForGloryOnline::DesyncReport::SerializeDesyncReportJson(payload);
+			CHECK(json.find("\"battleLoaderState5\":") != std::string::npos, "battleLoaderState5 phase serialized");
+			CHECK(json.find("\"battleLoaderState7\":") != std::string::npos, "battleLoaderState7 phase serialized");
+			CHECK(json.find("\"stageInitVt74\":") != std::string::npos, "stageInitVt74 phase serialized");
+		}
+	}
 } // namespace
 
 int main()
@@ -5066,12 +5149,13 @@ int main()
 	TestSuite30_LrasDelayAlignTelemetryAnd0327P2Polish();
 	TestSuite31_Bug346TrainingCssLauncherIpcAndCurtain();
 	TestSuite32_Bug350RankedBo3PassthroughAndCounterpickParity();
+	TestSuite33_BattleLoaderPreStageInitPrngSealing();
 
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "zerobleed_and_4xm_regression_test FAILED (%d failures)\n", g_failures);
 		return 1;
 	}
-	std::printf("zerobleed_and_4xm_regression_test PASSED (30/30 suites)\n");
+	std::printf("zerobleed_and_4xm_regression_test PASSED (33/33 suites)\n");
 	return 0;
 }

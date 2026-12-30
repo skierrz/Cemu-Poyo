@@ -226,6 +226,11 @@ namespace Smash4Online::Addresses
 		{ 0x02CDC594u, { 0x7C0802A6u, 0x9421FFE0u, 0xDBE10010u, 0x13FFFCA0u }, "Village2::onLoadComplete", false },
 		{ 0x023E51D0u, { 0x7C0802A6u, 0x9421FFF0u, 0x93C10008u, 0x93E1000Cu }, "XVillageEnd::onLoadComplete", false },
 		{ 0x023DDBC0u, { 0x7C0802A6u, 0x9421FFF0u, 0x93C10008u, 0x93E1000Cu }, "Village2End::onLoadComplete", false },
+		// Deterministic BattleLoader State5 / State7 / Stage::vt+0x74 PRNG sealing across async worker load skew
+		// (seals ItemManager::init 0x030549C8 and Stage::vt+0x74 across all stages including Pupupuland64 Normal & Omega)
+		{ 0x02863804u, { 0x7C0802A6u, 0x90010004u, 0x9421FFF8u, 0x8183037Cu }, "BattleLoader::State5", false },
+		{ 0x02863834u, { 0x9421FEA0u, 0xBE410108u, 0xDBC10140u, 0xDBE10150u }, "BattleLoader::State7", false },
+		{ 0x028648D8u, { 0x80FE0000u, 0x80670000u, 0x8103111Cu, 0x81280074u }, "BattleLoader::State7_PreStageInit", false },
 		// Deterministic post-MiiHudBust BattleScene synchronization (state 0x6A after state 0x69 Core-1 bust poll)
 		{ 0x02FF27A4u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }, "BattleScene::State6A_PostMiiHudBust", false },
 	};
@@ -294,6 +299,20 @@ namespace Smash4Online::Addresses
 	};
 	constexpr std::array<uint32_t, 4> kSig4Village2EndOnLoadComplete = {
 		0x7C0802A6u, 0x9421FFF0u, 0x93C10008u, 0x93E1000Cu
+	};
+	constexpr uint32_t kVaBattleLoaderState5 = 0x02863804u;
+	constexpr uint32_t kVaBattleLoaderState7 = 0x02863834u;
+	constexpr uint32_t kVaBattleLoaderState7PreStageInit = 0x028648D8u;
+	constexpr uint32_t kVaPupupuland64InitVt74 = 0x023F4068u;
+	constexpr uint32_t kVaPupupuland64EndInitVt74 = 0x023CA6E4u;
+	constexpr std::array<uint32_t, 4> kSig4BattleLoaderState5 = {
+		0x7C0802A6u, 0x90010004u, 0x9421FFF8u, 0x8183037Cu
+	};
+	constexpr std::array<uint32_t, 4> kSig4BattleLoaderState7 = {
+		0x9421FEA0u, 0xBE410108u, 0xDBC10140u, 0xDBE10150u
+	};
+	constexpr std::array<uint32_t, 4> kSig4BattleLoaderState7PreStageInit = {
+		0x80FE0000u, 0x80670000u, 0x8103111Cu, 0x81280074u
 	};
 	constexpr uint32_t kVaBattleInfoToDState = 0x10472848u; // BattleInfo (0x10470F6C) + 0x18DC (8 bytes: ToD/group/hour/min)
 	constexpr uint32_t kBattleInfoToDStateBytes = 8u;

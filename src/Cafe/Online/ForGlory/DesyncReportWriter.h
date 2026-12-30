@@ -131,6 +131,9 @@ namespace ForGloryOnline::DesyncReport
 		PreFrame0PhasePrngView onSimStart{};
 		PreFrame0PhasePrngView stageOnLoadComplete{};
 		PreFrame0PhasePrngView acStageOnLoadComplete{};
+		PreFrame0PhasePrngView battleLoaderState5{};
+		PreFrame0PhasePrngView battleLoaderState7{};
+		PreFrame0PhasePrngView stageInitVt74{};
 		PreFrame0PhasePrngView stageTick1Pre{};
 		PreFrame0PhasePrngView state6A{};
 		PreFrame0PhasePrngView stageTick3Pre{};
@@ -478,6 +481,9 @@ namespace ForGloryOnline::DesyncReport
 			AppendPreFrame0Phase(out, "onSimStart", pf.onSimStart, firstPhase);
 			AppendPreFrame0Phase(out, "stageOnLoadComplete", pf.stageOnLoadComplete, firstPhase);
 			AppendPreFrame0Phase(out, "acStageOnLoadComplete", pf.acStageOnLoadComplete, firstPhase);
+			AppendPreFrame0Phase(out, "battleLoaderState5", pf.battleLoaderState5, firstPhase);
+			AppendPreFrame0Phase(out, "battleLoaderState7", pf.battleLoaderState7, firstPhase);
+			AppendPreFrame0Phase(out, "stageInitVt74", pf.stageInitVt74, firstPhase);
 			AppendPreFrame0Phase(out, "stageTick1Pre", pf.stageTick1Pre, firstPhase);
 			AppendPreFrame0Phase(out, "state6A", pf.state6A, firstPhase);
 			AppendPreFrame0Phase(out, "stageTick3Pre", pf.stageTick3Pre, firstPhase);

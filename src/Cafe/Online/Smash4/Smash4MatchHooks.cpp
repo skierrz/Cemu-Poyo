@@ -67,6 +67,31 @@ namespace Smash4Online::Detail
 			return ShouldApplyV0326PreFrame0PrngHardening(startNet, false, 0u);
 		}
 
+		bool ShouldApplyV0330PreFrame0HardeningNow() noexcept
+		{
+			const bool isReplay = Rollback::IsReplayPlaybackActive();
+			if (isReplay)
+			{
+				return ShouldApplyV0330PreFrame0PrngHardening(
+					/*isOnlineOrSpectate=*/false,
+					/*isReplayPlayback=*/true,
+					Smash4Online::GetActiveReplaySimVersion());
+			}
+			if (Smash4Spectate::IsEnabled())
+			{
+				return ShouldApplyV0330PreFrame0PrngHardening(
+					/*isOnlineOrSpectate=*/true,
+					/*isReplayPlayback=*/false,
+					0u);
+			}
+			bool startNet = false;
+			{
+				std::lock_guard lk(g_mtx);
+				startNet = g_activeSetup.startNetSession;
+			}
+			return ShouldApplyV0330PreFrame0PrngHardening(startNet, false, 0u);
+		}
+
 		bool ShouldApplyV0322PreFrame0HardeningNow() noexcept
 		{
 			const bool isReplay = Rollback::IsReplayPlaybackActive();
@@ -172,6 +197,12 @@ namespace Smash4Online::Detail
 					g_preFrame0Forensics.stageOnLoadComplete = ph;
 				else if (tagView == "AcStageOnLoadComplete")
 					g_preFrame0Forensics.acStageOnLoadComplete = ph;
+				else if (tagView == "BattleLoaderState5")
+					g_preFrame0Forensics.battleLoaderState5 = ph;
+				else if (tagView == "BattleLoaderState7")
+					g_preFrame0Forensics.battleLoaderState7 = ph;
+				else if (tagView == "StageInitVt74")
+					g_preFrame0Forensics.stageInitVt74 = ph;
 				else if (tagView == "StageTick1Pre")
 					g_preFrame0Forensics.stageTick1Pre = ph;
 				else if (tagView == "State6A")
@@ -1351,6 +1382,50 @@ namespace Smash4Online::Detail
 		{
 			LogPreFrame0PrngDiagnostic("AcStageOnLoadComplete");
 			Smash4Online::ReseedMatchPrngWithSalt(kSaltAcLoadComplete);
+		}
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
+	PoyoBridge::GuestHookAction HookBattleLoaderState5(PoyoBridge::GuestHookContext&, void*) noexcept
+	{
+		// Deterministic MasterPrng reseed at BattleLoader::State5 (0x02863804) after async worker
+		// State 4 completes, sealing 0x0286371C -> 0x02E46100 -> 0x02DE2F18 Slot-0 draws.
+		if (g_state.load(std::memory_order_acquire) == State::LaunchingMatch &&
+		    !Rollback::IsResimulating() &&
+		    ShouldApplyV0330PreFrame0HardeningNow())
+		{
+			LogPreFrame0PrngDiagnostic("BattleLoaderState5");
+			Smash4Online::ReseedMatchPrngWithSalt(kSaltBattleLoaderState5);
+		}
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
+	PoyoBridge::GuestHookAction HookBattleLoaderState7(PoyoBridge::GuestHookContext&, void*) noexcept
+	{
+		// Deterministic MasterPrng reseed at BattleLoader::State7 (0x02863834) after async worker
+		// State 6 completes, sealing ItemManager::init (0x030549C8 -> 0x02885D7C -> 0x03082E3C).
+		if (g_state.load(std::memory_order_acquire) == State::LaunchingMatch &&
+		    !Rollback::IsResimulating() &&
+		    ShouldApplyV0330PreFrame0HardeningNow())
+		{
+			LogPreFrame0PrngDiagnostic("BattleLoaderState7");
+			Smash4Online::ReseedMatchPrngWithSalt(kSaltBattleLoaderState7);
+		}
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
+	PoyoBridge::GuestHookAction HookBattleLoaderState7PreStageInit(PoyoBridge::GuestHookContext&, void*) noexcept
+	{
+		// Deterministic MasterPrng reseed immediately before BattleLoader::State7 dispatches
+		// Stage::vt+0x74 and Stage::vt+0x7c (0x028648D8). Seals all 67 stages' vt+0x74 init
+		// draws, including Pupupuland64 (0x023F4068 Normal) and Pupupuland64End (0x023CA6E4 Omega)
+		// BG flyer countdown timers ([3000.0, 4000.0] frames).
+		if (g_state.load(std::memory_order_acquire) == State::LaunchingMatch &&
+		    !Rollback::IsResimulating() &&
+		    ShouldApplyV0330PreFrame0HardeningNow())
+		{
+			LogPreFrame0PrngDiagnostic("StageInitVt74");
+			Smash4Online::ReseedMatchPrngWithSalt(kSaltStageInitVt74);
 		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
@@ -3074,6 +3149,12 @@ namespace Smash4Online
 			PoyoBridge::RegisterGuestHook(kVaXVillageEndOnLoadComplete, &HookAcStageOnLoadComplete, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(kVaVillage2EndOnLoadComplete, kSig4Village2EndOnLoadComplete))
 			PoyoBridge::RegisterGuestHook(kVaVillage2EndOnLoadComplete, &HookAcStageOnLoadComplete, nullptr, true);
+		if (PoyoBridge::VerifyGuestSig4(kVaBattleLoaderState5, kSig4BattleLoaderState5))
+			PoyoBridge::RegisterGuestHook(kVaBattleLoaderState5, &HookBattleLoaderState5, nullptr, false);
+		if (PoyoBridge::VerifyGuestSig4(kVaBattleLoaderState7, kSig4BattleLoaderState7))
+			PoyoBridge::RegisterGuestHook(kVaBattleLoaderState7, &HookBattleLoaderState7, nullptr, false);
+		if (PoyoBridge::VerifyGuestSig4(kVaBattleLoaderState7PreStageInit, kSig4BattleLoaderState7PreStageInit))
+			PoyoBridge::RegisterGuestHook(kVaBattleLoaderState7PreStageInit, &HookBattleLoaderState7PreStageInit, nullptr, false);
 		if (PoyoBridge::VerifyGuestSig4(kVaStageManagerInitPostLoad, { 0x7C0802A6u, 0x9421FFE0u, 0xDBE10010u, 0x13FFFCA0u }))
 			PoyoBridge::RegisterGuestHook(kVaStageManagerInitPostLoad, &HookStageManagerInitPostLoad, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(kVaStageManagerUpdateMainStage, { 0x9421FFA8u, 0x93810008u, 0x7C0802A6u, 0xDBA10028u }))

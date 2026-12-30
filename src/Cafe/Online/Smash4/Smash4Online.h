@@ -10724,7 +10724,11 @@ namespace Smash4Online
 	inline constexpr uint64_t kSaltAcLoadComplete = 0x41434C4F41443031ULL;
 	inline constexpr uint64_t kSaltAcTick1 = 0x41435449434B3031ULL;
 	inline constexpr uint64_t kSaltAcTick3 = 0x41435449434B3033ULL;
+	inline constexpr uint64_t kSaltBattleLoaderState5 = 0x424C535430303035ULL;
+	inline constexpr uint64_t kSaltBattleLoaderState7 = 0x424C535430303037ULL;
+	inline constexpr uint64_t kSaltStageInitVt74 = 0x535447494E493734ULL;
 	inline constexpr uint32_t kMinReplaySimVersionForV0326PreFrame0Prng = 3u;
+	inline constexpr uint32_t kMinReplaySimVersionForV0330PreFrame0Prng = 4u;
 	inline constexpr uint32_t kMinReplayFormatVersionForV0322PreFrame0Pins = 3u;
 
 	// Online and live spectate unconditionally apply 0.3.26 pre-Frame-0 PRNG hardening
@@ -10738,6 +10742,21 @@ namespace Smash4Online
 	{
 		if (isReplayPlayback)
 			return replaySimVersion >= kMinReplaySimVersionForV0326PreFrame0Prng;
+		return isOnlineOrSpectate;
+	}
+
+	// Online and live spectate unconditionally apply 0.3.30 BattleLoader pre-Frame-0 PRNG
+	// sealing (State5 0x02863804, State7 0x02863834 ItemManager::init, and mid-State7
+	// Stage::vt+0x74 0x028648D8 sealing Pupupuland64 Normal/Omega BG flyer timers and all
+	// other vt+0x74 stages). Replay playback gates on sim_version >= 4 so 0.3.25 (v2) and
+	// 0.3.26..0.3.29 (v3) .sm4rep files continue playing back with 0 S4SD sync digest drift.
+	inline constexpr bool ShouldApplyV0330PreFrame0PrngHardening(
+		bool isOnlineOrSpectate,
+		bool isReplayPlayback,
+		uint32_t replaySimVersion) noexcept
+	{
+		if (isReplayPlayback)
+			return replaySimVersion >= kMinReplaySimVersionForV0330PreFrame0Prng;
 		return isOnlineOrSpectate;
 	}
 
