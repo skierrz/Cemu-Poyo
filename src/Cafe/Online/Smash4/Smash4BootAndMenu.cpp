@@ -90,6 +90,9 @@ namespace Smash4Online::Detail
 			        g_pendingMenuViewExit.load(std::memory_order_acquire)))
 			{
 				g_currentScene = "MenuButtonSequenceScene";
+#if defined(ENABLE_4GLORY_PLUGIN)
+				ResetAllOfflineCssMiiSpecialsLocked();
+#endif
 			}
 		}
 		// After MenuButtonSequenceScene::switchView(kMenuViewIdOnlineWifi) finishes its async

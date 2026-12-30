@@ -2687,6 +2687,9 @@ namespace Smash4Online::Detail
 			if (isOnlineCss)
 			{
 				g_cssEntryLifecycle.OnCssPush(Rollback::GetBootSwapCount());
+#if defined(ENABLE_4GLORY_PLUGIN)
+				ResetAllOfflineCssMiiSpecialsLocked();
+#endif
 			}
 			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
@@ -3013,6 +3016,9 @@ namespace Smash4Online::Detail
 			{
 				CloseCssMiiSpecialsPickerIfOpenLocked();
 			}
+#if defined(ENABLE_4GLORY_PLUGIN)
+			ClearOfflineCssMiiSpecialsRuntimeLocked(cssThis);
+#endif
 		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
@@ -3375,17 +3381,26 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookBattleSpawnFighters(PoyoBridge::GuestHookContext&, void*) noexcept
 	{
 		// BattleScene::spawnFightersFromMatchPlayerSetup (0x02FF141C -> 0x02FF1624):
-		// Runs unconditionally for 1v1, 2v2 Teams, FFA, and 3P-8P AFTER BattleScene::init (0x02FF6090
-		// / 0x02FF5F80) and AFTER BattleScene::initManagers (0x02FF6774 -> 0x02EA5BC0) has loaded
-		// fighter_param_etc.bin into GlobalFighterParam ([0x102FF448] + 0xE44), immediately before
-		// MatchPlayerSetup+0x07 (sub_color) is copied into FighterCreateParam+0x24 -> Fighter::init.
-		// Strictly gated to online/replay/spectate match launches so offline/local Smash is untouched.
+		// Runs unconditionally for 1v1, 2v2 Teams, FFA, 3P-8P, and Training Mode AFTER BattleScene::init
+		// (0x02FF6090 / 0x02FF5F80) and AFTER BattleScene::initManagers (0x02FF6774 -> 0x02EA5BC0) has
+		// loaded fighter_param_etc.bin into GlobalFighterParam ([0x102FF448] + 0xE44), immediately before
+		// MatchPlayerSetup is copied into FighterCreateParam -> Fighter::init.
+		// Online same-skin sub-colors stay strictly gated to online/replay/spectate; offline/Training
+		// Mii Specials overrides apply strictly to matching offline/Training Human Mii slots 0..3.
 		if (g_state.load(std::memory_order_acquire) == State::LaunchingMatch &&
 		    !Rollback::IsResimulating() &&
 		    IsOnlineOrPlaybackMatchLaunch())
 		{
 			ApplyOnlineSameSkinSubColorsToGuestMatchPlayers(/*onlineMatchEnabled=*/true);
 		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		else if (!IsOnlineOrPlaybackMatchLaunch() &&
+		         !Rollback::IsSessionRunning() &&
+		         !Rollback::IsResimulating())
+		{
+			ApplyOfflineCssMiiSpecialsToGuestMatchPlayers();
+		}
+#endif
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 

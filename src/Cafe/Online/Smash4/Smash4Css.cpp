@@ -2219,6 +2219,656 @@ namespace Smash4Online::Detail
 		return true;
 	}
 
+#if defined(ENABLE_4GLORY_PLUGIN)
+	namespace
+	{
+		std::atomic<uint32_t> s_offlineCssSfxCode{ 0u };
+
+		bool TryReadCssCursorPosForSlot(int slotIdx, float& outX, float& outY) noexcept
+		{
+			const uint32_t cur = ReadCursorPtrForSlot(slotIdx);
+			if (cur < 0x10000000u || !memory_isAddressRangeAccessible(cur, 0x24u))
+				return false;
+			if (ReadBE32(cur + 0x04u) == 0u)
+				return false;
+			const uint32_t stateObj = ReadBE32(cur + 0x1Cu);
+			if (stateObj < 0x10000000u || !memory_isAddressRangeAccessible(stateObj + 0x78u, 8u))
+				return false;
+			const float x = ReadBEFloat(stateObj + 0x78u);
+			const float y = ReadBEFloat(stateObj + 0x7Cu);
+			if (!std::isfinite(x) || !std::isfinite(y))
+				return false;
+			outX = x;
+			outY = y;
+			return true;
+		}
+
+		bool IsCssSubDialogOpenOnSceneForSlot(uint32_t cssThis, int slotIdx) noexcept
+		{
+			if (cssThis < 0x10000000u || slotIdx < 0 || slotIdx >= 8)
+				return false;
+			const uint32_t slotSubVa = cssThis + 0x18Cu + static_cast<uint32_t>(slotIdx) * 4u;
+			if (!memory_isAddressRangeAccessible(slotSubVa, 4u))
+				return false;
+			return ReadBE32(slotSubVa) != 0u;
+		}
+
+		int32_t ReadCursorBoundPadSlotForSlot(int slotIdx) noexcept
+		{
+			const uint32_t cur = ReadCursorPtrForSlot(slotIdx);
+			if (cur < 0x10000000u || !memory_isAddressRangeAccessible(cur, 0x3Cu))
+				return -1;
+			if (ReadBE32(cur + 0x04u) == 0u)
+				return -1;
+			const int32_t ps = static_cast<int32_t>(ReadBE32(cur + 0x38u));
+			return (ps >= 0 && ps < 26) ? ps : -1;
+		}
+
+		float ReadOfflineCssPanelCenterNormX(int slotIdx) noexcept
+		{
+			if (slotIdx < 0 || slotIdx >= 8)
+				return -1.0f;
+			if (!memory_isAddressRangeAccessible(kVaCssCursorManagerPtr, 4u))
+				return -1.0f;
+			const uint32_t cursorMgr = ReadBE32(kVaCssCursorManagerPtr);
+			const uint32_t posVa = cursorMgr + 0x54u + static_cast<uint32_t>(slotIdx) * 8u;
+			if (cursorMgr < 0x10000000u || !memory_isAddressRangeAccessible(posVa, 8u))
+				return -1.0f;
+			const float px = ReadBEFloat(posVa);
+			if (!std::isfinite(px) || px < 40.0f || px > (kCssLumenCanvasWidth - 40.0f))
+				return -1.0f;
+			return px / kCssLumenCanvasWidth;
+		}
+
+		void SyncOfflineCssMiiSpecialsAtomicsLocked() noexcept
+		{
+			const bool sceneActive =
+				!g_onlineCssSession &&
+				g_offlineCssSceneKind != OfflineCssSceneKind::None &&
+				g_offlineCssSceneThis != 0u &&
+				!g_inMeleeScene.load(std::memory_order_acquire) &&
+				!g_inNativeRuleFlow.load(std::memory_order_acquire) &&
+				!g_nativePopupOpen.load(std::memory_order_acquire) &&
+				g_codePrompt == CodePromptKind::None;
+
+			bool anyPicker = false;
+			bool anyBadge = false;
+			const int maxSlots = sceneActive ? MaxOfflineMiiSpecialsSlots(g_offlineCssSceneKind) : 0;
+			for (int s = 0; s < maxSlots; ++s)
+			{
+				const auto& sl = g_offlineCssMiiSlots[static_cast<size_t>(s)];
+				const bool show = ShouldShowOfflineCssMiiSpecialsPill(
+					g_offlineCssSceneKind, s, g_onlineCssSession,
+					g_inMeleeScene.load(std::memory_order_acquire),
+					g_inNativeRuleFlow.load(std::memory_order_acquire),
+					g_nativePopupOpen.load(std::memory_order_acquire),
+					g_codePrompt, sl.liveSlotKind, sl.coinPlaced, sl.liveFighterId, sl.subDialogOpen);
+				if (show)
+				{
+					anyBadge = true;
+					if (sl.picker.open)
+						anyPicker = true;
+				}
+			}
+			g_offlineCssMiiActive.store(sceneActive, std::memory_order_release);
+			g_offlineCssMiiHasVisibleBadge.store(anyBadge, std::memory_order_release);
+			g_offlineCssAnyPickerOpen.store(anyPicker, std::memory_order_release);
+		}
+
+		void SyncOfflineCssMiiSpecialsForSlot(int slotIdx,
+		                                      uint8_t slotKind,
+		                                      bool coinPlaced,
+		                                      uint8_t liveFid,
+		                                      bool subDialogOpen,
+		                                      int32_t boundPadSlot,
+		                                      float panelCenterNormX) noexcept
+		{
+			if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= kMaxOfflineMiiSpecialsSlots)
+				return;
+
+			{
+				std::lock_guard lk(g_mtx);
+				auto& sl = g_offlineCssMiiSlots[static_cast<size_t>(slotIdx)];
+				sl.liveSlotKind = slotKind;
+				sl.liveFighterId = liveFid;
+				sl.coinPlaced = coinPlaced;
+				sl.subDialogOpen = subDialogOpen;
+				sl.boundPadSlot = boundPadSlot;
+				if (panelCenterNormX >= 0.04f && panelCenterNormX <= 0.96f)
+					sl.panelCenterNormX = panelCenterNormX;
+				if (slotKind != 2u || !IsMiiUiFighter(liveFid))
+				{
+					if (sl.override.active || sl.override.fighter_id != 0xFFu ||
+					    sl.baselineLoaded || sl.picker.open || sl.picker.handHoveredBadge ||
+					    !sl.pendingEvents.empty())
+					{
+						sl.override.clear();
+						sl.activeCreateIdHex.clear();
+						sl.picker.Reset();
+						sl.guestWritePending = false;
+						sl.baselineLoaded = false;
+						sl.pendingEvents.clear();
+					}
+					return;
+				}
+				if (!coinPlaced || subDialogOpen)
+				{
+					(void)CloseCssMiiSpecialsPickerAndClearQueue(sl.picker, sl.pendingEvents);
+					return;
+				}
+			}
+
+			EnsureMiiSpecialsPrefsLoaded();
+
+			uint32_t liveMiiSlot = kMiiSlotInvalid;
+			const uint32_t slotVa = kVaCssSelectionBlock + static_cast<uint32_t>(slotIdx) * kCssSlotStride + 0x18u + 0x40u;
+			if (memory_isAddressRangeAccessible(slotVa, 4u))
+				liveMiiSlot = ReadBE32(slotVa);
+			const uint32_t normSlot = (liveMiiSlot < smash4_online::kMiiFighterSlotCount)
+				? liveMiiSlot
+				: static_cast<uint32_t>(liveFid - 1u);
+
+			bool selectionChanged = false;
+			bool needBaselineLoad = false;
+			bool needGuestWrite = false;
+			std::array<uint8_t, 4> guestWriteSpecials{ 0u, 0u, 0u, 0u };
+			{
+				std::lock_guard lk(g_mtx);
+				auto& sl = g_offlineCssMiiSlots[static_cast<size_t>(slotIdx)];
+				selectionChanged =
+					(sl.override.fighter_id != liveFid) ||
+					(sl.override.mii_save_slot != normSlot);
+				if (selectionChanged || !sl.baselineLoaded)
+				{
+					needBaselineLoad = true;
+				}
+				else if (sl.override.active)
+				{
+					guestWriteSpecials = smash4_online::clamp_mii_specials(sl.override.specials);
+					if (sl.guestWritePending)
+					{
+						sl.guestWritePending = false;
+						needGuestWrite = true;
+					}
+					else
+					{
+						const uint32_t spVa = kVaCssSelectionBlock +
+							static_cast<uint32_t>(slotIdx) * kCssSlotStride + 0x18u + 0x0Cu;
+						if (memory_isAddressRangeAccessible(spVa, 4u))
+						{
+							for (size_t i = 0u; i < 4u; ++i)
+							{
+								if (ReadU8(spVa + static_cast<uint32_t>(i)) != guestWriteSpecials[i])
+								{
+									needGuestWrite = true;
+									break;
+								}
+							}
+						}
+					}
+				}
+			}
+
+			if (needBaselineLoad)
+			{
+				std::array<uint8_t, 4> baselineSpecials{ 0u, 0u, 0u, 0u };
+				std::string createIdHex;
+				// Strictly read-only baseline read from live SaveData (never modifies system_data.bin).
+				(void)ForGloryOnline::Extensions::ReadSystemDataMiiBaseline(
+					liveFid, normSlot, baselineSpecials, createIdHex);
+				const uint8_t cls = smash4_online::mii_class_from_ui_fighter_id(liveFid);
+
+				std::lock_guard lk(g_mtx);
+				auto& sl = g_offlineCssMiiSlots[static_cast<size_t>(slotIdx)];
+				const bool stillSelectionChanged =
+					(sl.override.fighter_id != liveFid) ||
+					(sl.override.mii_save_slot != normSlot);
+				std::array<uint8_t, 4> savedPref{ 0u, 0u, 0u, 0u };
+				const bool hasPref = !createIdHex.empty() &&
+					smash4_online::find_mii_specials_pref(g_miiSpecialsPrefs, cls, createIdHex, savedPref);
+				const bool shouldApply = sl.override.sync_selection(
+					true, liveFid, normSlot, baselineSpecials, hasPref ? &savedPref : nullptr);
+				sl.activeCreateIdHex = std::move(createIdHex);
+				sl.baselineLoaded = true;
+				if (selectionChanged || stillSelectionChanged)
+				{
+					sl.picker.Reset();
+					sl.pendingEvents.clear();
+				}
+				sl.guestWritePending = false;
+				if (shouldApply)
+				{
+					needGuestWrite = true;
+					guestWriteSpecials = smash4_online::clamp_mii_specials(sl.override.specials);
+				}
+			}
+
+			if (needGuestWrite)
+			{
+				WriteCssMiiSpecialsToGuestSlot(static_cast<uint32_t>(slotIdx), guestWriteSpecials);
+			}
+		}
+
+		void ApplyOfflineCssMiiSpecialsStepOutcome(int slotIdx,
+		                                           uint8_t liveFid,
+		                                           const CssMiiSpecialsPickerStepResult& step) noexcept
+		{
+			if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= kMaxOfflineMiiSpecialsSlots)
+				return;
+			switch (step.action)
+			{
+			case CssMiiSpecialsPickerAction::Open:
+				s_offlineCssSfxCode.store(1u, std::memory_order_release);
+				return;
+			case CssMiiSpecialsPickerAction::Close:
+				s_offlineCssSfxCode.store(step.closedByCancelB ? 2u : 1u, std::memory_order_release);
+				return;
+			case CssMiiSpecialsPickerAction::HoverEnter:
+				s_offlineCssSfxCode.store(kPracticeCancelTickSeCode, std::memory_order_release);
+				return;
+			case CssMiiSpecialsPickerAction::MoveRow:
+			{
+				{
+					std::lock_guard lk(g_mtx);
+					g_offlineCssMiiSlots[static_cast<size_t>(slotIdx)].override.focused_slot =
+						static_cast<uint8_t>(step.rowIdx & 3u);
+				}
+				s_offlineCssSfxCode.store(kPracticeCancelTickSeCode, std::memory_order_release);
+				return;
+			}
+			case CssMiiSpecialsPickerAction::CycleMove:
+			{
+				if (step.cycleDelta == 0 || Rollback::IsSessionRunning() || Rollback::IsResimulating())
+					return;
+				bool needSync = false;
+				{
+					std::lock_guard lk(g_mtx);
+					const auto& sl = g_offlineCssMiiSlots[static_cast<size_t>(slotIdx)];
+					needSync = !sl.baselineLoaded || sl.override.fighter_id != liveFid;
+				}
+				if (needSync)
+				{
+					const uint32_t sb = kVaCssSelectionBlock + static_cast<uint32_t>(slotIdx) * kCssSlotStride;
+					const uint8_t kind = memory_isAddressRangeAccessible(sb + 0x1Eu, 1u) ? ReadU8(sb + 0x1Eu) : 0u;
+					SyncOfflineCssMiiSpecialsForSlot(
+						slotIdx, kind, true, liveFid, false,
+						ReadCursorBoundPadSlotForSlot(slotIdx),
+						ReadOfflineCssPanelCenterNormX(slotIdx));
+				}
+
+				bool mutated = false;
+				std::array<uint8_t, 4> newSpecials{ 0u, 0u, 0u, 0u };
+				std::string onlineDirCopy;
+				smash4_online::MiiSpecialsPrefs prefsCopy{};
+				bool shouldPersist = false;
+				{
+					std::lock_guard lk(g_mtx);
+					auto& sl = g_offlineCssMiiSlots[static_cast<size_t>(slotIdx)];
+					mutated = sl.override.cycle_slot(
+						static_cast<uint8_t>(step.rowIdx & 3u), step.cycleDelta, true, false);
+					if (mutated)
+					{
+						sl.picker.focusedRow = static_cast<uint8_t>(sl.override.focused_slot & 3u);
+						newSpecials = smash4_online::clamp_mii_specials(sl.override.specials);
+						sl.guestWritePending = true;
+						const uint8_t cls = smash4_online::mii_class_from_ui_fighter_id(liveFid);
+						if (!sl.activeCreateIdHex.empty() &&
+						    smash4_online::upsert_mii_specials_pref(
+						        g_miiSpecialsPrefs, cls, sl.activeCreateIdHex, newSpecials) &&
+						    !g_onlineDir.empty())
+						{
+							onlineDirCopy = g_onlineDir;
+							prefsCopy = g_miiSpecialsPrefs;
+							shouldPersist = true;
+						}
+					}
+					SyncOfflineCssMiiSpecialsAtomicsLocked();
+				}
+				if (mutated)
+				{
+					WriteCssMiiSpecialsToGuestSlot(static_cast<uint32_t>(slotIdx), newSpecials);
+					if (shouldPersist)
+					{
+						(void)smash4_online::save_mii_specials_prefs_file(
+							std::filesystem::path(onlineDirCopy), prefsCopy);
+					}
+					s_offlineCssSfxCode.store(kPracticeCancelTickSeCode, std::memory_order_release);
+				}
+				return;
+			}
+			case CssMiiSpecialsPickerAction::None:
+			default:
+				return;
+			}
+		}
+	} // namespace
+
+	bool IsAnyOfflineCssMiiSpecialsPickerOpenLocked() noexcept
+	{
+		if (g_onlineCssSession || g_offlineCssSceneKind == OfflineCssSceneKind::None)
+			return false;
+		const int maxSlots = MaxOfflineMiiSpecialsSlots(g_offlineCssSceneKind);
+		for (int s = 0; s < maxSlots; ++s)
+		{
+			if (g_offlineCssMiiSlots[static_cast<size_t>(s)].picker.open)
+				return true;
+		}
+		return false;
+	}
+
+	void ClearOfflineCssMiiSpecialsRuntimeLocked(uint32_t cssThis) noexcept
+	{
+		if (cssThis != 0u && g_offlineCssSceneThis != 0u && g_offlineCssSceneThis != cssThis)
+			return;
+		g_offlineCssSceneKind = OfflineCssSceneKind::None;
+		g_offlineCssSceneThis = 0u;
+		g_offlineCssHasTeamFlag = false;
+		for (auto& sl : g_offlineCssMiiSlots)
+		{
+			(void)CloseCssMiiSpecialsPickerAndClearQueue(sl.picker, sl.pendingEvents);
+			sl.coinPlaced = false;
+			sl.subDialogOpen = false;
+			sl.boundPadSlot = -1;
+		}
+		s_offlineCssSfxCode.store(0u, std::memory_order_release);
+		g_offlineCssMiiActive.store(false, std::memory_order_release);
+		g_offlineCssMiiHasVisibleBadge.store(false, std::memory_order_release);
+		g_offlineCssAnyPickerOpen.store(false, std::memory_order_release);
+	}
+
+	void ResetAllOfflineCssMiiSpecialsLocked() noexcept
+	{
+		ClearOfflineCssMiiSpecialsRuntimeLocked(0u);
+		for (auto& sl : g_offlineCssMiiSlots)
+		{
+			sl.override.clear();
+			sl.activeCreateIdHex.clear();
+			sl.baselineLoaded = false;
+			sl.guestWritePending = false;
+			sl.liveFighterId = 0xFFu;
+			sl.liveSlotKind = 0u;
+			sl.panelCenterNormX = -1.0f;
+		}
+	}
+
+	int FindOfflineCssMiiSlotForPad(int32_t padSlot,
+	                                OfflineCssSceneKind& outSceneKind,
+	                                bool& outHasTeamFlag,
+	                                uint8_t& outSlotKind,
+	                                bool& outCoinPlaced,
+	                                uint8_t& outLiveFid,
+	                                bool& outSubDialogOpen,
+	                                bool& outPickerOpen,
+	                                float& outPanelCenterNormX) noexcept
+	{
+		outSceneKind = OfflineCssSceneKind::None;
+		outHasTeamFlag = false;
+		outSlotKind = 0u;
+		outCoinPlaced = false;
+		outLiveFid = 0xFFu;
+		outSubDialogOpen = false;
+		outPickerOpen = false;
+		outPanelCenterNormX = -1.0f;
+		if (padSlot < 0 || !g_offlineCssMiiActive.load(std::memory_order_acquire))
+			return -1;
+		std::lock_guard lk(g_mtx);
+		if (g_onlineCssSession || g_offlineCssSceneKind == OfflineCssSceneKind::None)
+			return -1;
+		const int maxSlots = MaxOfflineMiiSpecialsSlots(g_offlineCssSceneKind);
+		for (int s = 0; s < maxSlots; ++s)
+		{
+			const auto& sl = g_offlineCssMiiSlots[static_cast<size_t>(s)];
+			if (sl.boundPadSlot == padSlot)
+			{
+				outSceneKind = g_offlineCssSceneKind;
+				outHasTeamFlag = g_offlineCssHasTeamFlag;
+				outSlotKind = sl.liveSlotKind;
+				outCoinPlaced = sl.coinPlaced;
+				outLiveFid = sl.liveFighterId;
+				outSubDialogOpen = sl.subDialogOpen;
+				outPickerOpen = sl.picker.open;
+				outPanelCenterNormX = sl.panelCenterNormX;
+				return s;
+			}
+		}
+		return -1;
+	}
+
+	bool IsOfflineCssCursorOverMiiSpecialsBadge(int slotIdx,
+	                                            OfflineCssSceneKind sceneKind,
+	                                            bool hasTeamFlagTopLeft,
+	                                            float panelCenterNormX) noexcept
+	{
+		if (sceneKind == OfflineCssSceneKind::None ||
+		    slotIdx < 0 || slotIdx >= MaxOfflineMiiSpecialsSlots(sceneKind))
+		{
+			return false;
+		}
+		float handX = 0.0f;
+		float handY = 0.0f;
+		return TryReadCssCursorPosForSlot(slotIdx, handX, handY) &&
+			HitTestOfflineCssMiiSpecialsBadgeByLumenCursor(
+				sceneKind, slotIdx, handX, handY, hasTeamFlagTopLeft, panelCenterNormX);
+	}
+
+	void CloseOfflineCssMiiSpecialsPickerForSlot(int slotIdx) noexcept
+	{
+		if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= kMaxOfflineMiiSpecialsSlots)
+			return;
+		std::lock_guard lk(g_mtx);
+		auto& sl = g_offlineCssMiiSlots[static_cast<size_t>(slotIdx)];
+		if (CloseCssMiiSpecialsPickerAndClearQueue(sl.picker, sl.pendingEvents))
+			SyncOfflineCssMiiSpecialsAtomicsLocked();
+	}
+
+	CssMiiSpecialsPickerStepResult HandleOfflineCssMiiSpecialsControllerInput(
+		int slotIdx,
+		uint8_t liveFid,
+		bool coinPlaced,
+		bool canEdit,
+		bool cursorOverBadge,
+		uint32_t edgePress,
+		uint32_t dirStep) noexcept
+	{
+		CssMiiSpecialsPickerStepResult step{};
+		if (!canEdit || !coinPlaced || !IsMiiUiFighter(liveFid) ||
+		    slotIdx < 0 || static_cast<size_t>(slotIdx) >= kMaxOfflineMiiSpecialsSlots ||
+		    Rollback::IsSessionRunning() || Rollback::IsResimulating())
+		{
+			CloseOfflineCssMiiSpecialsPickerForSlot(slotIdx);
+			return step;
+		}
+		{
+			std::lock_guard lk(g_mtx);
+			auto& sl = g_offlineCssMiiSlots[static_cast<size_t>(slotIdx)];
+			step = sl.picker.StepController(
+				true, cursorOverBadge, edgePress, dirStep, sl.override.focused_slot);
+			SyncOfflineCssMiiSpecialsAtomicsLocked();
+		}
+		ApplyOfflineCssMiiSpecialsStepOutcome(slotIdx, liveFid, step);
+		return step;
+	}
+
+	void TickOfflineCssMiiSpecialsOnCssUpdate(PoyoBridge::GuestHookContext& ctx, uint32_t cssThis) noexcept
+	{
+		if (Rollback::IsResimulating())
+			return;
+		if (cssThis < 0x10000000u ||
+		    Rollback::IsSessionRunning() ||
+		    Rollback::IsReplayPlaybackActive() || Smash4Spectate::IsEnabled())
+		{
+			std::lock_guard lk(g_mtx);
+			ResetAllOfflineCssMiiSpecialsLocked();
+			return;
+		}
+
+		uint32_t cssVtbl = 0u;
+		if (memory_isAddressRangeAccessible(cssThis + 0x54u, 4u))
+			cssVtbl = ReadBE32(cssThis + 0x54u);
+
+		std::string curSceneSnap;
+		bool isOnline = false;
+		CodePromptKind promptNow = CodePromptKind::None;
+		{
+			std::lock_guard lk(g_mtx);
+			curSceneSnap = g_currentScene;
+			isOnline = g_onlineCssSession;
+			promptNow = g_codePrompt;
+		}
+		if (isOnline)
+			return;
+
+		const OfflineCssSceneKind sceneKind = ClassifyOfflineCssScene(curSceneSnap, cssVtbl);
+		if (sceneKind == OfflineCssSceneKind::None)
+		{
+			// Unsupported CSS subclass (e.g. Classic, All-Star, Stadium, Smash Tour): clear all
+			// cached overrides so Local Smash / Training selections never bleed into other modes.
+			std::lock_guard lk(g_mtx);
+			ResetAllOfflineCssMiiSpecialsLocked();
+			return;
+		}
+		const bool inMelee = g_inMeleeScene.load(std::memory_order_acquire);
+		const bool inRuleFlow = g_inNativeRuleFlow.load(std::memory_order_acquire);
+		const bool nativePopup = g_nativePopupOpen.load(std::memory_order_acquire);
+		if (inMelee || inRuleFlow || nativePopup || promptNow != CodePromptKind::None)
+		{
+			std::lock_guard lk(g_mtx);
+			ClearOfflineCssMiiSpecialsRuntimeLocked(0u);
+			return;
+		}
+
+		const bool teamBattle = (sceneKind != OfflineCssSceneKind::Training) &&
+			memory_isAddressRangeAccessible(kVaCssSelectionBlock + 0x458u, 1u) &&
+			(ReadU8(kVaCssSelectionBlock + 0x458u) != 0u);
+		{
+			std::lock_guard lk(g_mtx);
+			g_offlineCssSceneKind = sceneKind;
+			g_offlineCssSceneThis = cssThis;
+			g_offlineCssHasTeamFlag = teamBattle;
+		}
+
+		if (const uint32_t sfx = s_offlineCssSfxCode.exchange(0u, std::memory_order_acq_rel); sfx != 0u)
+			PlayUiSfx(ctx, sfx);
+
+		const int maxSlots = MaxOfflineMiiSpecialsSlots(sceneKind);
+		for (int s = 0; s < maxSlots; ++s)
+		{
+			const uint32_t sb = kVaCssSelectionBlock + static_cast<uint32_t>(s) * kCssSlotStride;
+			if (!memory_isAddressRangeAccessible(sb + 0x18u, 0x44u))
+				continue;
+			const uint8_t slotKind = ReadU8(sb + 0x1Eu);
+			const uint8_t liveFid = ReadU8(sb + 0x18u + 0x02u);
+			const uint8_t holderSlot = ReadU8(sb + 0x18u + 0x03u);
+			const bool heldInHand = IsLocalCoinHeldInHandForSlot(s) || (holderSlot != 0xFFu);
+			const bool coinPlaced = (slotKind == 2u) && IsMiiUiFighter(liveFid) && !heldInHand;
+			const bool subDialogOpen = IsCssSubDialogOpenOnSceneForSlot(cssThis, s);
+			const int32_t boundPadSlot = ReadCursorBoundPadSlotForSlot(s);
+			const float panelCenterNormX = ReadOfflineCssPanelCenterNormX(s);
+
+			SyncOfflineCssMiiSpecialsForSlot(
+				s, slotKind, coinPlaced, liveFid, subDialogOpen, boundPadSlot, panelCenterNormX);
+
+			std::vector<PendingCssMiiSpecialsUiEvent> pending;
+			float resolvedCenterNormX = panelCenterNormX;
+			{
+				std::lock_guard lk(g_mtx);
+				auto& sl = g_offlineCssMiiSlots[static_cast<size_t>(s)];
+				if (!sl.pendingEvents.empty())
+					pending.swap(sl.pendingEvents);
+				resolvedCenterNormX = sl.panelCenterNormX;
+			}
+
+			const bool canProcess = CanProcessOfflineCssMiiSpecialsInput(
+				sceneKind, s, false, inMelee, inRuleFlow, nativePopup, promptNow,
+				slotKind, coinPlaced, liveFid, subDialogOpen,
+				Rollback::IsSessionRunning(), Rollback::IsResimulating());
+			if (!canProcess)
+			{
+				std::lock_guard lk(g_mtx);
+				auto& sl = g_offlineCssMiiSlots[static_cast<size_t>(s)];
+				(void)CloseCssMiiSpecialsPickerAndClearQueue(sl.picker, sl.pendingEvents);
+				continue;
+			}
+
+			const bool cursorOverBadge = IsOfflineCssCursorOverMiiSpecialsBadge(
+				s, sceneKind, teamBattle, resolvedCenterNormX);
+			bool hoverEntered = false;
+			{
+				std::lock_guard lk(g_mtx);
+				hoverEntered = g_offlineCssMiiSlots[static_cast<size_t>(s)].picker.UpdateHandHover(
+					true, cursorOverBadge);
+			}
+			if (hoverEntered)
+				s_offlineCssSfxCode.store(kPracticeCancelTickSeCode, std::memory_order_release);
+
+			for (const auto& ev : pending)
+			{
+				CssMiiSpecialsPickerStepResult step{};
+				{
+					std::lock_guard lk(g_mtx);
+					auto& sl = g_offlineCssMiiSlots[static_cast<size_t>(s)];
+					step = sl.picker.StepUiEvent(
+						true, ev.kind, ev.rowIdx, static_cast<int>(ev.delta), sl.override.focused_slot);
+				}
+				ApplyOfflineCssMiiSpecialsStepOutcome(s, liveFid, step);
+			}
+		}
+
+		// Clear inactive trailing slots (e.g., slots 1..3 in Training Mode).
+		{
+			std::lock_guard lk(g_mtx);
+			for (size_t s = static_cast<size_t>(maxSlots); s < kMaxOfflineMiiSpecialsSlots; ++s)
+			{
+				auto& sl = g_offlineCssMiiSlots[s];
+				(void)CloseCssMiiSpecialsPickerAndClearQueue(sl.picker, sl.pendingEvents);
+				sl.override.clear();
+				sl.activeCreateIdHex.clear();
+				sl.baselineLoaded = false;
+				sl.guestWritePending = false;
+				sl.coinPlaced = false;
+				sl.subDialogOpen = false;
+				sl.boundPadSlot = -1;
+				sl.liveSlotKind = 0u;
+				sl.liveFighterId = 0xFFu;
+			}
+			SyncOfflineCssMiiSpecialsAtomicsLocked();
+		}
+	}
+
+	void ApplyOfflineCssMiiSpecialsToGuestMatchPlayers() noexcept
+	{
+		if (Rollback::IsSessionRunning() || Rollback::IsResimulating() ||
+		    Rollback::IsReplayPlaybackActive() || Smash4Spectate::IsEnabled())
+		{
+			return;
+		}
+		std::array<smash4_online::CssMiiSpecialsOverride, kMaxOfflineMiiSpecialsSlots> snap{};
+		bool anyActive = false;
+		{
+			std::lock_guard lk(g_mtx);
+			if (g_onlineCssSession)
+				return;
+			for (size_t s = 0u; s < kMaxOfflineMiiSpecialsSlots; ++s)
+			{
+				snap[s] = g_offlineCssMiiSlots[s].override;
+				if (snap[s].active && IsMiiUiFighter(snap[s].fighter_id))
+					anyActive = true;
+			}
+		}
+		if (!anyActive)
+			return;
+		constexpr uint32_t kMaxMatchPlayerEntries = 8u;
+		const uint32_t tableBytes = kMaxMatchPlayerEntries * kMatchPlayerSetupStride;
+		if (IsGuestWritable(kVaMatchPlayerSetupBase, tableBytes))
+		{
+			uint8_t* tablePtr = memory_getPointerFromVirtualOffset(kVaMatchPlayerSetupBase);
+			Rollback::EnsureWritable(tablePtr, tableBytes);
+			(void)ApplyOfflineMiiSpecialsToMatchPlayerTable(
+				tablePtr, kMaxMatchPlayerEntries, kMatchPlayerSetupStride, snap);
+		}
+	}
+#endif
+
 	static uint32_t ReadLocalCursorState(int slotIdx) noexcept
 	{
 		const uint32_t cur = ReadCursorPtrForSlot(slotIdx);
@@ -4626,18 +5276,25 @@ namespace Smash4Online::Detail
 		// CharacterSelectBaseScene::onReadyBannerPressed(r3=cssThis) at 0x02051A58.
 		// When P1 clicks Smash 4's flaming READY TO FIGHT! banner directly with their hand cursor on Online CSS,
 		// trigger BrawlOnline matchmaking / Room Ready instead of launching offline Stage Select!
+		// On Offline Local Smash / Training CSS, block pressing READY TO FIGHT! strictly while any
+		// local player's Mii Specials picker is open.
 		bool isOnline = false;
 		bool mayLock = true;
 		bool miiPickerOpen = false;
+		bool offlineHideBanner = false;
 		const bool pendingSssAtom = g_pendingEnterStageSelect.load(std::memory_order_acquire);
 		{
 			std::lock_guard lk(g_mtx);
 			isOnline = g_onlineCssSession;
 			mayLock = ComputeCurrentOnlineCssMayLockLocked(pendingSssAtom);
 			miiPickerOpen = IsCssMiiSpecialsPickerOpenLocked();
+#if defined(ENABLE_4GLORY_PLUGIN)
+			offlineHideBanner = ShouldHideOfflineCssReadyBanner(
+				isOnline, g_offlineCssSceneKind, IsAnyOfflineCssMiiSpecialsPickerOpenLocked());
+#endif
 		}
 		if (!isOnline)
-			return PoyoBridge::GuestHookAction::RunOriginal;
+			return offlineHideBanner ? PoyoBridge::GuestHookAction::Return : PoyoBridge::GuestHookAction::RunOriginal;
 		if (!mayLock || miiPickerOpen)
 			return PoyoBridge::GuestHookAction::Return;
 		TriggerOnlineCssStart();
@@ -4649,6 +5306,7 @@ namespace Smash4Online::Detail
 		// CSS::isReadyToFight() at 0x0290CD88 (queried every frame by readyObj::updateDisplay at 0x028AED58).
 		// In Online CSS, return 1 ONLY when the local player has placed their coin, mayLock is true,
 		// and the modal Mii Specials picker is closed (never cover P1 card top while editing specials).
+		// In Offline Local Smash / Training CSS, return 0 strictly while any local Mii Specials picker is open.
 		bool isOnline = false;
 		bool inRoom = false;
 		bool coinPlaced = false;
@@ -4657,6 +5315,7 @@ namespace Smash4Online::Detail
 		bool passThroughSss = false;
 		bool mayLock = true;
 		bool miiPickerOpen = false;
+		bool offlineHideBanner = false;
 		const bool pendingSssAtom = g_pendingEnterStageSelect.load(std::memory_order_acquire);
 		{
 			std::lock_guard lk(g_mtx);
@@ -4673,9 +5332,20 @@ namespace Smash4Online::Detail
 				g_postStrikeCharPick.active, pairedPendingEntry);
 			mayLock = ComputeCurrentOnlineCssMayLockLocked(pendingSssAtom);
 			miiPickerOpen = IsCssMiiSpecialsPickerOpenLocked();
+#if defined(ENABLE_4GLORY_PLUGIN)
+			offlineHideBanner = ShouldHideOfflineCssReadyBanner(
+				isOnline, g_offlineCssSceneKind, IsAnyOfflineCssMiiSpecialsPickerOpenLocked());
+#endif
 		}
 		if (!isOnline)
+		{
+			if (offlineHideBanner)
+			{
+				ctx.gpr[3] = 0u;
+				return PoyoBridge::GuestHookAction::Return;
+			}
 			return PoyoBridge::GuestHookAction::RunOriginal;
+		}
 		int roomSlot = 0;
 		bool localSittingOut = false;
 		if (inRoom)
@@ -4699,6 +5369,7 @@ namespace Smash4Online::Detail
 	{
 		// CharacterSelectBaseScene::setReadyBanner(r3=cssThis, r4=visible) at 0x02049BC0.
 		// In Online CSS, show Smash 4's native flaming banner strictly when coinPlaced && mayLock && !miiPickerOpen.
+		// In Offline Local Smash / Training CSS, force visible=0 strictly while any local Mii Specials picker is open.
 		bool isOnline = false;
 		bool inRoom = false;
 		bool coinPlaced = false;
@@ -4707,6 +5378,7 @@ namespace Smash4Online::Detail
 		bool passThroughSss = false;
 		bool mayLock = true;
 		bool miiPickerOpen = false;
+		bool offlineHideBanner = false;
 		const bool pendingSssAtom = g_pendingEnterStageSelect.load(std::memory_order_acquire);
 		{
 			std::lock_guard lk(g_mtx);
@@ -4723,6 +5395,10 @@ namespace Smash4Online::Detail
 				g_postStrikeCharPick.active, pairedPendingEntry);
 			mayLock = ComputeCurrentOnlineCssMayLockLocked(pendingSssAtom);
 			miiPickerOpen = IsCssMiiSpecialsPickerOpenLocked();
+#if defined(ENABLE_4GLORY_PLUGIN)
+			offlineHideBanner = ShouldHideOfflineCssReadyBanner(
+				isOnline, g_offlineCssSceneKind, IsAnyOfflineCssMiiSpecialsPickerOpenLocked());
+#endif
 		}
 		if (isOnline)
 		{
@@ -4741,6 +5417,10 @@ namespace Smash4Online::Detail
 			std::lock_guard lk(g_mtx);
 			g_cssReadyBannerShown = wantBanner;
 		}
+		else if (offlineHideBanner)
+		{
+			ctx.gpr[4] = 0u;
+		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
@@ -4748,17 +5428,35 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookCssUpdate(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		const State entryState = g_state.load(std::memory_order_acquire);
-		if (!CanRunLiveOnlineCssUpdate(
-		        entryState,
-		        g_pendingForceLaunchGuest.load(std::memory_order_acquire),
-		        g_awaitingEnterState3.load(std::memory_order_acquire),
-		        g_awaitingPracticeLaunch.load(std::memory_order_acquire),
-		        g_inPracticeQueue.load(std::memory_order_acquire),
-		        g_inOnlineStageStrike.load(std::memory_order_acquire),
-		        g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) != 0u))
-			return PoyoBridge::GuestHookAction::RunOriginal;
-
+		const bool allowCssUpdate = CanRunLiveOnlineCssUpdate(
+			entryState,
+			g_pendingForceLaunchGuest.load(std::memory_order_acquire),
+			g_awaitingEnterState3.load(std::memory_order_acquire),
+			g_awaitingPracticeLaunch.load(std::memory_order_acquire),
+			g_inPracticeQueue.load(std::memory_order_acquire),
+			g_inOnlineStageStrike.load(std::memory_order_acquire),
+			g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) != 0u);
 		const uint32_t cssThis = ctx.gpr[3];
+		if (!allowCssUpdate)
+		{
+#if defined(ENABLE_4GLORY_PLUGIN)
+			// In genuine offline mode (entryState == State::Disabled while plugin enabled),
+			// still run the isolated offline CSS Mii Specials tick without touching online state.
+			if (entryState == State::Disabled &&
+			    g_enabled.load(std::memory_order_relaxed) &&
+			    !g_inPracticeQueue.load(std::memory_order_acquire) &&
+			    !g_inOnlineStageStrike.load(std::memory_order_acquire) &&
+			    !g_pendingForceLaunchGuest.load(std::memory_order_acquire) &&
+			    !g_awaitingEnterState3.load(std::memory_order_acquire) &&
+			    !g_awaitingPracticeLaunch.load(std::memory_order_acquire) &&
+			    g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) == 0u)
+			{
+				TickOfflineCssMiiSpecialsOnCssUpdate(ctx, cssThis);
+			}
+#endif
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		}
+
 		bool isOnlineCss = false;
 		bool inRoom = false;
 		bool builtForRoom = false;
@@ -4771,19 +5469,19 @@ namespace Smash4Online::Detail
 		uint32_t cssF = 0;
 		{
 			std::lock_guard lk(g_mtx);
-			g_cssSceneThis = cssThis;
 			isOnlineCss = g_onlineCssSession;
-			inRoom = g_inRoomSessionMode;
-			builtForRoom = g_cssBuiltForRoom;
-			lockedNow = g_onlineCssLock || g_roomLocalReady;
-			inCharPick = g_charPickActive;
-			inBo3Transition = g_postStrikeCharPick.active ||
-			                  g_pendingReenterStageSelectAfterCss ||
-			                  g_pendingBo3NextGame ||
-			                  g_hasActiveHandover;
-			activeSearchMode = g_activeSearchMode;
 			if (isOnlineCss)
 			{
+				g_cssSceneThis = cssThis;
+				inRoom = g_inRoomSessionMode;
+				builtForRoom = g_cssBuiltForRoom;
+				lockedNow = g_onlineCssLock || g_roomLocalReady;
+				inCharPick = g_charPickActive;
+				inBo3Transition = g_postStrikeCharPick.active ||
+				                  g_pendingReenterStageSelectAfterCss ||
+				                  g_pendingBo3NextGame ||
+				                  g_hasActiveHandover;
+				activeSearchMode = g_activeSearchMode;
 				transitionedOnCssLive = !g_onCssLive;
 				g_onCssLive = true;
 				g_prePracticeCssPick.Reset();
@@ -4800,7 +5498,14 @@ namespace Smash4Online::Detail
 		}
 		if (transitionedOnCssLive)
 			BumpFilterSnapEpoch();
-		if (!isOnlineCss || inRoom != builtForRoom)
+		if (!isOnlineCss)
+		{
+#if defined(ENABLE_4GLORY_PLUGIN)
+			TickOfflineCssMiiSpecialsOnCssUpdate(ctx, cssThis);
+#endif
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		}
+		if (inRoom != builtForRoom)
 			return PoyoBridge::GuestHookAction::RunOriginal;
 
 		if (cssF == 1u)
@@ -6807,6 +7512,51 @@ namespace Smash4Online
 	bool HandleCssMiiSpecialsClick(uint8_t slotIdx, int delta) noexcept
 	{
 		return EnqueueCssMiiSpecialsUiEvent(CssMiiSpecialsUiEventKind::CycleRow, slotIdx, delta);
+	}
+
+	bool EnqueueOfflineCssMiiSpecialsUiEvent(int slotIdx, CssMiiSpecialsUiEventKind kind, uint8_t rowIdx, int delta) noexcept
+	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (!g_enabled.load(std::memory_order_relaxed))
+			return false;
+		if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= kMaxOfflineMiiSpecialsSlots)
+			return false;
+		if (kind == CssMiiSpecialsUiEventKind::CycleRow && (rowIdx >= 4u || delta == 0))
+			return false;
+		if (kind == CssMiiSpecialsUiEventKind::SelectRow && rowIdx >= 4u)
+			return false;
+		if (Rollback::IsSessionRunning() || Rollback::IsResimulating() ||
+		    Rollback::IsReplayPlaybackActive() || Smash4Spectate::IsEnabled())
+		{
+			return false;
+		}
+		if (!g_offlineCssMiiActive.load(std::memory_order_acquire))
+			return false;
+		const bool inMelee = g_inMeleeScene.load(std::memory_order_acquire);
+		const bool inRuleFlow = g_inNativeRuleFlow.load(std::memory_order_acquire);
+		const bool nativePopup = g_nativePopupOpen.load(std::memory_order_acquire);
+		std::lock_guard lk(g_mtx);
+		auto& sl = g_offlineCssMiiSlots[static_cast<size_t>(slotIdx)];
+		if (!CanProcessOfflineCssMiiSpecialsInput(
+		        g_offlineCssSceneKind, slotIdx, g_onlineCssSession, inMelee, inRuleFlow,
+		        nativePopup, g_codePrompt, sl.liveSlotKind, sl.coinPlaced, sl.liveFighterId,
+		        sl.subDialogOpen, false, false))
+		{
+			return false;
+		}
+		if (sl.pendingEvents.size() >= kMaxPendingCssMiiSpecialsEvents)
+			return false;
+		const int8_t clampedDelta = (delta > 0) ? int8_t{ +1 } : ((delta < 0) ? int8_t{ -1 } : int8_t{ 0 });
+		sl.pendingEvents.push_back(
+			PendingCssMiiSpecialsUiEvent{ kind, static_cast<uint8_t>(rowIdx & 3u), clampedDelta });
+		return true;
+#else
+		(void)slotIdx;
+		(void)kind;
+		(void)rowIdx;
+		(void)delta;
+		return false;
+#endif
 	}
 
 } // namespace Smash4Online

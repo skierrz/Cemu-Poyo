@@ -1197,7 +1197,11 @@ namespace Smash4Online::Detail
 		    g_inPracticeQueue.load(std::memory_order_acquire) ||
 		    g_pauseQuitHintFrames.load(std::memory_order_acquire) > 0 ||
 		    g_chatHasLinesOrActive.load(std::memory_order_acquire) ||
-		    g_quickChatOpenCached.load(std::memory_order_acquire))
+		    g_quickChatOpenCached.load(std::memory_order_acquire)
+#if defined(ENABLE_4GLORY_PLUGIN)
+		    || g_offlineCssMiiHasVisibleBadge.load(std::memory_order_acquire)
+#endif
+		)
 		{
 			return true;
 		}
@@ -2802,6 +2806,46 @@ namespace Smash4Online
 				out.cssMiiSpecialsHasTeamFlag = hasTeamFlagTopLeft;
 				out.cssMiiSpecials = shownSpecials;
 				out.cssMiiSpecialsFocusedSlot = focusedSlot;
+			}
+			else if (!out.onOnlineCss && g_offlineCssMiiActive.load(std::memory_order_acquire))
+			{
+				const bool inMeleeNow = g_inMeleeScene.load(std::memory_order_acquire);
+				const bool inRuleFlowNow = g_inNativeRuleFlow.load(std::memory_order_acquire);
+				const bool nativePopupNow = g_nativePopupOpen.load(std::memory_order_acquire);
+				std::lock_guard lk(g_mtx);
+				if (!g_onlineCssSession && g_offlineCssSceneKind != OfflineCssSceneKind::None)
+				{
+					out.offlineCssSceneKind = g_offlineCssSceneKind;
+					out.offlineCssMiiSpecialsHasTeamFlag = g_offlineCssHasTeamFlag;
+					const int maxSlots = MaxOfflineMiiSpecialsSlots(g_offlineCssSceneKind);
+					for (int s = 0; s < maxSlots; ++s)
+					{
+						const auto& sl = g_offlineCssMiiSlots[static_cast<size_t>(s)];
+						if (!ShouldShowOfflineCssMiiSpecialsPill(
+						        g_offlineCssSceneKind, s, g_onlineCssSession, inMeleeNow, inRuleFlowNow,
+						        nativePopupNow, out.codePrompt, sl.liveSlotKind, sl.coinPlaced,
+						        sl.liveFighterId, sl.subDialogOpen))
+						{
+							continue;
+						}
+						std::array<uint8_t, 4> shownSpecials{ 0u, 0u, 0u, 0u };
+						uint8_t focusedSlot = static_cast<uint8_t>(sl.picker.focusedRow & 3u);
+						if (sl.override.fighter_id == sl.liveFighterId)
+						{
+							shownSpecials = smash4_online::clamp_mii_specials(sl.override.specials);
+							focusedSlot = static_cast<uint8_t>(sl.override.focused_slot & 3u);
+						}
+						auto& dst = out.offlineCssMiiSpecials[static_cast<size_t>(s)];
+						dst.visible = true;
+						dst.pickerOpen = sl.picker.open;
+						dst.badgeHovered = !sl.picker.open && sl.picker.handHoveredBadge;
+						dst.miiClass = smash4_online::mii_class_from_ui_fighter_id(sl.liveFighterId);
+						dst.panelSlot = s;
+						dst.panelCenterNormX = sl.panelCenterNormX;
+						dst.specials = shownSpecials;
+						dst.focusedSlot = focusedSlot;
+					}
+				}
 			}
 		}
 #endif
@@ -7601,6 +7645,7 @@ namespace Smash4Online
 			g_cssMiiSpecialsGuestWritePending = false;
 			g_cssMiiSpecialsBaselineLoaded = false;
 			g_miiSpecialsPrefsLoaded = false;
+			ResetAllOfflineCssMiiSpecialsLocked();
 #endif
 		}
 		{

@@ -2574,6 +2574,156 @@ namespace Smash4Online
 
 			return false;
 		}
+
+#if defined(ENABLE_4GLORY_PLUGIN)
+		struct OfflineCssMiiPadEdgeState
+		{
+			uint64_t lastTickFrame = UINT64_MAX;
+			uint32_t prevHold = 0u;
+			uint32_t prevDir = 0u;
+			int dirHoldFrames = 0;
+			int64_t dirLastTickUs = 0;
+			bool lastFrameConsumedByModal = false;
+			int32_t lastPadSlot = -1;
+		};
+		std::array<OfflineCssMiiPadEdgeState, kMaxOfflineMiiSpecialsSlots> g_offlineMiiPadEdges{};
+
+		// Strictly isolated offline/Training CSS Mii Specials controller router.
+		// Runs ONLY when g_offlineCssMiiActive is true on genuine offline pass-through paths,
+		// matching each physical controller to its own CSS cursor slot (0..3) with zero online
+		// state touch and zero interference with other local controllers.
+		bool FilterOfflineCssMiiSpecialsInput(LocalPadSource src, int channelOrGcPort,
+		                                      uint32_t& hold, uint32_t& trig, uint32_t& release,
+		                                      float& lx, float& ly, float& rx, float& ry) noexcept
+		{
+			if (!g_offlineCssMiiActive.load(std::memory_order_acquire))
+				return false;
+			const int32_t padSlot = ResolveOfflineRetailPadSlot(src, channelOrGcPort);
+			if (padSlot < 0)
+				return false;
+
+			OfflineCssSceneKind sceneKind = OfflineCssSceneKind::None;
+			bool hasTeamFlag = false;
+			uint8_t slotKind = 0u;
+			bool coinPlaced = false;
+			uint8_t liveFid = 0xFFu;
+			bool subDialogOpen = false;
+			bool wasPickerOpen = false;
+			float panelCenterNormX = -1.0f;
+			const int slotIdx = FindOfflineCssMiiSlotForPad(
+				padSlot, sceneKind, hasTeamFlag, slotKind, coinPlaced, liveFid,
+				subDialogOpen, wasPickerOpen, panelCenterNormX);
+			if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= kMaxOfflineMiiSpecialsSlots)
+				return false;
+
+			auto& st = g_offlineMiiPadEdges[static_cast<size_t>(slotIdx)];
+			if (st.lastPadSlot != padSlot)
+			{
+				st = OfflineCssMiiPadEdgeState{};
+				st.lastPadSlot = padSlot;
+			}
+
+			auto zeroAll = [&]() noexcept {
+				hold = 0u;
+				trig = 0u;
+				release = 0u;
+				lx = 0.0f;
+				ly = 0.0f;
+				rx = 0.0f;
+				ry = 0.0f;
+			};
+
+			if (ShouldDrainModalCloseReleaseFrame(st.lastFrameConsumedByModal, hold, release))
+			{
+				zeroAll();
+				return true;
+			}
+
+			const bool canHandle = CanProcessOfflineCssMiiSpecialsInput(
+				sceneKind, slotIdx, /*onlineCssSession=*/false,
+				g_inMeleeScene.load(std::memory_order_acquire),
+				g_inNativeRuleFlow.load(std::memory_order_acquire),
+				g_nativePopupOpen.load(std::memory_order_acquire),
+				CodePromptKind::None, slotKind, coinPlaced, liveFid, subDialogOpen,
+				Rollback::IsSessionRunning(), Rollback::IsResimulating());
+			if (!canHandle)
+			{
+				if (wasPickerOpen)
+					CloseOfflineCssMiiSpecialsPickerForSlot(slotIdx);
+				st.lastFrameConsumedByModal = false;
+				st.prevHold = 0u;
+				st.prevDir = 0u;
+				st.dirHoldFrames = 0;
+				return false;
+			}
+
+			constexpr uint32_t kBtnUp    = kCssMiiPickerBtnUp;
+			constexpr uint32_t kBtnDown  = kCssMiiPickerBtnDown;
+			constexpr uint32_t kBtnLeft  = kCssMiiPickerBtnLeft;
+			constexpr uint32_t kBtnRight = kCssMiiPickerBtnRight;
+
+			const uint64_t frameNow = Rollback::GetBootSwapCount();
+			const bool newFrame = (frameNow != st.lastTickFrame);
+			const int64_t nowUs = std::chrono::duration_cast<std::chrono::microseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count();
+
+			uint32_t dirNow = 0u;
+			if ((hold & kBtnUp) || ly >= 0.55f) dirNow |= kBtnUp;
+			else if ((hold & kBtnDown) || ly <= -0.55f) dirNow |= kBtnDown;
+			if ((hold & kBtnLeft) || lx <= -0.55f) dirNow |= kBtnLeft;
+			else if ((hold & kBtnRight) || lx >= 0.55f) dirNow |= kBtnRight;
+
+			uint32_t edgePress = 0u;
+			uint32_t dirStep = 0u;
+			if (newFrame)
+			{
+				st.lastTickFrame = frameNow;
+				const auto edgeStep = StepCanonicalSourceInputEdgesTimed(
+					hold, dirNow, false, nowUs,
+					st.prevHold, st.prevDir, st.dirHoldFrames, st.dirLastTickUs);
+				edgePress = edgeStep.edgePress;
+				dirStep = edgeStep.dirStep;
+			}
+
+			if (wasPickerOpen)
+			{
+				if (newFrame)
+				{
+					const auto step = HandleOfflineCssMiiSpecialsControllerInput(
+						slotIdx, liveFid, coinPlaced, true, false, edgePress, dirStep);
+					if (step.armCloseReleaseDrain)
+						st.lastFrameConsumedByModal = true;
+				}
+				zeroAll();
+				return true;
+			}
+
+			const bool cursorOverBadge = IsOfflineCssCursorOverMiiSpecialsBadge(
+				slotIdx, sceneKind, hasTeamFlag, panelCenterNormX);
+			if (newFrame)
+			{
+				const uint32_t openMask = kCssMiiPickerDpadMask | (cursorOverBadge ? kCssMiiPickerBtnA : 0u);
+				const uint32_t pickerEdgePress = edgePress & openMask;
+				const auto step = HandleOfflineCssMiiSpecialsControllerInput(
+					slotIdx, liveFid, coinPlaced, true, cursorOverBadge, pickerEdgePress, 0u);
+				if (step.consumedInput)
+				{
+					zeroAll();
+					return true;
+				}
+			}
+
+			const uint32_t stripMask = ComputeCssMiiSpecialsClosedStripMask(cursorOverBadge);
+			if (((hold | trig | release) & stripMask) != 0u)
+			{
+				hold &= ~stripMask;
+				trig &= ~stripMask;
+				release &= ~stripMask;
+				return true;
+			}
+			return false;
+		}
+#endif
 	} // namespace
 
 	bool FilterVpadInput(int channel, uint32_t& hold, uint32_t& trig, uint32_t& release,
@@ -2645,6 +2795,14 @@ namespace Smash4Online
 			menuModified = FilterCanonicalMenuInput(
 				LocalPadSource::Vpad, channel, hold, trig, release, lx, ly, rx, ry, &snap, !dualGc.suppressSourceSwitch);
 		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		else if (route == PadChannelOnlineRoute::PassThroughOffline &&
+		         g_offlineCssMiiActive.load(std::memory_order_acquire))
+		{
+			menuModified = FilterOfflineCssMiiSpecialsInput(
+				LocalPadSource::Vpad, channel, hold, trig, release, lx, ly, rx, ry);
+		}
+#endif
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (curState != State::LaunchingMatch && IsForGloryMode() && ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() > 0)
 		{
@@ -2748,6 +2906,20 @@ namespace Smash4Online
 				release = fromCanonical(cr);
 			}
 		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		else if (route == PadChannelOnlineRoute::PassThroughOffline &&
+		         g_offlineCssMiiActive.load(std::memory_order_acquire))
+		{
+			modified = FilterOfflineCssMiiSpecialsInput(
+				LocalPadSource::Kpad, channel, ch, ct, cr, lx, ly, rx, ry);
+			if (modified)
+			{
+				hold = fromCanonical(ch);
+				trig = fromCanonical(ct);
+				release = fromCanonical(cr);
+			}
+		}
+#endif
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (curState != State::LaunchingMatch && IsForGloryMode() && ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() > 0)
 		{
@@ -3028,11 +3200,39 @@ namespace Smash4Online
 			}
 		}
 
-		// Fast path: outside online CSS/modals/stage-strike/practice, leave all 8 GC ports unblocked
-		// and apply optional guest-frame-stepped OfflineInputDelay when active.
+		// Fast path: outside online CSS/modals/stage-strike/practice, leave all 8 GC ports unblocked,
+		// route isolated offline/Training CSS Mii Specials picker input when active, and apply optional
+		// guest-frame-stepped OfflineInputDelay when active.
 		if (!blockOthers && !inPractice)
 		{
 #if defined(ENABLE_4GLORY_PLUGIN)
+			if (connected && !snap.onlineCssSession && snap.prompt == CodePromptKind::None &&
+			    curState != State::LaunchingMatch &&
+			    g_offlineCssMiiActive.load(std::memory_order_acquire))
+			{
+				uint32_t ch = GcButtonsToCanonical(pad.buttons);
+				uint32_t ct = 0u, cr = 0u;
+				float lx = std::clamp((static_cast<float>(pad.stickX) - 128.0f) / 100.0f, -1.0f, 1.0f);
+				float ly = std::clamp((static_cast<float>(pad.stickY) - 128.0f) / 100.0f, -1.0f, 1.0f);
+				float rx = std::clamp((static_cast<float>(pad.cStickX) - 128.0f) / 100.0f, -1.0f, 1.0f);
+				float ry = std::clamp((static_cast<float>(pad.cStickY) - 128.0f) / 100.0f, -1.0f, 1.0f);
+				if (FilterOfflineCssMiiSpecialsInput(
+				        LocalPadSource::GameCube, static_cast<int>(globalPort), ch, ct, cr, lx, ly, rx, ry))
+				{
+					if (ch == 0u && lx == 0.0f && ly == 0.0f && rx == 0.0f && ry == 0.0f)
+					{
+						pad = GameCube::PadStatus::Neutral(pad.type, pad.rumblePower);
+					}
+					else
+					{
+						pad.buttons = CanonicalToGcButtons(ch);
+						pad.stickX = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(128.0f + lx * 100.0f)), 0, 255));
+						pad.stickY = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(128.0f + ly * 100.0f)), 0, 255));
+						pad.cStickX = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(128.0f + rx * 100.0f)), 0, 255));
+						pad.cStickY = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(128.0f + ry * 100.0f)), 0, 255));
+					}
+				}
+			}
 			if (connected && IsForGloryMode() && ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() > 0)
 			{
 				ForGloryOnline::OfflineGcPadSample s{};

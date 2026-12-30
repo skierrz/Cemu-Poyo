@@ -12,6 +12,7 @@
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "input/api/GameCube/GCPadStatus.h"
 #include "smash4_online/guest_layout.h"
+#include "smash4_online/mii_sync.h"
 #include "smash4_online/random_fighter_pool.h"
 #include "smash4_online/weighted_random_stage_pool.h"
 
@@ -2304,7 +2305,38 @@ namespace Smash4Online
 		bool cssMiiSpecialsHasTeamFlag = false;  // True in Teams Room or 2v2 Unranked (top-left Red/Blue Team ribbon)
 		std::array<uint8_t, 4> cssMiiSpecials{ 0u, 0u, 0u, 0u };
 		uint8_t cssMiiSpecialsFocusedSlot = 0u;  // 0..3 active row inside card-bound picker
+
+		// Offline Local Smash (Normal 1P-4P, Melee8 1P-4P) & Training Mode (1P) CSS Mii Specials state
+		// (strictly separate from online CSS state; zero online chrome or hooks bleed into offline play)
+		enum class OfflineCssSceneKind : uint8_t
+		{
+			None = 0,
+			Normal = 1,   // CharacterSelectNormalScene (4P Local Smash)
+			Melee8 = 2,   // CharacterSelectMelee8Scene (8P Local Smash, local slots 0..3)
+			Training = 3, // CharacterSelectTrainingScene (Training Mode, slot 0)
+		};
+		struct OfflineCssMiiSpecialsHudSlot
+		{
+			bool visible = false;
+			bool pickerOpen = false;
+			bool badgeHovered = false;
+			uint8_t miiClass = 0u;          // 0=Brawler, 1=Swordfighter, 2=Gunner
+			int panelSlot = 0;              // 0..3
+			float panelCenterNormX = -1.0f; // Live Lumen card center X / 1920.0f when available, else < 0
+			std::array<uint8_t, 4> specials{ 0u, 0u, 0u, 0u };
+			uint8_t focusedSlot = 0u;       // 0..3 active row inside card-bound picker
+		};
+		OfflineCssSceneKind offlineCssSceneKind = OfflineCssSceneKind::None;
+		bool offlineCssMiiSpecialsHasTeamFlag = false;
+		std::array<OfflineCssMiiSpecialsHudSlot, 4> offlineCssMiiSpecials{};
 	};
+	using OfflineCssSceneKind = OverlayHudState::OfflineCssSceneKind;
+	using OfflineCssMiiSpecialsHudSlot = OverlayHudState::OfflineCssMiiSpecialsHudSlot;
+	inline constexpr size_t kMaxOfflineMiiSpecialsSlots = 4u;
+	// Verified USA Update v304 cross_f.rpx primary scene vtables stored at cssThis + 0x54.
+	inline constexpr uint32_t kVaVtableCssNormal = 0x100088B8u;
+	inline constexpr uint32_t kVaVtableCssMelee8 = 0x10008694u;
+	inline constexpr uint32_t kVaVtableCssTraining = 0x1000B188u;
 	OverlayHudState GetOverlayHudState();
 
 	// Render-thread-safe UI events enqueued by mouse clicks/hover and drained on the 60 Hz PPC CSS thread.
@@ -2318,6 +2350,7 @@ namespace Smash4Online
 	};
 
 	bool EnqueueCssMiiSpecialsUiEvent(CssMiiSpecialsUiEventKind kind, uint8_t rowIdx = 0u, int delta = 0) noexcept;
+	bool EnqueueOfflineCssMiiSpecialsUiEvent(int slotIdx, CssMiiSpecialsUiEventKind kind, uint8_t rowIdx = 0u, int delta = 0) noexcept;
 
 	// Handles direct slot cycling click on row (0..3) of the live CSS Mii Specials UI.
 	// Strictly no-op when locked/READY, unplaced, non-Mii, non-CSS, or while rollback is active.
@@ -2403,6 +2436,157 @@ namespace Smash4Online
 		if (slotKind != 2u || !localCoinPlaced)
 			return false;
 		return IsMiiUiFighter(localFighterId);
+	}
+
+	// Classifies an offline CSS scene from its retail USA v304 primary vtable (cssThis + 0x54)
+	// when available, falling back to scene name when vtable == 0 (unit tests).
+	// Strictly rejects all other CSS subclasses (Classic, All-Star, Stadium, Smash Tour, etc.)
+	// and non-CSS scenes.
+	inline constexpr OfflineCssSceneKind ClassifyOfflineCssScene(
+		std::string_view sceneName,
+		uint32_t cssVtable = 0u) noexcept
+	{
+		if (cssVtable != 0u)
+		{
+			if (cssVtable == kVaVtableCssNormal)
+				return OfflineCssSceneKind::Normal;
+			if (cssVtable == kVaVtableCssMelee8)
+				return OfflineCssSceneKind::Melee8;
+			if (cssVtable == kVaVtableCssTraining)
+				return OfflineCssSceneKind::Training;
+			return OfflineCssSceneKind::None;
+		}
+		if (sceneName == "CharacterSelectNormalScene")
+			return OfflineCssSceneKind::Normal;
+		if (sceneName == "CharacterSelectMelee8Scene")
+			return OfflineCssSceneKind::Melee8;
+		if (sceneName == "CharacterSelectTrainingScene")
+			return OfflineCssSceneKind::Training;
+		return OfflineCssSceneKind::None;
+	}
+
+	inline constexpr int MaxOfflineMiiSpecialsSlots(OfflineCssSceneKind kind) noexcept
+	{
+		switch (kind)
+		{
+		case OfflineCssSceneKind::Normal:
+		case OfflineCssSceneKind::Melee8:
+			return 4;
+		case OfflineCssSceneKind::Training:
+			return 1;
+		case OfflineCssSceneKind::None:
+		default:
+			return 0;
+		}
+	}
+
+	inline constexpr bool ShouldShowOfflineCssMiiSpecialsPill(OfflineCssSceneKind sceneKind,
+	                                                          int slotIdx,
+	                                                          bool onlineCssSession,
+	                                                          bool inMeleeScene,
+	                                                          bool inRuleFlow,
+	                                                          bool nativePopupOpen,
+	                                                          CodePromptKind codePrompt,
+	                                                          uint8_t slotKind,
+	                                                          bool coinPlaced,
+	                                                          uint8_t fighterId,
+	                                                          bool subDialogOpen) noexcept
+	{
+		if (onlineCssSession || sceneKind == OfflineCssSceneKind::None)
+			return false;
+		if (slotIdx < 0 || slotIdx >= MaxOfflineMiiSpecialsSlots(sceneKind))
+			return false;
+		if (inMeleeScene || inRuleFlow || nativePopupOpen || codePrompt != CodePromptKind::None)
+			return false;
+		if (slotKind != 2u || !coinPlaced || subDialogOpen)
+			return false;
+		return IsMiiUiFighter(fighterId);
+	}
+
+	inline constexpr bool CanProcessOfflineCssMiiSpecialsInput(OfflineCssSceneKind sceneKind,
+	                                                           int slotIdx,
+	                                                           bool onlineCssSession,
+	                                                           bool inMeleeScene,
+	                                                           bool inRuleFlow,
+	                                                           bool nativePopupOpen,
+	                                                           CodePromptKind codePrompt,
+	                                                           uint8_t slotKind,
+	                                                           bool coinPlaced,
+	                                                           uint8_t fighterId,
+	                                                           bool subDialogOpen,
+	                                                           bool rollbackActive,
+	                                                           bool rollbackResimulating) noexcept
+	{
+		if (rollbackActive || rollbackResimulating)
+			return false;
+		return ShouldShowOfflineCssMiiSpecialsPill(
+			sceneKind, slotIdx, onlineCssSession, inMeleeScene, inRuleFlow,
+			nativePopupOpen, codePrompt, slotKind, coinPlaced, fighterId, subDialogOpen);
+	}
+
+	// Offline/Training READY TO FIGHT! banner suppression gate: strictly hides the banner while
+	// ANY local player's Mii Specials picker is open on an eligible offline CSS scene, and never
+	// interferes with online CSS or non-CSS scenes.
+	inline constexpr bool ShouldHideOfflineCssReadyBanner(bool onlineCssSession,
+	                                                      OfflineCssSceneKind sceneKind,
+	                                                      bool anyOfflinePickerOpen) noexcept
+	{
+		return !onlineCssSession &&
+		       sceneKind != OfflineCssSceneKind::None &&
+		       anyOfflinePickerOpen;
+	}
+
+	// Writes an active offline/Training Mii Specials override into a single MatchPlayerSetup slot
+	// buffer (0x10472888 + slot * 0x3A0) strictly when the slot is an active Human Mii Fighter
+	// matching the override's Mii class (1=Brawler, 2=Swordfighter, 3=Gunner). Never touches CPU,
+	// Absent, non-Mii fighters, equipment/stats, or system_data.bin.
+	inline bool ApplyOfflineMiiSpecialsToMatchPlayerBuf(
+		uint8_t* mpSlot,
+		size_t stride,
+		const smash4_online::CssMiiSpecialsOverride& ov) noexcept
+	{
+		if (mpSlot == nullptr || stride < (smash4_online::guest_layout::kMpCustomSpecialsOff + 4u))
+			return false;
+		if (!ov.active || !IsMiiUiFighter(ov.fighter_id))
+			return false;
+		const uint8_t playerType = mpSlot[smash4_online::guest_layout::kMpPlayerTypeOff];
+		const uint8_t cssFid = mpSlot[smash4_online::guest_layout::kMpCssFighterRawOff];
+		const uint8_t isMii = mpSlot[smash4_online::guest_layout::kMpIsMiiOff];
+		if (playerType != smash4_online::guest_layout::kMpTypeHuman ||
+		    isMii == 0u ||
+		    cssFid != ov.fighter_id)
+		{
+			return false;
+		}
+		const auto clamped = smash4_online::clamp_mii_specials(ov.specials);
+		for (size_t i = 0u; i < 4u; ++i)
+			mpSlot[smash4_online::guest_layout::kMpCustomSpecialsOff + i] = clamped[i];
+		return true;
+	}
+
+	// Applies active offline/Training Mii Specials overrides across a full MatchPlayerSetup table
+	// (up to 8 entries) by matching each entry's retail CSS port index (mpSlot[kMpPortIndexOff],
+	// written by BuildMatchFromCSS 0x03012D34 from CssSlotEntry+0x98). Handles both contiguous
+	// (P1+P2) and packed non-contiguous layouts (e.g. P1 + P3 with P2 empty in 4P/8P Local Smash).
+	inline uint32_t ApplyOfflineMiiSpecialsToMatchPlayerTable(
+		uint8_t* mpTable,
+		size_t entryCount,
+		size_t stride,
+		const std::array<smash4_online::CssMiiSpecialsOverride, kMaxOfflineMiiSpecialsSlots>& overrides) noexcept
+	{
+		if (mpTable == nullptr || stride < (smash4_online::guest_layout::kMpCustomSpecialsOff + 4u))
+			return 0u;
+		uint32_t applied = 0u;
+		for (size_t mpIdx = 0u; mpIdx < entryCount; ++mpIdx)
+		{
+			uint8_t* mpSlot = mpTable + mpIdx * stride;
+			const uint8_t cssPort = mpSlot[smash4_online::guest_layout::kMpPortIndexOff];
+			if (cssPort >= kMaxOfflineMiiSpecialsSlots)
+				continue;
+			if (ApplyOfflineMiiSpecialsToMatchPlayerBuf(mpSlot, stride, overrides[cssPort]))
+				++applied;
+		}
+		return applied;
 	}
 
 	// Canonical Smash4InputRouter button bit masks used by CssMiiSpecialsPickerState.
@@ -2654,6 +2838,175 @@ namespace Smash4Online
 		}
 		const auto layout = ComputeCssMiiSpecialsLayout(
 			inRoomMode, panelSlot, 0.0f, 0.0f, kCssLumenCanvasWidth, kCssLumenCanvasHeight, 1.5f, hasTeamFlagTopLeft);
+		return layout.badgeRect.Contains(lumenX, lumenY, 8.0f);
+	}
+
+	// Card-bound Mii Specials geometry for Offline Local Smash (4P Normal, 8P Melee8 slots 0..3)
+	// and Training Mode (slot 0). Reuses the exact calibrated 4-panel Normal geometry for Normal CSS,
+	// anchors Training Mode cleanly on the live Lumen card center (CursorManager + 0x54) with a
+	// centered-left fallback, and gives Melee8's narrow 8-panel cards a legible clamped picker width.
+	inline CssMiiSpecialsLayout ComputeOfflineCssMiiSpecialsLayout(
+		OfflineCssSceneKind sceneKind,
+		int panelSlot,
+		float gx,
+		float gy,
+		float gw,
+		float gh,
+		float sc,
+		bool hasTeamFlagTopLeft = false,
+		float panelCenterNormX = -1.0f) noexcept
+	{
+		const int clampedSlot = (panelSlot < 0) ? 0 : ((panelSlot > 3) ? 3 : panelSlot);
+		const bool effectiveTeamFlag = (sceneKind != OfflineCssSceneKind::Training) && hasTeamFlagTopLeft;
+
+		if (sceneKind == OfflineCssSceneKind::Normal)
+		{
+			return ComputeCssMiiSpecialsLayout(
+				/*inRoomMode=*/true, clampedSlot, gx, gy, gw, gh, sc, effectiveTeamFlag);
+		}
+
+		constexpr float kCardWidth4pNorm = 0.2210f;
+		constexpr float kCardWidth8pNorm = 0.1110f;
+		constexpr float kCardBaseX0Norm = 0.0320f;
+		constexpr float kCard8pStrideNorm = 0.1177f;
+		constexpr float kTrainingDefaultX0Norm = 0.2674f;
+		constexpr float kPortraitTopNorm = 0.5935f;
+		constexpr float kPortraitBottomNorm = 0.8574f;
+		constexpr float kCardBottomNorm = 0.9685f;
+
+		const bool isMelee8 = (sceneKind == OfflineCssSceneKind::Melee8);
+		const float cardWidthNorm = isMelee8 ? kCardWidth8pNorm : kCardWidth4pNorm;
+		const bool hasLiveCenter = std::isfinite(panelCenterNormX) &&
+			panelCenterNormX >= 0.04f && panelCenterNormX <= 0.96f;
+
+		float normX0 = isMelee8
+			? (kCardBaseX0Norm + static_cast<float>(clampedSlot) * kCard8pStrideNorm)
+			: kTrainingDefaultX0Norm;
+		if (hasLiveCenter)
+		{
+			normX0 = std::clamp(panelCenterNormX - cardWidthNorm * 0.5f, 0.01f, 0.99f - cardWidthNorm);
+		}
+
+		const float cardX0 = gx + normX0 * gw;
+		const float cardX1 = gx + (normX0 + cardWidthNorm) * gw;
+		const float cardW = cardX1 - cardX0;
+		const float portraitY0 = gy + kPortraitTopNorm * gh;
+		const float portraitY1 = gy + kPortraitBottomNorm * gh;
+		const float cardY1 = gy + kCardBottomNorm * gh;
+
+		const float badgeH = 26.0f * sc;
+		const float rawBadgeW = 82.0f * sc;
+		const float maxBadgeW = cardW * (isMelee8 ? 0.78f : 0.31f);
+		const float badgeW = (rawBadgeW < maxBadgeW) ? rawBadgeW : maxBadgeW;
+		const float rawLockedW = 60.0f * sc;
+		const float maxLockedW = cardW * (isMelee8 ? 0.62f : 0.24f);
+		const float lockedW = (rawLockedW < maxLockedW) ? rawLockedW : maxLockedW;
+
+		const float badgeX0 = (effectiveTeamFlag || isMelee8)
+			? (cardX0 + (cardW - badgeW) * 0.5f)
+			: (cardX0 + 7.0f * sc);
+		const float badgeY0 = effectiveTeamFlag
+			? (portraitY0 + (isMelee8 ? 34.0f : 7.0f) * sc)
+			: (portraitY0 + 6.0f * sc);
+		const float lockedX0 = (effectiveTeamFlag || isMelee8)
+			? (cardX0 + (cardW - lockedW) * 0.5f)
+			: badgeX0;
+
+		float pickerX0 = cardX0 + 8.0f * sc;
+		float pickerX1 = cardX1 - 8.0f * sc;
+		if (isMelee8)
+		{
+			const float minPickerW = 310.0f * sc;
+			if ((pickerX1 - pickerX0) < minPickerW)
+			{
+				const float cx = (cardX0 + cardX1) * 0.5f;
+				pickerX0 = cx - minPickerW * 0.5f;
+				pickerX1 = cx + minPickerW * 0.5f;
+				const float minX = gx + 10.0f * sc;
+				const float maxX = gx + gw - 10.0f * sc;
+				if (pickerX0 < minX)
+				{
+					pickerX1 += (minX - pickerX0);
+					pickerX0 = minX;
+				}
+				if (pickerX1 > maxX)
+				{
+					pickerX0 -= (pickerX1 - maxX);
+					pickerX1 = maxX;
+				}
+				if (pickerX0 < minX)
+					pickerX0 = minX;
+			}
+		}
+		const float pickerY0 = effectiveTeamFlag
+			? (portraitY0 + (isMelee8 ? (badgeY0 - portraitY0 + badgeH + 3.0f * sc) : 55.0f * sc))
+			: (badgeY0 + badgeH + 3.0f * sc);
+		const float pickerY1 = portraitY1 - 2.0f * sc;
+
+		CssMiiSpecialsLayout out{};
+		out.cardRect = { cardX0, portraitY0, cardX1, cardY1 };
+		out.portraitRect = { cardX0, portraitY0, cardX1, portraitY1 };
+		out.badgeRect = { badgeX0, badgeY0, badgeX0 + badgeW, badgeY0 + badgeH };
+		out.badgeLockedRect = { lockedX0, badgeY0, lockedX0 + lockedW, badgeY0 + badgeH };
+		out.openBadgeRect = out.badgeRect;
+		out.pickerRect = { pickerX0, pickerY0, pickerX1, pickerY1 };
+
+		const float padX = 5.0f * sc;
+		const float padY = 4.5f * sc;
+		const float rowGap = 3.0f * sc;
+		const float pickerH = pickerY1 - pickerY0;
+		const float rowH = (pickerH - 2.0f * padY - 3.0f * rowGap) * 0.25f;
+		const float rx0 = pickerX0 + padX;
+		const float rx1 = pickerX1 - padX;
+		const float dirColW = 34.0f * sc;
+		const float arrowW = 18.0f * sc;
+
+		for (size_t r = 0u; r < 4u; ++r)
+		{
+			const float ry0 = pickerY0 + padY + static_cast<float>(r) * (rowH + rowGap);
+			const float ry1 = ry0 + rowH;
+			const float leftAx0 = rx0 + dirColW;
+			const float leftAx1 = leftAx0 + arrowW;
+			const float rightAx1 = rx1 - 2.0f * sc;
+			const float rightAx0 = rightAx1 - arrowW;
+			out.rows[r].rowRect = { rx0, ry0, rx1, ry1 };
+			out.rows[r].leftArrowRect = { leftAx0, ry0 + 2.0f * sc, leftAx1, ry1 - 2.0f * sc };
+			out.rows[r].rightArrowRect = { rightAx0, ry0 + 2.0f * sc, rightAx1, ry1 - 2.0f * sc };
+		}
+		return out;
+	}
+
+	inline bool HitTestOfflineCssMiiSpecialsBadgeByLumenCursor(
+		OfflineCssSceneKind sceneKind,
+		int panelSlot,
+		float lumenX,
+		float lumenY,
+		bool hasTeamFlagTopLeft = false,
+		float panelCenterNormX = -1.0f) noexcept
+	{
+		if (sceneKind == OfflineCssSceneKind::None ||
+		    panelSlot < 0 || panelSlot >= MaxOfflineMiiSpecialsSlots(sceneKind))
+		{
+			return false;
+		}
+		if (!std::isfinite(lumenX) || !std::isfinite(lumenY))
+			return false;
+		if ((std::fabs(lumenX) < 0.5f && std::fabs(lumenY) < 0.5f) ||
+		    lumenX < 0.0f || lumenX > kCssLumenCanvasWidth ||
+		    lumenY < 0.0f || lumenY > kCssLumenCanvasHeight)
+		{
+			return false;
+		}
+		if (sceneKind == OfflineCssSceneKind::Normal && hasTeamFlagTopLeft)
+		{
+			const auto teamFlag = ComputeCssNativeTeamFlagRect(
+				true, panelSlot, 0.0f, 0.0f, kCssLumenCanvasWidth, kCssLumenCanvasHeight, 1.5f);
+			if (teamFlag.Contains(lumenX, lumenY))
+				return false;
+		}
+		const auto layout = ComputeOfflineCssMiiSpecialsLayout(
+			sceneKind, panelSlot, 0.0f, 0.0f, kCssLumenCanvasWidth, kCssLumenCanvasHeight,
+			1.5f, hasTeamFlagTopLeft, panelCenterNormX);
 		return layout.badgeRect.Contains(lumenX, lumenY, 8.0f);
 	}
 
@@ -3085,6 +3438,23 @@ namespace Smash4Online
 		case LocalPadSource::Vpad:
 		default:
 			return 0;
+		}
+	}
+
+	// Maps a physical (LocalPadSource, channelOrGcPort) directly to its retail Smash 4 PadManager
+	// slot index (0=VPAD0, 2..8=KPAD0..6, 9..16=HPAD0..7), or -1 if out of range.
+	inline constexpr int32_t ResolveOfflineRetailPadSlot(LocalPadSource src, int channelOrGcPort) noexcept
+	{
+		switch (src)
+		{
+		case LocalPadSource::Vpad:
+			return (channelOrGcPort == 0) ? 0 : -1;
+		case LocalPadSource::Kpad:
+			return (channelOrGcPort >= 0 && channelOrGcPort <= 6) ? (2 + channelOrGcPort) : -1;
+		case LocalPadSource::GameCube:
+			return (channelOrGcPort >= 0 && channelOrGcPort <= 7) ? (9 + channelOrGcPort) : -1;
+		default:
+			return -1;
 		}
 	}
 

@@ -2329,31 +2329,28 @@ namespace
 	// - Open: Card-bound 4-row Smash 4 picker strictly inside the portrait frame (keeping top P1
 	//   badge and bottom Tag bar anchored), showing directional B symbols, bold Folk 1/2/3 digits,
 	//   and all 36 retail Smash 4 Wii U English move names with gold selection frame + < > arrows.
-	void RenderCssMiiSpecialsPill(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	void RenderCssMiiSpecialsCard(const ViewportCtx& v,
+	                              const Smash4Online::CssMiiSpecialsLayout& layout,
+	                              bool readOnly,
+	                              bool pickerOpen,
+	                              bool handHoveredBadge,
+	                              bool allowMouse,
+	                              bool allowOutsideClickClose,
+	                              uint8_t miiClass,
+	                              const std::array<uint8_t, 4>& specials,
+	                              uint8_t focusedRowIn,
+	                              int offlineSlotIdx,
+	                              bool& prevMouseHoveredBadge)
 	{
-		static bool s_prevMouseHoveredBadge = false;
+		auto enqueueEvent = [offlineSlotIdx](Smash4Online::CssMiiSpecialsUiEventKind kind,
+		                                     uint8_t rowIdx = 0u,
+		                                     int delta = 0) noexcept {
+			if (offlineSlotIdx >= 0)
+				(void)Smash4Online::EnqueueOfflineCssMiiSpecialsUiEvent(offlineSlotIdx, kind, rowIdx, delta);
+			else
+				(void)Smash4Online::EnqueueCssMiiSpecialsUiEvent(kind, rowIdx, delta);
+		};
 
-		if (!s4.cssMiiSpecialsVisible || !s4.onOnlineCss || !s4.cssSceneVisible ||
-		    s4.codePrompt != Smash4Online::CodePromptKind::None || s4.bootJoinCurtainAlpha > 0.05f)
-		{
-			s_prevMouseHoveredBadge = false;
-			return;
-		}
-
-		const auto layout = Smash4Online::ComputeCssMiiSpecialsLayout(
-			s4.inRoomMode,
-			s4.cssMiiSpecialsPanelSlot,
-			v.gx,
-			v.gy,
-			v.gw,
-			v.gh,
-			v.sc,
-			s4.cssMiiSpecialsHasTeamFlag);
-
-		const bool readOnly = s4.cssMiiSpecialsReadOnly;
-		const bool pickerOpen = !readOnly && s4.cssMiiSpecialsPickerOpen;
-		const bool allowMouse = !readOnly && !s4.quickChatOpen && !s4.roomBarFocused &&
-			!ForGloryOnline::OnlineChatUi::IsTyping();
 		const ImVec2 mp = ImGui::GetMousePos();
 		const ImU32 kInkBlack = IM_COL32(10, 11, 14, 255);
 		const ImU32 kSmashGold = IM_COL32(255, 206, 57, 255);
@@ -2362,7 +2359,7 @@ namespace
 		char codeStr[5] = {};
 		for (int i = 0; i < 4; ++i)
 		{
-			const uint8_t d = static_cast<uint8_t>(std::min<uint8_t>(s4.cssMiiSpecials[static_cast<size_t>(i)], 2u) + 1u);
+			const uint8_t d = static_cast<uint8_t>(std::min<uint8_t>(specials[static_cast<size_t>(i)], 2u) + 1u);
 			codeStr[i] = static_cast<char>('0' + d);
 		}
 		codeStr[4] = '\0';
@@ -2374,18 +2371,18 @@ namespace
 			? layout.badgeLockedRect
 			: (pickerOpen ? layout.openBadgeRect : layout.badgeRect);
 		const bool badgeHoveredByMouse = allowMouse && baseBadge.Contains(mp.x, mp.y, 2.0f * v.sc);
-		if (!pickerOpen && allowMouse && badgeHoveredByMouse && !s_prevMouseHoveredBadge)
+		if (!pickerOpen && allowMouse && badgeHoveredByMouse && !prevMouseHoveredBadge)
 		{
-			(void)Smash4Online::EnqueueCssMiiSpecialsUiEvent(Smash4Online::CssMiiSpecialsUiEventKind::HoverTick);
+			enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::HoverTick);
 		}
-		s_prevMouseHoveredBadge = (!pickerOpen && allowMouse && badgeHoveredByMouse);
+		prevMouseHoveredBadge = (!pickerOpen && allowMouse && badgeHoveredByMouse);
 
 		if (allowMouse && badgeHoveredByMouse && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
 		{
-			(void)Smash4Online::EnqueueCssMiiSpecialsUiEvent(Smash4Online::CssMiiSpecialsUiEventKind::ToggleOpen);
+			enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::ToggleOpen);
 		}
 
-		const bool badgeHovered = !readOnly && (s4.cssMiiSpecialsBadgeHovered || badgeHoveredByMouse);
+		const bool badgeHovered = !readOnly && (handHoveredBadge || badgeHoveredByMouse);
 		const bool badgeActive = !readOnly && (badgeHovered || pickerOpen);
 		const float badgeScale = (badgeHovered && !pickerOpen) ? 1.06f : 1.0f;
 		const float bcx = (baseBadge.x0 + baseBadge.x1) * 0.5f;
@@ -2483,11 +2480,11 @@ namespace
 		const float pRad = std::round(7.0f * v.sc);
 
 		// Close cleanly when clicking outside both the picker frame and the header badge.
-		if (allowMouse &&
+		if (allowMouse && allowOutsideClickClose &&
 		    (ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsMouseClicked(ImGuiMouseButton_Right)) &&
 		    !pr.Contains(mp.x, mp.y) && !baseBadge.Contains(mp.x, mp.y, 2.0f * v.sc))
 		{
-			(void)Smash4Online::EnqueueCssMiiSpecialsUiEvent(Smash4Online::CssMiiSpecialsUiEventKind::Close);
+			enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::Close);
 		}
 
 		// Solid opaque Smash 4 card-flip container with bold #0A0B0E outline & subtle inner silver rim.
@@ -2502,7 +2499,7 @@ namespace
 			IM_COL32(224, 228, 238, 84), std::max(1.0f, pRad - 1.5f), 0, 1.0f);
 		v.dl->AddRect(ImVec2(px0, py0), ImVec2(px1, py1), kInkBlack, pRad, 0, std::max(2.4f, 2.8f * v.sc));
 
-		const uint8_t focusedRow = static_cast<uint8_t>(s4.cssMiiSpecialsFocusedSlot & 3u);
+		const uint8_t focusedRow = static_cast<uint8_t>(focusedRowIn & 3u);
 		const float rowDigSz = std::clamp(16.0f * v.sc, 12.0f, 38.0f);
 		const float baseNameSz = std::clamp(13.0f * v.sc, 10.5f, 32.0f);
 		ImFont* const rowDigFont = v.pickFolk(rowDigSz);
@@ -2528,13 +2525,13 @@ namespace
 				if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
 				{
 					if (leftHovered)
-						(void)Smash4Online::EnqueueCssMiiSpecialsUiEvent(Smash4Online::CssMiiSpecialsUiEventKind::CycleRow, r, -1);
+						enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::CycleRow, r, -1);
 					else
-						(void)Smash4Online::EnqueueCssMiiSpecialsUiEvent(Smash4Online::CssMiiSpecialsUiEventKind::CycleRow, r, +1);
+						enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::CycleRow, r, +1);
 				}
 				else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right))
 				{
-					(void)Smash4Online::EnqueueCssMiiSpecialsUiEvent(Smash4Online::CssMiiSpecialsUiEventKind::CycleRow, r, -1);
+					enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::CycleRow, r, -1);
 				}
 			}
 
@@ -2598,7 +2595,7 @@ namespace
 			}
 
 			// 2c. Bold Folk digit (1 / 2 / 3), optically ink-centered in a fixed column.
-			const uint8_t moveIdx = std::min<uint8_t>(s4.cssMiiSpecials[r], 2u);
+			const uint8_t moveIdx = std::min<uint8_t>(specials[r], 2u);
 			const char digCh = static_cast<char>('1' + moveIdx);
 			char digBuf[2] = { digCh, '\0' };
 			const ImVec2 dsz = rowDigFont->CalcTextSizeA(rowDigSz, FLT_MAX, 0.0f, digBuf);
@@ -2610,7 +2607,7 @@ namespace
 			AddShadowText(v.dl, rowDigFont, rowDigSz, ImVec2(dx, dy), digCol, digBuf, nullptr, 230);
 
 			// 2d. Authentic retail Smash 4 Wii U move name in clean Gothic (auto-fit width, zero clipping).
-			const char* moveName = Smash4Online::CssMiiSpecialMoveName(s4.cssMiiSpecialsClass, r, moveIdx);
+			const char* moveName = Smash4Online::CssMiiSpecialMoveName(miiClass, r, moveIdx);
 			const float nameX0 = std::round(digColX0 + digColW + 4.0f * v.sc);
 			const float nameX1 = std::round(rl.rightArrowRect.x0 - 2.0f * v.sc);
 			const float availNameW = std::max(40.0f * v.sc, nameX1 - nameX0);
@@ -2631,6 +2628,96 @@ namespace
 				ImVec2(nameX0, std::round(rCy - nsz.y * 0.5f)),
 				nameCol, moveName, nullptr, 225);
 			v.dl->PopClipRect();
+		}
+	}
+
+	void RenderCssMiiSpecialsPill(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	{
+		static bool s_prevMouseHoveredBadge = false;
+		static std::array<bool, 4> s_prevOfflineMouseHovered{};
+
+		if (s4.onOnlineCss)
+		{
+			s_prevOfflineMouseHovered.fill(false);
+			if (!s4.cssMiiSpecialsVisible || !s4.cssSceneVisible ||
+			    s4.codePrompt != Smash4Online::CodePromptKind::None || s4.bootJoinCurtainAlpha > 0.05f)
+			{
+				s_prevMouseHoveredBadge = false;
+				return;
+			}
+			const auto layout = Smash4Online::ComputeCssMiiSpecialsLayout(
+				s4.inRoomMode,
+				s4.cssMiiSpecialsPanelSlot,
+				v.gx,
+				v.gy,
+				v.gw,
+				v.gh,
+				v.sc,
+				s4.cssMiiSpecialsHasTeamFlag);
+			const bool readOnly = s4.cssMiiSpecialsReadOnly;
+			const bool pickerOpen = !readOnly && s4.cssMiiSpecialsPickerOpen;
+			const bool allowMouse = !readOnly && !s4.quickChatOpen && !s4.roomBarFocused &&
+				!ForGloryOnline::OnlineChatUi::IsTyping();
+			RenderCssMiiSpecialsCard(
+				v, layout, readOnly, pickerOpen, s4.cssMiiSpecialsBadgeHovered, allowMouse,
+				/*allowOutsideClickClose=*/true, s4.cssMiiSpecialsClass, s4.cssMiiSpecials,
+				s4.cssMiiSpecialsFocusedSlot, /*offlineSlotIdx=*/-1, s_prevMouseHoveredBadge);
+			return;
+		}
+
+		s_prevMouseHoveredBadge = false;
+		if (s4.offlineCssSceneKind == Smash4Online::OfflineCssSceneKind::None ||
+		    s4.codePrompt != Smash4Online::CodePromptKind::None ||
+		    s4.bootJoinCurtainAlpha > 0.05f)
+		{
+			s_prevOfflineMouseHovered.fill(false);
+			return;
+		}
+
+		const int maxSlots = Smash4Online::MaxOfflineMiiSpecialsSlots(s4.offlineCssSceneKind);
+		std::array<Smash4Online::CssMiiSpecialsLayout, 4> layouts{};
+		const ImVec2 mp = ImGui::GetMousePos();
+		bool mouseInsideAnyOfflineUi = false;
+		for (int s = 0; s < maxSlots; ++s)
+		{
+			const auto& slot = s4.offlineCssMiiSpecials[static_cast<size_t>(s)];
+			if (!slot.visible)
+			{
+				s_prevOfflineMouseHovered[static_cast<size_t>(s)] = false;
+				continue;
+			}
+			layouts[static_cast<size_t>(s)] = Smash4Online::ComputeOfflineCssMiiSpecialsLayout(
+				s4.offlineCssSceneKind,
+				slot.panelSlot,
+				v.gx, v.gy, v.gw, v.gh, v.sc,
+				s4.offlineCssMiiSpecialsHasTeamFlag,
+				slot.panelCenterNormX);
+			const auto& L = layouts[static_cast<size_t>(s)];
+			if (L.badgeRect.Contains(mp.x, mp.y, 2.0f * v.sc) ||
+			    (slot.pickerOpen && L.pickerRect.Contains(mp.x, mp.y)))
+			{
+				mouseInsideAnyOfflineUi = true;
+			}
+		}
+
+		const bool allowMouse = !ForGloryOnline::OnlineChatUi::IsTyping();
+		for (int s = 0; s < maxSlots; ++s)
+		{
+			const auto& slot = s4.offlineCssMiiSpecials[static_cast<size_t>(s)];
+			if (!slot.visible)
+				continue;
+			RenderCssMiiSpecialsCard(
+				v, layouts[static_cast<size_t>(s)],
+				/*readOnly=*/false,
+				slot.pickerOpen,
+				slot.badgeHovered,
+				allowMouse,
+				/*allowOutsideClickClose=*/!mouseInsideAnyOfflineUi,
+				slot.miiClass,
+				slot.specials,
+				slot.focusedSlot,
+				s,
+				s_prevOfflineMouseHovered[static_cast<size_t>(s)]);
 		}
 	}
 

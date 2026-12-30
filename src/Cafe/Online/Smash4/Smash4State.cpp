@@ -387,6 +387,13 @@ namespace Smash4Online::Detail
 	bool g_cssMiiSpecialsGuestWritePending = false;
 	std::vector<PendingCssMiiSpecialsUiEvent> g_pendingCssMiiSpecialsEvents;
 	std::atomic<bool> g_cssMiiSpecialsPickerOrQueueActive{ false };
+	std::array<OfflineCssMiiSlotState, kMaxOfflineMiiSpecialsSlots> g_offlineCssMiiSlots{};
+	std::atomic<bool> g_offlineCssMiiActive{ false };
+	std::atomic<bool> g_offlineCssMiiHasVisibleBadge{ false };
+	std::atomic<bool> g_offlineCssAnyPickerOpen{ false };
+	OfflineCssSceneKind g_offlineCssSceneKind = OfflineCssSceneKind::None;
+	uint32_t g_offlineCssSceneThis = 0u;
+	bool g_offlineCssHasTeamFlag = false;
 #endif
 	uint8_t g_rememberedRoomHandicapIdx = 0u;
 	RoomHandicapCssTracker g_roomHandicapCssTracker{};

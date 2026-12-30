@@ -23191,6 +23191,268 @@ namespace
 
 		std::printf("  [PASS] Suite 98: 0.3.30 Single-Starter Room Stage Strike Auto-Decide & Room Bar Native-Rules Focus\n");
 	}
+
+	void TestBug407OfflineAndTrainingCssMiiSpecials()
+	{
+		using namespace Smash4Online;
+
+		// 1. Offline CSS scene classification (vtable primary + scene name fallback; strict non-CSS isolation).
+		BFG_CHECK(ClassifyOfflineCssScene("CharacterSelectNormalScene", 0u) == OfflineCssSceneKind::Normal);
+		BFG_CHECK(ClassifyOfflineCssScene("CharacterSelectMelee8Scene", 0u) == OfflineCssSceneKind::Melee8);
+		BFG_CHECK(ClassifyOfflineCssScene("CharacterSelectTrainingScene", 0u) == OfflineCssSceneKind::Training);
+		BFG_CHECK(ClassifyOfflineCssScene("StaleSceneName", kVaVtableCssNormal) == OfflineCssSceneKind::Normal);
+		BFG_CHECK(ClassifyOfflineCssScene("StaleSceneName", kVaVtableCssMelee8) == OfflineCssSceneKind::Melee8);
+		BFG_CHECK(ClassifyOfflineCssScene("StaleSceneName", kVaVtableCssTraining) == OfflineCssSceneKind::Training);
+		BFG_CHECK(ClassifyOfflineCssScene("CharacterSelectNormalScene", 0x10005420u) == OfflineCssSceneKind::None);
+		BFG_CHECK(ClassifyOfflineCssScene("CharacterSelectSimpleScene", 0u) == OfflineCssSceneKind::None);
+		BFG_CHECK(ClassifyOfflineCssScene("CharacterSelectAllStarScene", 0u) == OfflineCssSceneKind::None);
+		BFG_CHECK(ClassifyOfflineCssScene("StageSelectScene", 0u) == OfflineCssSceneKind::None);
+		BFG_CHECK(ClassifyOfflineCssScene("MenuButtonSequenceScene", 0u) == OfflineCssSceneKind::None);
+		BFG_CHECK(ClassifyOfflineCssScene("MeleeScene", 0u) == OfflineCssSceneKind::None);
+		BFG_CHECK(ClassifyOfflineCssScene("", 0u) == OfflineCssSceneKind::None);
+
+		BFG_CHECK(MaxOfflineMiiSpecialsSlots(OfflineCssSceneKind::Normal) == 4);
+		BFG_CHECK(MaxOfflineMiiSpecialsSlots(OfflineCssSceneKind::Melee8) == 4);
+		BFG_CHECK(MaxOfflineMiiSpecialsSlots(OfflineCssSceneKind::Training) == 1);
+		BFG_CHECK(MaxOfflineMiiSpecialsSlots(OfflineCssSceneKind::None) == 0);
+
+		// 2. Visibility & input gates across Local Smash 1P-4P (Normal/Melee8) + Training Mode (slot 0 only)
+		//    with strict non-Mii, non-CSS, and online isolation.
+		for (int s = 0; s < 4; ++s)
+		{
+			for (uint8_t miiFid : { uint8_t{ 1u }, uint8_t{ 2u }, uint8_t{ 3u } })
+			{
+				BFG_CHECK(ShouldShowOfflineCssMiiSpecialsPill(
+					OfflineCssSceneKind::Normal, s, /*onlineCssSession=*/false,
+					/*inMeleeScene=*/false, /*inRuleFlow=*/false, /*nativePopup=*/false,
+					CodePromptKind::None, /*slotKind=*/2u, /*coinPlaced=*/true, miiFid, /*subDialogOpen=*/false));
+				BFG_CHECK(ShouldShowOfflineCssMiiSpecialsPill(
+					OfflineCssSceneKind::Melee8, s, false, false, false, false,
+					CodePromptKind::None, 2u, true, miiFid, false));
+				BFG_CHECK(CanProcessOfflineCssMiiSpecialsInput(
+					OfflineCssSceneKind::Normal, s, false, false, false, false,
+					CodePromptKind::None, 2u, true, miiFid, false, false, false));
+				BFG_CHECK(CanProcessOfflineCssMiiSpecialsInput(
+					OfflineCssSceneKind::Melee8, s, false, false, false, false,
+					CodePromptKind::None, 2u, true, miiFid, false, false, false));
+			}
+		}
+		// Training Mode: P1 (slot 0) allowed for all 3 Mii classes; CPU slot 1 and slots 2..3 strictly rejected.
+		for (uint8_t miiFid : { uint8_t{ 1u }, uint8_t{ 2u }, uint8_t{ 3u } })
+		{
+			BFG_CHECK(ShouldShowOfflineCssMiiSpecialsPill(
+				OfflineCssSceneKind::Training, 0, false, false, false, false,
+				CodePromptKind::None, 2u, true, miiFid, false));
+			BFG_CHECK(CanProcessOfflineCssMiiSpecialsInput(
+				OfflineCssSceneKind::Training, 0, false, false, false, false,
+				CodePromptKind::None, 2u, true, miiFid, false, false, false));
+			BFG_CHECK(!ShouldShowOfflineCssMiiSpecialsPill(
+				OfflineCssSceneKind::Training, 1, false, false, false, false,
+				CodePromptKind::None, 2u, true, miiFid, false));
+			BFG_CHECK(!CanProcessOfflineCssMiiSpecialsInput(
+				OfflineCssSceneKind::Training, 1, false, false, false, false,
+				CodePromptKind::None, 2u, true, miiFid, false, false, false));
+		}
+		// Non-Mii, CPU/Empty, unplaced coin, sub-dialog open, non-CSS, online bleed, and rollback strictly blocked.
+		BFG_CHECK(!ShouldShowOfflineCssMiiSpecialsPill(
+			OfflineCssSceneKind::Normal, 0, false, false, false, false, CodePromptKind::None, 2u, true, 4u, false));
+		BFG_CHECK(!ShouldShowOfflineCssMiiSpecialsPill(
+			OfflineCssSceneKind::Normal, 0, false, false, false, false, CodePromptKind::None, 2u, true, 0u, false));
+		BFG_CHECK(!ShouldShowOfflineCssMiiSpecialsPill(
+			OfflineCssSceneKind::Normal, 0, false, false, false, false, CodePromptKind::None, 2u, true, 0xFFu, false));
+		BFG_CHECK(!ShouldShowOfflineCssMiiSpecialsPill(
+			OfflineCssSceneKind::Normal, 0, false, false, false, false, CodePromptKind::None, 3u, true, 1u, false));
+		BFG_CHECK(!ShouldShowOfflineCssMiiSpecialsPill(
+			OfflineCssSceneKind::Normal, 0, false, false, false, false, CodePromptKind::None, 1u, true, 1u, false));
+		BFG_CHECK(!ShouldShowOfflineCssMiiSpecialsPill(
+			OfflineCssSceneKind::Normal, 0, false, false, false, false, CodePromptKind::None, 2u, false, 1u, false));
+		BFG_CHECK(!ShouldShowOfflineCssMiiSpecialsPill(
+			OfflineCssSceneKind::Normal, 0, false, false, false, false, CodePromptKind::None, 2u, true, 1u, true));
+		BFG_CHECK(!ShouldShowOfflineCssMiiSpecialsPill(
+			OfflineCssSceneKind::Normal, 0, /*onlineCssSession=*/true, false, false, false, CodePromptKind::None, 2u, true, 1u, false));
+		BFG_CHECK(!ShouldShowOfflineCssMiiSpecialsPill(
+			OfflineCssSceneKind::None, 0, false, false, false, false, CodePromptKind::None, 2u, true, 1u, false));
+		BFG_CHECK(!ShouldShowOfflineCssMiiSpecialsPill(
+			OfflineCssSceneKind::Normal, 0, false, /*inMeleeScene=*/true, false, false, CodePromptKind::None, 2u, true, 1u, false));
+		BFG_CHECK(!ShouldShowOfflineCssMiiSpecialsPill(
+			OfflineCssSceneKind::Normal, 0, false, false, /*inRuleFlow=*/true, false, CodePromptKind::None, 2u, true, 1u, false));
+		BFG_CHECK(!ShouldShowOfflineCssMiiSpecialsPill(
+			OfflineCssSceneKind::Normal, 0, false, false, false, /*nativePopup=*/true, CodePromptKind::None, 2u, true, 1u, false));
+		BFG_CHECK(!CanProcessOfflineCssMiiSpecialsInput(
+			OfflineCssSceneKind::Normal, 0, false, false, false, false, CodePromptKind::None, 2u, true, 1u, false,
+			/*rollbackActive=*/true, false));
+		BFG_CHECK(!CanProcessOfflineCssMiiSpecialsInput(
+			OfflineCssSceneKind::Normal, 0, false, false, false, false, CodePromptKind::None, 2u, true, 1u, false,
+			false, /*rollbackResimulating=*/true));
+
+		// 3. READY TO FIGHT! banner hide predicate: hidden whenever ANY offline picker is open,
+		//    immediately restored when all pickers close, and never active in online/non-CSS.
+		BFG_CHECK(ShouldHideOfflineCssReadyBanner(false, OfflineCssSceneKind::Normal, true));
+		BFG_CHECK(ShouldHideOfflineCssReadyBanner(false, OfflineCssSceneKind::Melee8, true));
+		BFG_CHECK(ShouldHideOfflineCssReadyBanner(false, OfflineCssSceneKind::Training, true));
+		BFG_CHECK(!ShouldHideOfflineCssReadyBanner(false, OfflineCssSceneKind::Normal, false));
+		BFG_CHECK(!ShouldHideOfflineCssReadyBanner(false, OfflineCssSceneKind::Training, false));
+		BFG_CHECK(!ShouldHideOfflineCssReadyBanner(true, OfflineCssSceneKind::Normal, true));
+		BFG_CHECK(!ShouldHideOfflineCssReadyBanner(false, OfflineCssSceneKind::None, true));
+
+		// 4. Multi-controller retail padSlot mapping (Vpad, Kpad 0..6, GameCube 0..7).
+		BFG_CHECK(ResolveOfflineRetailPadSlot(LocalPadSource::Vpad, 0) == 0);
+		BFG_CHECK(ResolveOfflineRetailPadSlot(LocalPadSource::Vpad, 1) == -1);
+		BFG_CHECK(ResolveOfflineRetailPadSlot(LocalPadSource::Kpad, 0) == 2);
+		BFG_CHECK(ResolveOfflineRetailPadSlot(LocalPadSource::Kpad, 3) == 5);
+		BFG_CHECK(ResolveOfflineRetailPadSlot(LocalPadSource::Kpad, 7) == -1);
+		BFG_CHECK(ResolveOfflineRetailPadSlot(LocalPadSource::GameCube, 0) == 9);
+		BFG_CHECK(ResolveOfflineRetailPadSlot(LocalPadSource::GameCube, 3) == 12);
+		BFG_CHECK(ResolveOfflineRetailPadSlot(LocalPadSource::GameCube, 7) == 16);
+		BFG_CHECK(ResolveOfflineRetailPadSlot(LocalPadSource::GameCube, 8) == -1);
+
+		// 5. 4-player Local Smash independent per-slot picker + specials hotswap & MatchPlayerSetup launch application
+		//    (Brawler 2122, Swordfighter 1332, Gunner 1111 overriding saved 2122, non-Mii Mario untouched).
+		std::array<CssMiiSpecialsPickerState, 4> pickers{};
+		std::array<smash4_online::CssMiiSpecialsOverride, 4> overrides{};
+		(void)overrides[0].sync_selection(true, 1u, 0u, { 0u, 0u, 0u, 0u }, nullptr); // P1 Brawler starts 1111
+		(void)overrides[1].sync_selection(true, 2u, 1u, { 0u, 0u, 0u, 0u }, nullptr); // P2 Swordfighter starts 1111
+		(void)overrides[2].sync_selection(true, 3u, 2u, { 1u, 0u, 1u, 1u }, nullptr); // P3 Gunner starts 2122
+		overrides[3].clear();                                                          // P4 Mario (non-Mii)
+
+		// P1 opens via badge + A and sets 2122 ({1,0,1,1}); P2 opens via D-Pad and sets 1332 ({0,2,2,1}).
+		auto st0 = pickers[0].StepController(true, true, kCssMiiPickerBtnA, 0u, overrides[0].focused_slot);
+		BFG_CHECK(st0.action == CssMiiSpecialsPickerAction::Open && pickers[0].open);
+		BFG_CHECK(overrides[0].cycle_slot(0u, +1, true, false)); // 2111
+		BFG_CHECK(overrides[0].cycle_slot(2u, +1, true, false)); // 2121
+		BFG_CHECK(overrides[0].cycle_slot(3u, +1, true, false)); // 2122
+		BFG_CHECK((overrides[0].specials == std::array<uint8_t, 4>{ 1u, 0u, 1u, 1u }));
+
+		auto st1 = pickers[1].StepController(true, false, kCssMiiPickerBtnDown, kCssMiiPickerBtnDown, overrides[1].focused_slot);
+		BFG_CHECK(st1.action == CssMiiSpecialsPickerAction::Open && pickers[1].open);
+		BFG_CHECK(overrides[1].cycle_slot(1u, -1, true, false)); // 1311
+		BFG_CHECK(overrides[1].cycle_slot(2u, -1, true, false)); // 1331
+		BFG_CHECK(overrides[1].cycle_slot(3u, +1, true, false)); // 1332
+		BFG_CHECK((overrides[1].specials == std::array<uint8_t, 4>{ 0u, 2u, 2u, 1u }));
+
+		// Closing P1 while P2 is open MUST keep READY TO FIGHT! hidden until P2 closes too.
+		st0 = pickers[0].StepController(true, false, kCssMiiPickerBtnB, 0u, overrides[0].focused_slot);
+		BFG_CHECK(st0.action == CssMiiSpecialsPickerAction::Close && !pickers[0].open);
+		BFG_CHECK(ShouldHideOfflineCssReadyBanner(false, OfflineCssSceneKind::Normal, pickers[0].open || pickers[1].open));
+		st1 = pickers[1].StepController(true, false, kCssMiiPickerBtnA, 0u, overrides[1].focused_slot);
+		BFG_CHECK(st1.action == CssMiiSpecialsPickerAction::Close && !pickers[1].open);
+		BFG_CHECK(!ShouldHideOfflineCssReadyBanner(false, OfflineCssSceneKind::Normal, pickers[0].open || pickers[1].open));
+
+		// P3 Gunner edits baseline 2122 down to 1111 ({0,0,0,0}) and verifies active override still writes 1111!
+		BFG_CHECK(overrides[2].cycle_slot(0u, -1, true, false));
+		BFG_CHECK(overrides[2].cycle_slot(2u, -1, true, false));
+		BFG_CHECK(overrides[2].cycle_slot(3u, -1, true, false));
+		BFG_CHECK(overrides[2].active && (overrides[2].specials == std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u }));
+
+		// Build synthetic MatchPlayerSetup[4] buffers and verify ApplyOfflineMiiSpecialsToMatchPlayerBuf.
+		std::array<std::array<uint8_t, 0x3A0u>, 4> mpBufs{};
+		for (auto& b : mpBufs)
+			b.fill(0u);
+		// Slot 0: Human Mii Brawler (initially 1111) -> expects 2122
+		mpBufs[0][0x00u] = 1u; mpBufs[0][0x01u] = 0u; mpBufs[0][0x02u] = 0u; mpBufs[0][0x65u] = 1u;
+		// Slot 1: Human Mii Swordfighter (initially 1111) -> expects 1332
+		mpBufs[1][0x00u] = 2u; mpBufs[1][0x01u] = 1u; mpBufs[1][0x02u] = 0u; mpBufs[1][0x65u] = 1u;
+		// Slot 2: Human Mii Gunner (initially 2122 from save) -> expects 1111 ({0,0,0,0})
+		mpBufs[2][0x00u] = 3u; mpBufs[2][0x01u] = 2u; mpBufs[2][0x02u] = 0u; mpBufs[2][0x65u] = 1u;
+		mpBufs[2][0x1D0u] = 1u; mpBufs[2][0x1D1u] = 0u; mpBufs[2][0x1D2u] = 1u; mpBufs[2][0x1D3u] = 1u;
+		// Slot 3: Human Mario (non-Mii, sentinel specials 2,2,2,2) -> MUST stay untouched!
+		mpBufs[3][0x00u] = 4u; mpBufs[3][0x01u] = 3u; mpBufs[3][0x02u] = 0u; mpBufs[3][0x65u] = 0u;
+		mpBufs[3][0x1D0u] = 2u; mpBufs[3][0x1D1u] = 2u; mpBufs[3][0x1D2u] = 2u; mpBufs[3][0x1D3u] = 2u;
+
+		BFG_CHECK(ApplyOfflineMiiSpecialsToMatchPlayerBuf(mpBufs[0].data(), mpBufs[0].size(), overrides[0]));
+		BFG_CHECK(ApplyOfflineMiiSpecialsToMatchPlayerBuf(mpBufs[1].data(), mpBufs[1].size(), overrides[1]));
+		BFG_CHECK(ApplyOfflineMiiSpecialsToMatchPlayerBuf(mpBufs[2].data(), mpBufs[2].size(), overrides[2]));
+		BFG_CHECK(!ApplyOfflineMiiSpecialsToMatchPlayerBuf(mpBufs[3].data(), mpBufs[3].size(), overrides[3]));
+		BFG_CHECK(!ApplyOfflineMiiSpecialsToMatchPlayerBuf(mpBufs[3].data(), mpBufs[3].size(), overrides[0])); // non-Mii guard
+
+		BFG_CHECK(mpBufs[0][0x1D0u] == 1u && mpBufs[0][0x1D1u] == 0u && mpBufs[0][0x1D2u] == 1u && mpBufs[0][0x1D3u] == 1u);
+		BFG_CHECK(mpBufs[1][0x1D0u] == 0u && mpBufs[1][0x1D1u] == 2u && mpBufs[1][0x1D2u] == 2u && mpBufs[1][0x1D3u] == 1u);
+		BFG_CHECK(mpBufs[2][0x1D0u] == 0u && mpBufs[2][0x1D1u] == 0u && mpBufs[2][0x1D2u] == 0u && mpBufs[2][0x1D3u] == 0u);
+		BFG_CHECK(mpBufs[3][0x1D0u] == 2u && mpBufs[3][0x1D1u] == 2u && mpBufs[3][0x1D2u] == 2u && mpBufs[3][0x1D3u] == 2u);
+
+		// CPU Mii slot (Training dummy / Local CPU), Absent slot, and mismatched Mii class strictly untouched!
+		std::array<uint8_t, 0x3A0u> cpuMii{};
+		cpuMii[0x00u] = 1u; cpuMii[0x01u] = 0u; cpuMii[0x02u] = 1u; cpuMii[0x65u] = 1u;
+		BFG_CHECK(!ApplyOfflineMiiSpecialsToMatchPlayerBuf(cpuMii.data(), cpuMii.size(), overrides[0]));
+		BFG_CHECK(cpuMii[0x1D0u] == 0u);
+		cpuMii[0x02u] = 2u; // Absent
+		BFG_CHECK(!ApplyOfflineMiiSpecialsToMatchPlayerBuf(cpuMii.data(), cpuMii.size(), overrides[0]));
+		cpuMii[0x02u] = 0u; cpuMii[0x00u] = 3u; cpuMii[0x01u] = 2u; // Gunner != Brawler override
+		BFG_CHECK(!ApplyOfflineMiiSpecialsToMatchPlayerBuf(cpuMii.data(), cpuMii.size(), overrides[0]));
+
+		// Packed non-contiguous 8-entry MatchPlayerSetup table (e.g. P1 Mario at mp[0] port=0, P2 empty,
+		// P3 Mii Gunner packed into mp[1] port=2, P4 CPU Mii Brawler at mp[2] port=0, P5 8P Mii at mp[3] port=4):
+		// ApplyOfflineMiiSpecialsToMatchPlayerTable MUST match strictly by retail kMpPortIndexOff (+0x03).
+		{
+			std::vector<uint8_t> packedTable(8u * 0x3A0u, 0u);
+			auto entry = [&](size_t idx) -> uint8_t* { return packedTable.data() + idx * 0x3A0u; };
+			// mp[0]: CSS slot 0 (Human Mii Brawler, port=0 -> applies overrides[0] = 2122)
+			entry(0)[0x00u] = 1u; entry(0)[0x02u] = 0u; entry(0)[0x03u] = 0u; entry(0)[0x04u] = 0u; entry(0)[0x65u] = 1u;
+			// mp[1]: CSS slot 2 (Human Mii Gunner packed past empty P2, port=2 -> applies overrides[2] = 1111 over 2122)
+			entry(1)[0x00u] = 3u; entry(1)[0x02u] = 0u; entry(1)[0x03u] = 2u; entry(1)[0x04u] = 1u; entry(1)[0x65u] = 1u;
+			entry(1)[0x1D0u] = 1u; entry(1)[0x1D1u] = 0u; entry(1)[0x1D2u] = 1u; entry(1)[0x1D3u] = 1u;
+			// mp[2]: CSS slot 1 (CPU Mii Swordfighter, port=1 -> MUST stay untouched at 2,2,2,2)
+			entry(2)[0x00u] = 2u; entry(2)[0x02u] = 1u; entry(2)[0x03u] = 1u; entry(2)[0x04u] = 2u; entry(2)[0x65u] = 1u;
+			entry(2)[0x1D0u] = 2u; entry(2)[0x1D1u] = 2u; entry(2)[0x1D2u] = 2u; entry(2)[0x1D3u] = 2u;
+			// mp[3]: 8P CSS slot 4 (Human Mii Brawler, port=4 >= kMaxOfflineMiiSpecialsSlots -> MUST stay untouched)
+			entry(3)[0x00u] = 1u; entry(3)[0x02u] = 0u; entry(3)[0x03u] = 4u; entry(3)[0x04u] = 3u; entry(3)[0x65u] = 1u;
+			entry(3)[0x1D0u] = 2u; entry(3)[0x1D1u] = 1u; entry(3)[0x1D2u] = 0u; entry(3)[0x1D3u] = 2u;
+			for (size_t i = 4u; i < 8u; ++i)
+				entry(i)[0x02u] = 2u; // Absent
+
+			const uint32_t applied = ApplyOfflineMiiSpecialsToMatchPlayerTable(
+				packedTable.data(), 8u, 0x3A0u, overrides);
+			BFG_CHECK(applied == 2u);
+			BFG_CHECK(entry(0)[0x1D0u] == 1u && entry(0)[0x1D1u] == 0u && entry(0)[0x1D2u] == 1u && entry(0)[0x1D3u] == 1u);
+			BFG_CHECK(entry(1)[0x1D0u] == 0u && entry(1)[0x1D1u] == 0u && entry(1)[0x1D2u] == 0u && entry(1)[0x1D3u] == 0u);
+			BFG_CHECK(entry(2)[0x1D0u] == 2u && entry(2)[0x1D1u] == 2u && entry(2)[0x1D2u] == 2u && entry(2)[0x1D3u] == 2u);
+			BFG_CHECK(entry(3)[0x1D0u] == 2u && entry(3)[0x1D1u] == 1u && entry(3)[0x1D2u] == 0u && entry(3)[0x1D3u] == 2u);
+		}
+
+		// 6. Offline layout & Lumen hit-testing across Normal (FFA + Teams), Training (live anchor), and Melee8.
+		for (int s = 0; s < 4; ++s)
+		{
+			const auto Lffa = ComputeOfflineCssMiiSpecialsLayout(
+				OfflineCssSceneKind::Normal, s, 0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f, false, -1.0f);
+			const auto Lref = ComputeCssMiiSpecialsLayout(true, s, 0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f, false);
+			BFG_CHECK(std::fabs(Lffa.badgeRect.x0 - Lref.badgeRect.x0) < 0.01f);
+			BFG_CHECK(std::fabs(Lffa.pickerRect.x1 - Lref.pickerRect.x1) < 0.01f);
+			const float cx = (Lffa.badgeRect.x0 + Lffa.badgeRect.x1) * 0.5f;
+			const float cy = (Lffa.badgeRect.y0 + Lffa.badgeRect.y1) * 0.5f;
+			BFG_CHECK(HitTestOfflineCssMiiSpecialsBadgeByLumenCursor(
+				OfflineCssSceneKind::Normal, s, cx, cy, false, -1.0f));
+
+			// Teams Local Smash: top-left Team Flag strictly clear of badge & picker.
+			const auto Lteam = ComputeOfflineCssMiiSpecialsLayout(
+				OfflineCssSceneKind::Normal, s, 0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f, true, -1.0f);
+			const auto teamFlag = ComputeCssNativeTeamFlagRect(true, s, 0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f);
+			BFG_CHECK(!Lteam.badgeRect.Overlaps(teamFlag, 8.0f));
+			BFG_CHECK(!Lteam.pickerRect.Overlaps(teamFlag));
+
+			// Melee8 narrow cards (slots 0..3): legible picker width clamped inside viewport & valid badge hit-test.
+			const auto L8 = ComputeOfflineCssMiiSpecialsLayout(
+				OfflineCssSceneKind::Melee8, s, 0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f, false, -1.0f);
+			BFG_CHECK(L8.pickerRect.Width() >= 300.0f * 1.5f);
+			BFG_CHECK(L8.pickerRect.x0 >= 0.0f && L8.pickerRect.x1 <= 1920.0f);
+			BFG_CHECK(HitTestOfflineCssMiiSpecialsBadgeByLumenCursor(
+				OfflineCssSceneKind::Melee8, s,
+				(L8.badgeRect.x0 + L8.badgeRect.x1) * 0.5f,
+				(L8.badgeRect.y0 + L8.badgeRect.y1) * 0.5f, false, -1.0f));
+		}
+		// Training Mode live Lumen anchor (e.g. centered-left P1 card at centerNormX = 0.378f)
+		const auto Ltrain = ComputeOfflineCssMiiSpecialsLayout(
+			OfflineCssSceneKind::Training, 0, 0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f, false, 0.378f);
+		const float trainCardCenter = (Ltrain.cardRect.x0 + Ltrain.cardRect.x1) * 0.5f;
+		BFG_CHECK(std::fabs(trainCardCenter - 0.378f * 1920.0f) < 1.0f);
+		BFG_CHECK(HitTestOfflineCssMiiSpecialsBadgeByLumenCursor(
+			OfflineCssSceneKind::Training, 0,
+			(Ltrain.badgeRect.x0 + Ltrain.badgeRect.x1) * 0.5f,
+			(Ltrain.badgeRect.y0 + Ltrain.badgeRect.y1) * 0.5f, false, 0.378f));
+		BFG_CHECK(!HitTestOfflineCssMiiSpecialsBadgeByLumenCursor(
+			OfflineCssSceneKind::Training, 0, std::numeric_limits<float>::quiet_NaN(), 660.0f, false, 0.378f));
+
+		std::printf("  [PASS] Suite 99: Bug #407 Offline Local Smash (1P-4P) & Training Mode CSS Mii Specials Picker\n");
+	}
 } // namespace
 
 int main()
@@ -23488,10 +23750,13 @@ int main()
 		std::printf("[97/98] TestV0330SuddenDeathLifecycleAndTeamsTieGate...\n");
 		std::fflush(stdout);
 		TestV0330SuddenDeathLifecycleAndTeamsTieGate();
-		std::printf("[98/98] TestV0330SingleStarterRoomStageStrikeAndRoomBarFocus...\n");
+		std::printf("[98/99] TestV0330SingleStarterRoomStageStrikeAndRoomBarFocus...\n");
 		std::fflush(stdout);
 		TestV0330SingleStarterRoomStageStrikeAndRoomBarFocus();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 98 SUITES PASSED\n");
+		std::printf("[99/99] TestBug407OfflineAndTrainingCssMiiSpecials...\n");
+		std::fflush(stdout);
+		TestBug407OfflineAndTrainingCssMiiSpecials();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 99 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
