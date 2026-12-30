@@ -101,9 +101,18 @@ namespace Smash4Spectate
 		bool slow = false;
 	};
 
+	enum class SpectateMode : uint8_t
+	{
+		kNone = 0,
+		kStandaloneCli = 1,
+		kInProcessRoomWatch = 2,
+	};
+
 	struct OverlaySnapshot
 	{
 		bool active = false;
+		bool isRoomWatch = false;
+		std::string roomCode;
 		UiPillPhase phase = UiPillPhase::kHidden;
 		uint32_t currentFrame = 0u;
 		uint32_t liveEdgeFrame = 0u;
@@ -239,9 +248,48 @@ namespace Smash4Spectate
 	void RegisterBufferingRepaintCallback(BufferingRepaintCallback cb) noexcept;
 
 	bool IsEnabled() noexcept;
+	bool IsStandaloneCliMode() noexcept;
+	bool IsRoomWatchMode() noexcept;
 	bool IsActiveMatchPlayback() noexcept;
 	bool ShouldMuteAudioForCatchup() noexcept;
 	bool ShouldSkipPresentForCatchup() noexcept;
+
+	// In-process RoomWatch lifecycle (Phase A2: live room spectating inside existing Cemu-Poyo).
+	bool StartRoomWatch(const std::string& roomCode, const std::string& streamId);
+	void StopRoomWatch();
+	bool ConsumePendingRoomWatchExit(std::string* outNotice = nullptr) noexcept;
+	bool HasRoomWatchLeftCss() noexcept;
+	void NotifyRoomWatchRoomState(bool inRoom,
+	                              bool localSittingOut,
+	                              bool localWatching,
+	                              bool localInGame,
+	                              bool anyPeerInGame);
+	void OnRoomWatchSseEvent(const smash4_online::SpectateSseEvent& ev);
+	void OnRoomWatchStreamError(uint32_t httpStatus, const std::string& errorMsg, bool fatal);
+
+	// Pure host-audio mute policy for in-process RoomWatch:
+	// Keeps host audio unmuted while still on Room CSS prior to match launch (connecting or cold
+	// DLC-stage standby on CSS), mutes cleanly during match load, mid-set between-games or
+	// DLC-stage standby, buffering pauses, and fast-forward catch-up, and unmutes during active
+	// live 1x gameplay or immediately upon exiting RoomWatch.
+	inline constexpr bool ShouldMuteHostAudioForRoomWatchState(
+		bool roomWatchEnabled,
+		bool hasLaunchedAnyMatch,
+		bool matchLaunchedForCurrentGame,
+		bool matchSimStarted,
+		bool gameFinished,
+		bool dlcStageStandby,
+		bool isBuffering,
+		bool fastForwardCatchup) noexcept
+	{
+		if (!roomWatchEnabled)
+			return false;
+		if (!hasLaunchedAnyMatch && !matchLaunchedForCurrentGame)
+			return false;
+		if (!matchLaunchedForCurrentGame || !matchSimStarted || gameFinished || dlcStageStandby)
+			return true;
+		return isBuffering || fastForwardCatchup;
+	}
 
 	// Pure host-audio mute policy for live spectate: keeps host TV/Pad audio muted throughout
 	// cold boot (Title/Menu/CSS/BaseSnapshot), stage load before Frame 0, between-game resets,
@@ -339,6 +387,7 @@ namespace Smash4Spectate
 	void SetTestClockMsForTest(std::optional<uint64_t> nowMs) noexcept;
 	void SetLocalUnownedDlcStageMaskForTest(std::optional<uint8_t> unownedMask) noexcept;
 	bool IsHostAudioMutedForTest() noexcept;
+	bool StartRoomWatchForTest(const std::string& roomCode, const std::string& streamId);
 	bool PollOnceForTest(bool launchReady, bool inMatch, bool* outRequestedLaunch = nullptr, Smash4Online::MatchSetup* outSetup = nullptr);
 	bool WaitWhileBufferingForTest(uint32_t maxWaitMs);
 	bool RunEndCountdownHoldStepForTest(uint32_t maxWaitMs, bool* outNeedDisengage = nullptr);

@@ -16,6 +16,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -79,7 +80,7 @@ namespace Smash4SpectateOverlay
 
 	std::string BuildEndCountdownText(const Smash4Spectate::OverlaySnapshot& snap)
 	{
-		if (!snap.endCountdownActive)
+		if (!snap.endCountdownActive || snap.isRoomWatch)
 			return {};
 		const uint32_t sec = std::clamp<uint32_t>(snap.endCountdownSecondsLeft, 1u, 5u);
 		char buf[96]{};
@@ -95,6 +96,11 @@ namespace Smash4SpectateOverlay
 		if (snap.endCountdownActive || snap.phase != Smash4Spectate::UiPillPhase::kDlcStageStandby)
 			return {};
 		const uint32_t g = std::max<uint32_t>(1u, snap.gameNumber);
+		if (snap.isRoomWatch)
+		{
+			return "Game " + std::to_string(g) +
+			       " is on a DLC stage - waiting for the next base-stage game (or return to room)";
+		}
 		return "Game " + std::to_string(g) +
 		       " is on a DLC stage - waiting for the next base-stage game (or close to return)";
 	}
@@ -196,6 +202,50 @@ namespace Smash4SpectateOverlay
 		return !wantTextInput && rising;
 	}
 
+	bool DetectRoomWatchHoldBExit(RoomWatchHoldBTracker& tracker,
+	                              bool roomWatchActive,
+	                              bool appFocused,
+	                              bool wantTextInput,
+	                              bool catchingUpActive,
+	                              bool bDown,
+	                              uint64_t nowMs,
+	                              uint64_t holdMs) noexcept
+	{
+		if (!roomWatchActive || !appFocused || wantTextInput || catchingUpActive)
+		{
+			tracker = {};
+			return false;
+		}
+		if (!tracker.armed)
+		{
+			// Require seeing B released at least once after entering RoomWatch or cancelling catch-up
+			// so a held B button never triggers an unintended exit back to Room CSS.
+			if (!bDown)
+				tracker.armed = true;
+			tracker.holding = false;
+			tracker.holdStartMs = 0ull;
+			return false;
+		}
+		if (!bDown)
+		{
+			tracker.holding = false;
+			tracker.holdStartMs = 0ull;
+			return false;
+		}
+		if (!tracker.holding)
+		{
+			tracker.holding = true;
+			tracker.holdStartMs = nowMs;
+			return false;
+		}
+		if (nowMs >= tracker.holdStartMs && (nowMs - tracker.holdStartMs) >= holdMs)
+		{
+			tracker = {};
+			return true;
+		}
+		return false;
+	}
+
 	bool DetectEndCountdownCancelEdge(EndCountdownCancelTracker& tracker,
 	                                  bool countdownActive,
 	                                  bool wantTextInput,
@@ -246,6 +296,48 @@ namespace Smash4SpectateOverlay
 		return in.anyKeyboardKeyPressed || in.anyImGuiGamepadKeyPressed || navEdge || emuEdge || gcEdge;
 	}
 
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+	namespace
+	{
+		bool PollHostCancelButtonDown(const ImGuiIO& io) noexcept
+		{
+			if ((io.NavInputs[ImGuiNavInput_Cancel] > 0.5f) ||
+			    ImGui::IsKeyDown(ImGuiKey_GamepadFaceRight))
+			{
+				return true;
+			}
+			auto& im = InputManager::instance();
+			const size_t emuCount = std::min<size_t>(InputManager::kMaxController, 8u);
+			for (size_t i = 0u; i < emuCount; ++i)
+			{
+				const auto ec = im.get_controller(i);
+				if (ec && ec->is_b_down())
+					return true;
+			}
+#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+			if (auto provBase = im.get_api_provider(InputAPI::GameCube))
+			{
+				const auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+				for (uint32 a = 0u; a < static_cast<uint32>(GameCubeControllerProvider::kMaxAdapters); ++a)
+				{
+					if (!prov->is_connected(a))
+						continue;
+					for (uint32 p = 0u; p < static_cast<uint32>(GameCube::kNumPorts); ++p)
+					{
+						if (!prov->device_connected(a, p))
+							continue;
+						const GameCube::PadStatus pad = prov->peek(a, p);
+						if (pad.IsConnected() && (pad.buttons & GameCube::BTN_B) != 0u)
+							return true;
+					}
+				}
+			}
+#endif
+			return false;
+		}
+	} // namespace
+#endif
+
 	void RenderSpectateOverlay(const SafeRect& safe)
 	{
 #if defined(CEMU_SPECTATE_HEADLESS_TEST)
@@ -270,6 +362,24 @@ namespace Smash4SpectateOverlay
 		s_prevAppFocused = appFocused;
 		static EndCountdownCancelTracker s_countdownCancelTracker{};
 		static CatchupCancelTracker s_catchupCancelTracker{};
+		static RoomWatchHoldBTracker s_roomWatchHoldBTracker{};
+
+		const ImGuiIO& rwIo = ImGui::GetIO();
+		const bool hostBDown = PollHostCancelButtonDown(rwIo);
+		const uint64_t steadyNowMs = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count());
+		if (DetectRoomWatchHoldBExit(
+			    s_roomWatchHoldBTracker,
+			    snap.isRoomWatch,
+			    appFocused,
+			    rwIo.WantTextInput,
+			    snap.catchingUp,
+			    hostBDown,
+			    steadyNowMs))
+		{
+			Smash4Spectate::RequestExitSpectate();
+		}
 
 		const auto& pal = Smash4Theme::GetPalette();
 		const float sc = std::clamp(safe.scale, 0.55f, 3.0f);
@@ -304,9 +414,11 @@ namespace Smash4SpectateOverlay
 
 		const float badgeTextW = std::ceil(ImGui::CalcTextSize(plan.badgeLabel.c_str()).x);
 		const float badgeSlotW = plan.clickableGoLive ? (badgeTextW + 2.0f * goLivePadX) : badgeTextW;
-		const std::string viewerText = plan.viewersLabel.empty() ? std::string{} : (plan.viewersLabel + " watching");
+		const std::string viewerText = (snap.isRoomWatch || plan.viewersLabel.empty())
+			? std::string{}
+			: (plan.viewersLabel + " watching");
 		const float viewerSlotW = viewerText.empty() ? 0.0f : (gap + std::ceil(ImGui::CalcTextSize(viewerText.c_str()).x));
-		const char* exitLabel = "Exit";
+		const char* exitLabel = snap.isRoomWatch ? "Return to Room" : "Exit";
 		const float exitBtnW = std::ceil(ImGui::CalcTextSize(exitLabel).x) + 2.0f * exitBtnPadX;
 		const float totalW = 2.0f * padX + dotSlotW + badgeSlotW + viewerSlotW + gap + exitBtnW;
 		const float rowH = std::max(1.0f, ImGui::GetFontSize()) + 2.0f * exitBtnPadY;
@@ -591,44 +703,8 @@ namespace Smash4SpectateOverlay
 			else if (!catchupText.empty())
 			{
 				const ImGuiIO& io = ImGui::GetIO();
-				bool cancelBDown =
-					(io.NavInputs[ImGuiNavInput_Cancel] > 0.5f) ||
-					ImGui::IsKeyDown(ImGuiKey_GamepadFaceRight);
-				auto& im = InputManager::instance();
-				const size_t emuCount = std::min<size_t>(InputManager::kMaxController, 8u);
-				for (size_t i = 0u; i < emuCount && !cancelBDown; ++i)
-				{
-					const auto ec = im.get_controller(i);
-					if (ec && ec->is_b_down())
-						cancelBDown = true;
-				}
-#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
-				if (!cancelBDown)
-				{
-					if (auto provBase = im.get_api_provider(InputAPI::GameCube))
-					{
-						const auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-						for (uint32 a = 0u; a < static_cast<uint32>(GameCubeControllerProvider::kMaxAdapters) && !cancelBDown; ++a)
-						{
-							if (!prov->is_connected(a))
-								continue;
-							for (uint32 p = 0u; p < static_cast<uint32>(GameCube::kNumPorts); ++p)
-							{
-								if (!prov->device_connected(a, p))
-									continue;
-								const GameCube::PadStatus pad = prov->peek(a, p);
-								if (pad.IsConnected() && (pad.buttons & GameCube::BTN_B) != 0u)
-								{
-									cancelBDown = true;
-									break;
-								}
-							}
-						}
-					}
-				}
-#endif
 				const bool cancelByController =
-					DetectCatchupCancelEdge(s_catchupCancelTracker, /*catchingUpActive=*/true, io.WantTextInput, cancelBDown);
+					DetectCatchupCancelEdge(s_catchupCancelTracker, /*catchingUpActive=*/true, io.WantTextInput, hostBDown);
 
 				const char* clickHint = "Click or press B to watch here";
 				const float msgW = std::ceil(ImGui::CalcTextSize(catchupText.c_str()).x);

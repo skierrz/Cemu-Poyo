@@ -451,7 +451,7 @@ namespace Smash4Online::Detail
 			const std::string targetScene = GetCurrentSceneName();
 			if (ShouldDisarmMatchLaunchCurtainOnScene(targetScene))
 				ClearMatchLaunchTransitionCurtain();
-			const bool playbackBootActive = IsCliReplayModeEnabled() || Smash4Spectate::IsEnabled();
+			const bool playbackBootActive = IsCliReplayModeEnabled() || Smash4Spectate::IsStandaloneCliMode();
 			bool inRoomNow = false;
 			bool onlineCssNow = false;
 			{
@@ -534,7 +534,7 @@ namespace Smash4Online::Detail
 #endif
 			const auto titleBootPol = EvaluatePlaybackColdBootPolicy(
 				IsCliReplayModeEnabled(),
-				Smash4Spectate::IsEnabled(),
+				Smash4Spectate::IsStandaloneCliMode(),
 				g_bootToOnlinePending.load(std::memory_order_acquire));
 			if (targetScene == "TitleSequenceScene" &&
 			    titleBootPol.rewriteTitleToMenuSeq &&

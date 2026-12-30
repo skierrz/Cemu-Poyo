@@ -127,13 +127,21 @@ namespace Smash4Online::Detail
 		{
 			g_exitDisposition = ExitDisposition::None;
 		}
+		if (next == MatchLifecyclePhase::RoomWatching)
+		{
+			g_roomLocalReady = false;
+			g_onlineCssLock = false;
+			g_roomBarFocused = false;
+			BumpFilterSnapEpoch();
+		}
 		if (next == MatchLifecyclePhase::Searching ||
 		    next == MatchLifecyclePhase::CharPick ||
 		    next == MatchLifecyclePhase::StageStriking ||
 		    next == MatchLifecyclePhase::LaunchingMatch ||
 		    next == MatchLifecyclePhase::InMatchActive ||
 		    next == MatchLifecyclePhase::MatchEndedPendingExit ||
-		    next == MatchLifecyclePhase::ReturningToCss)
+		    next == MatchLifecyclePhase::ReturningToCss ||
+		    next == MatchLifecyclePhase::RoomWatching)
 		{
 			ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
 		}

@@ -434,6 +434,21 @@ namespace Smash4Online
 				return OnlinePlugin::HarnessResult::Ok;
 			}
 
+			if (cmd == "smash4_room_watch_start")
+			{
+				res["ok_op"] = picojson::value(StartRoomWatch());
+				FillHarnessStatusJson(res);
+				return OnlinePlugin::HarnessResult::Ok;
+			}
+
+			if (cmd == "smash4_room_watch_stop")
+			{
+				StopRoomWatch();
+				res["ok_op"] = picojson::value(true);
+				FillHarnessStatusJson(res);
+				return OnlinePlugin::HarnessResult::Ok;
+			}
+
 			if (cmd == "smash4_with_friends_choose")
 			{
 				const int opt = static_cast<int>(GetNumArg(args, "option", 1));

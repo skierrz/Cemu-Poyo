@@ -737,6 +737,8 @@ add_library(CemuBrawlOnlineCore STATIC
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendReplay.cpp>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendSpectate.h>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendSpectate.cpp>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendRoomWatch.h>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendRoomWatch.cpp>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryChatCrypto.h>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryChatCrypto.cpp>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryChatClient.h>

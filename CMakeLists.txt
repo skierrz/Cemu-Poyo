@@ -462,6 +462,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		src/Cafe/Online/ForGlory/CoreBackendFeatures.cpp
 		src/Cafe/Online/ForGlory/CoreBackendReplay.cpp
 		src/Cafe/Online/ForGlory/CoreBackendSpectate.cpp
+		src/Cafe/Online/ForGlory/CoreBackendRoomWatch.cpp
 		src/Cafe/Online/ForGlory/ForGloryChatCrypto.cpp
 		src/Cafe/Online/ForGlory/ForGloryChatClient.cpp
 		src/Cafe/Online/ForGlory/ForGloryChatText.cpp

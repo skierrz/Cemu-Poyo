@@ -1518,7 +1518,7 @@ namespace Smash4Online::Detail
 		const uint32_t bootSeq = ctx.gpr[3];
 		const auto bootPol = EvaluatePlaybackColdBootPolicy(
 			IsCliReplayModeEnabled(),
-			Smash4Spectate::IsEnabled(),
+			Smash4Spectate::IsStandaloneCliMode(),
 			g_bootToOnlinePending.load(std::memory_order_acquire));
 		if (bootPol.bypassBootSpotPass &&
 		    bootSeq >= 0x10000000u && memory_isAddressRangeAccessible(bootSeq + 0x8Cu, 4u))

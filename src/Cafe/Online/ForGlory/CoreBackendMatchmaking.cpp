@@ -1,4 +1,5 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/CoreBackendRoomWatch.h"
 #include "Cafe/Online/ForGlory/CoreBackendNatTraversal.h"
 #include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
 #include "Cafe/Online/ForGlory/ForGloryChatClient.h"
@@ -3600,6 +3601,7 @@ namespace ForGloryOnline::CoreBackend
 				Detail::g_replayFramesRecorded, /*completed=*/false, /*sendStop=*/true, /*forShutdown=*/true);
 		}
 		ForGloryOnline::GlobalChatClient().Shutdown();
+		ShutdownRoomWatch();
 		Detail::StopHttpWorker();
 		std::lock_guard lk(Detail::g_mtx);
 		if (Detail::g_initialized)

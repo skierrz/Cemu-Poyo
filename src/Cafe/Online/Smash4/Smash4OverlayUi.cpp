@@ -1127,7 +1127,7 @@ namespace
 		s_fi.onStageSelect = Smash4Online::ResolveChatAnchorOnStageSelect(
 			rankedSssActive, rankedSssSceneReady, s4.sssSceneLive, s4.cssSceneVisible, s4.state);
 		s_fi.isRoom = s4.chatIsRoom;
-		s_fi.isSpectate = s4.chatIsSpectate && Smash4Spectate::IsEnabled();
+		s_fi.isSpectate = s4.chatIsSpectate && Smash4Spectate::IsStandaloneCliMode();
 		s_fi.spectateViewerCount = s4.spectateViewerCount;
 		s_fi.spectateChatOver = s4.spectateChatOver;
 		s_fi.spectatorsListMore = s4.spectateViewersMore;
@@ -1977,6 +1977,111 @@ namespace
 			ImVec2(tx0 + padX + 2.0f * v.sc, ty0 + (th - tsz.y) * 0.5f),
 			pal.textPrimary, s4.roomRulesToast.c_str());
 		v.dl->PopClipRect();
+	}
+
+	void RenderRoomWatchOfferPill(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	{
+		if (!s4.onOnlineCss || !s4.inRoomMode || !s4.roomWatchOfferVisible || s4.roomWatchActive ||
+		    s4.codePrompt != Smash4Online::CodePromptKind::None || s4.bootJoinCurtainAlpha > 0.05f)
+		{
+			return;
+		}
+		const auto& pal = Pal();
+		const float sc = v.sc;
+		const float fontPx = ForGloryOnline::OnlineChatUi::ComputeSpectateHudFontPx(v.gh);
+		ImFont* uiFont = ImGui_GetFont(std::round(fontPx));
+		if (!uiFont)
+			uiFont = v.small ? v.small : v.med;
+		if (!uiFont)
+			return;
+
+		const float savedFontScale = uiFont->Scale;
+		const float baseSz = (uiFont->FontSize > 0.0f) ? uiFont->FontSize : 14.0f;
+		const float desiredScale = (std::fabs(baseSz - fontPx) <= 0.6f)
+			? 1.0f
+			: std::clamp(fontPx / baseSz, 0.45f, 2.5f);
+		uiFont->Scale = savedFontScale * desiredScale;
+		ImGui::PushFont(uiFont);
+
+		const float padX = std::round(11.0f * sc);
+		const float padY = std::round(6.0f * sc);
+		const float btnPadX = std::round(9.0f * sc);
+		const float btnPadY = std::max(2.0f, std::round(2.5f * sc));
+		const float gap = std::round(8.0f * sc);
+		const std::string statusText = !s4.roomWatchOfferLabel.empty()
+			? s4.roomWatchOfferLabel
+			: (s4.roomWatchOfferDisabled
+				? std::string("Match in progress (Spectating off)")
+				: (s4.roomWatchOfferReady
+					? std::string("Match in progress")
+					: std::string("Match in progress - Connecting...")));
+		const char* watchBtnLabel = "Watch Match (Y)";
+		const float statusW = std::ceil(ImGui::CalcTextSize(statusText.c_str()).x);
+		const float btnW = s4.roomWatchOfferReady
+			? (std::ceil(ImGui::CalcTextSize(watchBtnLabel).x) + 2.0f * btnPadX)
+			: 0.0f;
+		const float totalW = 2.0f * padX + statusW + (s4.roomWatchOfferReady ? (gap + btnW) : 0.0f);
+		const float rowH = std::max(1.0f, ImGui::GetFontSize()) + 2.0f * btnPadY;
+		const float pillH = rowH + 2.0f * padY;
+
+		const auto bounds = Smash4SpectateOverlay::ComputeTopRightPillBounds(
+			{ v.gx, v.gy, v.gw, v.gh, sc }, totalW, pillH);
+
+		ImGui::SetNextWindowPos(ImVec2(bounds.x0, bounds.y0), ImGuiCond_Always);
+		ImGui::SetNextWindowSize(ImVec2(bounds.x1 - bounds.x0, bounds.y1 - bounds.y0), ImGuiCond_Always);
+		ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(14.0f / 255.0f, 16.0f / 255.0f, 22.0f / 255.0f, 0.90f));
+		ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.16f));
+		ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(242.0f / 255.0f, 244.0f / 255.0f, 248.0f / 255.0f, 1.0f));
+		ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(42.0f / 255.0f, 46.0f / 255.0f, 56.0f / 255.0f, 0.94f));
+		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(64.0f / 255.0f, 70.0f / 255.0f, 84.0f / 255.0f, 0.98f));
+		ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(78.0f / 255.0f, 84.0f / 255.0f, 100.0f / 255.0f, 1.0f));
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1.0f, 1.0f));
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+		ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, std::round(6.0f * sc));
+		ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, std::round(4.0f * sc));
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padX, padY));
+		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(btnPadX, btnPadY));
+		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap, 0.0f));
+
+		constexpr ImGuiWindowFlags kFlags =
+			ImGuiWindowFlags_NoTitleBar |
+			ImGuiWindowFlags_NoResize |
+			ImGuiWindowFlags_NoMove |
+			ImGuiWindowFlags_NoScrollbar |
+			ImGuiWindowFlags_NoScrollWithMouse |
+			ImGuiWindowFlags_NoCollapse |
+			ImGuiWindowFlags_NoSavedSettings |
+			ImGuiWindowFlags_NoFocusOnAppearing |
+			ImGuiWindowFlags_NoNav;
+
+		if (ImGui::Begin("##4GloryRoomWatchOfferPill", nullptr, kFlags))
+		{
+			const float frameH = ImGui::GetFrameHeight();
+			ImGui::AlignTextToFramePadding();
+			ImGui::PushStyleColor(
+				ImGuiCol_Text,
+				s4.roomWatchOfferDisabled
+					? ImVec4(188.0f / 255.0f, 194.0f / 255.0f, 208.0f / 255.0f, 1.0f)
+					: ImVec4(242.0f / 255.0f, 244.0f / 255.0f, 248.0f / 255.0f, 1.0f));
+			ImGui::TextUnformatted(statusText.c_str());
+			ImGui::PopStyleColor();
+
+			if (s4.roomWatchOfferReady)
+			{
+				ImGui::SameLine(0.0f, gap);
+				ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(pal.accentGold));
+				ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(245.0f / 255.0f, 198.0f / 255.0f, 92.0f / 255.0f, 0.42f));
+				if (ImGui::Button(watchBtnLabel, ImVec2(btnW, frameH)))
+					(void)Smash4Online::StartRoomWatch();
+				ImGui::PopStyleColor(2);
+			}
+		}
+		ImGui::End();
+		ImGui::PopStyleVar(8);
+		ImGui::PopStyleColor(6);
+		ImGui::PopFont();
+		uiFont->Scale = savedFontScale;
 	}
 
 	void RenderRoomKickBar(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
@@ -2873,6 +2978,7 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	RenderRankedCharPickStatusStrip(v, s4);
 	RenderRoomRulesToast(v, s4);
 	RenderRoomKickBar(v, s4);
+	RenderRoomWatchOfferPill(v, s4);
 	RenderPairedHoldZPrompt(v, s4);
 	RenderCssHoldZDisconnectHint(v, s4);
 

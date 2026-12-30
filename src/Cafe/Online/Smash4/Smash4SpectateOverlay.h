@@ -56,6 +56,13 @@ namespace Smash4SpectateOverlay
 		bool prevCancelButtonDown = false;
 	};
 
+	struct RoomWatchHoldBTracker
+	{
+		bool armed = false;
+		bool holding = false;
+		uint64_t holdStartMs = 0ull;
+	};
+
 	struct EndCountdownInputSnapshot
 	{
 		bool anyKeyboardKeyPressed = false;
@@ -87,6 +94,14 @@ namespace Smash4SpectateOverlay
 	                             bool catchingUpActive,
 	                             bool wantTextInput,
 	                             bool cancelButtonDown) noexcept;
+	bool DetectRoomWatchHoldBExit(RoomWatchHoldBTracker& tracker,
+	                              bool roomWatchActive,
+	                              bool appFocused,
+	                              bool wantTextInput,
+	                              bool catchingUpActive,
+	                              bool bDown,
+	                              uint64_t nowMs,
+	                              uint64_t holdMs = 500ull) noexcept;
 	bool DetectEndCountdownCancelEdge(EndCountdownCancelTracker& tracker,
 	                                  bool countdownActive,
 	                                  bool wantTextInput,

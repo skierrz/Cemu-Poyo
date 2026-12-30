@@ -6,6 +6,7 @@
 #include "Cafe/OS/libs/padscore/padscore.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "config/CemuConfig.h"
+#include "gui/interface/WindowSystem.h"
 #include "input/InputManager.h"
 #include "input/api/Controller.h"
 #include "input/emulated/VPADController.h"
@@ -1099,6 +1100,16 @@ namespace Smash4Online
 				return false;
 			const MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
 			const State curState = MatchLifecyclePhaseToState(curPhase);
+			if (Smash4Spectate::IsRoomWatchMode())
+			{
+				CloseCssMiiSpecialsPickerIfOpen();
+				// During in-process RoomWatch: neutralize all live host inputs to the guest.
+				// Unified 0.5s Hold-B exit across WUP-028 GC adapters and all mapped controllers
+				// is handled in Smash4SpectateOverlay::RenderSpectateOverlay via DetectRoomWatchHoldBExit.
+				hold = trig = release = 0u;
+				lx = ly = rx = ry = 0.0f;
+				return true;
+			}
 			if (curPhase == MatchLifecyclePhase::LaunchingMatch)
 			{
 				CloseCssMiiSpecialsPickerIfOpen();
@@ -2245,6 +2256,19 @@ namespace Smash4Online
 				const bool localSittingOut =
 					(inRoom && localSlot >= 0 && localSlot < static_cast<int>(rm.slots.size()) &&
 					 (rm.slots[localSlot].sittingOut || rm.slots[localSlot].watching));
+				// Sit-out room member opt-in shortcut: press Y on Room CSS while peers are in-game
+				// to enter in-process RoomWatch cleanly without needing a mouse.
+				if (inRoom && localSittingOut && (edgePress & kBtnY) != 0u &&
+				    !WindowSystem::GetWindowInfo().chat_typing.load(std::memory_order_acquire))
+				{
+					if (StartRoomWatch())
+					{
+						g_pendingCssSfx.store(1u, std::memory_order_release);
+						hold = trig = release = 0u;
+						lx = ly = rx = ry = 0.0f;
+						return true;
+					}
+				}
 				const bool inInitialAutoJoin = (cssF >= 22u && cssF <= 160u);
 				const bool inTransitionAutoJoin = (inRoom && transF > 0u && cssF >= transF && cssF <= transF + 120u);
 				const bool slotAlreadyJoined =

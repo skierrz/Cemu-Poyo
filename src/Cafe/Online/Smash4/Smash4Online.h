@@ -107,6 +107,7 @@ namespace Smash4Online
 		LaunchingMatch,      // Base snapshot restored, MatchSetup injected, loading MeleeScene
 		InMatchRollback,     // Active gameplay-only rollback (since BattleScene::OnSimStart)
 		ReturningToCss,      // Disengaging rollback -> back to zero-rollback CSS
+		RoomWatching,        // In-process RoomWatch (sit-out member watching live room match)
 	};
 
 	// Authoritative unified online match lifecycle phase (replaces scattered end-of-match /
@@ -123,6 +124,7 @@ namespace Smash4Online
 		InMatchActive,
 		MatchEndedPendingExit,
 		ReturningToCss,
+		RoomWatching,
 	};
 
 	enum class ExitDisposition : uint8_t
@@ -148,6 +150,7 @@ namespace Smash4Online
 		case MatchLifecyclePhase::InMatchActive:         return State::InMatchRollback;
 		case MatchLifecyclePhase::MatchEndedPendingExit: return State::InMatchRollback;
 		case MatchLifecyclePhase::ReturningToCss:        return State::ReturningToCss;
+		case MatchLifecyclePhase::RoomWatching:          return State::RoomWatching;
 		default:                                         return State::Disabled;
 		}
 	}
@@ -166,6 +169,7 @@ namespace Smash4Online
 		case MatchLifecyclePhase::InMatchActive:         return "in_match_active";
 		case MatchLifecyclePhase::MatchEndedPendingExit: return "match_ended_pending_exit";
 		case MatchLifecyclePhase::ReturningToCss:        return "returning_to_css";
+		case MatchLifecyclePhase::RoomWatching:          return "room_watching";
 		default:                                         return "unknown";
 		}
 	}
@@ -2094,6 +2098,11 @@ namespace Smash4Online
 
 		std::string stageStrikeLine; // e.g. "Strike 1 starter (28s): BF, FD, SV, T&C, Lylat"
 		std::string spectateLine;    // e.g. "Live spectate stream active"
+		bool roomWatchActive = false;
+		bool roomWatchOfferVisible = false;
+		bool roomWatchOfferReady = false;
+		bool roomWatchOfferDisabled = false;
+		std::string roomWatchOfferLabel;
 		std::string quickChatBanner; // transient QuickChat message banner
 		bool quickChatOpen = false;
 		int quickChatGroup = 0;
@@ -4059,6 +4068,9 @@ namespace Smash4Online
 	bool RoomSetSitOut(int slot0to7, bool sitOut);
 	bool RoomSetWatching(bool watching);
 	bool RoomKick(int slot0to7);
+	bool StartRoomWatch();
+	void StopRoomWatch();
+	bool IsRoomWatchActive() noexcept;
 
 	// Pure BrawlOnline-clear Room CSS status line builder (unit-tested in CTest).
 	inline std::string BuildRoomCssStatusLine(
@@ -4354,15 +4366,15 @@ namespace Smash4Online
 	}
 
 	// Spectator Chat mode applies ONLY to standalone Live Spectate playback clients
-	// (`Smash4Spectate::IsEnabled()`). Active players streaming/uploading their own match
-	// (`spectateUploading == true`) or non-spectate clients MUST NEVER switch into
-	// Spectator Chat mode (#396).
+	// (`Smash4Spectate::IsStandaloneCliMode()`). Active players streaming/uploading their own match
+	// (`spectateUploading == true`) and in-process RoomWatch members (who share Room Chat inside
+	// the room) MUST NEVER switch into public Spectator Chat mode (#396, Phase A2).
 	inline constexpr bool ResolveOnlineChatIsSpectate(
-		bool spectateClientEnabled, bool spectateUploading, bool spectateWatching) noexcept
+		bool standaloneSpectateEnabled, bool spectateUploading, bool spectateWatching) noexcept
 	{
 		(void)spectateUploading;
 		(void)spectateWatching;
-		return spectateClientEnabled;
+		return standaloneSpectateEnabled;
 	}
 
 	// Room-only pre-match peer packets (`S4RM`, `S4IM`) may ONLY be accepted while in an
