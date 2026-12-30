@@ -2007,21 +2007,24 @@ namespace Smash4Online::Detail
 		mr.gameNumber = gameNum;
 		mr.isTeamBattle = (ReadU8(kVaMatchResult + 0x02u) != 0u);
 		mr.numWinners = ReadU8(kVaMatchResult + 0x12u);
+		const uint8_t numWinTeams = ReadU8(kVaMatchResult + kMatchResultNumWinTeamsOff);
 		mr.winnerSlot = ReadU8(kVaMatchResult + 0x22u);
 		mr.winnerTeam = ReadU8(kVaMatchResult + 0x23u);
 		mr.displayWinnerSlot = ReadU8(kVaMatchResult + 0x24u);
 		mr.lastPlaceSlot = ReadU8(kVaMatchResult + 0x25u);
 
 		const bool resultEntered = IsMatchEndResultEnteredLocked();
+		const bool inSuddenDeathAtEnd = IsMatchEndInSuddenDeathLocked();
 		NotifyMatchEndResultOutcomeLocked(endReason, mr.numWinners, mr.isTeamBattle);
 		if (ShouldDeferMatchResultLatch(
 		        endReason, mr.numWinners, mr.isTeamBattle,
-		        g_inMeleeScene.load(std::memory_order_acquire), resultEntered))
+		        g_inMeleeScene.load(std::memory_order_acquire), resultEntered,
+		        false, numWinTeams, inSuddenDeathAtEnd))
 		{
 			cemuLog_log(LogType::Force,
-				"[Smash4Online] MatchResult game={} deferring latch (endReason={} numWinners={} teams={} resultEntered={})",
+				"[Smash4Online] MatchResult game={} deferring latch (endReason={} numWinners={} numWinTeams={} teams={} resultEntered={})",
 				gameNum, static_cast<unsigned>(endReason), static_cast<unsigned>(mr.numWinners),
-				mr.isTeamBattle ? 1 : 0, resultEntered ? 1 : 0);
+				static_cast<unsigned>(numWinTeams), mr.isTeamBattle ? 1 : 0, resultEntered ? 1 : 0);
 			return;
 		}
 
@@ -2084,7 +2087,7 @@ namespace Smash4Online::Detail
 		g_lrasHoldFrames = 0;
 
 		const bool validWinner = ShouldTreatMatchWinnerValid(
-			endReason, mr.numWinners, mr.isTeamBattle, mr.winnerSlot);
+			endReason, mr.numWinners, mr.isTeamBattle, mr.winnerSlot, false, numWinTeams);
 		uint8_t activePlayerCount = 0u;
 		uint8_t matchSide0Team = 0u;
 		bool foundSide0Team = false;

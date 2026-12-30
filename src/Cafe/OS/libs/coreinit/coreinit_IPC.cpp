@@ -427,6 +427,10 @@ namespace coreinit
 			params.buffers[3] = { vec[2].baseVirt.GetMPTR(), vec[2].size.value() };
 			params.bufferCount = 4u;
 			params.hasValidTransferBuffer = true;
+			const auto& readReq = cmdBody->fsaShimBuffer.request.cmdReadFile;
+			params.zeroByteReadTransfer =
+				(vec[1].size.value() == 0u && vec[1].baseVirt.GetMPTR() != 0u &&
+				 (readReq.size.value() == 0u || readReq.count.value() == 0u));
 		}
 		else if (ipcCmd.cmdId == IPCCommandId::IOS_IOCTL)
 		{

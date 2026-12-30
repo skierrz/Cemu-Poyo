@@ -23005,6 +23005,115 @@ namespace
 
 		std::printf("  [PASS] Suite 96: 0.3.30 CSS Announcer Voiceline Leak Structural Fix (3 Surfaces)\n");
 	}
+
+	void TestV0330SuddenDeathLifecycleAndTeamsTieGate()
+	{
+		using namespace Smash4Online;
+
+		// 1) Report #402: 1v1 TIME! exact tie entering Sudden Death (endReason=1, numWinners=2,
+		//    isTeamBattle=false, inMeleeScene=true, resultEntered=false, inSuddenDeath=false):
+		//    MUST defer match result latch and disarm any unconfirmed pre-SD match-end candidate!
+		BFG_CHECK(ShouldDeferMatchResultLatch(
+			kEndReasonTimeUp, /*numWinners=*/2u, /*isTeamBattle=*/false,
+			/*inMeleeScene=*/true, /*resultEntered=*/false, /*isExactTie=*/false,
+			/*numWinTeams=*/0u, /*inSuddenDeath=*/false));
+		BFG_CHECK(!ShouldArmNativeNoResultGameEnd(
+			/*startNetSession=*/true, /*autoSkipResults=*/true, /*abortingToCss=*/false,
+			/*saltyRunback=*/false, /*needsSuddenDeath=*/true));
+
+		// 2) 2v2 Teams TIME! tie entering Sudden Death (endReason=1, numWinners=4, numWinTeams=2,
+		//    isTeamBattle=true): MUST defer latch (previously returned false and latched prematurely!)
+		//    and MUST NOT treat numWinTeams=2 as a valid winner!
+		BFG_CHECK(ShouldDeferMatchResultLatch(
+			kEndReasonTimeUp, /*numWinners=*/4u, /*isTeamBattle=*/true,
+			/*inMeleeScene=*/true, /*resultEntered=*/false, /*isExactTie=*/false,
+			/*numWinTeams=*/2u, /*inSuddenDeath=*/false));
+		BFG_CHECK(!ShouldTreatMatchWinnerValid(
+			kEndReasonTimeUp, /*numWinners=*/4u, /*isTeamBattle=*/true,
+			/*winnerSlot=*/0u, /*isExactTie=*/false, /*numWinTeams=*/2u));
+
+		// Normal 2v2 Teams win (numWinTeams=1, numWinners=2) MUST NOT defer and IS valid!
+		BFG_CHECK(!ShouldDeferMatchResultLatch(
+			kEndReasonNormalOrSdFinal, /*numWinners=*/2u, /*isTeamBattle=*/true,
+			/*inMeleeScene=*/true, /*resultEntered=*/false, /*isExactTie=*/false,
+			/*numWinTeams=*/1u, /*inSuddenDeath=*/false));
+		BFG_CHECK(ShouldTreatMatchWinnerValid(
+			kEndReasonNormalOrSdFinal, /*numWinners=*/2u, /*isTeamBattle=*/true,
+			/*winnerSlot=*/0u, /*isExactTie=*/false, /*numWinTeams=*/1u));
+
+		// 3) Full Sudden Death MatchEndResultGateState lifecycle (1v1, both autoSkip=true and false):
+		for (bool autoSkip : { true, false })
+		{
+			MatchEndResultGateState gate{};
+			// Pre-SD TIME! tie at simFrame=21808: on_sudden_death_entered() disarms candidate
+			// so should_commit_match_result() stays false throughout Sudden Death (zero log spam!).
+			gate.on_finalize_winner(21808, /*is_resim=*/false);
+			gate.on_sudden_death_entered();
+			BFG_CHECK(!gate.match_end_candidate_seen);
+			BFG_CHECK(gate.match_end_candidate_sim_frame == -1);
+			BFG_CHECK(!gate.native_no_result_armed);
+			BFG_CHECK(!gate.should_commit_match_result(
+				/*confirmed=*/21944, /*is_resim=*/false, /*rollback_active=*/true));
+
+			// BattleController Slot 0x71 during TIME! tie with needsSuddenDeath=true runs retail!
+			BFG_CHECK(gate.on_match_end_banner_state(
+				true, false, true, false, false, /*needs_sudden_death=*/true, 21820, 21818) ==
+				UpdateResultAction::kRunRetailResult);
+
+			// Sudden Death concludes at simFrame=22600 with P1 KOing P2 (inSuddenDeath=true, numWinners=1).
+			gate.on_finalize_winner(22600, /*is_resim=*/false, /*in_sudden_death=*/true);
+			BFG_CHECK(gate.match_end_candidate_seen);
+			BFG_CHECK(gate.match_end_candidate_sim_frame == 22600);
+			BFG_CHECK(gate.in_sudden_death_at_end);
+			if (autoSkip)
+				gate.on_native_no_result_armed(22600, false);
+
+			// Rollback to 22600 cancels unconfirmed SD KO and clears in_sudden_death_at_end cleanly!
+			gate.on_rollback_restore(22600);
+			BFG_CHECK(!gate.match_end_candidate_seen);
+			BFG_CHECK(!gate.in_sudden_death_at_end);
+			BFG_CHECK(!gate.native_no_result_armed);
+
+			// Confirmed SD KO at 22605 latches winner and exits cleanly to CSS!
+			gate.on_finalize_winner(22605, /*is_resim=*/false, /*in_sudden_death=*/true);
+			if (autoSkip)
+				gate.on_native_no_result_armed(22605, false);
+			BFG_CHECK(!gate.should_commit_match_result(22604, false, true));
+			BFG_CHECK(gate.should_commit_match_result(22605, false, true));
+			gate.mark_match_result_committed();
+
+			if (autoSkip)
+			{
+				gate.on_enter_result(22715, false);
+				gate.mark_native_fade_started();
+				BFG_CHECK(gate.on_update_result(
+					true, false, true, false, false, 22715, 22715, true, false, false, false, false, false) ==
+					UpdateResultAction::kTriggerDetachAndHold);
+				BFG_CHECK(gate.on_update_result(
+					false, false, true, false, false, 22715, 22715, true, false, false, false, false, /*fadeDone=*/true) ==
+					UpdateResultAction::kRunRetailResult);
+				BFG_CHECK(gate.auto_skip_finished);
+			}
+			else
+			{
+				BFG_CHECK(gate.on_match_end_banner_state(
+					true, false, true, false, false, /*needs_sudden_death=*/false, 22615, 22615) ==
+					UpdateResultAction::kTriggerDetachAndHold);
+			}
+		}
+
+		// 4) Sudden Death simultaneous double-KO (inSuddenDeath=true, numWinners=2):
+		//    MUST NOT defer latch (inSuddenDeath=true), validWinner=false, exits cleanly!
+		BFG_CHECK(!ShouldDeferMatchResultLatch(
+			kEndReasonTimeUp, /*numWinners=*/2u, /*isTeamBattle=*/false,
+			/*inMeleeScene=*/true, /*resultEntered=*/false, /*isExactTie=*/false,
+			/*numWinTeams=*/0u, /*inSuddenDeath=*/true));
+		BFG_CHECK(!ShouldTreatMatchWinnerValid(
+			kEndReasonTimeUp, /*numWinners=*/2u, /*isTeamBattle=*/false,
+			/*winnerSlot=*/0u, /*isExactTie=*/false, /*numWinTeams=*/0u));
+
+		std::printf("  [PASS] Suite 97: 0.3.30 Sudden Death Lifecycle, 2v2 Teams Tie & Rollback Gate (#402)\n");
+	}
 } // namespace
 
 int main()
@@ -23293,13 +23402,16 @@ int main()
 		std::printf("[94/95] TestV0330NonDlcOnlineCrossplayParity...\n");
 		std::fflush(stdout);
 		TestV0330NonDlcOnlineCrossplayParity();
-		std::printf("[95/96] TestV0330OptionARankedDlcGateAndIpcNativePopup...\n");
+		std::printf("[95/97] TestV0330OptionARankedDlcGateAndIpcNativePopup...\n");
 		std::fflush(stdout);
 		TestV0330OptionARankedDlcGateAndIpcNativePopup();
-		std::printf("[96/96] TestV0330CssAnnouncerLeakStructuralFix...\n");
+		std::printf("[96/97] TestV0330CssAnnouncerLeakStructuralFix...\n");
 		std::fflush(stdout);
 		TestV0330CssAnnouncerLeakStructuralFix();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 96 SUITES PASSED\n");
+		std::printf("[97/97] TestV0330SuddenDeathLifecycleAndTeamsTieGate...\n");
+		std::fflush(stdout);
+		TestV0330SuddenDeathLifecycleAndTeamsTieGate();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 97 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

@@ -1757,6 +1757,11 @@ namespace Smash4Online::Detail
 		return g_matchEndGateRuntime.gate.result_entered;
 	}
 
+	bool IsMatchEndInSuddenDeathLocked() noexcept
+	{
+		return g_matchEndGateRuntime.gate.in_sudden_death_at_end;
+	}
+
 	bool IsMatchEndPostKoDesyncSuppressedLocked(int32_t desyncFrame) noexcept
 	{
 		return ShouldSuppressPostMatchDesync(
@@ -1767,6 +1772,22 @@ namespace Smash4Online::Detail
 
 	namespace
 	{
+		bool ReadGuestInSuddenDeath(uint32_t battleCtrlPtr) noexcept
+		{
+			if (battleCtrlPtr < 0x10000000u ||
+			    !memory_isAddressRangeAccessible(battleCtrlPtr + kBattleCtrlRuleSetupPtrOff, 4u))
+			{
+				return false;
+			}
+			const uint32_t ruleSetupPtr = ReadBE32(battleCtrlPtr + kBattleCtrlRuleSetupPtrOff);
+			if (ruleSetupPtr < 0x10000000u ||
+			    !memory_isAddressRangeAccessible(ruleSetupPtr + kMatchRuleSetupInSdOff, 4u))
+			{
+				return false;
+			}
+			return ReadBE32(ruleSetupPtr + kMatchRuleSetupInSdOff) != 0u;
+		}
+
 		bool ReadGuestNeedsSuddenDeath(uint32_t battleCtrlPtr) noexcept
 		{
 			if (battleCtrlPtr < 0x10000000u ||
@@ -2240,16 +2261,49 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookFinalizeWinner(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
+		const uint32_t mrPtr = ctx.gpr[3];
 		PoyoBridge::CallOriginal(ctx);
 		if (g_state.load(std::memory_order_relaxed) == State::InMatchRollback)
 		{
 			const int32_t curSim = static_cast<int32_t>(Rollback::GetSimFrame());
 			const bool isResim = Rollback::IsResimulating();
+			bool deferForSuddenDeath = false;
+			bool hasMatchResultFields = false;
+			uint8_t endReason = 0u;
+			bool isTeam = false;
+			uint8_t numWinners = 0u;
+			uint8_t numWinTeams = 1u;
+			if (mrPtr >= 0x10000000u &&
+			    memory_isAddressRangeAccessible(mrPtr + kMatchResultIsTeamOff, 0x14u))
+			{
+				hasMatchResultFields = true;
+				endReason = memory_isAddressRangeAccessible(mrPtr + 0x127D4u, 1u)
+					? ReadU8(mrPtr + 0x127D4u)
+					: 0u;
+				isTeam = (ReadU8(mrPtr + kMatchResultIsTeamOff) != 0u);
+				numWinners = ReadU8(mrPtr + kMatchResultNumWinnersOff);
+				numWinTeams = ReadU8(mrPtr + kMatchResultNumWinTeamsOff);
+			}
+			const bool inMelee = g_inMeleeScene.load(std::memory_order_acquire);
 			std::lock_guard lk(g_mtx);
-			g_finalizeWinnerSeen = true;
-			g_matchEndGateRuntime.gate.on_sim_frame_observed(curSim);
-			g_matchEndGateRuntime.gate.on_finalize_winner(curSim, isResim);
-			CommitConfirmedMatchResultIfReadyLocked(/*forceOnExit=*/false);
+			if (hasMatchResultFields)
+			{
+				deferForSuddenDeath = ShouldDeferMatchResultLatch(
+					endReason, numWinners, isTeam, inMelee,
+					IsMatchEndResultEnteredLocked(), false, numWinTeams,
+					IsMatchEndInSuddenDeathLocked());
+			}
+			if (deferForSuddenDeath)
+			{
+				g_matchEndGateRuntime.gate.on_sudden_death_entered();
+			}
+			else
+			{
+				g_finalizeWinnerSeen = true;
+				g_matchEndGateRuntime.gate.on_sim_frame_observed(curSim);
+				g_matchEndGateRuntime.gate.on_finalize_winner(curSim, isResim);
+				CommitConfirmedMatchResultIfReadyLocked(/*forceOnExit=*/false);
+			}
 		}
 		return PoyoBridge::GuestHookAction::Return;
 	}
@@ -2264,13 +2318,29 @@ namespace Smash4Online::Detail
 			const bool isResim = Rollback::IsResimulating();
 			const bool aborting = g_abortingToCss.load(std::memory_order_acquire);
 			const bool needsSuddenDeath = ReadGuestNeedsSuddenDeath(bcPtr);
+			const bool inSuddenDeath = ReadGuestInSuddenDeath(bcPtr);
 			bool armNativeNoResult = false;
+			if (needsSuddenDeath)
+			{
+				{
+					std::lock_guard lk(g_mtx);
+					g_matchEndGateRuntime.gate.on_sim_frame_observed(curSim);
+					g_matchEndGateRuntime.gate.on_sudden_death_entered();
+				}
+				if (!isResim)
+				{
+					cemuLog_log(LogType::Force,
+						"[Smash4Online] Entering Sudden Death (simFrame={}) - deferring match result until Sudden Death finishes",
+						curSim);
+				}
+				return PoyoBridge::GuestHookAction::Return;
+			}
 			{
 				const bool playbackMatchActive = Rollback::IsReplayPlaybackActive() || Smash4Spectate::IsEnabled();
 				std::lock_guard lk(g_mtx);
 				g_matchEndedSeen = true;
 				g_matchEndGateRuntime.gate.on_sim_frame_observed(curSim);
-				g_matchEndGateRuntime.gate.on_finalize_winner(curSim, isResim);
+				g_matchEndGateRuntime.gate.on_finalize_winner(curSim, isResim, inSuddenDeath);
 				armNativeNoResult = ShouldArmNativeNoResultGameEnd(
 					g_activeSetup.startNetSession || playbackMatchActive,
 					g_activeSetup.autoSkipResults,

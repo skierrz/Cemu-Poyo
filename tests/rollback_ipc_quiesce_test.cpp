@@ -848,12 +848,18 @@ namespace
 			IPC_CHECK(!coreinit::ValidateExcludedAudioFsaRequest(p, spans.data(), spans.size()));
 		}
 
-		// 3) dest == _tempFSSpace in tracked coreinit::g_coreinitStaticData (even with size == 0!) -> REJECTED
+		// 3) dest == _tempFSSpace in tracked coreinit::g_coreinitStaticData:
+		//    - Untagged (zeroByteReadTransfer=false) or non-zero size -> REJECTED
+		//    - Verified 0-byte FSA READ (app::StreamFsRead 0x033F17F0..0x033F1820 tail) -> ACCEPTED
 		{
 			auto p = makeValidRead();
 			p.buffers[2] = { 0x10008040u, 0u }; // tracked coreinit _tempFSSpace fallback for dest == NULL or size == 0
 			IPC_CHECK(!coreinit::ValidateExcludedAudioFsaRequest(p, spans.data(), spans.size()));
+			p.zeroByteReadTransfer = true;
+			IPC_CHECK(coreinit::ValidateExcludedAudioFsaRequest(p, spans.data(), spans.size()));
 			p.buffers[2] = { 0x10008040u, 128u };
+			IPC_CHECK(!coreinit::ValidateExcludedAudioFsaRequest(p, spans.data(), spans.size()));
+			p.buffers[2] = { 0u, 0u };
 			IPC_CHECK(!coreinit::ValidateExcludedAudioFsaRequest(p, spans.data(), spans.size()));
 		}
 

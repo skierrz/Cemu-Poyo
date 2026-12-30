@@ -91,6 +91,10 @@ namespace coreinit
 		std::array<BufferRange, 4> buffers{};
 		uint32_t bufferCount = 0;
 		bool hasValidTransferBuffer = false;
+		// True ONLY for IOS_IOCTLV FSA READ where vec[1].size == 0 and cmdReadFile has size == 0
+		// or count == 0 (e.g. retail app::StreamFsRead 0x033F17F0..0x033F1820 unaligned <=64B tail
+		// read where coreinit_FS substitutes _tempFSSpace and IOSU FSAProcessCmd_read writes 0 bytes).
+		bool zeroByteReadTransfer = false;
 	};
 
 	// Returns true iff [va, va + max(size, 1)) lies strictly inside one excluded audio RAM span
@@ -145,6 +149,11 @@ namespace coreinit
 		}
 		for (uint32_t i = 0u; i < params.bufferCount; ++i)
 		{
+			if (params.zeroByteReadTransfer && params.bufferCount == 4u && i == 2u &&
+			    params.buffers[i].va != 0u && params.buffers[i].size == 0u)
+			{
+				continue;
+			}
 			if (!IsRangeStrictlyInExcludedAudioRam(params.buffers[i].va, params.buffers[i].size, spans, spanCount))
 				return false;
 		}

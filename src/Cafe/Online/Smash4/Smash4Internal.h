@@ -1377,6 +1377,7 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookBattleCtrlMatchEndWait(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	void ResetMatchEndGateLocked() noexcept;
 	bool IsMatchEndResultEnteredLocked() noexcept;
+	bool IsMatchEndInSuddenDeathLocked() noexcept;
 	bool IsMatchEndPostKoDesyncSuppressedLocked(int32_t desyncFrame) noexcept;
 	void NotifyMatchEndResultOutcomeLocked(uint8_t endReason, uint8_t numWinners, bool isTeamBattle) noexcept;
 	void CommitConfirmedMatchResultIfReadyLocked(bool forceOnExit = false) noexcept;

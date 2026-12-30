@@ -2032,9 +2032,13 @@ void TestBgmSpeculativeStopDeferralAndClassification()
 		static_cast<unsigned long long>(st.pinsReleased));
 }
 
-// #173 regression: app::NusBankImpl::Unload (0x033EBC0C) spins forever in Loop 3 waiting for
-// BankObj+0x38 (child sound obj count) == 0 -> BankObj+0x41 = 1 if Smash4AudioRollback leaves
-// any pin ref (+1 on *(obj+24)) held in m_deltas / m_deferredBgmStops for an unloading bank.
+// #173 + #402 regression: app::NusBankImpl::Unload (0x033EBC0C) Loop 3 (0x033EBCBC) polls
+// BankObj+0x41, which BankObj::Update (0x0367D5B0) sets once BankObj+0x38 (activeSoundCount) == 0.
+// Retail SoundObj::Update (0x03682A30) decrements BankObj+0x38 as soon as voices stop, with ZERO
+// checks on SoundObj+0x18 (external refcount / rollback pin). Therefore OnBankUnloadBegin MUST:
+//  - Flush/stop active voices & deferred stops (m_history / m_deferredBgmStops) so Loop 3 finishes;
+//  - Preserve m_deltas pins on child SoundObjs until ConfirmFrame/EndMatch so a rollback across an
+//    unconfirmed unload (e.g. Sudden Death stage reload, #402) never hits freed/reallocated SoundObj!
 void TestBankUnloadFlushesPinnedDeltasAndPostMatchImmediate()
 {
 	using namespace Smash4AudioRollback;
@@ -2103,7 +2107,9 @@ void TestBankUnloadFlushesPinnedDeltasAndPostMatchImmediate()
 	core.ObserveBgmManager(guestRam, memValid, nullptr, kBgmMgrVa);
 	CHECK(core.BeginMatch(guestRam, memValid, nullptr, true, false, true, 0u));
 
-	// 1. Mid-match caller 0x033ED534 (callerFreesBankAfterReturn=true) MUST NOT defer BGM unload.
+	// 1. Mid-match SFX bank unload: OnBankUnloadBegin preserves child SoundObj's m_deltas pin
+	//    across the unconfirmed frame (#402 zero-UAF on rollback), then ConfirmFrame(10) drops
+	//    refcount cleanly 1 -> 0!
 	core.BeginFrame(10, false);
 	core.OnHandleReleaseBeforeOrig(guestRam, memValid, nullptr, kSfxVoiceHandleVa, kMainThreadVa);
 	// Simulate guest HandleRelease decrementing external refcount 2 -> 1 (our pin holds it at 1!)
@@ -2114,13 +2120,13 @@ void TestBankUnloadFlushesPinnedDeltasAndPostMatchImmediate()
 	bool deferUnload = false;
 	core.OnBankUnloadBegin(guestRam, memValid, nullptr, kSfxBankImplVa, toStop, sgen, &deferUnload, false, false);
 	CHECK(!deferUnload);
-	// Critical #173 invariant: our pin on kSfxVoiceObj (from m_deltas[10]) MUST be released BEFORE
-	// 0x033EBC0C executes so refcount drops 1 -> 0 and BankObj+0x38 reaches 0!
-	CHECK(ReadBe32(guestRam, kSfxVoiceObj + V304::kNusObjRefCountOff) == 0u);
+	// #402 invariant: m_deltas pin on kSfxVoiceObj MUST survive OnBankUnloadBegin until ConfirmFrame!
+	CHECK(ReadBe32(guestRam, kSfxVoiceObj + V304::kNusObjRefCountOff) == 1u);
 	REACHED("bank_unload_flushes_delta_pins");
 
 	// 2. Post-MatchResult BGM unload with BOTH a pending deferred BGM stop AND a HandleRelease delta pin:
-	//    OnMatchResultConfirmed() prevents speculative deferral AND flushes all pins cleanly to 0!
+	//    OnMatchResultConfirmed() prevents speculative deferral, flushes m_deferredBgmStops so the
+	//    voice stops for Loop 3, preserves the m_deltas pin until ConfirmFrame(10), and drops to 0!
 	CHECK(core.EvaluateStopOrKeyOff(guestRam, memValid, nullptr, kBgmVoiceHandleVa, 0u, false, false, kMainThreadVa) ==
 	      StopAction::DeferUntilConfirm);
 	core.OnHandleReleaseBeforeOrig(guestRam, memValid, nullptr, kBgmVoiceHandleVa, kMainThreadVa);
@@ -2131,8 +2137,14 @@ void TestBankUnloadFlushesPinnedDeltasAndPostMatchImmediate()
 	deferUnload = true;
 	core.OnBankUnloadBegin(guestRam, memValid, nullptr, kBgmBankImplVa, toStop, sgen, &deferUnload, false, false);
 	CHECK(!deferUnload);
-	CHECK(ReadBe32(guestRam, kBgmVoiceObj + V304::kNusObjRefCountOff) == 0u);
+	CHECK(core.PendingStopCount() == 0u);
+	// m_deferredBgmStops flushed while m_deltas pin stays held until ConfirmFrame(10).
+	CHECK(ReadBe32(guestRam, kBgmVoiceObj + V304::kNusObjRefCountOff) == 1u);
 	core.EndFrame(guestRam, memValid, nullptr, 10, false);
+
+	core.ConfirmFrame(guestRam, memValid, nullptr, 10);
+	CHECK(ReadBe32(guestRam, kSfxVoiceObj + V304::kNusObjRefCountOff) == 0u);
+	CHECK(ReadBe32(guestRam, kBgmVoiceObj + V304::kNusObjRefCountOff) == 0u);
 
 	core.EndMatch(guestRam, memValid, nullptr);
 	const Stats st = core.GetStats();
@@ -2458,8 +2470,10 @@ void TestBankUnloadRollbackPreservesBankObjVtableAndRefcount()
 	CHECK(!prodCrashed);
 	REACHED("bank_unload_rollback_pins_bank_obj");
 
-	// 3. Latent 0.3.14 (3dd151cc) gap: OnBankUnloadBegin MUST flush child SoundObj m_deltas pins
-	//    (so BankObj+0x38 reaches 0 for Loop 3), while NEVER erasing BankObj's OWN m_deltas entry!
+	// 3. #402 invariant: OnBankUnloadBegin MUST preserve m_deltas pins for BOTH BankObj AND
+	//    child SoundObjs across unconfirmed unloads (BankObj+0x38 is decremented by retail
+	//    SoundObj::Update 0x03682A30 on voice stop regardless of SoundObj+0x18), so rollback
+	//    restores exact refcounts for both BankObj (2) and child SoundObj (1) without UAF!
 	{
 		std::memset(guestRam, 0, kMemSize);
 		guestRam[V304::kNusInitializedVa] = 1u;
@@ -2472,7 +2486,7 @@ void TestBankUnloadRollbackPreservesBankObjVtableAndRefcount()
 		guestRam[kBankImplVa + V304::kAppNusBankImplLoadedFlagOff] = 1u;
 		// Two live external BankHandles -> BankObj+0x18 = 2.
 		WriteBe32(guestRam, kBankObj + V304::kNusObjRefCountOff, 2u);
-		WriteBe32(guestRam, kBankObj + V304::kNusObjVtableOff, V304::kNusBankObjVtableVa);
+		WriteBe32(guestRam, kBankObj + V304::kNusObjVtableOff, V304::kNus3BankObjVtableVa);
 
 		// Child SoundObj linked to kBankObj via +0x30 -> +0x68.
 		WriteBe32(guestRam, kChildVoiceObj + V304::kNusSoundObjBankRefOff, kBankRefObj);
@@ -2498,15 +2512,16 @@ void TestBankUnloadRollbackPreservesBankObjVtableAndRefcount()
 		bool deferUnload = false;
 		core.OnBankUnloadBegin(guestRam, memValid, nullptr, kBankImplVa, toStop, sgen, &deferUnload, false, false);
 		CHECK(!deferUnload);
-		// Child SoundObj pin MUST flush to 0 so Loop 3 never deadlocks (#173).
-		CHECK(ReadBe32(guestRam, kChildVoiceObj + V304::kNusObjRefCountOff) == 0u);
+		// Child SoundObj m_deltas pin MUST survive OnBankUnloadBegin so NusDeviceThread GC cannot free it!
+		CHECK(ReadBe32(guestRam, kChildVoiceObj + V304::kNusObjRefCountOff) == 1u);
 		// BankObj's own m_deltas pin MUST survive OnBankUnloadBegin so rollback restores exact refcount == 2!
 		CHECK(ReadBe32(guestRam, kBankObj + V304::kNusObjRefCountOff) == 2u);
 		core.EndFrame(guestRam, memValid, nullptr, 50, false);
 
-		// Rollback to frame 50: m_deltas[50][kBankObj] = -1 must undo cleanly so both restored handles stay backed!
+		// Rollback to frame 50: m_deltas[50] undoes cleanly for BOTH BankObj (2) and child SoundObj (1)!
 		core.BeforeRestore(guestRam, memValid, nullptr, 50);
 		CHECK(ReadBe32(guestRam, kBankObj + V304::kNusObjRefCountOff) == 2u);
+		CHECK(ReadBe32(guestRam, kChildVoiceObj + V304::kNusObjRefCountOff) == 1u);
 		core.EndMatch(guestRam, memValid, nullptr);
 		const Stats st = core.GetStats();
 		CHECK(st.pinsActive == 0u);
@@ -4904,6 +4919,332 @@ void TestMidMatchBgmPauseCancelAndSpeculativePlayRollback()
 	std::printf("  [PASS] Mid-match BGM promoted-pause cancel, BgmStream rollback rescue, singleton discovery, and audio FS IPC preservation\n");
 }
 
+// #402 + #405 structural regression suite:
+//  (1) Sudden Death stage bank teardown/reload + rollback keeps child SoundObj pinned across
+//      OnBankUnloadBegin so NusDeviceThread GC never frees it into NusHeap where reloaded DTON
+//      tone pointers overwrite SoundObj+0x2C (prevents LR=0x036732A8 jump to "!snd_se_stag...").
+//  (2) Multi-frame BeforeRestore aggregates per-object deltas + pin releases into ONE atomic add,
+//      preventing transient 1 -> 0 GC race dips (F:+1, F+1:-2 from R_live=1).
+//  (3) PruneDeadSessionBgmLocked preserves live Nus3BankObj (0x101FAAA0) and Nus2BankObj (0x101FA264).
+//  (4) EvaluateKeyOn clears m_bgmKeyOnObjs on immediate Stop, OnBgmStreamPlayAfterOrig, and BankUnload.
+//  (5) ValidateExcludedAudioFsaRequest accepts verified 0-byte READ tail (_tempFSSpace, size=0)
+//      from retail app::StreamFsRead (0x033F17F0..0x033F1820) while rejecting all non-zero/untagged uses.
+void TestSuddenDeathBankUnloadRollbackAndBgmFixes()
+{
+	using namespace Smash4AudioRollback;
+	constexpr uint32_t kMemSize = 0x10600000u;
+	uint8_t* ram = static_cast<uint8_t*>(std::calloc(1u, kMemSize));
+	CHECK(ram != nullptr);
+	auto memOk = [](uint32_t a, uint32_t sz, void*) noexcept -> bool {
+		return static_cast<uint64_t>(a) + static_cast<uint64_t>(sz) <= kMemSize;
+	};
+
+	constexpr uint32_t kSgen = 0x00000402u;
+	constexpr uint32_t kHeapBase = 0x10500000u;
+	constexpr uint32_t kHeapSize = 0x00040000u;
+	constexpr uint32_t kMainThr = 0x10300000u;
+	constexpr uint32_t kSoundObjVtableVa = 0x101F9EB4u;
+
+	auto resetRam = [&]() {
+		std::memset(ram, 0, kMemSize);
+		ram[V304::kNusInitializedVa] = 1u;
+		WriteBe32(ram, V304::kNusSessionGenVa, kSgen);
+		WriteBe32(ram, V304::kNusHeapBaseVa, kHeapBase);
+		WriteBe32(ram, V304::kNusHeapSizeVa, kHeapSize);
+	};
+
+	// (1) Report #402: Sudden Death Stage::~Stage releases child SoundHandle + calls
+	//     app::NusBankImpl::Unload on unconfirmed frame 21944, then reloads stage .nus3bank
+	//     and rolls back to 21944. Child SoundObj MUST stay pinned (>= 1) until ConfirmFrame!
+	{
+		resetRam();
+		constexpr uint32_t kStageBankImpl = 0x10320000u;
+		constexpr uint32_t kStageBankHandle = kStageBankImpl + V304::kAppNusBankImplHandleOff;
+		constexpr uint32_t kStageSoundHandle = 0x10320100u;
+		constexpr uint32_t kStageBankObj = kHeapBase + 0x1000u;
+		constexpr uint32_t kBankRefObj = kHeapBase + 0x1400u;
+		constexpr uint32_t kChildSoundObj = kHeapBase + 0x2000u;
+		constexpr uint32_t kStageSoundObjFinishedOff = 0x5Du;
+
+		PrepareTempSoundHandle(ram, kStageBankHandle, kStageBankObj, kSgen);
+		ram[kStageBankImpl + V304::kAppNusBankImplLoadedFlagOff] = 1u;
+		WriteBe32(ram, kStageBankObj + V304::kNusObjRefCountOff, 1u);
+		WriteBe32(ram, kStageBankObj + V304::kNusObjVtableOff, V304::kNus3BankObjVtableVa);
+
+		PrepareTempSoundHandle(ram, kStageSoundHandle, kChildSoundObj, kSgen);
+		WriteBe32(ram, kChildSoundObj + V304::kNusObjRefCountOff, 1u);
+		WriteBe32(ram, kChildSoundObj + V304::kNusObjVtableOff, kSoundObjVtableVa);
+		WriteBe32(ram, kChildSoundObj + V304::kNusSoundObjBankRefOff, kBankRefObj);
+		WriteBe32(ram, kBankRefObj + V304::kNusBankRefBankObjOff, kStageBankObj);
+		ram[kChildSoundObj + kStageSoundObjFinishedOff] = 0u;
+
+		// Snapshot tracked Stage SoundHandle BEFORE frame 21944 (simulating RollbackCow).
+		uint8_t savedSoundHandle[16]{};
+		std::memcpy(savedSoundHandle, ram + kStageSoundHandle, sizeof(savedSoundHandle));
+
+		Core core;
+		core.SetHooksVerified(true);
+		CHECK(core.BeginMatch(ram, memOk, nullptr, true, false, true, 0u));
+
+		core.BeginFrame(21944, false);
+		// Stage::~Stage releases child SoundHandle (1 -> +1 pin -> -1 orig = 1).
+		core.OnHandleReleaseBeforeOrig(ram, memOk, nullptr, kStageSoundHandle, kMainThr);
+		AtomicAddBe32(ram, kChildSoundObj + V304::kNusObjRefCountOff, -1);
+		WriteBe32(ram, kStageSoundHandle + 0u, 0u);
+		CHECK(ReadBe32(ram, kChildSoundObj + V304::kNusObjRefCountOff) == 1u);
+
+		// Stage::~Stage calls app::NusBankImpl::Unload -> OnBankUnloadBegin -> BankHandle::Stop ->
+		// SoundObj::Update sets +0x5D = 1 and decrements BankObj+0x38 to 0 -> BankObj+0x41 = 1!
+		std::vector<uint32_t> toStop;
+		uint32_t sgen = 0u;
+		bool deferUnload = false;
+		core.OnBankUnloadBegin(ram, memOk, nullptr, kStageBankImpl, toStop, sgen, &deferUnload, false, false);
+		CHECK(!deferUnload);
+		ram[kChildSoundObj + kStageSoundObjFinishedOff] = 1u;
+		ram[kStageBankObj + V304::kNusBankObjUnloadedFlagOff] = 1u;
+
+		// NusDeviceThread GC ticks while frame 21944 is unconfirmed: child SoundObj MUST NOT be freed!
+		bool childFreedAndReallocatedWithToneTable = false;
+		if (ReadBe32(ram, kChildSoundObj + V304::kNusObjRefCountOff) == 0u)
+		{
+			// Exact #402 failure mode: NusHeap reuses address for DTON pointer table!
+			WriteBe32(ram, kChildSoundObj + V304::kNusObjVtableOff, 0x26F184BCu);
+			childFreedAndReallocatedWithToneTable = true;
+		}
+		CHECK(!childFreedAndReallocatedWithToneTable);
+		CHECK(ReadBe32(ram, kChildSoundObj + V304::kNusObjRefCountOff) == 1u);
+		CHECK(ReadBe32(ram, kChildSoundObj + V304::kNusObjVtableOff) == kSoundObjVtableVa);
+		core.EndFrame(ram, memOk, nullptr, 21944, false);
+
+		// Rollback rewinds to 21944 and restores tracked Stage SoundHandle.
+		core.BeforeRestore(ram, memOk, nullptr, 21944);
+		std::memcpy(ram + kStageSoundHandle, savedSoundHandle, sizeof(savedSoundHandle));
+		// Child SoundObj still alive with exact refcount 1, valid vtable, and +0x5D == 1 so
+		// retail 0x03673234 (Handle::IsInvalid -> vtable[+0x24] = 0x03682AA0) returns 1 cleanly!
+		CHECK(ReadBe32(ram, kChildSoundObj + V304::kNusObjRefCountOff) == 1u);
+		CHECK(ReadBe32(ram, kChildSoundObj + V304::kNusObjVtableOff) == kSoundObjVtableVa);
+		CHECK(ram[kChildSoundObj + kStageSoundObjFinishedOff] == 1u);
+
+		// Resim frame 21944 releases SoundHandle again, then ConfirmFrame(21944) releases pin -> 0!
+		core.BeginFrame(21944, true);
+		core.OnHandleReleaseBeforeOrig(ram, memOk, nullptr, kStageSoundHandle, kMainThr);
+		AtomicAddBe32(ram, kChildSoundObj + V304::kNusObjRefCountOff, -1);
+		core.EndFrame(ram, memOk, nullptr, 21944, true);
+		core.ConfirmFrame(ram, memOk, nullptr, 21944);
+		CHECK(ReadBe32(ram, kChildSoundObj + V304::kNusObjRefCountOff) == 0u);
+
+		core.EndMatch(ram, memOk, nullptr);
+		CHECK(core.GetStats().pinsActive == 0u);
+		CHECK(core.GetStats().pinsAcquired == core.GetStats().pinsReleased);
+		REACHED("sudden_death_child_soundobj_pinned_across_unload_rollback");
+	}
+
+	// (2) Multi-frame BeforeRestore refcount monotonicity: R_live=1, F=100 (+1), F=101 (-2) ->
+	//     BeforeRestore(100) MUST transition refcount directly 1 -> 1 with ZERO transient 0 dip!
+	{
+		resetRam();
+		constexpr uint32_t kObj = kHeapBase + 0x3000u;
+		constexpr uint32_t kH1 = 0x10321000u;
+		constexpr uint32_t kH2 = 0x10321020u;
+		PrepareTempSoundHandle(ram, kH1, kObj, kSgen);
+		PrepareTempSoundHandle(ram, kH2, kObj, kSgen);
+		WriteBe32(ram, kObj + V304::kNusObjRefCountOff, 1u);
+
+		struct RefSpy
+		{
+			uint8_t* ramPtr = nullptr;
+			uint32_t objAddr = 0u;
+			bool recording = false;
+			uint32_t writes = 0u;
+			bool dippedToZero = false;
+		} spy{ ram, kObj, false, 0u, false };
+
+		Core core;
+		core.SetHooksVerified(true);
+		core.SetWritePrep([](uint32_t addr, uint32_t /*sz*/, void* u) noexcept {
+			auto* s = static_cast<RefSpy*>(u);
+			if (s->recording && addr == s->objAddr + V304::kNusObjRefCountOff)
+			{
+				++s->writes;
+				if (ReadBe32(s->ramPtr, addr) == 0u)
+					s->dippedToZero = true;
+			}
+		}, &spy);
+		CHECK(core.BeginMatch(ram, memOk, nullptr, true, false, true, 0u));
+
+		// Frame 100: Bind (+1) -> guest refcount = 1 (base) + 1 (bind) + 1 (pin) = 3.
+		core.BeginFrame(100, false);
+		AtomicAddBe32(ram, kObj + V304::kNusObjRefCountOff, +1);
+		core.OnHandleBindAfterOrig(ram, memOk, nullptr, kH2, kObj, 0u, kMainThr);
+		CHECK(ReadBe32(ram, kObj + V304::kNusObjRefCountOff) == 3u);
+		core.EndFrame(ram, memOk, nullptr, 100, false);
+
+		// Frame 101: Release both handles (-2) -> guest refcount = 1 (only our pin holds it at 1!).
+		core.BeginFrame(101, false);
+		core.OnHandleReleaseBeforeOrig(ram, memOk, nullptr, kH1, kMainThr);
+		AtomicAddBe32(ram, kObj + V304::kNusObjRefCountOff, -1);
+		core.OnHandleReleaseBeforeOrig(ram, memOk, nullptr, kH2, kMainThr);
+		AtomicAddBe32(ram, kObj + V304::kNusObjRefCountOff, -1);
+		CHECK(ReadBe32(ram, kObj + V304::kNusObjRefCountOff) == 1u);
+		core.EndFrame(ram, memOk, nullptr, 101, false);
+
+		// Rollback to 100: aggregated net delta is (-(-1) - 1) = 0 -> ZERO writes, ZERO dip to 0!
+		spy.recording = true;
+		core.BeforeRestore(ram, memOk, nullptr, 100);
+		spy.recording = false;
+		CHECK(!spy.dippedToZero);
+		CHECK(spy.writes == 0u);
+		CHECK(ReadBe32(ram, kObj + V304::kNusObjRefCountOff) == 1u);
+
+		core.EndMatch(ram, memOk, nullptr);
+		CHECK(core.GetStats().pinsActive == 0u);
+		CHECK(core.GetStats().pinsAcquired == core.GetStats().pinsReleased);
+		REACHED("before_restore_multiframe_zero_transient_gc_dip");
+	}
+
+	// (3) PruneDeadSessionBgmLocked MUST preserve Nus3BankObj (0x101FAAA0) and Nus2BankObj (0x101FA264)
+	//     while pruning destroyed base NusObj (0x101F8C18).
+	{
+		resetRam();
+		constexpr uint32_t kNus3BankObj = kHeapBase + 0x4000u;
+		constexpr uint32_t kNus2BankObj = kHeapBase + 0x4400u;
+		constexpr uint32_t kDeadBankObj = kHeapBase + 0x4800u;
+		constexpr uint32_t kNus3BankH = 0x10322000u;
+		constexpr uint32_t kNus2BankH = 0x10322020u;
+		constexpr uint32_t kDeadBankH = 0x10322040u;
+		constexpr uint32_t kDummySndH = 0x10322060u;
+
+		auto setupBank = [&](uint32_t obj, uint32_t h, uint32_t vtbl) {
+			WriteBe32(ram, obj + V304::kNusObjRefCountOff, 1u);
+			WriteBe32(ram, obj + V304::kNusObjVtableOff, vtbl);
+			ram[obj + V304::kNusBankObjUnloadedFlagOff] = 0u;
+			PrepareTempSoundHandle(ram, h, obj, kSgen);
+		};
+		setupBank(kNus3BankObj, kNus3BankH, V304::kNus3BankObjVtableVa);
+		setupBank(kNus2BankObj, kNus2BankH, V304::kNus2BankObjVtableVa);
+		setupBank(kDeadBankObj, kDeadBankH, V304::kNusObjBaseDtorVtableVa);
+
+		Core core;
+		core.SetHooksVerified(true);
+		core.ObservePreMatchBgmPlay(ram, memOk, nullptr, kNus3BankH, kDummySndH);
+		core.ObservePreMatchBgmPlay(ram, memOk, nullptr, kNus2BankH, kDummySndH);
+		core.ObservePreMatchBgmPlay(ram, memOk, nullptr, kDeadBankH, kDummySndH);
+
+		// BeginMatch triggers PruneDeadSessionBgmLocked!
+		CHECK(core.BeginMatch(ram, memOk, nullptr, true, false, true, 0u));
+		core.BeginFrame(5, false);
+		CHECK(core.EvaluateStopOrKeyOff(ram, memOk, nullptr, kNus3BankH, 0u, false, true, kMainThr) ==
+		      StopAction::DeferUntilConfirm);
+		CHECK(core.EvaluateStopOrKeyOff(ram, memOk, nullptr, kNus2BankH, 0u, false, true, kMainThr) ==
+		      StopAction::DeferUntilConfirm);
+		CHECK(core.EvaluateStopOrKeyOff(ram, memOk, nullptr, kDeadBankH, 0u, false, true, kMainThr) ==
+		      StopAction::AllowImmediate);
+		core.EndFrame(ram, memOk, nullptr, 5, false);
+		core.EndMatch(ram, memOk, nullptr);
+		std::vector<PendingStopCmd> postStops;
+		uint32_t postGen = 0u;
+		CHECK(core.TakePostMatchPendingStops(ram, memOk, nullptr, postStops, postGen));
+		CHECK(postStops.size() == 2u);
+		core.ReleasePostMatchStoppedCmdPins(ram, memOk, nullptr, postStops);
+		CHECK(core.GetStats().pinsActive == 0u);
+		CHECK(core.GetStats().pinsAcquired == core.GetStats().pinsReleased);
+		REACHED("prune_session_bgm_preserves_nus3_and_nus2_banks");
+	}
+
+	// (4) EvaluateKeyOn stale reuse fix: immediate confirmed Stop and OnBgmStreamPlayAfterOrig
+	//     reusing a freed NusHeap SoundObj address MUST clear m_bgmKeyOnObjs so KeyOn runs!
+	{
+		resetRam();
+		constexpr uint32_t kBgmStreamVa = 0x10323000u;
+		constexpr uint32_t kHandleVa = kBgmStreamVa + V304::kAppBgmStreamHandleOff;
+		constexpr uint32_t kObj = kHeapBase + 0x5000u;
+
+		WriteBe32(ram, kObj + V304::kNusObjRefCountOff, 2u);
+		PrepareTempSoundHandle(ram, kHandleVa, kObj, kSgen);
+
+		Core core;
+		core.SetHooksVerified(true);
+		CHECK(core.BeginMatch(ram, memOk, nullptr, true, false, true, 0u));
+
+		core.BeginFrame(10, false);
+		core.OnBgmStreamPlayAfterOrig(ram, memOk, nullptr, kBgmStreamVa, 0x1111u, 0u, 0u, kMainThr, 0u);
+		CHECK(core.EvaluateKeyOn(ram, memOk, nullptr, kHandleVa, kMainThr, false) == StopAction::AllowImmediate);
+		CHECK(core.EvaluateKeyOn(ram, memOk, nullptr, kHandleVa, kMainThr, false) == StopAction::Suppress);
+		core.EndFrame(ram, memOk, nullptr, 10, false);
+
+		// Confirm frame 10 -> immediate confirmed Stop on frame 10 MUST clear m_bgmKeyOnObjs!
+		core.ConfirmFrame(ram, memOk, nullptr, 10);
+		core.BeginFrame(10, false);
+		CHECK(core.EvaluateStopOrKeyOff(ram, memOk, nullptr, kHandleVa, 0u, false, false, kMainThr, false) ==
+		      StopAction::AllowImmediate);
+		CHECK(core.EvaluateKeyOn(ram, memOk, nullptr, kHandleVa, kMainThr, false) == StopAction::AllowImmediate);
+		CHECK(core.EvaluateKeyOn(ram, memOk, nullptr, kHandleVa, kMainThr, false) == StopAction::Suppress);
+		core.EndFrame(ram, memOk, nullptr, 10, false);
+
+		// New BgmStream::Play reusing exact same NusHeap address kObj MUST also clear m_bgmKeyOnObjs!
+		core.BeginFrame(12, false);
+		core.OnBgmStreamPlayAfterOrig(ram, memOk, nullptr, kBgmStreamVa, 0x2222u, 0u, 0u, kMainThr, 0u);
+		CHECK(core.EvaluateKeyOn(ram, memOk, nullptr, kHandleVa, kMainThr, false) == StopAction::AllowImmediate);
+		core.EndFrame(ram, memOk, nullptr, 12, false);
+
+		core.EndMatch(ram, memOk, nullptr);
+		CHECK(core.GetStats().pinsActive == 0u);
+		CHECK(core.GetStats().pinsAcquired == core.GetStats().pinsReleased);
+		REACHED("bgm_keyon_cleared_on_immediate_stop_and_reuse");
+	}
+
+	// (5) Report #405 audit gap: retail app::StreamFsRead (0x033F17F0..0x033F1820) issues a 0-byte
+	//     FSReadFile tail call where coreinit_FS substitutes _tempFSSpace (tracked RAM, size=0).
+	//     ValidateExcludedAudioFsaRequest MUST accept ONLY verified zeroByteReadTransfer (size==0,
+	//     va!=0) while rejecting untagged _tempFSSpace, size>0 _tempFSSpace, va==0, and tracked cmdBlock!
+	{
+		const std::array<coreinit::ExcludedAudioRange, 3> spans = {{
+			{ V304::kAppFsClient0Va, V304::kAppFsClient0Va + V304::kAppFsClientSize },
+			{ 0x103A0200u, 0x103A0200u + V304::kAppStreamHandleStructSize },
+			{ kHeapBase, kHeapBase + kHeapSize },
+		}};
+
+		coreinit::FsaAudioIpcValidationParams p{};
+		p.fsClientVa = V304::kAppFsClient0Va;
+		p.fsClientSize = V304::kAppFsClientSize;
+		p.fsCmdBlockVa = 0x103A0200u;
+		p.fsCmdBlockSize = 0xA80u;
+		p.ioMsgQueueVa = 0x103A0200u + 0x9C0u;
+		p.ioMsgQueueSize = 0x3Cu;
+		p.buffers[0] = { 0x103A0200u + 0x840u, 0x30u };
+		p.buffers[1] = { 0x103A0200u + 0x40u, 0x520u };
+		p.buffers[2] = { 0x10008040u, 0u }; // coreinit _tempFSSpace with 0-byte transfer
+		p.buffers[3] = { 0x103A0200u + 0x580u, 0x293u };
+		p.bufferCount = 4u;
+		p.hasValidTransferBuffer = true;
+
+		// Untagged -> REJECTED!
+		p.zeroByteReadTransfer = false;
+		CHECK(!coreinit::ValidateExcludedAudioFsaRequest(p, spans.data(), spans.size()));
+
+		// Verified 0-byte FSA READ -> ACCEPTED!
+		p.zeroByteReadTransfer = true;
+		CHECK(coreinit::ValidateExcludedAudioFsaRequest(p, spans.data(), spans.size()));
+
+		// Non-zero size to _tempFSSpace even with flag -> REJECTED!
+		p.buffers[2] = { 0x10008040u, 64u };
+		CHECK(!coreinit::ValidateExcludedAudioFsaRequest(p, spans.data(), spans.size()));
+
+		// NULL dest (va == 0) even with flag -> REJECTED!
+		p.buffers[2] = { 0u, 0u };
+		CHECK(!coreinit::ValidateExcludedAudioFsaRequest(p, spans.data(), spans.size()));
+
+		// Tracked FSCmdBlock even with valid 0-byte read -> REJECTED!
+		p.buffers[2] = { 0x10008040u, 0u };
+		p.fsCmdBlockVa = 0x103B0000u;
+		CHECK(!coreinit::ValidateExcludedAudioFsaRequest(p, spans.data(), spans.size()));
+		REACHED("audio_fs_zero_byte_tail_read_accepted_strict");
+	}
+
+	std::free(ram);
+	std::printf("  [PASS] #402/#405 Sudden Death child SoundObj pin, BeforeRestore monotonicity, Nus3Bank prune, KeyOn reuse & 0-byte StreamFsRead\n");
+}
+
 } // namespace
 
 int main()
@@ -4933,6 +5274,7 @@ int main()
 	TestBgmSingleSlotSwitchRollbackAndPostMatchAba();
 	TestTinySingleBlockUnderrunNoReprimeBlackout();
 	TestMidMatchBgmPauseCancelAndSpeculativePlayRollback();
+	TestSuddenDeathBankUnloadRollbackAndBgmFixes();
 
 	// Verify all required deep-path REACHED() counters fired
 	const char* requiredTags[] = {
@@ -5018,6 +5360,11 @@ int main()
 		"bgm_rescued_stopped_not_reattached",
 		"bgm_bank_unload_scrubs_stream_history",
 		"bgm_confirm_overwrite_rescued_counter_balanced",
+		"sudden_death_child_soundobj_pinned_across_unload_rollback",
+		"before_restore_multiframe_zero_transient_gc_dip",
+		"prune_session_bgm_preserves_nus3_and_nus2_banks",
+		"bgm_keyon_cleared_on_immediate_stop_and_reuse",
+		"audio_fs_zero_byte_tail_read_accepted_strict",
 	};
 	for (const char* tag : requiredTags)
 	{

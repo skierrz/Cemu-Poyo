@@ -629,14 +629,21 @@ namespace Smash4Online
 	                                                  bool isTeamBattle,
 	                                                  bool inMeleeScene,
 	                                                  bool resultEntered,
-	                                                  bool isExactTie = false) noexcept
+	                                                  bool isExactTie = false,
+	                                                  uint8_t numWinTeams = 1u,
+	                                                  bool inSuddenDeath = false) noexcept
 	{
 		if (resultEntered || isExactTie || endReason == kEndReasonNoContest)
 			return false;
 		if (endReason == kEndReasonSuddenDeathEvent)
 			return true;
-		if (numWinners != 1u && !isTeamBattle && inMeleeScene)
-			return true;
+		if (inMeleeScene && !inSuddenDeath)
+		{
+			if (!isTeamBattle && numWinners != 1u)
+				return true;
+			if (isTeamBattle && numWinTeams > 1u)
+				return true;
+		}
 		return false;
 	}
 
@@ -644,11 +651,12 @@ namespace Smash4Online
 	                                                  uint8_t numWinners,
 	                                                  bool isTeamBattle,
 	                                                  uint8_t winnerSlot,
-	                                                  bool isExactTie = false) noexcept
+	                                                  bool isExactTie = false,
+	                                                  uint8_t numWinTeams = 1u) noexcept
 	{
 		if (isExactTie || endReason == kEndReasonNoContest || winnerSlot >= 8u)
 			return false;
-		return isTeamBattle ? (numWinners >= 1u) : (numWinners == 1u);
+		return isTeamBattle ? (numWinners >= 1u && numWinTeams == 1u) : (numWinners == 1u);
 	}
 
 	enum class UpdateResultAction : uint8_t
@@ -671,6 +679,7 @@ namespace Smash4Online
 		bool match_end_candidate_seen = false;
 		int32_t match_end_candidate_sim_frame = -1;
 		bool match_result_committed = false;
+		bool in_sudden_death_at_end = false;
 		bool native_no_result_armed = false;
 		bool native_fade_started = false;
 		bool result_entered = false;
@@ -692,6 +701,7 @@ namespace Smash4Online
 			match_end_candidate_seen = false;
 			match_end_candidate_sim_frame = -1;
 			match_result_committed = false;
+			in_sudden_death_at_end = false;
 			native_no_result_armed = false;
 			native_fade_started = false;
 			result_entered = false;
@@ -718,6 +728,7 @@ namespace Smash4Online
 			{
 				match_end_candidate_seen = false;
 				match_end_candidate_sim_frame = -1;
+				in_sudden_death_at_end = false;
 				native_no_result_armed = false;
 				pre_result_slot71_wait_ticks = 0u;
 			}
@@ -742,6 +753,7 @@ namespace Smash4Online
 			{
 				match_end_candidate_seen = false;
 				match_end_candidate_sim_frame = -1;
+				in_sudden_death_at_end = false;
 				native_no_result_armed = false;
 				pre_result_slot71_wait_ticks = 0u;
 			}
@@ -755,7 +767,9 @@ namespace Smash4Online
 			}
 		}
 
-		constexpr void on_finalize_winner(int32_t current_sim_frame, bool is_resimulating) noexcept
+		constexpr void on_finalize_winner(int32_t current_sim_frame,
+		                                  bool is_resimulating,
+		                                  bool in_sudden_death = false) noexcept
 		{
 			if (match_result_committed)
 				return;
@@ -763,7 +777,23 @@ namespace Smash4Online
 			{
 				match_end_candidate_seen = true;
 				match_end_candidate_sim_frame = current_sim_frame;
+				if (in_sudden_death)
+					in_sudden_death_at_end = true;
 			}
+		}
+
+		// Disarm any unconfirmed pre-Sudden-Death match-end candidate when BattleController
+		// enters Sudden Death on a tie, so Sudden Death runs cleanly without premature latch
+		// attempts or log spam, and arms fresh when Sudden Death itself concludes (#402).
+		constexpr void on_sudden_death_entered() noexcept
+		{
+			if (match_result_committed)
+				return;
+			match_end_candidate_seen = false;
+			match_end_candidate_sim_frame = -1;
+			in_sudden_death_at_end = false;
+			native_no_result_armed = false;
+			pre_result_slot71_wait_ticks = 0u;
 		}
 
 		constexpr void on_native_no_result_armed(int32_t current_sim_frame, bool /*is_resimulating*/) noexcept

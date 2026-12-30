@@ -147,11 +147,23 @@ namespace Smash4AudioRollback
 		inline constexpr uint32_t kNusBankRefBankObjOff = 0x68u;
 		// Caller 0x033ED534 clears bankImpl and frees its buffer immediately at LR 0x033ED558 after Unload returns.
 		inline constexpr uint32_t kAppNusBankUnloadFreeCallerLr = 0x033ED558u;
-		// Verified USA v304 NUSound2 vtables & fields for nusc::BankObj vs destroyed base nusc::NusObj.
+		// Verified USA v304 NUSound2 vtables & fields for nusc::BankObj subclasses vs destroyed base nusc::NusObj:
+		//  - 0x101F9228: nusc::BankObj (base)
+		//  - 0x101FA264: nusc::Nus2BankObj (ctor 0x03683220)
+		//  - 0x101FAAA0: nusc::Nus3BankObj (ctor 0x03685D74, used by all .nus3bank banks)
 		inline constexpr uint32_t kNusObjVtableOff = 0x2Cu;
 		inline constexpr uint32_t kNusBankObjUnloadedFlagOff = 0x41u;
 		inline constexpr uint32_t kNusBankObjVtableVa = 0x101F9228u;
+		inline constexpr uint32_t kNus2BankObjVtableVa = 0x101FA264u;
+		inline constexpr uint32_t kNus3BankObjVtableVa = 0x101FAAA0u;
 		inline constexpr uint32_t kNusObjBaseDtorVtableVa = 0x101F8C18u;
+
+		inline constexpr bool IsValidBankObjVtableVa(uint32_t vtbl) noexcept
+		{
+			return vtbl == kNusBankObjVtableVa ||
+			       vtbl == kNus2BankObjVtableVa ||
+			       vtbl == kNus3BankObjVtableVa;
+		}
 
 		// Hook re-entrancy gating policy:
 		// - Stop/KeyOff bypasses during both internal calls and live app::NusBankImpl::Unload
@@ -960,18 +972,31 @@ namespace Smash4AudioRollback
 			}
 
 			// Undo speculative external-handle refcount deltas for discarded frames F >= targetFrame.
+			// Aggregate per-object net delta and pin release count across ALL discarded frames first,
+			// then apply ONE single atomic add per object so multi-frame sequences (e.g. F:+1, F+1:-2
+			// from R_live=1) NEVER transiently dip obj+0x18 to 0 and race NusDeviceThread GC (0x03675B30).
+			struct AggregatedDeltaRollback
+			{
+				int64_t totalDelta = 0;
+				uint32_t pinReleases = 0u;
+			};
+			std::unordered_map<uint32_t, AggregatedDeltaRollback> aggDeltas;
 			for (auto it = m_deltas.lower_bound(targetFrame); it != m_deltas.end();)
 			{
 				for (const auto& [obj, d] : it->second)
 				{
+					auto& agg = aggDeltas[obj];
+					agg.totalDelta += static_cast<int64_t>(d);
+					++agg.pinReleases;
 					if (d != 0 && InHeapLocked(obj))
-					{
-						AtomicAddRefLocked(base, obj, -d);
 						++m_stats.refcountRollbacks;
-					}
-					ReleasePinRefLocked(base, obj, true);
 				}
 				it = m_deltas.erase(it);
+			}
+			for (const auto& [obj, agg] : aggDeltas)
+			{
+				ReleasePinRefsAndApplyDeltaLocked(
+					base, obj, agg.pinReleases, static_cast<int32_t>(-agg.totalDelta), true);
 			}
 
 			// Keep history entries pinned with matched=false so resimulation re-attaches or stops them.
@@ -1747,6 +1772,7 @@ namespace Smash4AudioRollback
 			}
 			if (m_pinRefs.find(obj) != m_pinRefs.end())
 				m_stoppedMask[obj] |= bit;
+			m_bgmKeyOnObjs.erase(obj);
 			return StopAction::AllowImmediate;
 		}
 
@@ -2139,6 +2165,7 @@ namespace Smash4AudioRollback
 			if (!m_active || !m_inFrame || IsExcludedThreadLocked(curThreadVa) || sgen != m_sessionGen)
 				return;
 			m_bgmImmediateStoppedObjs.erase(obj);
+			m_bgmKeyOnObjs.erase(obj);
 			uint32_t effSuperseded = (supersededObj != 0u && supersededObj != obj) ? supersededObj : 0u;
 			if (effSuperseded == 0u && m_lastInBgmPlayStoppedObj != 0u && m_lastInBgmPlayStoppedObj != obj)
 				effSuperseded = m_lastInBgmPlayStoppedObj;
@@ -2285,10 +2312,23 @@ namespace Smash4AudioRollback
 				return;
 			}
 
-			// Executing app::NusBankImpl::Unload (0x033EBC0C): release EVERY pin held across
-			// m_deferredBgmStops, m_pendingStops, and m_deltas for bankObj and its child sound
-			// objects before 0x033EBC0C runs, so NusDeviceThread sees BankObj+0x38 == 0 and
-			// sets BankObj+0x41 = 1 instead of spinning forever in Loop 3 (#173).
+			// Executing app::NusBankImpl::Unload (0x033EBC0C): stop & flush active voices held in
+			// m_history / m_rescuedBgmStreams / m_deferredBgmStops / m_pendingStops for the unloading
+			// bank so BankObj+0x38 (activeSoundCount) reaches 0 and BankObj::Update (0x0367D5B0) sets
+			// BankObj+0x41 = 1 instead of spinning in Loop 3 (0x033EBCBC, #173).
+			// NEVER erase m_deltas pins for BankObj OR its child SoundObjs here:
+			//  - Retail SoundObj::Update (0x03682A00..0x03682A70) decrements BankObj+0x38 via
+			//    bankObj->vtable[+0xBC] (0x0367D870) and sets SoundObj+0x5D = 1 the moment voices
+			//    stop, with ZERO checks on SoundObj+0x18 (external handle refcount / rollback pin).
+			//  - Retail SoundObj::~SoundObj (0x0368195C -> 0x0368DDD0 -> 0x03674148) never
+			//    dereferences SoundObj+0x30 (BankRef) or BankObj, so keeping stopped child SoundObjs
+			//    pinned in m_deltas until ConfirmFrame/EndMatch is safe after BankObj unloads.
+			//  - Flushing child SoundObj m_deltas pins on an unconfirmed frame (e.g. Sudden Death
+			//    stage bank teardown + reload while rollback is active) dropped SoundObj+0x18 to 0,
+			//    letting NusDeviceThread GC free SoundObj into NusHeap where the reloaded stage
+			//    .nus3bank DTON tone table overwrote SoundObj+0x2C -> rollback resurrected the tracked
+			//    MEM2 SoundHandle -> Handle::IsInvalid (0x03673234, LR=0x036732A8) branched to ASCII
+			//    "!snd_se_stag..." -> permanent hard freeze (#402).
 			std::vector<uint32_t> flushedObjs;
 			auto matchesUnloadingBank = [&](uint32_t obj) noexcept -> bool {
 				return IsObjOwnedByBankLocked(base, memValid, user, obj, bankObj, isBgmBank);
@@ -2393,38 +2433,22 @@ namespace Smash4AudioRollback
 				m_pendingStops.resize(keep);
 			}
 
-			for (auto dlt = m_deltas.begin(); dlt != m_deltas.end();)
-			{
-				auto& fmap = dlt->second;
-				for (auto oit = fmap.begin(); oit != fmap.end();)
-				{
-					// Flush only child SoundObjs (oit->first != bankObj) so BankObj+0x38 reaches 0
-					// for Loop 3 (0x033EBCBC) without erasing BankObj's own external-handle refcount
-					// deltas/pins needed to survive rollbacks across unconfirmed Unload calls.
-					if (oit->first != bankObj && matchesUnloadingBank(oit->first))
-					{
-						flushedObjs.push_back(oit->first);
-						ReleasePinRefLocked(base, oit->first, true);
-						oit = fmap.erase(oit);
-					}
-					else
-					{
-						++oit;
-					}
-				}
-				if (fmap.empty())
-					dlt = m_deltas.erase(dlt);
-				else
-					++dlt;
-			}
-
 			m_bgmBanks.erase(bankObj);
 			m_sessionBgmBanks.erase(bankObj);
+			m_bgmKeyOnObjs.erase(bankObj);
+			for (auto mit = m_objToBank.begin(); mit != m_objToBank.end();)
+			{
+				if (mit->second == bankObj)
+					mit = m_objToBank.erase(mit);
+				else
+					++mit;
+			}
 			for (uint32_t obj : flushedObjs)
 			{
 				m_objToBank.erase(obj);
 				m_bgmObjs.erase(obj);
 				m_sessionBgmObjs.erase(obj);
+				m_bgmKeyOnObjs.erase(obj);
 			}
 			if (!outToStop.empty() || !flushedObjs.empty())
 				++m_stats.bankUnloadsFlushed;
@@ -2529,7 +2553,7 @@ namespace Smash4AudioRollback
 					const uint32_t refCnt = ReadBe32(base, *it + V304::kNusObjRefCountOff);
 					const uint8_t unloaded = base[*it + V304::kNusBankObjUnloadedFlagOff];
 					const uint32_t vtbl = ReadBe32(base, *it + V304::kNusObjVtableOff);
-					if (refCnt == 0u || unloaded != 0u || (vtbl != 0u && vtbl != V304::kNusBankObjVtableVa))
+					if (refCnt == 0u || unloaded != 0u || (vtbl != 0u && !V304::IsValidBankObjVtableVa(vtbl)))
 						dead = true;
 				}
 				if (dead)
@@ -2817,20 +2841,40 @@ namespace Smash4AudioRollback
 
 		void ReleasePinRefLocked(uint8_t* base, uint32_t obj, bool genOk) noexcept
 		{
-			const auto it = m_pinRefs.find(obj);
-			if (it == m_pinRefs.end())
-				return;
-			if (it->second > 1u)
+			ReleasePinRefsAndApplyDeltaLocked(base, obj, 1u, 0, genOk);
+		}
+
+		// Releases `pinCount` logical pins on `obj` and applies `refDelta` to guest obj+0x18
+		// in ONE single atomic add so obj+0x18 transitions directly from pre-rollback count
+		// to post-rollback count with zero transient dips to 0 (prevents GC race on multi-frame
+		// BeforeRestore sequences like F:+1, F+1:-2).
+		void ReleasePinRefsAndApplyDeltaLocked(uint8_t* base, uint32_t obj,
+		                                       uint32_t pinCount, int32_t refDelta,
+		                                       bool genOk) noexcept
+		{
+			bool dropGuestPin = false;
+			if (pinCount > 0u)
 			{
-				--it->second;
-				return;
+				const auto it = m_pinRefs.find(obj);
+				if (it != m_pinRefs.end())
+				{
+					if (it->second > pinCount)
+					{
+						it->second -= pinCount;
+					}
+					else
+					{
+						m_pinRefs.erase(it);
+						m_stoppedMask.erase(obj);
+						dropGuestPin = true;
+						++m_stats.pinsReleased;
+						m_stats.pinsActive = m_pinRefs.size() + m_postMatchPinRefs.size();
+					}
+				}
 			}
-			m_pinRefs.erase(it);
-			m_stoppedMask.erase(obj);
-			if (genOk && base && InHeapLocked(obj))
-				AtomicAddRefLocked(base, obj, -1);
-			++m_stats.pinsReleased;
-			m_stats.pinsActive = m_pinRefs.size() + m_postMatchPinRefs.size();
+			const int32_t net = refDelta + (dropGuestPin ? -1 : 0);
+			if (net != 0 && genOk && base && InHeapLocked(obj))
+				AtomicAddRefLocked(base, obj, net);
 		}
 
 		void AddDeltaLocked(uint8_t* base, uint32_t obj, int32_t diff, bool genOk) noexcept
