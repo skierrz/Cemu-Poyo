@@ -23346,6 +23346,16 @@ namespace
 			BFG_CHECK(!Smash4Online::ShouldRebuildCssAfterPracticeBaseRestore(true, true));
 			BFG_CHECK(!Smash4Online::ShouldRebuildCssAfterPracticeBaseRestore(false, false));
 
+			// RoomLeave() must NEVER arm async BaseSnapshot CSS restore when still on CSS (inPractice=false && awaiting=false),
+			// or when caller is leaving to menus / synchronously switching via Launcher IPC (restoreCssIfInPractice=false).
+			BFG_CHECK(!Smash4Online::ShouldRoomLeaveArmPracticeExitToCss(false, false, true));
+			BFG_CHECK(Smash4Online::ShouldRoomLeaveArmPracticeExitToCss(true, false, true));
+			BFG_CHECK(Smash4Online::ShouldRoomLeaveArmPracticeExitToCss(false, true, true));
+			BFG_CHECK(Smash4Online::ShouldRoomLeaveArmPracticeExitToCss(true, true, true));
+			BFG_CHECK(!Smash4Online::ShouldRoomLeaveArmPracticeExitToCss(true, false, false));
+			BFG_CHECK(!Smash4Online::ShouldRoomLeaveArmPracticeExitToCss(false, true, false));
+			BFG_CHECK(!Smash4Online::ShouldRoomLeaveArmPracticeExitToCss(false, false, false));
+
 			const auto roomPill = Smash4Online::ResolveWaitingRoomPillCopy(true, "ROOM", "Pick a character");
 			BFG_CHECK(roomPill.isRoomPill);
 			BFG_CHECK(roomPill.modeLabel == "PUBLIC ROOM");

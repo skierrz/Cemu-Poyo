@@ -3236,17 +3236,20 @@ namespace Smash4Online
 		return true;
 	}
 
-	bool RoomLeave()
+	static bool RoomLeaveInternal(bool restoreCssIfInPractice)
 	{
-		const bool wasRoomPractice =
-			g_waitingRoomState.isRoomWaiting.exchange(false, std::memory_order_acq_rel) ||
-			g_inPracticeQueue.load(std::memory_order_acquire) ||
-			g_awaitingPracticeLaunch.load(std::memory_order_acquire);
+		g_waitingRoomState.isRoomWaiting.store(false, std::memory_order_release);
 		g_pendingEnterPractice.store(false, std::memory_order_release);
-		if (wasRoomPractice)
+		const bool inPracticeNow = g_inPracticeQueue.load(std::memory_order_acquire);
+		const bool awaitingPracticeNow = g_awaitingPracticeLaunch.exchange(false, std::memory_order_acq_rel);
+		g_waitingRoomState.exitPreserveTransport.store(false, std::memory_order_release);
+		if (ShouldRoomLeaveArmPracticeExitToCss(inPracticeNow, awaitingPracticeNow, restoreCssIfInPractice))
 		{
-			g_waitingRoomState.exitPreserveTransport.store(false, std::memory_order_release);
 			g_pendingExitPracticeToCss.store(true, std::memory_order_release);
+		}
+		else
+		{
+			g_pendingExitPracticeToCss.store(false, std::memory_order_release);
 		}
 		{
 			std::lock_guard lk(g_mtx);
@@ -3286,6 +3289,11 @@ namespace Smash4Online
 			return BrawlOnlineCore::RoomLeave();
 		}
 		return false;
+	}
+
+	bool RoomLeave()
+	{
+		return RoomLeaveInternal(/*restoreCssIfInPractice=*/true);
 	}
 
 	void RoomSetReady(bool ready)
@@ -4465,7 +4473,7 @@ namespace Smash4Online
 			g_inPracticeQueue.store(false, std::memory_order_release);
 		};
 
-		auto exitPracticeToCss = [&](int32_t& ci, bool preserveTransport) -> bool {
+		auto exitPracticeToCss = [&](int32_t& ci, bool preserveTransport, bool allowAutoCssRebuild = true) -> bool {
 			g_practiceQueueAck.awaiting.store(false, std::memory_order_release);
 			g_pendingEnterPractice.store(false, std::memory_order_release);
 			g_pendingExitPracticeToCss.store(false, std::memory_order_release);
@@ -4511,7 +4519,7 @@ namespace Smash4Online
 					g_sceneMgrThis = g_baseSnapshotSceneMgrThis;
 				g_cssSceneThis = g_baseSnapshotCssSceneThis;
 				g_cssBuiltForRoom = g_baseSnapshotCssBuiltForRoom;
-				needCssModeRebuild = ShouldRebuildCssAfterPracticeBaseRestore(
+				needCssModeRebuild = allowAutoCssRebuild && ShouldRebuildCssAfterPracticeBaseRestore(
 					g_inRoomSessionMode, g_baseSnapshotCssBuiltForRoom);
 				if (g_inRoomSessionMode && g_lastRoomLocalSlot >= 0 && g_lastRoomLocalSlot < 4)
 					restoreTagSlot = g_lastRoomLocalSlot;
@@ -5154,7 +5162,7 @@ namespace Smash4Online
 				if (room.inRoom || room.joining)
 				{
 					cemuLog_log(LogType::Force, "[Smash4Online] Returned to menus - leaving active {} room", BrandName());
-					RoomLeave();
+					RoomLeaveInternal(/*restoreCssIfInPractice=*/false);
 				}
 #if defined(ENABLE_4GLORY_PLUGIN)
 				if (IsForGloryMode())
@@ -5366,6 +5374,14 @@ namespace Smash4Online
 					const bool isJoinReq = (room.launcherJoinSeq != g_lastLauncherJoinSeq);
 					g_lastLauncherJoinSeq = room.launcherJoinSeq;
 					g_lastLauncherCreateSeq = room.launcherCreateSeq;
+					g_pendingEnterPractice.store(false, std::memory_order_release);
+					g_waitingRoomState.isRoomWaiting.store(false, std::memory_order_release);
+					if (NeedsPracticeExitToCss(
+						    g_inPracticeQueue.load(std::memory_order_acquire),
+						    g_awaitingPracticeLaunch.exchange(false, std::memory_order_acq_rel)))
+					{
+						exitPracticeToCss(coreIndex, /*preserveTransport=*/true, /*allowAutoCssRebuild=*/false);
+					}
 					ArmBootJoinCurtain(isJoinReq ? "Joining Room..." : "Creating Room...");
 					ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
 					{
@@ -5438,8 +5454,19 @@ namespace Smash4Online
 						// Normal launcher handoffs (Unranked / Ranked / 2v2 / Direct 1v1 invite) ALWAYS
 						// land IDLE on the target mode's Online CSS so the player picks their fighter
 						// first and presses START to search (zero auto-queue before character selection!).
+						g_pendingEnterPractice.store(false, std::memory_order_release);
+						g_waitingRoomState.isRoomWaiting.store(false, std::memory_order_release);
+						bool onCssAfterPracticeExit = onCss;
+						if (NeedsPracticeExitToCss(
+							    g_inPracticeQueue.load(std::memory_order_acquire),
+							    g_awaitingPracticeLaunch.exchange(false, std::memory_order_acq_rel)))
+						{
+							exitPracticeToCss(coreIndex, /*preserveTransport=*/false, /*allowAutoCssRebuild=*/false);
+							std::lock_guard lk(g_mtx);
+							onCssAfterPracticeExit = g_onCssLive;
+						}
 						if (room.inRoom || room.joining)
-							RoomLeave();
+							RoomLeaveInternal(/*restoreCssIfInPractice=*/false);
 #if defined(ENABLE_4GLORY_PLUGIN)
 						if (IsForGloryMode())
 							ForGloryOnline::Extensions::SetModRulesetSuspendedForOnlineRoom(false);
@@ -5460,7 +5487,7 @@ namespace Smash4Online
 						{
 							std::lock_guard lk(g_mtx);
 							needCssRebuild = ShouldRebuildCssForLauncherQueueHandoff(
-								onCss, g_inRoomSessionMode, g_cssBuiltForRoom, g_onlineCssSession);
+								onCssAfterPracticeExit, g_inRoomSessionMode, g_cssBuiltForRoom, g_onlineCssSession);
 							hadActiveSession = g_hasActiveHandover || g_hasPendingNetHandover ||
 								g_pairedRematchState != PairedRematchState::Idle ||
 								g_charPickActive || g_directPeerConnected;
@@ -5568,8 +5595,19 @@ namespace Smash4Online
 					}
 					else
 					{
+						g_pendingEnterPractice.store(false, std::memory_order_release);
+						g_waitingRoomState.isRoomWaiting.store(false, std::memory_order_release);
+						bool onCssAfterPracticeExit = onCss;
+						if (NeedsPracticeExitToCss(
+							    g_inPracticeQueue.load(std::memory_order_acquire),
+							    g_awaitingPracticeLaunch.exchange(false, std::memory_order_acq_rel)))
+						{
+							exitPracticeToCss(coreIndex, /*preserveTransport=*/false, /*allowAutoCssRebuild=*/false);
+							std::lock_guard lk(g_mtx);
+							onCssAfterPracticeExit = g_onCssLive;
+						}
 						if (room.inRoom || room.joining)
-							RoomLeave();
+							RoomLeaveInternal(/*restoreCssIfInPractice=*/false);
 #if defined(ENABLE_4GLORY_PLUGIN)
 						if (IsForGloryMode())
 							ForGloryOnline::Extensions::SetModRulesetSuspendedForOnlineRoom(false);
@@ -5590,7 +5628,7 @@ namespace Smash4Online
 							{
 								std::lock_guard lk(g_mtx);
 								needAutoQueueCssRebuild = ShouldRebuildCssForLauncherQueueHandoff(
-									onCss, g_inRoomSessionMode, g_cssBuiltForRoom, g_onlineCssSession);
+									onCssAfterPracticeExit, g_inRoomSessionMode, g_cssBuiltForRoom, g_onlineCssSession);
 								g_onlineCssSession = true;
 								g_cssAutoJoinedThisEntry = false;
 								g_inRoomSessionMode = false;

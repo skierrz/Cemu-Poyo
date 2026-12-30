@@ -6948,6 +6948,18 @@ namespace Smash4Online
 		return inRoomSessionMode != baseSnapshotCssBuiltForRoom;
 	}
 
+	// Determine whether RoomLeave() should arm an async BaseSnapshot restore back to CSS.
+	// Only arm when the game has actually left CSS into PracticeScene (or popped CSS awaiting
+	// PracticeScene launch), AND the caller is NOT already exiting to menus or synchronously
+	// replacing scenes via Launcher IPC.
+	inline constexpr bool ShouldRoomLeaveArmPracticeExitToCss(
+		bool inPracticeQueue,
+		bool awaitingPracticeLaunch,
+		bool restoreCssIfInPractice) noexcept
+	{
+		return restoreCssIfInPractice && NeedsPracticeExitToCss(inPracticeQueue, awaitingPracticeLaunch);
+	}
+
 	struct WaitingRoomPillCopy
 	{
 		bool isRoomPill = false;
