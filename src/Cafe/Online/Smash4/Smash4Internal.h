@@ -366,11 +366,13 @@ namespace Smash4Online::Detail
 		std::atomic<bool> sssPreBuildSetup{ false };
 		std::atomic<bool> openOnlineMenuFromMain{ false };
 		std::atomic<bool> switchMenuToWifiView{ false };
+		std::atomic<bool> fadeInAfterWifiViewSwitch{ false };
 
 		void ClearMainMenuOpenFlow() noexcept
 		{
 			openOnlineMenuFromMain.store(false, std::memory_order_release);
 			switchMenuToWifiView.store(false, std::memory_order_release);
+			fadeInAfterWifiViewSwitch.store(false, std::memory_order_release);
 		}
 
 		void ResetAll() noexcept
@@ -410,6 +412,9 @@ namespace Smash4Online::Detail
 	extern bool g_hasPracticeActivateHelpers;
 	extern bool g_hasStageInitCore;
 	extern bool g_hasFadeMgrFinishImmediate;
+	extern bool g_hasFadeMgrFadeImmediate;
+	extern bool g_hasFadeMgrFadeInFast;
+	extern bool g_hasFadeMgrFadeOutFast;
 	extern bool g_hasHomeButtonSetLock;
 	extern bool g_hasPopupManagerForceClose;
 	extern bool g_hasBattleHudClosePause;
@@ -1180,6 +1185,7 @@ namespace Smash4Online::Detail
 	bool ShouldBlockOnlineMenuAction(std::string& bannerOut);
 	void HideDisabledWifiMenuTiles(PoyoBridge::GuestHookContext& ctx, uint32_t viewThis) noexcept;
 	void ClearStuckFadeOutIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept;
+	void StartRetailFadeInFastIfDark(PoyoBridge::GuestHookContext& ctx) noexcept;
 	void ForceCloseStuckBattlePopupNoCtx() noexcept;
 	void ClearStuckBattlePopupIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept;
 	void ClearActiveBattlePauseAndPopupIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept;

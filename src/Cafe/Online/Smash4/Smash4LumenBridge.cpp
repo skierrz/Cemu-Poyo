@@ -299,11 +299,15 @@ namespace Smash4Online::Detail
 				else if (purpose == NativePopupPurpose::ConnectOnlineConfirm)
 				{
 					const ConnectOnlinePopupOutcome outcome = ResolveConnectOnlinePopupOutcome(res);
-					if (outcome == ConnectOnlinePopupOutcome::OpenOnlineMenu)
+					const bool openOnline = (outcome == ConnectOnlinePopupOutcome::OpenOnlineMenu);
+					bool blockedByFollowup = false;
+					if (openOnline)
 					{
 						EnsureBrawlOnlineCoreInit();
-						if (MaybePromptMaintenanceIfBlocked(/*allowRefresh=*/true) ||
-						    MaybePromptUpdateRequiredIfBlocked(/*allowRefresh=*/true))
+						blockedByFollowup =
+							MaybePromptMaintenanceIfBlocked(/*allowRefresh=*/true) ||
+							MaybePromptUpdateRequiredIfBlocked(/*allowRefresh=*/true);
+						if (blockedByFollowup)
 						{
 							ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(false);
 							g_onlineMenuTransitionState.ClearMainMenuOpenFlow();
@@ -324,6 +328,11 @@ namespace Smash4Online::Detail
 						g_onlineMenuTransitionState.ClearMainMenuOpenFlow();
 						cemuLog_log(LogType::Force, "[Smash4OnlineUI] 'Connect to {}?' declined (res={}) -> staying on Main Menu",
 							BrandName(), res);
+					}
+					if (ResolveConnectOnlineDismissFadeAction(openOnline, blockedByFollowup) ==
+					    ConnectOnlineDismissFadeAction::FadeInFastToMainMenu)
+					{
+						StartRetailFadeInFastIfDark(ctx);
 					}
 				}
 #if defined(ENABLE_4GLORY_PLUGIN)

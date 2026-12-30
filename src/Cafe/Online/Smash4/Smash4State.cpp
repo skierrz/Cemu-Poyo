@@ -182,6 +182,9 @@ namespace Smash4Online::Detail
 	bool g_hasPracticeActivateHelpers = false;
 	bool g_hasStageInitCore = false;
 	bool g_hasFadeMgrFinishImmediate = false;
+	bool g_hasFadeMgrFadeImmediate = false;
+	bool g_hasFadeMgrFadeInFast = false;
+	bool g_hasFadeMgrFadeOutFast = false;
 	bool g_hasHomeButtonSetLock = false;
 	bool g_hasPopupManagerForceClose = false;
 	bool g_hasBattleHudClosePause = false;

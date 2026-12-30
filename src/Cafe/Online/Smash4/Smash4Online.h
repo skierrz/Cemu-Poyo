@@ -10348,7 +10348,10 @@ namespace Smash4Online
 	// (+0x2C capFade, +0x2D/+0x2E captureTexActive, +0x2F/+0x30 captureTexPending) so
 	// returning to CSS after an early disconnect / LRAS abort can never leave a frozen
 	// end-match frame or white curtain overlaid on top of CSS.
-	inline bool ShouldClearStuckFadeManager(uint8_t active,
+	// Note: USA v304 FadeManager+0x00 is `isFinished` (1 = finished/idle, 0 = in-progress,
+	// verified at 0x03023940 / 0x03023BD4 / 0x03023D20). The normal resting transparent state
+	// is (isFinished=1, state=0, alpha=0.0f, caps=0) and MUST NOT be treated as stuck!
+	inline bool ShouldClearStuckFadeManager(uint8_t isFinished,
 	                                        uint32_t state,
 	                                        float alpha,
 	                                        uint8_t capFade,
@@ -10357,8 +10360,66 @@ namespace Smash4Online
 	                                        uint8_t capFlag0,
 	                                        uint8_t capFlag1) noexcept
 	{
-		return active != 0u || state != 0u || !std::isfinite(alpha) || alpha > 0.0f ||
+		(void)isFinished;
+		return state != 0u || !std::isfinite(alpha) || alpha > 0.0f ||
 		       capFade != 0u || capTex0 != 0u || capTex1 != 0u || capFlag0 != 0u || capFlag1 != 0u;
+	}
+
+	// Retail backdrop policy for in-place menu dialogs intercepted before scene transition:
+	// - HoldDarkBackdrop: matches retail WifiViewTopScene ("Connect to Nintendo Network?",
+	//   0x022BD294), holding FadeManager solid black (state=1, alpha=1.0 via FadeOutFast
+	//   0x03023B18) steadily behind the PopupManager card until dismissed.
+	// - ClearImmediate: cancels MenuViewBase::update's unintended FadeOutFast immediately
+	//   via retail FadeImmediate(mgr, 0) (0x03023C08) so PopupManager's 0.8f dim / modal
+	//   backdrop holds steady with zero black flash or 1.0s FadeInSlow (0x03023AE8) drift.
+	enum class MenuPopupFadePolicy : uint8_t
+	{
+		ClearImmediate = 0,
+		HoldDarkBackdrop = 1,
+	};
+
+	inline constexpr MenuPopupFadePolicy ResolveMenuPopupFadePolicy(bool isConnectOnlineConfirm) noexcept
+	{
+		return isConnectOnlineConfirm
+			? MenuPopupFadePolicy::HoldDarkBackdrop
+			: MenuPopupFadePolicy::ClearImmediate;
+	}
+
+	// Retail FadeManager transition when dismissing "Connect to 4Glory?" (HoldDarkBackdrop):
+	// - FadeInFastToMainMenu: player declined (No/B) OR confirmed into a follow-up blocking
+	//   notice on Main Menu -> smoothly reveal Main Menu via retail FadeInFast (0x03023ACC).
+	// - HoldBlackForWifiViewOpen: player confirmed and is switching to MenuViewWifiScene ->
+	//   keep solid black until MenuViewWifiScene finishes loading (either openView 0x029ACE38
+	//   or switchView -> 0x029AD050 completion -> StartRetailFadeInFastIfDark).
+	enum class ConnectOnlineDismissFadeAction : uint8_t
+	{
+		FadeInFastToMainMenu = 0,
+		HoldBlackForWifiViewOpen = 1,
+	};
+
+	inline constexpr ConnectOnlineDismissFadeAction ResolveConnectOnlineDismissFadeAction(
+		bool openOnlineMenu,
+		bool blockedByFollowupPopup) noexcept
+	{
+		if (openOnlineMenu && !blockedByFollowupPopup)
+			return ConnectOnlineDismissFadeAction::HoldBlackForWifiViewOpen;
+		return ConnectOnlineDismissFadeAction::FadeInFastToMainMenu;
+	}
+
+	// MenuButtonSequenceScene::switchView (0x029ACEA4) transitions asynchronously via state
+	// 0x029AD518 -> 0x029AD050 without calling FadeInFast (unlike openView at 0x029ACE38).
+	// On the exact first MenuButtonSequenceScene::update (0x029AD320) tick after 0x029AD050
+	// commits *(this+0x90)=kMenuViewIdOnlineWifi and *(this+0x94)=0xFFFFFFFF, trigger retail
+	// FadeInFast (0x03023ACC) so MenuViewWifiScene fades in cleanly and accepts button input.
+	inline constexpr bool ShouldRunWifiViewSwitchFadeIn(
+		bool fadeInPending,
+		uint32_t currentViewId,
+		uint32_t pendingViewId,
+		uint32_t expectedWifiViewId) noexcept
+	{
+		return fadeInPending &&
+		       currentViewId == expectedWifiViewId &&
+		       pendingViewId == 0xFFFFFFFFu;
 	}
 
 	// Determines whether "> Chat (T)" should dock to the top-right Stage Select corner.

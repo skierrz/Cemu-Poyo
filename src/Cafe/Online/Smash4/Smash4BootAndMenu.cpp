@@ -91,6 +91,23 @@ namespace Smash4Online::Detail
 				g_currentScene = "MenuButtonSequenceScene";
 			}
 		}
+		// After MenuButtonSequenceScene::switchView(kMenuViewIdOnlineWifi) finishes its async
+		// load (state 0x029AD518 -> 0x029AD050 commits +0x90=2, +0x94=-1 and restores update
+		// handler 0x029AD320), run retail FadeInFast (0x03023ACC) to match openView (0x029ACE38)
+		// so MenuViewWifiScene fades in cleanly from solid black and MenuViewBase::update accepts input.
+		if (g_onlineMenuTransitionState.fadeInAfterWifiViewSwitch.load(std::memory_order_acquire) &&
+		    menuBtnSeq >= 0x10000000u &&
+		    memory_isAddressRangeAccessible(menuBtnSeq + 0x90u, 8u))
+		{
+			const uint32_t curViewId = ReadBE32(menuBtnSeq + 0x90u);
+			const uint32_t pendingViewId = ReadBE32(menuBtnSeq + 0x94u);
+			if (ShouldRunWifiViewSwitchFadeIn(true, curViewId, pendingViewId, kMenuViewIdOnlineWifi))
+			{
+				g_onlineMenuTransitionState.fadeInAfterWifiViewSwitch.store(false, std::memory_order_release);
+				StartRetailFadeInFastIfDark(ctx);
+				cemuLog_log(LogType::Force, "[Smash4OnlineUI] MenuViewWifiScene ready after switchView -> retail FadeInFast");
+			}
+		}
 		// After the player confirms the native "Connect to 4Glory?" Yes/No dialog on Main Menu,
 		// switch natively from MenuViewMainScene (viewId=0) -> MenuViewWifiScene (viewId=2).
 		if (g_onlineMenuTransitionState.switchMenuToWifiView.exchange(false, std::memory_order_acq_rel))
@@ -98,6 +115,7 @@ namespace Smash4Online::Detail
 			if (g_hasMenuBtnSwitchView && menuBtnSeq >= 0x10000000u &&
 			    memory_isAddressRangeAccessible(menuBtnSeq + 0xA8u, 4u))
 			{
+				g_onlineMenuTransitionState.fadeInAfterWifiViewSwitch.store(true, std::memory_order_release);
 				const uint32_t sr3 = ctx.gpr[3];
 				const uint32_t sr4 = ctx.gpr[4];
 				PoyoBridge::CallGuest(ctx, kVaMenuButtonSwitchView, menuBtnSeq, kMenuViewIdOnlineWifi);
@@ -206,19 +224,19 @@ namespace Smash4Online::Detail
 
 	void ClearStuckFadeOutIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept
 	{
-		// USA v304 FadeManager singleton (0x102F704C), StartFadeIn (0x03023AE8), and
-		// FinishImmediate (0x03023BD0 -> ResetCapture 0x03023B50):
-		// MeleePause::State_LrasDone (0x02FC6300) fades to solid white (+0x00/+0x08/+0x1C), and
+		// USA v304 FadeManager singleton (0x102F704C), FadeImmediate(mgr, state=0) (0x03023C08),
+		// and FinishImmediate (0x03023BD0 -> ResetCapture 0x03023B50):
+		// MeleePause::State_LrasDone (0x02FC6300) fades to solid white (+0x08/+0x1C), and
 		// State5_ReturnToCSS (0x0217740C) / result teardown can leave captured-framebuffer overlay
 		// flags (+0x2C..+0x30) armed, rendering a frozen end-match frame on top of CSS.
-		constexpr uint32_t kVaFadeManagerPtr = 0x102F704Cu;
-		constexpr uint32_t kVaFadeManagerFadeInImmediate = 0x03023AE8u;
-		if (!memory_isAddressRangeAccessible(kVaFadeManagerPtr, 4u))
+		// NOTE: Never call 0x03023AE8 (FadeInSlow, 1.0s/60f) here; 0x03023C08(mgr, 0) is retail
+		// FadeImmediate(FadeIn) which resets state=0, isFinished=1, alpha=0.0f, and capture flags.
+		if (!memory_isAddressRangeAccessible(kVaFadeManagerGlobalPtr, 4u))
 			return;
-		const uint32_t fadeMgr = ReadBE32(kVaFadeManagerPtr);
+		const uint32_t fadeMgr = ReadBE32(kVaFadeManagerGlobalPtr);
 		if (fadeMgr < 0x10000000u || !memory_isAddressRangeAccessible(fadeMgr, 0x34u))
 			return;
-		const uint8_t active = ReadU8(fadeMgr + 0x00u);
+		const uint8_t isFinished = ReadU8(fadeMgr + 0x00u);
 		const uint32_t state = ReadBE32(fadeMgr + 0x08u);
 		const uint32_t alphaBits = ReadBE32(fadeMgr + 0x1Cu);
 		float alpha = 0.0f;
@@ -228,16 +246,22 @@ namespace Smash4Online::Detail
 		const uint8_t capTex1 = ReadU8(fadeMgr + 0x2Eu);
 		const uint8_t capFlag0 = ReadU8(fadeMgr + 0x2Fu);
 		const uint8_t capFlag1 = ReadU8(fadeMgr + 0x30u);
-		if (ShouldClearStuckFadeManager(active, state, alpha, capFade, capTex0, capTex1, capFlag0, capFlag1))
+		if (ShouldClearStuckFadeManager(isFinished, state, alpha, capFade, capTex0, capTex1, capFlag0, capFlag1))
 		{
 			const uint32_t sr3 = ctx.gpr[3];
 			const uint32_t sr4 = ctx.gpr[4];
 			const uint32_t sr5 = ctx.gpr[5];
 			const uint32_t sr6 = ctx.gpr[6];
-			if (state != 0u)
-				PoyoBridge::CallGuest(ctx, kVaFadeManagerFadeInImmediate, fadeMgr);
-			if (g_hasFadeMgrFinishImmediate)
+			if (g_hasFadeMgrFadeImmediate)
+			{
+				PoyoBridge::CallGuest(ctx, kVaFadeManagerFadeImmediate, fadeMgr, 0u);
+			}
+			else if (g_hasFadeMgrFinishImmediate)
+			{
+				if (IsGuestWritable(fadeMgr + 0x08u, 4u))
+					WriteBE32(fadeMgr + 0x08u, 0u);
 				PoyoBridge::CallGuest(ctx, kVaFadeManagerFinishImmediate, fadeMgr);
+			}
 			ctx.gpr[3] = sr3;
 			ctx.gpr[4] = sr4;
 			ctx.gpr[5] = sr5;
@@ -255,12 +279,39 @@ namespace Smash4Online::Detail
 				WriteU8(fadeMgr + 0x30u, 0u);
 			}
 			cemuLog_log(LogType::Force,
-				"[Smash4OnlineUI] Cleared stuck FadeManager state (mgr=0x{:08x} active={} state={} alpha={:.2f} cap=[{},{},{},{},{}])",
-				fadeMgr, static_cast<unsigned>(active), state, alpha,
+				"[Smash4OnlineUI] Cleared stuck FadeManager state (mgr=0x{:08x} isFinished={} state={} alpha={:.2f} cap=[{},{},{},{},{}])",
+				fadeMgr, static_cast<unsigned>(isFinished), state, alpha,
 				static_cast<unsigned>(capFade), static_cast<unsigned>(capTex0),
 				static_cast<unsigned>(capTex1), static_cast<unsigned>(capFlag0),
 				static_cast<unsigned>(capFlag1));
 		}
+	}
+
+	void StartRetailFadeInFastIfDark(PoyoBridge::GuestHookContext& ctx) noexcept
+	{
+		if (!memory_isAddressRangeAccessible(kVaFadeManagerGlobalPtr, 4u))
+			return;
+		const uint32_t fadeMgr = ReadBE32(kVaFadeManagerGlobalPtr);
+		if (fadeMgr < 0x10000000u || !memory_isAddressRangeAccessible(fadeMgr, 0x20u))
+			return;
+		const uint32_t state = ReadBE32(fadeMgr + 0x08u);
+		const uint32_t alphaBits = ReadBE32(fadeMgr + 0x1Cu);
+		float alpha = 0.0f;
+		std::memcpy(&alpha, &alphaBits, sizeof(alpha));
+		if (state == 0u && std::isfinite(alpha) && alpha <= 0.0f)
+			return;
+		const uint32_t sr3 = ctx.gpr[3];
+		const uint32_t sr4 = ctx.gpr[4];
+		const uint32_t sr5 = ctx.gpr[5];
+		const uint32_t sr6 = ctx.gpr[6];
+		if (g_hasFadeMgrFadeInFast && state == 1u)
+			PoyoBridge::CallGuest(ctx, kVaFadeManagerFadeInFast, fadeMgr);
+		else if (g_hasFadeMgrFadeImmediate)
+			PoyoBridge::CallGuest(ctx, kVaFadeManagerFadeImmediate, fadeMgr, 0u);
+		ctx.gpr[3] = sr3;
+		ctx.gpr[4] = sr4;
+		ctx.gpr[5] = sr5;
+		ctx.gpr[6] = sr6;
 	}
 
 	void ForceCloseStuckBattlePopupNoCtx() noexcept
@@ -689,7 +740,10 @@ namespace Smash4Online::Detail
 		ctx.gpr[5] = savedR5;
 	}
 
-	static void CancelMenuViewDecisionAndFade(PoyoBridge::GuestHookContext& ctx, uint32_t viewThis) noexcept
+	static void CancelMenuViewDecisionAndFade(
+		PoyoBridge::GuestHookContext& ctx,
+		uint32_t viewThis,
+		MenuPopupFadePolicy fadePolicy = MenuPopupFadePolicy::ClearImmediate) noexcept
 	{
 		// Clear MenuViewBase::pendingActionId (+0x138) and reset MenuLayoutController back to its
 		// exact active idle input state (0x0299F7A0, verified from 0x0299FAB8-0x0299FAD4).
@@ -706,28 +760,49 @@ namespace Smash4Online::Detail
 			WriteBE16(ctrl + 94u, 0xFFFFu);
 			WriteBE32(ctrl + 96u, 0x0299F7A0u);
 		}
-		// Belt-and-suspenders: if MenuViewBase::update (0x029ABE7C) already started FadeManager::StartFadeOut
-		// (0x03023B18 -> state=1) on a scene-transition tile like Internet Options, cancel it immediately
-		// via FadeManager::StartFadeInImmediate (0x03023AE8 -> state=0) so the screen never stays black.
-		constexpr uint32_t kVaFadeManagerPtr = 0x102F704Cu;
-		constexpr uint32_t kVaFadeManagerFadeInImmediate = 0x03023AE8u;
-		if (memory_isAddressRangeAccessible(kVaFadeManagerPtr, 4u))
+		// Handle FadeManager structurally without ever calling 0x03023AE8 (FadeInSlow, 1.0s/60f):
+		// - HoldDarkBackdrop ("Connect to 4Glory?" from Main Menu): match retail WifiViewTopScene
+		//   (0x022BD294) by letting/starting retail FadeOutFast (0x03023B18) fade to solid black
+		//   and holding steady behind the PopupManager card until dismissal.
+		// - ClearImmediate (in-menu popups/modals like With Friends, Coming soon!, notices):
+		//   cancel MenuViewBase::update's unintended FadeOutFast instantaneously via retail
+		//   FadeImmediate(fadeMgr, 0) (0x03023C08) so PopupManager's 0.8f dim / modal scrim
+		//   holds rock-steady with zero black flash and zero 1-second fade-lighter drift.
+		if (!memory_isAddressRangeAccessible(kVaFadeManagerGlobalPtr, 4u))
+			return;
+		const uint32_t fadeMgr = ReadBE32(kVaFadeManagerGlobalPtr);
+		if (fadeMgr < 0x10000000u || !memory_isAddressRangeAccessible(fadeMgr, 0x20u))
+			return;
+		const uint32_t state = ReadBE32(fadeMgr + 0x08u);
+		const uint32_t alphaBits = ReadBE32(fadeMgr + 0x1Cu);
+		float alpha = 0.0f;
+		std::memcpy(&alpha, &alphaBits, sizeof(alpha));
+		const uint32_t sr3 = ctx.gpr[3];
+		const uint32_t sr4 = ctx.gpr[4];
+		const uint32_t sr5 = ctx.gpr[5];
+		const uint32_t sr6 = ctx.gpr[6];
+		if (fadePolicy == MenuPopupFadePolicy::HoldDarkBackdrop)
 		{
-			const uint32_t fadeMgr = ReadBE32(kVaFadeManagerPtr);
-			if (fadeMgr >= 0x10000000u && memory_isAddressRangeAccessible(fadeMgr + 12u, 4u) &&
-			    ReadBE32(fadeMgr + 8u) == 1u)
+			if (state != 1u && g_hasFadeMgrFadeOutFast)
+				PoyoBridge::CallGuest(ctx, kVaFadeManagerFadeOutFast, fadeMgr);
+		}
+		else if (state != 0u || !std::isfinite(alpha) || alpha > 0.0f)
+		{
+			if (g_hasFadeMgrFadeImmediate)
 			{
-				const uint32_t sr3 = ctx.gpr[3];
-				const uint32_t sr4 = ctx.gpr[4];
-				const uint32_t sr5 = ctx.gpr[5];
-				const uint32_t sr6 = ctx.gpr[6];
-				PoyoBridge::CallGuest(ctx, kVaFadeManagerFadeInImmediate, fadeMgr);
-				ctx.gpr[3] = sr3;
-				ctx.gpr[4] = sr4;
-				ctx.gpr[5] = sr5;
-				ctx.gpr[6] = sr6;
+				PoyoBridge::CallGuest(ctx, kVaFadeManagerFadeImmediate, fadeMgr, 0u);
+			}
+			else if (g_hasFadeMgrFinishImmediate)
+			{
+				if (IsGuestWritable(fadeMgr + 0x08u, 4u))
+					WriteBE32(fadeMgr + 0x08u, 0u);
+				PoyoBridge::CallGuest(ctx, kVaFadeManagerFinishImmediate, fadeMgr);
 			}
 		}
+		ctx.gpr[3] = sr3;
+		ctx.gpr[4] = sr4;
+		ctx.gpr[5] = sr5;
+		ctx.gpr[6] = sr6;
 	}
 
 	bool ShouldKeepMenuOpenOnClick(uint32_t vtable, uint32_t globalButtonId) noexcept;
@@ -1062,7 +1137,7 @@ namespace Smash4Online::Detail
 		//     quick-launch bypass Main Menu directly; clicking No stays cleanly on Main Menu.
 		if (ShouldPromptConnectToOnlineOnMainMenuClick(vtable, globalButtonId, g_hasNativePopup, /*maintenanceActive=*/false))
 		{
-			CancelMenuViewDecisionAndFade(ctx, viewThis);
+			CancelMenuViewDecisionAndFade(ctx, viewThis, ResolveMenuPopupFadePolicy(/*isConnectOnlineConfirm=*/true));
 			const std::string promptBody = std::string("Connect to ") + BrandName() + "?";
 			QueueNativePopup(1u, promptBody, 0u, NativePopupPurpose::ConnectOnlineConfirm);
 			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Main Menu Online clicked -> native Yes/No prompt '{}'", promptBody);

@@ -13128,17 +13128,20 @@ namespace
 			BFG_CHECK(ShouldSkipRetailOnEnterResult(/*abortingToCss=*/false, /*saltyRunback=*/true));
 			BFG_CHECK(!ShouldSkipRetailOnEnterResult(/*abortingToCss=*/false, /*saltyRunback=*/false));
 
-			// FadeManager clear predicate detects normal fade-out, non-zero/NaN alpha, AND captured framebuffer overlay flags!
+			// Retail FadeManager+0x00 is isFinished (1 = finished/idle, 0 = in-progress).
+			// Normal resting transparent state (isFinished=1, state=0, alpha=0.0f, caps=0) is NOT stuck!
+			BFG_CHECK(!ShouldClearStuckFadeManager(1u, 0u, 0.0f, 0u, 0u, 0u, 0u, 0u));
 			BFG_CHECK(!ShouldClearStuckFadeManager(0u, 0u, 0.0f, 0u, 0u, 0u, 0u, 0u));
-			BFG_CHECK(ShouldClearStuckFadeManager(1u, 0u, 0.0f, 0u, 0u, 0u, 0u, 0u));
+			BFG_CHECK(ShouldClearStuckFadeManager(1u, 1u, 0.0f, 0u, 0u, 0u, 0u, 0u));
 			BFG_CHECK(ShouldClearStuckFadeManager(0u, 1u, 0.0f, 0u, 0u, 0u, 0u, 0u));
 			BFG_CHECK(ShouldClearStuckFadeManager(0u, 0u, 0.5f, 0u, 0u, 0u, 0u, 0u));
+			BFG_CHECK(ShouldClearStuckFadeManager(1u, 0u, 0.5f, 0u, 0u, 0u, 0u, 0u));
 			BFG_CHECK(ShouldClearStuckFadeManager(0u, 0u, std::numeric_limits<float>::quiet_NaN(), 0u, 0u, 0u, 0u, 0u));
-			BFG_CHECK(ShouldClearStuckFadeManager(0u, 0u, 0.0f, 1u, 0u, 0u, 0u, 0u)); // capFade (+0x2C)
-			BFG_CHECK(ShouldClearStuckFadeManager(0u, 0u, 0.0f, 0u, 1u, 0u, 0u, 0u)); // capTex0 (+0x2D)
-			BFG_CHECK(ShouldClearStuckFadeManager(0u, 0u, 0.0f, 0u, 0u, 1u, 0u, 0u)); // capTex1 (+0x2E)
-			BFG_CHECK(ShouldClearStuckFadeManager(0u, 0u, 0.0f, 0u, 0u, 0u, 1u, 0u)); // capFlag0 (+0x2F)
-			BFG_CHECK(ShouldClearStuckFadeManager(0u, 0u, 0.0f, 0u, 0u, 0u, 0u, 1u)); // capFlag1 (+0x30)
+			BFG_CHECK(ShouldClearStuckFadeManager(1u, 0u, 0.0f, 1u, 0u, 0u, 0u, 0u)); // capFade (+0x2C)
+			BFG_CHECK(ShouldClearStuckFadeManager(1u, 0u, 0.0f, 0u, 1u, 0u, 0u, 0u)); // capTex0 (+0x2D)
+			BFG_CHECK(ShouldClearStuckFadeManager(1u, 0u, 0.0f, 0u, 0u, 1u, 0u, 0u)); // capTex1 (+0x2E)
+			BFG_CHECK(ShouldClearStuckFadeManager(1u, 0u, 0.0f, 0u, 0u, 0u, 1u, 0u)); // capFlag0 (+0x2F)
+			BFG_CHECK(ShouldClearStuckFadeManager(1u, 0u, 0.0f, 0u, 0u, 0u, 0u, 1u)); // capFlag1 (+0x30)
 
 			// Abort CSS return (resetFid == 0xFF) restores coin-in-hand (holderSlot == retSlot); placed fighter uses 0xFF.
 			BFG_CHECK(ResolvePostMatchCssHolderSlot(0, 0xFFu) == 0u);
@@ -22209,6 +22212,52 @@ namespace
 
 		std::printf("  [PASS] Suite 91: 0.3.30 Ranked Stock Timeout Tiebreak, Bayo Clause & Custom Rulesets\n");
 	}
+
+	// Suite 92: 0.3.30 FadeManager Backdrop Parity & Popup Policy
+	void TestV0330FadeBackdropAndPopupPolicy()
+	{
+		using namespace Smash4Online;
+		using namespace Smash4Online::Addresses;
+
+		// 1. Retail USA v304 FadeManager+0x00 is isFinished (1 = idle/finished, 0 = in-progress).
+		//    Normal transparent idle (isFinished=1, state=0, alpha=0.0f) MUST NOT fire stuck-fade recovery.
+		BFG_CHECK(!ShouldClearStuckFadeManager(1u, 0u, 0.0f, 0u, 0u, 0u, 0u, 0u));
+		BFG_CHECK(ShouldClearStuckFadeManager(1u, 1u, 1.0f, 0u, 0u, 0u, 0u, 0u));
+		BFG_CHECK(ShouldClearStuckFadeManager(0u, 0u, 0.25f, 0u, 0u, 0u, 0u, 0u));
+		BFG_CHECK(ShouldClearStuckFadeManager(1u, 0u, 0.0f, 1u, 0u, 0u, 0u, 0u));
+
+		// 2. Menu popup backdrop policy:
+		//    - Main Menu "Connect to 4Glory?" matches retail WifiViewTopScene (HoldDarkBackdrop).
+		//    - In-menu popups/modals (With Friends, Coming soon!, notices) clear FadeManager immediately.
+		BFG_CHECK(ResolveMenuPopupFadePolicy(/*isConnectOnlineConfirm=*/true) == MenuPopupFadePolicy::HoldDarkBackdrop);
+		BFG_CHECK(ResolveMenuPopupFadePolicy(/*isConnectOnlineConfirm=*/false) == MenuPopupFadePolicy::ClearImmediate);
+
+		// 3. "Connect to 4Glory?" dismissal fade action:
+		//    - Declining (No/B) or blocking via follow-up notice fades Main Menu back in via FadeInFast.
+		//    - Confirming into Online Menu holds black seamlessly until openView's native FadeInFast.
+		BFG_CHECK(ResolveConnectOnlineDismissFadeAction(/*openOnlineMenu=*/false, /*blockedByFollowupPopup=*/false) ==
+		          ConnectOnlineDismissFadeAction::FadeInFastToMainMenu);
+		BFG_CHECK(ResolveConnectOnlineDismissFadeAction(/*openOnlineMenu=*/true, /*blockedByFollowupPopup=*/true) ==
+		          ConnectOnlineDismissFadeAction::FadeInFastToMainMenu);
+		BFG_CHECK(ResolveConnectOnlineDismissFadeAction(/*openOnlineMenu=*/true, /*blockedByFollowupPopup=*/false) ==
+		          ConnectOnlineDismissFadeAction::HoldBlackForWifiViewOpen);
+
+		// 4. switchView(MenuViewWifiScene) async completion FadeInFast handoff:
+		//    Must hold black while pendingViewId==2 (loading), and trigger FadeInFast on the
+		//    exact first update after 0x029AD050 commits currentViewId==2, pendingViewId==-1.
+		BFG_CHECK(!ShouldRunWifiViewSwitchFadeIn(true, 0u, 2u, 2u));
+		BFG_CHECK(!ShouldRunWifiViewSwitchFadeIn(true, 0u, 0xFFFFFFFFu, 2u));
+		BFG_CHECK(!ShouldRunWifiViewSwitchFadeIn(false, 2u, 0xFFFFFFFFu, 2u));
+		BFG_CHECK(ShouldRunWifiViewSwitchFadeIn(true, 2u, 0xFFFFFFFFu, 2u));
+
+		// 5. Verified USA v304 FadeManager retail VAs (never 0x03023AE8 FadeInSlow 1.0s!).
+		BFG_CHECK(kVaFadeManagerFadeInFast == 0x03023ACCu);
+		BFG_CHECK(kVaFadeManagerFadeOutFast == 0x03023B18u);
+		BFG_CHECK(kVaFadeManagerFinishImmediate == 0x03023BD0u);
+		BFG_CHECK(kVaFadeManagerFadeImmediate == 0x03023C08u);
+
+		std::printf("  [PASS] Suite 92: 0.3.30 FadeManager Backdrop Parity & Popup Policy\n");
+	}
 } // namespace
 
 int main()
@@ -22479,16 +22528,19 @@ int main()
 		std::printf("[88/89] TestV0330CssCrashPausePhotoCustomFightersAndG2Mii...\n");
 		std::fflush(stdout);
 		TestV0330CssCrashPausePhotoCustomFightersAndG2Mii();
-		std::printf("[89/91] TestV0330ModalCloseDrainAndOfflineOnlyMode...\n");
+		std::printf("[89/92] TestV0330ModalCloseDrainAndOfflineOnlyMode...\n");
 		std::fflush(stdout);
 		TestV0330ModalCloseDrainAndOfflineOnlyMode();
-		std::printf("[90/91] TestV0330CloudTagRamSeedRumbleAndClassicAbSmash...\n");
+		std::printf("[90/92] TestV0330CloudTagRamSeedRumbleAndClassicAbSmash...\n");
 		std::fflush(stdout);
 		TestV0330CloudTagRamSeedRumbleAndClassicAbSmash();
-		std::printf("[91/91] TestV0330RankedTimeoutBayoClauseAndCustomRulesets...\n");
+		std::printf("[91/92] TestV0330RankedTimeoutBayoClauseAndCustomRulesets...\n");
 		std::fflush(stdout);
 		TestV0330RankedTimeoutBayoClauseAndCustomRulesets();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 91 SUITES PASSED\n");
+		std::printf("[92/92] TestV0330FadeBackdropAndPopupPolicy...\n");
+		std::fflush(stdout);
+		TestV0330FadeBackdropAndPopupPolicy();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 92 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

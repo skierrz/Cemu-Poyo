@@ -3504,7 +3504,7 @@ namespace Smash4Online
 		if (PoyoBridge::VerifyGuestSig4(0x036720BCu, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x90010014u }))
 			PoyoBridge::RegisterGuestHook(0x036720BCu, &HookMsbtGetTextByLabel, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(0x029ABBE8u, { 0x9421FFE8u, 0xBF810008u, 0x7C0802A6u, 0x7C7C1B78u }))
-			PoyoBridge::RegisterGuestHook(0x029ABBE8u, &HookMenuDecideSlot, nullptr, true);
+			PoyoBridge::RegisterGuestHook(0x029ABBE8u, &HookMenuDecideSlot, nullptr, false);
 		if (PoyoBridge::VerifyGuestSig4(0x029ABDF0u, { 0x7C0802A6u, 0x9421FFF0u, 0xBFC10008u, 0x90010014u }))
 			PoyoBridge::RegisterGuestHook(0x029ABDF0u, &HookMenuViewUpdate, nullptr, false);
 		if (PoyoBridge::VerifyGuestSig4(0x029ABF58u, { 0x9421FFE0u, 0xBFA10014u, 0x7C0802A6u, 0x7C7E1B78u }))
@@ -3881,6 +3881,12 @@ namespace Smash4Online
 			kVaStageInitCore, { 0x9421FFD8u, 0x7C0802A6u, 0xBF21000Cu, 0x7C7F1B78u });
 		g_hasFadeMgrFinishImmediate = PoyoBridge::VerifyGuestSig4(
 			kVaFadeManagerFinishImmediate, { 0x39800001u, 0x99830000u, 0x81830008u, 0x2C0C0000u });
+		g_hasFadeMgrFadeImmediate = PoyoBridge::VerifyGuestSig4(
+			kVaFadeManagerFadeImmediate, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x90010014u });
+		g_hasFadeMgrFadeInFast = PoyoBridge::VerifyGuestSig4(
+			kVaFadeManagerFadeInFast, { 0x81830008u, 0x2C0C0000u, 0x4D820020u, 0x38800000u });
+		g_hasFadeMgrFadeOutFast = PoyoBridge::VerifyGuestSig4(
+			kVaFadeManagerFadeOutFast, { 0x81830008u, 0x2C0C0001u, 0x4D820020u, 0x38C00002u });
 		g_hasHomeButtonSetLock = PoyoBridge::VerifyGuestSig4(
 			kVaHomeButtonSetLock, { 0x7C0802A6u, 0x9421FFE8u, 0xBF810008u, 0x7C7F1B78u });
 		g_hasPopupManagerForceClose = PoyoBridge::VerifyGuestSig4(

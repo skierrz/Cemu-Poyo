@@ -260,7 +260,10 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaStageSetPractice = 0x03014D3Cu;
 	constexpr uint32_t kVaStageInit3 = 0x03020B80u;
 	constexpr uint32_t kInternalStageIdOnlineTraining = 0x62u;
-	constexpr uint32_t kVaFadeManagerFinishImmediate = 0x03023BD0u;
+	constexpr uint32_t kVaFadeManagerFadeInFast = 0x03023ACCu;      // FadeIn(color=0 black, speedIdx=2 = 0.1s/6f, 84 retail callers)
+	constexpr uint32_t kVaFadeManagerFadeOutFast = 0x03023B18u;     // FadeOut(color=0 black, speedIdx=2 = 0.1s/6f, 123 retail callers)
+	constexpr uint32_t kVaFadeManagerFinishImmediate = 0x03023BD0u; // isFinished=1, alpha=(state==0?0:1), ResetCapture
+	constexpr uint32_t kVaFadeManagerFadeImmediate = 0x03023C08u;   // FadeImmediate(mgr, state): Start(state, black) + FinishImmediate (29 retail callers)
 	constexpr uint32_t kVaHomeButtonMgrPtr = 0x102F706Cu;
 	constexpr uint32_t kVaHomeButtonSetLock = 0x0287EBF8u;
 	constexpr uint32_t kVaCssGlobalHandicapIdx = 0x103393F0u;
