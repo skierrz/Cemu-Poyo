@@ -478,6 +478,7 @@ private:
 	void SetHasDefinedRenderTargetImage(bool mainWindow, bool defined);
 
 	VkRenderPass m_imguiRenderPass = VK_NULL_HANDLE;
+	uint64 m_imguiFontUploadCmdBufId = 0;
 
 	VkDescriptorPool m_descriptorPool{ VK_NULL_HANDLE };
 

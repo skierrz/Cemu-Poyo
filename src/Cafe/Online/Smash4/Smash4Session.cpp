@@ -4256,7 +4256,8 @@ namespace Smash4Online
 		BaseSnapshotCaptureQuiesceInput quiesceIn{};
 		{
 			std::lock_guard lk(g_mtx);
-			if (g_pendingBaseCapture && !Rollback::HasBaseSnapshot())
+			if (g_pendingBaseCapture && !Rollback::HasBaseSnapshot() &&
+			    g_baseCaptureBackoff.ShouldAttempt(bootFrame))
 			{
 				checkBaseCapture = true;
 				quiesceIn.bootFrame = bootFrame;
@@ -4327,6 +4328,7 @@ namespace Smash4Online
 					{
 						std::lock_guard lk(g_mtx);
 						g_pendingBaseCapture = false;
+						g_baseCaptureBackoff.Reset();
 						g_baseSnapshotSeqSceneThis = g_seqSceneThis;
 						g_baseSnapshotSceneMgrThis = (quiesceIn.sceneMgrThis >= 0x01000000u)
 							? quiesceIn.sceneMgrThis
@@ -4354,6 +4356,22 @@ namespace Smash4Online
 							StateToString(g_state.load(std::memory_order_acquire)),
 							fields);
 					}
+				}
+				else
+				{
+					uint32_t failures = 0u;
+					bool exhausted = false;
+					{
+						std::lock_guard lk(g_mtx);
+						exhausted = g_baseCaptureBackoff.RecordFailure(bootFrame);
+						failures = g_baseCaptureBackoff.consecutiveFailures;
+						if (exhausted)
+							g_pendingBaseCapture = false;
+					}
+					cemuLog_log(LogType::Force,
+						"[Smash4Online] BaseSnapshot capture failed at bootFrame={} (attempt {}/{}{})",
+						bootFrame, failures, kBaseSnapshotMaxCaptureFailures,
+						exhausted ? "; disarming BaseSnapshot capture due to low host memory" : "; backing off before retry");
 				}
 			}
 			else if (bootFrame == quiesceIn.cssEnteredBootFrame + 90u)

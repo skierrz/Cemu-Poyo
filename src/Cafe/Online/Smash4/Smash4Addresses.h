@@ -353,6 +353,10 @@ namespace Smash4Online::Addresses
 	constexpr std::array<uint32_t, 4> kSig4ItemManagerCanDropReward = {
 		0x80030094u, 0x28000002u, 0x4182000Cu, 0x28000004u
 	};
+	constexpr uint32_t kVaOlvMgrStartDownloadMiiverseStagePosts = 0x02A107D0u;
+	constexpr std::array<uint32_t, 4> kSig4OlvMgrStartDownloadMiiverseStagePosts = {
+		0x7C0802A6u, 0x9421FFC0u, 0x93C10038u, 0x93E1003Cu
+	};
 	constexpr uint32_t kVaCssIsCostumeOccupied = 0x02909C30u;
 	constexpr std::array<uint32_t, 4> kSig4CssIsCostumeOccupied = {
 		0x9421F928u, 0x7C0802A6u, 0xBF4106C0u, 0x7C9E2378u

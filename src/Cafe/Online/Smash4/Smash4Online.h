@@ -6521,6 +6521,49 @@ namespace Smash4Online
 		return true;
 	}
 
+	// Bounded retry/backoff state for BaseSnapshot capture failures (e.g. host low-RAM OOM),
+	// preventing 60 Hz capture thrashing while allowing recovery if memory becomes available.
+	constexpr uint32_t kBaseSnapshotMaxCaptureFailures = 3u;
+	constexpr uint64_t kBaseSnapshotFailureRetryCooldownFrames = 300u;
+
+	struct BaseSnapshotCaptureBackoff
+	{
+		uint32_t consecutiveFailures = 0u;
+		uint64_t nextRetryBootFrame = 0u;
+		bool exhausted = false;
+
+		constexpr void Reset() noexcept
+		{
+			consecutiveFailures = 0u;
+			nextRetryBootFrame = 0u;
+			exhausted = false;
+		}
+
+		constexpr bool ShouldAttempt(uint64_t bootFrame) const noexcept
+		{
+			if (exhausted)
+				return false;
+			return bootFrame >= nextRetryBootFrame;
+		}
+
+		// Records a failed capture attempt; returns true once max retries are exhausted.
+		constexpr bool RecordFailure(uint64_t bootFrame) noexcept
+		{
+			if (consecutiveFailures < kBaseSnapshotMaxCaptureFailures)
+				++consecutiveFailures;
+			if (consecutiveFailures >= kBaseSnapshotMaxCaptureFailures)
+			{
+				exhausted = true;
+				nextRetryBootFrame = UINT64_MAX;
+				return true;
+			}
+			nextRetryBootFrame = (bootFrame <= UINT64_MAX - kBaseSnapshotFailureRetryCooldownFrames)
+				? (bootFrame + kBaseSnapshotFailureRetryCooldownFrames)
+				: UINT64_MAX;
+			return false;
+		}
+	};
+
 	// Formal transition selector for MainLoopSeam launching MeleeScene after BaseSnapshot restore.
 	enum class LaunchMeleeTransitionAction : uint8_t
 	{
@@ -11866,6 +11909,19 @@ namespace Smash4Online
 		bool applyV0330) noexcept
 	{
 		return applyV0330 &&
+		       (state == State::LaunchingMatch || state == State::InMatchRollback);
+	}
+
+	// Online Miiverse nn_olv2 firewall for OlvMgr::StartDownloadMiiverseStagePosts (0x02A107D0):
+	// Suppresses asynchronous Miiverse stage-post downloads (sole caller 0x026501A8 in
+	// MiiversePostMgr::startLoad) during online, live spectate, and replay matches so peers
+	// with Pretendo/NNID console credentials stay bit-identical with standard BYOF peers
+	// (where olvMgr+0x67 == 0 already causes 0x02A107D0 to return 0 immediately).
+	inline constexpr bool ShouldSuppressMiiverseStagePostDownload(
+		State state,
+		bool isOnlineOrPlayback) noexcept
+	{
+		return isOnlineOrPlayback &&
 		       (state == State::LaunchingMatch || state == State::InMatchRollback);
 	}
 

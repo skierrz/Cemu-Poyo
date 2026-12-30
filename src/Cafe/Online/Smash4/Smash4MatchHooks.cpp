@@ -2706,6 +2706,7 @@ namespace Smash4Online::Detail
 				g_seenCssEnterState = true;
 				g_cssEnteredBootFrame = Rollback::GetBootSwapCount();
 				g_pendingBaseCapture = true;
+				g_baseCaptureBackoff.Reset();
 				armedBaseCapture = true;
 				cemuLog_log(LogType::Force, "[Smash4Online] MeleeLocalSequenceScene::PushCSS (0x02176FAC) at bootFrame={} (this=0x{:08x}) - arming BaseSnapshot capture",
 					g_cssEnteredBootFrame, g_seqSceneThis);
@@ -3409,6 +3410,22 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
+	PoyoBridge::GuestHookAction HookOlvMgrStartDownloadMiiverseStagePosts(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		// Online nn_olv2 firewall for Miiverse stage-post downloads (0x02A107D0):
+		// Standard BYOF peers without console credentials immediately return 0 (olvMgr+0x67 == 0).
+		// Returning 0 unconditionally during online, spectate, and replay matches prevents a peer
+		// with Pretendo/NNID credentials from launching an async nn_olv2 download thread and
+		// firing MiiversePostMgr callbacks mid-match while keeping offline Miiverse untouched.
+		const State st = g_state.load(std::memory_order_acquire);
+		if (ShouldSuppressMiiverseStagePostDownload(st, IsOnlineOrPlaybackMatchLaunch()))
+		{
+			ctx.gpr[3] = 0u;
+			return PoyoBridge::GuestHookAction::Return;
+		}
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
 	PoyoBridge::GuestHookAction HookPhotoSaveTaskStart(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		// #373: Retail PauseMenu State 3 -> State 4 -> State 6 (0x02677FEC) starts PhotoSaveTask
@@ -3585,6 +3602,8 @@ namespace Smash4Online
 			PoyoBridge::RegisterGuestHook(kVaMarioMakerRollThemeAndSeed, &HookMarioMakerRollThemeAndSeed, nullptr, false);
 		if (PoyoBridge::VerifyGuestSig4(kVaItemManagerCanDropReward, kSig4ItemManagerCanDropReward))
 			PoyoBridge::RegisterGuestHook(kVaItemManagerCanDropReward, &HookItemManagerCanDropReward, nullptr, true);
+		if (PoyoBridge::VerifyGuestSig4(kVaOlvMgrStartDownloadMiiverseStagePosts, kSig4OlvMgrStartDownloadMiiverseStagePosts))
+			PoyoBridge::RegisterGuestHook(kVaOlvMgrStartDownloadMiiverseStagePosts, &HookOlvMgrStartDownloadMiiverseStagePosts, nullptr, false);
 		if (PoyoBridge::VerifyGuestSig4(kVaBattleSpawnFighters, kSig4BattleSpawnFighters))
 			PoyoBridge::RegisterGuestHook(kVaBattleSpawnFighters, &HookBattleSpawnFighters, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(kVaStageManagerInitPostLoad, { 0x7C0802A6u, 0x9421FFE0u, 0xDBE10010u, 0x13FFFCA0u }))

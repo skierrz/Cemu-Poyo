@@ -5349,6 +5349,60 @@ namespace
 		CHECK(!ForGloryOnline::Hygiene::ShouldClearRoomBarFocusForNativeRules(false, false),
 			"No-op outside Native Rules transition");
 	}
+
+	void TestSuite36_MiiversePostFirewallAndBaseSnapshotBackoff()
+	{
+		// 1. Miiverse stage-post nn_olv2 firewall (0x02A107D0, DB #202):
+		//    Exact USA v304 prologue sig4 + online/replay/spectate match suppression predicate.
+		CHECK(Smash4Online::Addresses::kVaOlvMgrStartDownloadMiiverseStagePosts == 0x02A107D0u,
+			"OlvMgr::StartDownloadMiiverseStagePosts VA matches USA v304 cross_f.rpx");
+		const std::array<uint32_t, 4> expectedMiiverseSig4 = {
+			0x7C0802A6u, 0x9421FFC0u, 0x93C10038u, 0x93E1003Cu
+		};
+		CHECK(Smash4Online::Addresses::kSig4OlvMgrStartDownloadMiiverseStagePosts == expectedMiiverseSig4,
+			"OlvMgr::StartDownloadMiiverseStagePosts sig4 matches USA v304 non-leaf prologue");
+
+		CHECK(Smash4Online::ShouldSuppressMiiverseStagePostDownload(Smash4Online::State::LaunchingMatch, true),
+			"Miiverse nn_olv2 post download suppressed during online/playback LaunchingMatch");
+		CHECK(Smash4Online::ShouldSuppressMiiverseStagePostDownload(Smash4Online::State::InMatchRollback, true),
+			"Miiverse nn_olv2 post download suppressed during online/playback InMatchRollback");
+		CHECK(!Smash4Online::ShouldSuppressMiiverseStagePostDownload(Smash4Online::State::LocalCssIdle, true),
+			"Miiverse nn_olv2 post download untouched on CSS");
+		CHECK(!Smash4Online::ShouldSuppressMiiverseStagePostDownload(Smash4Online::State::Booting, true),
+			"Miiverse nn_olv2 post download untouched during boot");
+		CHECK(!Smash4Online::ShouldSuppressMiiverseStagePostDownload(Smash4Online::State::LaunchingMatch, false),
+			"Offline Miiverse stage posts untouched during LaunchingMatch");
+		CHECK(!Smash4Online::ShouldSuppressMiiverseStagePostDownload(Smash4Online::State::InMatchRollback, false),
+			"Offline Miiverse stage posts untouched during InMatchRollback");
+
+		// 2. BaseSnapshotCaptureBackoff (low-RAM OOM recovery without 60 Hz thrashing):
+		Smash4Online::BaseSnapshotCaptureBackoff backoff{};
+		CHECK(backoff.ShouldAttempt(0u), "Fresh backoff permits initial BaseSnapshot capture");
+		CHECK(!backoff.RecordFailure(600u), "Failure 1/3 schedules cooldown instead of disarming");
+		CHECK(!backoff.exhausted && backoff.consecutiveFailures == 1u, "Failure 1/3 count tracked");
+		CHECK(!backoff.ShouldAttempt(600u), "Failure 1/3 suppresses immediate retry");
+		CHECK(!backoff.ShouldAttempt(899u), "Failure 1/3 enforces full 300-frame cooldown");
+		CHECK(backoff.ShouldAttempt(900u), "Failure 1/3 permits retry once cooldown elapses");
+
+		CHECK(!backoff.RecordFailure(900u), "Failure 2/3 schedules second cooldown");
+		CHECK(!backoff.exhausted && backoff.consecutiveFailures == 2u, "Failure 2/3 count tracked");
+		CHECK(!backoff.ShouldAttempt(1199u), "Failure 2/3 enforces cooldown");
+		CHECK(backoff.ShouldAttempt(1200u), "Failure 2/3 permits final retry after cooldown");
+
+		CHECK(backoff.RecordFailure(1200u), "Failure 3/3 exhausts and disarms BaseSnapshot capture");
+		CHECK(backoff.exhausted && backoff.consecutiveFailures == Smash4Online::kBaseSnapshotMaxCaptureFailures,
+			"Failure 3/3 marks backoff exhausted");
+		CHECK(!backoff.ShouldAttempt(1200u) && !backoff.ShouldAttempt(UINT64_MAX),
+			"Exhausted backoff blocks further capture attempts until Reset()");
+
+		backoff.Reset();
+		CHECK(!backoff.exhausted && backoff.consecutiveFailures == 0u && backoff.ShouldAttempt(0u),
+			"Reset() clears exhaustion and permits capture on re-arm");
+
+		// Overflow safety near UINT64_MAX:
+		CHECK(!backoff.RecordFailure(UINT64_MAX - 10u), "Near-UINT64_MAX failure 1 does not wrap around");
+		CHECK(backoff.nextRetryBootFrame == UINT64_MAX, "Cooldown saturates at UINT64_MAX without overflow");
+	}
 } // namespace
 
 int main()
@@ -5388,12 +5442,13 @@ int main()
 	TestSuite33_BattleLoaderPreStageInitPrngSealing();
 	TestSuite34_StageSyncMarioMakerAndItemsDeterminism();
 	TestSuite35_SingleStarterSssAutoDecideAndRoomBarNativeRulesFocus();
+	TestSuite36_MiiversePostFirewallAndBaseSnapshotBackoff();
 
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "zerobleed_and_4xm_regression_test FAILED (%d failures)\n", g_failures);
 		return 1;
 	}
-	std::printf("zerobleed_and_4xm_regression_test PASSED (35/35 suites)\n");
+	std::printf("zerobleed_and_4xm_regression_test PASSED (36/36 suites)\n");
 	return 0;
 }

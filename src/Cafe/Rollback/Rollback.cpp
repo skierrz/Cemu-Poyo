@@ -2577,6 +2577,18 @@ namespace Rollback
 			g_nextAxCycle = nowCycles + kAxPeriodCycles;
 			g_active.store(true, std::memory_order_seq_cst);
 		}
+		struct ScopedRestoreActive
+		{
+			bool restore = false;
+			~ScopedRestoreActive()
+			{
+				if (restore)
+				{
+					PPCTimer_syncFromVirtualCycles(g_virtualCycles.load(std::memory_order_acquire));
+					g_active.store(false, std::memory_order_seq_cst);
+				}
+			}
+		} restoreActiveGuard{ !wasActive };
 
 		TCL::Rollback_WaitGpuIdle();
 		// Drain in-flight host IOSU async IPC (e.g. FSAIoThread / SaveStorage / nuscFileAsyncRequest)
@@ -2610,27 +2622,43 @@ namespace Rollback
 		g_baseHle.cyclesSince2000Timer = ppcCyclesSince2000TimerClock;
 
 		bool ok = false;
-		if (ipcQuiesce.quiesced)
+		try
 		{
-			// FSAIoThread has zero pending requests, so guarding both HLE and RAM capture
-			// cannot invert lock order with s_fsaRollbackMutex and keeps live listeners
-			// (e.g. /dev/fpd) from mutating IPC descriptors or run queues mid-capture.
-			coreinit::IPC_ScopedRamSnapshotBarrier ipcRamBarrier;
-			CaptureHleBlobs(g_baseHle);
-			ok = g_baseRam.Capture(memory_base, CollectWritableSpans());
+			if (ipcQuiesce.quiesced)
+			{
+				// FSAIoThread has zero pending requests, so guarding both HLE and RAM capture
+				// cannot invert lock order with s_fsaRollbackMutex and keeps live listeners
+				// (e.g. /dev/fpd) from mutating IPC descriptors or run queues mid-capture.
+				coreinit::IPC_ScopedRamSnapshotBarrier ipcRamBarrier;
+				CaptureHleBlobs(g_baseHle);
+				ok = g_baseRam.Capture(memory_base, CollectWritableSpans());
+			}
+			else
+			{
+				// On quiesce timeout, capture HLE before arming the RAM barrier so an in-flight
+				// FSAIoThread holding s_fsaRollbackMutex cannot deadlock against Rollback_CaptureState.
+				CaptureHleBlobs(g_baseHle);
+				coreinit::IPC_ScopedRamSnapshotBarrier ipcRamBarrier;
+				ok = g_baseRam.Capture(memory_base, CollectWritableSpans());
+			}
 		}
-		else
+		catch (const std::bad_alloc& e)
 		{
-			// On quiesce timeout, capture HLE before arming the RAM barrier so an in-flight
-			// FSAIoThread holding s_fsaRollbackMutex cannot deadlock against Rollback_CaptureState.
-			CaptureHleBlobs(g_baseHle);
-			coreinit::IPC_ScopedRamSnapshotBarrier ipcRamBarrier;
-			ok = g_baseRam.Capture(memory_base, CollectWritableSpans());
+			g_baseHle = FrameSnapshot{};
+			cemuLog_log(LogType::Force, "[RollbackBase] CaptureBaseSnapshot failed: out of memory ({}) - close background apps or expand system pagefile", e.what());
+			ok = false;
 		}
-		if (!wasActive)
+		catch (const std::exception& e)
+		{
+			g_baseHle = FrameSnapshot{};
+			cemuLog_log(LogType::Force, "[RollbackBase] CaptureBaseSnapshot failed with exception: {}", e.what());
+			ok = false;
+		}
+		if (restoreActiveGuard.restore)
 		{
 			PPCTimer_syncFromVirtualCycles(g_virtualCycles.load(std::memory_order_acquire));
 			g_active.store(false, std::memory_order_seq_cst);
+			restoreActiveGuard.restore = false;
 		}
 		if (!ok)
 			return false;
@@ -2715,8 +2743,21 @@ namespace Rollback
 
 		size_t restoredPages = 0;
 		size_t zeroedPages = 0;
-		if (!g_baseRam.Restore(memory_base, &restoredPages, &zeroedPages))
+		try
+		{
+			if (!g_baseRam.Restore(memory_base, &restoredPages, &zeroedPages))
+				return false;
+		}
+		catch (const std::bad_alloc& e)
+		{
+			cemuLog_log(LogType::Force, "[RollbackBase] RestoreBaseSnapshot failed: out of memory ({})", e.what());
 			return false;
+		}
+		catch (const std::exception& e)
+		{
+			cemuLog_log(LogType::Force, "[RollbackBase] RestoreBaseSnapshot failed with exception: {}", e.what());
+			return false;
+		}
 		// Guest RAM (including the entire NUSound2 heap) just rewound back to CSS BaseSnapshot:
 		// discard all Match-N post-match stop queues & pins without touching CSS heap refcounts.
 		OnlinePlugin::OnRollbackBaseSnapshotRestored();
@@ -2812,7 +2853,22 @@ namespace Rollback
 			g_spectatePlaybackActiveAtomic.load(std::memory_order_acquire);
 		if (!isReplayStart && !isSpectateStart)
 		{
-			if (g_cow.Init(memory_base, CollectWritableSpans()) == 0)
+			size_t cowPages = 0;
+			try
+			{
+				cowPages = g_cow.Init(memory_base, CollectWritableSpans());
+			}
+			catch (const std::bad_alloc& e)
+			{
+				cemuLog_log(LogType::Force, "[Rollback] EngageGameplayMatchRollback CoW init failed: out of memory ({})", e.what());
+				cowPages = 0;
+			}
+			catch (const std::exception& e)
+			{
+				cemuLog_log(LogType::Force, "[Rollback] EngageGameplayMatchRollback CoW init failed: {}", e.what());
+				cowPages = 0;
+			}
+			if (cowPages == 0)
 			{
 				OnlinePlugin::OnRollbackMatchEnd();
 				return false;

@@ -146,9 +146,12 @@ void ImGui_PrecacheFonts()
 			auto& io = ImGui::GetIO();
 			unsigned char* pixels = nullptr;
 			int atlasW = 0, atlasH = 0;
-			io.Fonts->Build();
-			io.Fonts->GetTexDataAsRGBA32(&pixels, &atlasW, &atlasH);
-			g_custom_atlas_stamp(io.Fonts, pixels, atlasW, atlasH);
+			if (io.Fonts->Build())
+			{
+				io.Fonts->GetTexDataAsRGBA32(&pixels, &atlasW, &atlasH);
+				if (pixels && atlasW > 0 && atlasH > 0)
+					g_custom_atlas_stamp(io.Fonts, pixels, atlasW, atlasH);
+			}
 		}
 		// Vulkan doesn't let us destroy resources that are still being used, so we flush here
 		g_renderer->Flush(true);

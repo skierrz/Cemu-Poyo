@@ -163,6 +163,7 @@ namespace Smash4Online::Detail
 	uint64_t g_cssEnteredBootFrame = 0;
 	bool g_seenCssEnterState = false;
 	bool g_pendingBaseCapture = false;
+	BaseSnapshotCaptureBackoff g_baseCaptureBackoff{};
 	bool g_pendingLaunch = false;
 	std::atomic<bool> g_pendingForceLaunchGuest{ false };
 	std::atomic<bool> g_pendingEnterPractice{ false };

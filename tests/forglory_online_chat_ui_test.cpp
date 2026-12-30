@@ -22,6 +22,7 @@
 #include "imgui/imgui_extension.h"
 #include "imgui/imgui_cjk_fallback.h"
 
+#include <fmt/format.h>
 #include <imgui.h>
 #include <imgui_internal.h>
 
@@ -35,7 +36,15 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
+
+using uint8 = uint8_t;
+using uint32 = uint32_t;
+#ifndef cemu_assert_debug
+#define cemu_assert_debug(x) ((void)(x))
+#endif
+#include "util/helpers/StringBuf.h"
 
 // Stub for ForGloryOnlineChatUi.cpp's font cache lookup (configurable per test).
 static ImFont* g_stubPrecachedFont = nullptr;
@@ -1435,6 +1444,56 @@ namespace
 				const ImFontGlyph* g = fonts[4]->FindGlyphNoFallback(cp);
 				CHAT_CHECK(g != nullptr && g->Codepoint == cp && g->AdvanceX > 0.0f);
 			}
+
+			// Verify ClearTexData() frees CPU pixel buffers while preserving TexReady/glyph metrics.
+			atlas.ClearTexData();
+			CHAT_CHECK(atlas.TexPixelsAlpha8 == nullptr && atlas.TexPixelsRGBA32 == nullptr);
+			CHAT_CHECK(atlas.IsBuilt() && atlas.TexWidth == atlasW && atlas.TexHeight == atlasH);
+			CHAT_CHECK(fonts[0]->FindGlyphNoFallback(0x65E5u) != nullptr);
+
+			// 3. HiDPI 2560x1600 boot order regression: LatteShaderCache requests 50px & 33px BEFORE
+			//    Chat/Smash4Theme fonts (15, 18, 20, 28, 40). Oversized >30px fonts must use Compact
+			//    Kana so they never consume the Full Kanji budget or inflate the atlas to 4096x4096 (64 MiB)!
+			{
+				ImFontAtlas hidpiAtlas;
+				const float hidpiBootSizes[] = { 50.0f, 33.0f, 15.0f, 18.0f, 20.0f, 28.0f, 40.0f };
+				std::vector<ImFont*> hidpiFonts;
+				for (float sz : hidpiBootSizes)
+				{
+					ImFontConfig baseCfg{};
+					baseCfg.SizePixels = sz;
+					ImFont* f = hidpiAtlas.AddFontDefault(&baseCfg);
+					CHAT_CHECK(f != nullptr);
+					CHAT_CHECK(ImGuiCjkFallback::MergeJapaneseFallbackIntoAtlas(&hidpiAtlas, sz));
+					hidpiFonts.push_back(f);
+				}
+				unsigned char* hpPixels = nullptr;
+				int hpW = 0, hpH = 0;
+				CHAT_CHECK(hidpiAtlas.Build());
+				hidpiAtlas.GetTexDataAsRGBA32(&hpPixels, &hpW, &hpH);
+				CHAT_CHECK(hpPixels != nullptr);
+				CHAT_CHECK(hpW > 0 && hpW <= 4096 && hpH > 0 && hpH <= 2048);
+				// Primary Chat/Theme fonts (indices 2..5 = 15, 18, 20, 28) MUST retain full Kanji!
+				for (size_t idx = 2u; idx <= 5u; ++idx)
+				{
+					for (ImWchar cp : kKanji)
+					{
+						const ImFontGlyph* g = hidpiFonts[idx]->FindGlyphNoFallback(cp);
+						CHAT_CHECK(g != nullptr && g->Codepoint == cp && g->AdvanceX > 0.0f);
+					}
+				}
+				// Oversized boot fonts (50px, 33px) and 40px display still resolve Katakana cleanly.
+				for (size_t idx : { size_t{ 0 }, size_t{ 1 }, size_t{ 6 } })
+				{
+					for (ImWchar cp : kKatakana)
+					{
+						const ImFontGlyph* g = hidpiFonts[idx]->FindGlyphNoFallback(cp);
+						CHAT_CHECK(g != nullptr && g->Codepoint == cp && g->AdvanceX > 0.0f);
+					}
+				}
+				hidpiAtlas.ClearTexData();
+				CHAT_CHECK(hidpiAtlas.TexPixelsAlpha8 == nullptr && hidpiAtlas.TexPixelsRGBA32 == nullptr);
+			}
 			std::printf("[PASS] TestJapaneseCjkFontFallbackMergeAndAtlasBounds (atlas=%dx%d, font=%s)\n",
 				atlasW, atlasH, discovered.path.filename().string().c_str());
 		}
@@ -2343,6 +2402,51 @@ namespace
 		std::printf("[PASS] TestExhaustiveCollapseStateMachineInvariants (transitions=%llu)\n",
 			static_cast<unsigned long long>(checkedTransitions));
 	}
+
+	void TestStringBufDynamicGrowthAndShrink()
+	{
+		// Verify StringBuf grows cleanly beyond a tiny initial allocation across add(const char*),
+		// add(std::string_view), and addFmt(...) up past 256 KiB (matching GLSL/MSL emission).
+		StringBuf sb(64u);
+		CHAT_CHECK(sb.isValid());
+		std::string expected;
+		expected.reserve(320 * 1024);
+
+		sb.add("#version 430\n");
+		expected += "#version 430\n";
+		sb.add(static_cast<const char*>(nullptr));
+		sb.add("");
+		sb.add(std::string_view{});
+
+		for (int i = 0; i < 6000; ++i)
+		{
+			sb.addFmt("// line {:05d} val={:08x}\n", i, static_cast<unsigned>(i * 2654435761u));
+			expected += fmt::format("// line {:05d} val={:08x}\n", i, static_cast<unsigned>(i * 2654435761u));
+			sb.add("vec4 tmp = vec4(1.0, 2.0, 3.0, 4.0);\n");
+			expected += "vec4 tmp = vec4(1.0, 2.0, 3.0, 4.0);\n";
+		}
+
+		CHAT_CHECK(sb.getLen() == expected.size());
+		CHAT_CHECK(sb.getLen() > 256u * 1024u);
+		CHAT_CHECK(std::memcmp(sb.c_str(), expected.data(), expected.size() + 1u) == 0);
+
+		sb.shrink_to_fit();
+		CHAT_CHECK(sb.getLen() == expected.size());
+		CHAT_CHECK(std::memcmp(sb.c_str(), expected.data(), expected.size() + 1u) == 0);
+
+		sb.reset();
+		CHAT_CHECK(sb.getLen() == 0u && sb.c_str()[0] == '\0');
+
+		// Zero initial buffer grows cleanly on first formatted write.
+		StringBuf zeroSb(0u);
+		CHAT_CHECK(zeroSb.isValid());
+		zeroSb.addFmt("shader_{:04x}", 0x1234u);
+		CHAT_CHECK(std::string_view(zeroSb.c_str(), zeroSb.getLen()) == "shader_1234");
+		zeroSb.add("_tail");
+		CHAT_CHECK(std::string_view(zeroSb.c_str(), zeroSb.getLen()) == "shader_1234_tail");
+
+		std::printf("[PASS] TestStringBufDynamicGrowthAndShrink (peak=%zu B)\n", expected.size());
+	}
 } // namespace
 
 int main()
@@ -2367,6 +2471,7 @@ int main()
 	TestSpectateFramelessChatNoFadeViewerListAndPillParity();
 	TestPersistentToggleSpectateLeakPeekAndDoubleClick();
 	TestExhaustiveCollapseStateMachineInvariants();
-	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (20/20)\n");
+	TestStringBufDynamicGrowthAndShrink();
+	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (21/21)\n");
 	return 0;
 }

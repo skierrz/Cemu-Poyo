@@ -15,6 +15,7 @@
 namespace ImGuiCjkFallback
 {
 	inline constexpr int kMaxCjkAtlasDim = 4096;
+	inline constexpr float kMaxFullJapaneseFontSizePx = 30.0f;
 	inline constexpr uint64_t kFullJapaneseApproxGlyphs = 3500ULL;
 	inline constexpr uint64_t kCompactKanaApproxGlyphs = 530ULL;
 	inline constexpr uint64_t kFullJapanesePixelBudget = 9'500'000ULL;
@@ -277,7 +278,7 @@ namespace ImGuiCjkFallback
 		const uint64_t compactCost = kCompactKanaApproxGlyphs * sz * sz;
 
 		const ImWchar* chosenRanges = nullptr;
-		if (usedPx + fullCost <= kFullJapanesePixelBudget)
+		if (clampedSize <= kMaxFullJapaneseFontSizePx && usedPx + fullCost <= kFullJapanesePixelBudget)
 			chosenRanges = fullJpRanges;
 		else if (usedPx + compactCost <= kCompactKanaPixelBudget)
 			chosenRanges = compactKanaRanges;

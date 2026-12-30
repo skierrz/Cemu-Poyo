@@ -347,6 +347,7 @@ namespace Smash4Online::Detail
 	extern uint64_t g_cssEnteredBootFrame;
 	extern bool g_seenCssEnterState;
 	extern bool g_pendingBaseCapture;
+	extern BaseSnapshotCaptureBackoff g_baseCaptureBackoff;
 	extern bool g_pendingLaunch;
 	extern std::atomic<bool> g_pendingForceLaunchGuest;
 	extern std::atomic<bool> g_pendingEnterPractice;

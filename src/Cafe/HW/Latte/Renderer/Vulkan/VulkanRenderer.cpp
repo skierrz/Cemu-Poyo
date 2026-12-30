@@ -3568,6 +3568,8 @@ void VulkanRenderer::ImguiInit()
 	info.ImageCount = info.MinImageCount;
 
 	ImGui_ImplVulkan_Init(&info, m_imguiRenderPass);
+	m_imguiFontUploadCmdBufId = 0;
+	ImGui_MarkCustomAtlasDirty();
 
 	if (prevRenderPass != VK_NULL_HANDLE)
 		vkDestroyRenderPass(GetLogicalDevice(), prevRenderPass, nullptr);
@@ -3830,7 +3832,17 @@ bool VulkanRenderer::ImguiBegin(bool mainWindow)
 	draw_endRenderPass();
 	m_state.currentPipeline = VK_NULL_HANDLE;
 
-	ImGui_ImplVulkan_CreateFontsTexture(m_state.currentCommandBuffer);
+	if (m_imguiFontUploadCmdBufId != 0 && HasCommandBufferFinished(m_imguiFontUploadCmdBufId))
+	{
+		ImGui_ImplVulkan_DestroyFontUploadObjects();
+		m_imguiFontUploadCmdBufId = 0;
+	}
+
+	if (!ImGui_ImplVulkan_CreateFontsTexture(m_state.currentCommandBuffer))
+		return false;
+	if (m_imguiFontUploadCmdBufId == 0 && ImGui_ImplVulkan_HasFontUploadObjects())
+		m_imguiFontUploadCmdBufId = GetCurrentCommandBufferId();
+
 	ImGui_ImplVulkan_NewFrame(m_state.currentCommandBuffer, GetRenderTargetFramebuffer(mainWindow), GetRenderTargetExtent(mainWindow));
 	ImGui_UpdateWindowInformation(mainWindow);
 	ImGui::NewFrame();
@@ -3940,6 +3952,7 @@ void VulkanRenderer::DeleteFontTextures()
 {
 	WaitDeviceIdle();
 	ImGui_ImplVulkan_DestroyFontsTexture();
+	m_imguiFontUploadCmdBufId = 0;
 }
 
 
