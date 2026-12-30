@@ -1034,15 +1034,6 @@ namespace Smash4Online::Detail
 		return (apply.inserted > 0u || apply.updated > 0u);
 	}
 
-	bool IsActiveTagRumbleMutedForCurrentPad() noexcept
-	{
-		const uint32_t mask = g_activeTagRumbleMask.load(std::memory_order_acquire);
-		if (mask == 0xFFFFFFFFu)
-			return false;
-		const auto activeSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
-		return IsActiveTagRumbleMutedForSource(/*hasActiveTag=*/true, mask, activeSrc);
-	}
-
 	void WriteLocalCssSlotNameTagUtf16Be(int slotIdx, const std::string& utf8) noexcept
 	{
 		if (slotIdx < 0 || slotIdx >= 8)
@@ -2535,6 +2526,15 @@ namespace Smash4Online
 		char hdr[32];
 		std::snprintf(hdr, sizeof(hdr), "chk=0x%08x ", slot.checksum);
 		return std::string(hdr) + slot.desc;
+	}
+
+	bool IsActiveTagRumbleMutedForCurrentPad() noexcept
+	{
+		const uint32_t mask = g_activeTagRumbleMask.load(std::memory_order_acquire);
+		if (mask == 0xFFFFFFFFu)
+			return false;
+		const auto activeSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
+		return IsActiveTagRumbleMutedForSource(/*hasActiveTag=*/true, mask, activeSrc);
 	}
 
 

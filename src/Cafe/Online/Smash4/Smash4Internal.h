@@ -1099,7 +1099,6 @@ namespace Smash4Online::Detail
 	bool SeedCloudTagsIntoGuestSaveDataRam(const Smash4Persistence::CloudTagsSeedFile& seed,
 	                                       Smash4Persistence::CloudTagSeedApplyResult* resultOut = nullptr) noexcept;
 	void TrySeedBootCloudTagsIntoSaveDataRam() noexcept;
-	bool IsActiveTagRumbleMutedForCurrentPad() noexcept;
 	void WriteLocalCssSlotNameTagUtf16Be(int slotIdx, const std::string& utf8) noexcept;
 	bool RestoreRememberedNameTagToCssSlot(int slotIdx) noexcept;
 	bool IsCssNameTagTransitionPendingLocked() noexcept;
