@@ -1442,10 +1442,11 @@ namespace ForGloryOnline::CoreBackend
 				bool fHcMax = false;
 				uint32_t hcMaxRaw = getU32From(rulesObj, "handicapMaxPercent", 0u, &fHcMax);
 				if (!fHcMax) hcMaxRaw = getU32From(&obj, "handicapMaxPercent", 0u, &fHcMax);
-				// Custom / Room rulesets support 0..80% (80% enables 4xM Turbo Mode); mode policy
-				// (0% Ranked/Unranked, <= 30% Direct, 0..80% Rooms) is enforced via ResolveEffectiveHandicapPolicy().
-				if (hcMaxRaw > 80u)
-					hcMaxRaw = 80u;
+				// Custom / Room rulesets support 0..300% (80% enables 4xM Turbo Mode; 125%/200%/300%
+				// support 4xM Dev buffer handicaps); mode policy (0% Ranked/Unranked, 0..300% Direct/Rooms)
+				// is enforced via ResolveEffectiveHandicapPolicy().
+				if (hcMaxRaw > 300u)
+					hcMaxRaw = 300u;
 
 				RoomRulesetDefinition def = MakeBuiltinRuleset(
 					code.c_str(), name.c_str(), by.c_str(),
@@ -1948,11 +1949,34 @@ namespace ForGloryOnline::CoreBackend
 			++g_chatSerial;
 		}
 
+		bool ModDirHas4xmPatch(const char* rawModDir)
+		{
+			if (!rawModDir || !rawModDir[0])
+				return false;
+			std::error_code ec;
+			const std::filesystem::path dir(rawModDir);
+			if (!std::filesystem::is_directory(dir, ec))
+				return false;
+			for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
+			{
+				if (ec)
+					break;
+				if (!entry.is_regular_file(ec))
+					continue;
+				const std::string name = ToLowerAscii(entry.path().filename().string());
+				if (name.rfind("patch_4xm", 0) == 0 && name.size() >= 13u &&
+				    name.compare(name.size() - 4u, 4u, ".asm") == 0)
+					return true;
+			}
+			return false;
+		}
+
 		std::string ActiveModRulesetKeyLocked()
 		{
 			const char* rawEnv = std::getenv("FORGLORY_MOD_KEY");
 			if (!rawEnv || !rawEnv[0])
 				rawEnv = std::getenv("FORGLORY_MOD_PROFILE");
+			std::string resolvedSlug;
 			if (rawEnv && rawEnv[0])
 			{
 				const std::string slug = ToLowerAscii(TrimAscii(rawEnv));
@@ -1960,11 +1984,15 @@ namespace ForGloryOnline::CoreBackend
 				{
 					if (slug == "vanilla" || slug == "smash4" || slug == "default")
 						return std::string("smash4");
-					if (slug == "4xm" || slug.rfind("4xm-", 0) == 0 || slug.rfind("4xm_", 0) == 0)
+					if (slug.rfind("4xm", 0) == 0)
 						return std::string("4xm");
-					return slug;
+					resolvedSlug = slug;
 				}
 			}
+			if (ModDirHas4xmPatch(std::getenv("FORGLORY_MOD_DIR")))
+				return std::string("4xm");
+			if (!resolvedSlug.empty())
+				return resolvedSlug;
 			return smash4_online::plugins::mod_ruleset_v304::is_canonical_4xm_manifest(g_activeManifestSha256)
 				? std::string("4xm")
 				: std::string("smash4");
@@ -2001,6 +2029,21 @@ namespace ForGloryOnline::CoreBackend
 				r1.rules.handicapMaxPercent = 0u;
 				r1.rules.hasExplicitHandicap = false;
 				g_roomRulesetCatalog.push_back(std::move(r1));
+
+				auto rFree = MakeBuiltinRuleset(
+					"4XMFREE", "4xM Free Play", "4xM",
+					0u, 4u, 8u, true, true, "loser-picks", k4xmStarters, k4xmCounterpicks, kStrikes, 0u, false);
+				rFree.modKey = "4xm";
+				rFree.omegaStages = {};
+				rFree.ruleset.omegaStages = rFree.omegaStages;
+				rFree.ruleset.hasExplicitStageExtras = true;
+				rFree.handicap = false;
+				rFree.handicapMaxPercent = 0u;
+				rFree.hasExplicitHandicap = false;
+				rFree.rules.handicap = false;
+				rFree.rules.handicapMaxPercent = 0u;
+				rFree.rules.hasExplicitHandicap = false;
+				g_roomRulesetCatalog.push_back(std::move(rFree));
 
 				auto r2 = MakeBuiltinRuleset(
 					"4XM2V2", "4xM Ruleset Doubles (4s/8m Bo3)", "4xM",

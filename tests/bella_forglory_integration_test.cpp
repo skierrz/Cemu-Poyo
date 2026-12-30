@@ -23622,6 +23622,163 @@ namespace
 
 		std::printf("  [PASS] Suite 100: 0.3.31 Practice Transport Preservation, Synced LRAS Wire, Route Attribution & Frame-0 Barrier\n");
 	}
+
+	void TestV0331FourXmDevRoomHandicapModKeyAndFreePlay()
+	{
+		namespace fs = std::filesystem;
+		const fs::path tmpDir = fs::temp_directory_path() / "cemu_bella_forglory_0331_4xm_dev_rooms_test";
+		const fs::path fakeModDir = tmpDir / "CustomBuildA";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir / "rulesets" / "4xm", ec);
+		fs::create_directories(fakeModDir, ec);
+		{
+			std::ofstream pf(fakeModDir / "patch_4XM.asm", std::ios::out | std::ios::binary | std::ios::trunc);
+			pf << "[4xM_Dev]\nmoduleMatches = 0x63FAA900\n0x02000000 = .int 0\n";
+		}
+
+		auto setEnvStr = [](const char* key, const char* val) {
+#ifdef _WIN32
+			_putenv_s(key, val ? val : "");
+#else
+			if (val && val[0]) setenv(key, val, 1);
+			else unsetenv(key);
+#endif
+		};
+
+		// Non-canonical custom 4xM Dev manifest digest.
+		std::array<uint8_t, 32> devManifest{};
+		devManifest.fill(0x4Du);
+
+		ForGloryOnline::CoreBackend::SetActive(true);
+		BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", 43995u, "https://4glory.gg", {});
+		ForGloryOnline::CoreBackend::SetActiveManifestSha256(devManifest);
+
+		// 1. Separator-less FORGLORY_MOD_KEY=4xMDev / 4xm2026 AND patch_4XM.asm in FORGLORY_MOD_DIR
+		//    must resolve 4xM room catalog (4XM1V1, 4XMFREE, 4XM2V2) instead of Vanilla fallback!
+		struct ModDetectCase { const char* modKey; const char* modDir; };
+		const std::string fakeModDirStr = fakeModDir.string();
+		const ModDetectCase cases[] = {
+			{ "4xMDev", "" },
+			{ "4xm2026", "" },
+			{ "4xM+ TestBuild", "" },
+			{ "devbuild", fakeModDirStr.c_str() },
+		};
+		for (const auto& c : cases)
+		{
+			setEnvStr("FORGLORY_MOD_KEY", c.modKey);
+			setEnvStr("FORGLORY_MOD_DIR", c.modDir);
+			BrawlOnlineCore::RoomRequestRulesetList();
+			const auto list = BrawlOnlineCore::RoomGetRulesetList();
+			const bool has4xm1v1 = std::any_of(list.begin(), list.end(), [](const auto& r) { return r.code == "4XM1V1"; });
+			const bool has4xmFree = std::any_of(list.begin(), list.end(), [](const auto& r) { return r.code == "4XMFREE"; });
+			const bool has4xm2v2 = std::any_of(list.begin(), list.end(), [](const auto& r) { return r.code == "4XM2V2"; });
+			const bool hasVanilla = std::any_of(list.begin(), list.end(), [](const auto& r) { return r.code == "4GLORY1V1"; });
+			BFG_CHECK(has4xm1v1 && has4xmFree && has4xm2v2 && !hasVanilla);
+		}
+
+		// 2. Verify 4XMFREE preset properties (4s/8m Free Play loser-picks, pause ON, 0 bans, DSR OFF, 4xM stages).
+		setEnvStr("FORGLORY_MOD_KEY", "4xMDev");
+		setEnvStr("FORGLORY_MOD_DIR", "");
+		BFG_CHECK(BrawlOnlineCore::RoomCreate(false, false));
+		BFG_CHECK(BrawlOnlineCore::RoomSetRuleset("4XMFREE"));
+		{
+			const auto snap = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(snap.ruleset.code == "4XMFREE");
+			BFG_CHECK(snap.ruleset.bestOf == 0u);
+			BFG_CHECK(snap.ruleset.stageChoice == "loser-picks");
+			BFG_CHECK(snap.ruleset.bans == 0u && !snap.ruleset.dsr);
+			BFG_CHECK(snap.rules.stocks == 4u && snap.rules.timeMinutes == 8u && snap.rules.pauseNormal);
+			BFG_CHECK((snap.ruleset.starters == std::vector<uint16_t>{ 1u, 19u, 22u, 30u, 29u }));
+			BFG_CHECK((snap.ruleset.counterpicks == std::vector<uint16_t>{ 3u, 41u, 10u, 21u, 54u }));
+		}
+
+		// 3. Custom Private Room rulesets with 125%, 200%, 300% (4xM Dev buffer handicaps) must NOT clamp to 80%!
+		//    Values > 300% still clamp cleanly to 300%.
+		const std::array<std::pair<uint32_t, uint16_t>, 4> hcCases = {{
+			{ 125u, 125u },
+			{ 200u, 200u },
+			{ 300u, 300u },
+			{ 350u, 300u },
+		}};
+		for (size_t i = 0; i < hcCases.size(); ++i)
+		{
+			const uint32_t rawPct = hcCases[i].first;
+			const uint16_t expPct = hcCases[i].second;
+			const std::string code = "HC" + std::to_string(rawPct);
+			const std::string jsonPath = (tmpDir / "rulesets" / "4xm" / (code + ".json")).string();
+			{
+				std::ofstream f(jsonPath, std::ios::out | std::ios::binary | std::ios::trunc);
+				f << R"({"code":")" << code
+				  << R"(","name":"4xM Dev Buffer )" << rawPct
+				  << R"(","game":"4xm","rules":{"stocks":4,"timeMinutes":8,"handicap":true,"handicapMaxPercent":)"
+				  << rawPct
+				  << R"(},"stages":{"choice":"loser-picks","starters":[1,19,22,30,29],"counterpicks":[3,41,10,21,54],"bans":0,"dsr":false}})";
+			}
+			BrawlOnlineCore::RoomRequestRulesetList();
+			BFG_CHECK(BrawlOnlineCore::RoomSetRuleset(code));
+			const auto snap = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(snap.ruleset.code == code);
+			BFG_CHECK(snap.rules.handicap);
+			BFG_CHECK(snap.rules.handicapMaxPercent == expPct);
+
+			// Verify ResolveEffectiveRoomHandicapPolicy + S4RM wire + CSS/S4CP/MatchSetup preserve >80% caps cleanly (#418).
+			const auto eff = Smash4Online::ResolveEffectiveRoomHandicapPolicy(
+				false, snap.rules.handicap, snap.rules.handicapMaxPercent, true, true, 300u);
+			BFG_CHECK(eff.handicapMode == 2u);
+			BFG_CHECK(eff.maxHandicapPct >= 120u && eff.maxHandicapPct <= 300u);
+			if (expPct == 200u || expPct == 300u)
+			{
+				BFG_CHECK(eff.maxHandicapPct == expPct);
+				// S4RM wire pack/unpack round-trip
+				const uint8_t wireBans = Smash4Online::PackS4rmBansAndHandicap(3u, true, true, eff.maxHandicapPct);
+				uint8_t outBans = 0u;
+				bool outHasHc = false;
+				bool outHcEn = false;
+				uint16_t outHcMax = 0u;
+				Smash4Online::UnpackS4rmBansAndHandicap(wireBans, outBans, outHasHc, outHcEn, outHcMax);
+				BFG_CHECK(outBans == 3u && outHasHc && outHcEn && outHcMax == expPct);
+				// CSS dial (idx 9=125%, 11=200%, 12=300%) + S4CP lock + MatchSetup clamp
+				const uint8_t targetIdx = (expPct == 300u) ? 12u : 11u;
+				const auto cssStep = Smash4Online::ResolveRoomCssHandicapStep(
+					true, eff, targetIdx, 0u, 10u, 10u, false, false);
+				BFG_CHECK(cssStep.effectiveIdx == targetIdx);
+				BFG_CHECK(Smash4Online::ResolveS4cpLockedHandicapIdx(eff, true, targetIdx, 0u) == targetIdx);
+				Smash4Online::MatchSetup ms{};
+				ms.players[0].active = true;
+				ms.players[0].handicapIdx = targetIdx;
+				Smash4Online::ClampMatchSetupHandicapIndices(ms, eff);
+				BFG_CHECK(ms.players[0].handicapIdx == targetIdx);
+				// Native RuleViewRuleScene exit preserves 300% cap cleanly
+				bool outNativeHc = false;
+				uint16_t outNativeMax = 0u;
+				uint8_t outNativeByte = 0u;
+				ForGloryOnline::Hygiene::ResolveHandicapFromNativeRuleRow(
+					2u, snap.rules.handicapMaxPercent, Smash4Online::kMaxRoomCustomHandicapPct,
+					outNativeHc, outNativeMax, outNativeByte);
+				BFG_CHECK(outNativeHc && outNativeMax == expPct && outNativeByte == 2u);
+			}
+		}
+
+		// 4. Vanilla catalog MUST still strictly exclude 4XM1V1, 4XMFREE, and 4XM2V2!
+		setEnvStr("FORGLORY_MOD_KEY", "smash4");
+		setEnvStr("FORGLORY_MOD_DIR", "");
+		ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+		BrawlOnlineCore::RoomRequestRulesetList();
+		{
+			const auto vanList = BrawlOnlineCore::RoomGetRulesetList();
+			BFG_CHECK(std::none_of(vanList.begin(), vanList.end(), [](const auto& r) {
+				return r.code == "4XM1V1" || r.code == "4XMFREE" || r.code == "4XM2V2";
+			}));
+		}
+
+		setEnvStr("FORGLORY_MOD_KEY", "");
+		setEnvStr("FORGLORY_MOD_DIR", "");
+		BrawlOnlineCore::Shutdown();
+		ForGloryOnline::CoreBackend::SetActive(false);
+		fs::remove_all(tmpDir, ec);
+		std::printf("  [PASS] Suite 101: 0.3.31 4xM Dev Private Rooms (300%% Handicap, Separator-less Mod Key, patch_4XM.asm, 4XMFREE)\n");
+	}
 } // namespace
 
 int main()
@@ -23922,13 +24079,16 @@ int main()
 		std::printf("[98/99] TestV0330SingleStarterRoomStageStrikeAndRoomBarFocus...\n");
 		std::fflush(stdout);
 		TestV0330SingleStarterRoomStageStrikeAndRoomBarFocus();
-		std::printf("[99/100] TestV0331Bug375Game2StartersPool...\n");
+		std::printf("[99/101] TestV0331Bug375Game2StartersPool...\n");
 		std::fflush(stdout);
 		TestV0331Bug375Game2StartersPool();
-		std::printf("[100/100] TestV0331PracticeExitLrasSyncRouteAndBarrierFixes...\n");
+		std::printf("[100/101] TestV0331PracticeExitLrasSyncRouteAndBarrierFixes...\n");
 		std::fflush(stdout);
 		TestV0331PracticeExitLrasSyncRouteAndBarrierFixes();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 100 SUITES PASSED\n");
+		std::printf("[101/101] TestV0331FourXmDevRoomHandicapModKeyAndFreePlay...\n");
+		std::fflush(stdout);
+		TestV0331FourXmDevRoomHandicapModKeyAndFreePlay();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 101 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

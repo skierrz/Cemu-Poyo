@@ -2,6 +2,7 @@
 #include "Cafe/Online/Smash4/Smash4Replay.h"
 #include "Cafe/Online/Smash4/Smash4Spectate.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
+#include <filesystem>
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
@@ -354,7 +355,31 @@ namespace Smash4Online::Detail
 			std::string low;
 			for (const unsigned char* p = reinterpret_cast<const unsigned char*>(mk); *p; ++p)
 				low.push_back((*p >= 'A' && *p <= 'Z') ? static_cast<char>(*p - 'A' + 'a') : static_cast<char>(*p));
-			return low == "4xm" || low.rfind("4xm-", 0) == 0 || low.rfind("4xm_", 0) == 0 || low.rfind("4xm ", 0) == 0;
+			if (low == "vanilla" || low == "smash4" || low == "default")
+				return false;
+			if (low.rfind("4xm", 0) == 0)
+				return true;
+		}
+		if (const char* md = std::getenv("FORGLORY_MOD_DIR"); md && md[0])
+		{
+			std::error_code ec;
+			const std::filesystem::path dir(md);
+			if (std::filesystem::is_directory(dir, ec))
+			{
+				for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
+				{
+					if (ec)
+						break;
+					if (!entry.is_regular_file(ec))
+						continue;
+					std::string name = entry.path().filename().string();
+					for (char& ch : name)
+						if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+					if (name.rfind("patch_4xm", 0) == 0 && name.size() >= 13u &&
+					    name.compare(name.size() - 4u, 4u, ".asm") == 0)
+						return true;
+				}
+			}
 		}
 #endif
 		return false;
