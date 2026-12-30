@@ -51,6 +51,7 @@ namespace Smash4AudioRollback
 		inline constexpr uint32_t kNuscKeyOffVa = 0x03672538u;       // nusc::BankHandle::KeyOff
 		inline constexpr uint32_t kNuscSoundStopVa = 0x03678D0Cu;    // nusc::SoundHandle::Stop
 		inline constexpr uint32_t kNuscSoundKeyOffVa = 0x03678C9Cu;  // nusc::SoundHandle::KeyOff
+		inline constexpr uint32_t kNuscSoundKeyOnVa = 0x03678C2Cu;   // nusc::SoundHandle::KeyOn ('kyon')
 		inline constexpr uint32_t kNuscSoundPauseVa = 0x03678EA8u;   // nusc::SoundHandle::Pause ('paus')
 		inline constexpr uint32_t kNuscHandleBindVa = 0x03673424u;
 		inline constexpr uint32_t kNuscHandleReleaseVa = 0x036733C0u;
@@ -82,6 +83,9 @@ namespace Smash4AudioRollback
 		inline constexpr std::array<uint32_t, 4> kSigNuscSoundKeyOff = {
 			0x7C0802A6u, 0x9421FFE8u, 0x93E10014u, 0x3FE08000u
 		};
+		inline constexpr std::array<uint32_t, 4> kSigNuscSoundKeyOn = {
+			0x7C0802A6u, 0x9421FFE8u, 0x93E10014u, 0x3FE08000u
+		};
 		inline constexpr std::array<uint32_t, 4> kSigNuscSoundPause = {
 			0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x3FC08000u
 		};
@@ -99,7 +103,7 @@ namespace Smash4AudioRollback
 		};
 		inline constexpr std::array<uint32_t, 4> kSigAppBgmPlay = kSigAppBgmStreamPlay;
 
-		inline constexpr size_t kAudioHookCount = 11u;
+		inline constexpr size_t kAudioHookCount = 12u;
 		inline constexpr std::array<HookSpec, kAudioHookCount> kAudioHooks = {{
 			{ kNuscPlayVa, kSigNuscPlay, "nusc::Bank::Play" },
 			{ kNuscPlayExVa, kSigNuscPlayEx, "nusc::Bank::PlayEx" },
@@ -107,6 +111,7 @@ namespace Smash4AudioRollback
 			{ kNuscKeyOffVa, kSigNuscKeyOff, "nusc::BankHandle::KeyOff" },
 			{ kNuscSoundStopVa, kSigNuscSoundStop, "nusc::SoundHandle::Stop" },
 			{ kNuscSoundKeyOffVa, kSigNuscSoundKeyOff, "nusc::SoundHandle::KeyOff" },
+			{ kNuscSoundKeyOnVa, kSigNuscSoundKeyOn, "nusc::SoundHandle::KeyOn" },
 			{ kNuscSoundPauseVa, kSigNuscSoundPause, "nusc::SoundHandle::Pause" },
 			{ kNuscHandleBindVa, kSigNuscHandleBind, "nusc::Handle::Bind" },
 			{ kNuscHandleReleaseVa, kSigNuscHandleRelease, "nusc::Handle::Release" },
@@ -168,10 +173,35 @@ namespace Smash4AudioRollback
 			return internalDepth > 0;
 		}
 
+		// Verified USA v304 app::SoundDevice custom stream file I/O pool (0x033F1398..0x033F1C84):
+		// app::SoundDevice::Initialize (0x033F1A14) overrides NUSound2's built-in FS callbacks with
+		// app::StreamFs{Open,Close,Seek,Read} (0x033F1520/0x033F15E8/0x033F16A4/0x033F1764) backed by:
+		//  - 0x1056E488..0x1056FB88: app::GetFsClient(0) (0x032D0F88), 0x1700 B FSClient_t
+		//  - 0x10576BC0..0x10576C00: 64 B DMA-aligned unaligned-read bounce buffer (0x033F17C0)
+		//  - 0x10576C00..0x10576C20: g_streamFilePool[4] ({ uint32 handleObjPtr; uint8 inUse; })
+		//  - 4x heap StreamFsHandle structs (0xA88 B each: FSCmdBlock_t [+0x000..+0xA7F],
+		//    int32 fd [+0xA80], FSClient_t* [+0xA84] == 0x1056E488).
+		// Excluding these via sub-page-safe SplitSpanFor4KiBCow stops RollbackCow from rewinding
+		// handleObj->fd -> -1 or mid-flight FSCmdBlock_t/FSClient_t state (which otherwise caused
+		// immediate or ~2s BGM EOF silence on Town & City / Smashville and mid-match cutouts, #400).
+		inline constexpr uint32_t kAppFsClient0Va = 0x1056E488u;
+		inline constexpr uint32_t kAppFsClientSize = 0x1700u;
+		inline constexpr uint32_t kAppStreamBounceBufVa = 0x10576BC0u;
+		inline constexpr uint32_t kAppStreamFilePoolVa = 0x10576C00u;
+		inline constexpr uint32_t kAppStreamFilePoolSlots = 4u;
+		inline constexpr uint32_t kAppStreamFilePoolSlotStride = 8u;
+		inline constexpr uint32_t kAppStreamHandleStructSize = 0xA88u;
+		inline constexpr uint32_t kAppStreamHandleFdOff = 0xA80u;
+		inline constexpr uint32_t kAppStreamHandleClientPtrOff = 0xA84u;
+
 		// Static audio-only intervals (0x10491C80 stops strictly before gameplay global 0x10491CF8).
-		inline constexpr std::array<std::pair<uint32_t, uint32_t>, 3> kStaticExcludedSpans = {{
+		// All spans pass through SplitSpanFor4KiBCow so shared 4 KiB pages use byte-exact sub-page
+		// preservation and never touch adjacent gameplay globals.
+		inline constexpr std::array<std::pair<uint32_t, uint32_t>, 5> kStaticExcludedSpans = {{
 			{ 0x10446600u, 0x10446C00u },
 			{ 0x104913C0u, 0x10491C80u },
+			{ kAppFsClient0Va, kAppFsClient0Va + kAppFsClientSize },
+			{ kAppStreamBounceBufVa, kAppStreamFilePoolVa + kAppStreamFilePoolSlots * kAppStreamFilePoolSlotStride },
 			{ 0x1057B4C0u, 0x1057DBC0u },
 		}};
 	} // namespace V304
@@ -512,6 +542,8 @@ namespace Smash4AudioRollback
 		uint64_t bgmPreserved = 0u;
 		uint64_t bgmStopsDeferred = 0u;
 		uint64_t bgmStopsCancelledOnRollback = 0u;
+		uint64_t bgmStopsCancelledOnKeyOn = 0u;
+		uint64_t bgmKeyOnSuppressed = 0u;
 		uint64_t bgmStopsExecuted = 0u;
 		uint64_t bgmBankUnloadsDeferred = 0u;
 		uint64_t bgmBankUnloadsCancelledOnRollback = 0u;
@@ -822,15 +854,41 @@ namespace Smash4AudioRollback
 			m_heapEnd = heapBase + heapSize;
 			SyncObservedSessionGenLocked(sgen);
 			m_exclCount = 0u;
-			for (const auto& [b, e] : V304::kStaticExcludedSpans)
-			{
-				m_exclBegin[m_exclCount] = b;
-				m_exclEnd[m_exclCount] = e;
+			auto appendExcludedSpan = [&](uint32_t beginVa, uint32_t endVa) noexcept {
+				if (endVa <= beginVa || m_exclCount >= kMaxExcludedRawSpans)
+					return;
+				for (size_t i = 0u; i < m_exclCount; ++i)
+				{
+					if (m_exclBegin[i] == beginVa && m_exclEnd[i] == endVa)
+						return;
+				}
+				m_exclBegin[m_exclCount] = beginVa;
+				m_exclEnd[m_exclCount] = endVa;
 				++m_exclCount;
+			};
+			for (const auto& [b, e] : V304::kStaticExcludedSpans)
+				appendExcludedSpan(b, e);
+			appendExcludedSpan(m_heapBase, m_heapEnd);
+			// Discover Smash 4's 4 pre-allocated app::StreamFsHandle heap structs (0xA88 B each)
+			// from g_streamFilePool[0..3] at 0x10576C00 so BnfaThread's FSCmdBlock_t + fd stay
+			// excluded from RollbackCow AND pass IsVerifiedExcludedAudioFsaRequest() (#400).
+			constexpr uint32_t kPoolBytes = V304::kAppStreamFilePoolSlots * V304::kAppStreamFilePoolSlotStride;
+			if (CheckMem(memValid, user, V304::kAppStreamFilePoolVa, kPoolBytes))
+			{
+				for (uint32_t i = 0u; i < V304::kAppStreamFilePoolSlots; ++i)
+				{
+					const uint32_t handleObj = ReadBe32(
+						base, V304::kAppStreamFilePoolVa + i * V304::kAppStreamFilePoolSlotStride);
+					if (handleObj == 0u ||
+					    static_cast<uint64_t>(handleObj) + V304::kAppStreamHandleStructSize > UINT32_MAX ||
+					    !CheckMem(memValid, user, handleObj, V304::kAppStreamHandleStructSize))
+					{
+						continue;
+					}
+					if (ReadBe32(base, handleObj + V304::kAppStreamHandleClientPtrOff) == V304::kAppFsClient0Va)
+						appendExcludedSpan(handleObj, handleObj + V304::kAppStreamHandleStructSize);
+				}
 			}
-			m_exclBegin[m_exclCount] = m_heapBase;
-			m_exclEnd[m_exclCount] = m_heapEnd;
-			++m_exclCount;
 
 			m_excludedThreads[m_excludedThreadsCount++] = V304::kNusDeviceThreadVa;
 			if (axIstThreadVa != 0u)
@@ -872,9 +930,8 @@ namespace Smash4AudioRollback
 			std::lock_guard lk(m_mtx);
 			if (!m_active)
 				return;
-			for (const auto& [b, e] : V304::kStaticExcludedSpans)
-				SplitSpanFor4KiBCow(b, e, pageExcludedOut, subPagePreservedOut);
-			SplitSpanFor4KiBCow(m_heapBase, m_heapEnd, pageExcludedOut, subPagePreservedOut);
+			for (size_t i = 0u; i < m_exclCount; ++i)
+				SplitSpanFor4KiBCow(m_exclBegin[i], m_exclEnd[i], pageExcludedOut, subPagePreservedOut);
 		}
 
 		void CollectExcludedThreads(std::vector<uint32_t>& out) const
@@ -1062,7 +1119,10 @@ namespace Smash4AudioRollback
 			std::lock_guard lk(m_mtx);
 			const bool genOk = NusGenValidLocked(base, memValid, user);
 			for (uint32_t obj : stoppedObjs)
+			{
+				m_bgmKeyOnObjs.erase(obj);
 				ReleasePinRefLocked(base, obj, genOk);
+			}
 		}
 
 		void ReleaseStoppedCmdPins(uint8_t* base, MemValidFn memValid, void* user,
@@ -1073,7 +1133,11 @@ namespace Smash4AudioRollback
 			std::lock_guard lk(m_mtx);
 			const bool genOk = NusGenValidLocked(base, memValid, user);
 			for (const PendingStopCmd& cmd : stoppedCmds)
+			{
+				if (!cmd.isPause)
+					m_bgmKeyOnObjs.erase(cmd.objPtr);
 				ReleasePinRefLocked(base, cmd.objPtr, genOk);
+			}
 		}
 
 		void ConfirmFrame(uint8_t* base, MemValidFn memValid, void* user, int32_t confirmedFrame) noexcept
@@ -1573,6 +1637,7 @@ namespace Smash4AudioRollback
 			{
 				CancelDeferredBgmStopsForObjLocked(base, obj, /*onlyPause=*/false);
 				m_bgmImmediateStoppedObjs.insert(obj);
+				m_bgmKeyOnObjs.erase(obj);
 				m_lastInBgmPlayStoppedObj = obj;
 				if (m_pinRefs.find(obj) != m_pinRefs.end())
 					m_stoppedMask[obj] |= bit;
@@ -1731,7 +1796,49 @@ namespace Smash4AudioRollback
 			return StopAction::AllowImmediate;
 		}
 
-		// Deduplicates app::BgmStream::Play (0x02A626C8) across rollbacks (including F -> F+1
+		// Evaluates nusc::SoundHandle::KeyOn (0x03678C2C, FourCC 'kyon'):
+		// BgmPlayer::Update (0x0311A0E4..0x0311A20C) starts delayed stage BGM by checking IsPlaying();
+		// on rollback resimulation of that frame, the stream is already playing in excluded NUSound2
+		// RAM, so BgmPlayer calls ForceStop (deferred into m_deferredBgmStops) followed immediately by
+		// KeyOn on the same SoundObj. Cancelling any pending deferred stops/pauses for obj here prevents
+		// ConfirmFrame from promoting the stale ForceStop and killing live BGM, while deduplicating
+		// repeated KeyOn prevents restarting an already-playing stream (#400).
+		StopAction EvaluateKeyOn(uint8_t* base, MemValidFn memValid, void* user,
+		                         uint32_t handle, uint32_t curThreadVa,
+		                         bool inBgmStreamPlay = false) noexcept
+		{
+			if (!IsActiveFast() || !base)
+				return StopAction::AllowImmediate;
+			std::lock_guard lk(m_mtx);
+			if (!m_active || !m_inFrame || IsExcludedThreadLocked(curThreadVa) ||
+			    !NusGenValidLocked(base, memValid, user) || !CheckMem(memValid, user, handle, 12u))
+				return StopAction::AllowImmediate;
+			const uint32_t obj = ReadBe32(base, handle + 0u);
+			const uint32_t hgen = ReadBe32(base, handle + 4u);
+			if (hgen != m_sessionGen || !InHeapLocked(obj))
+				return StopAction::AllowImmediate;
+
+			const bool isBgm = inBgmStreamPlay ||
+			                   (m_observedBgmStreamVa != 0u && handle == m_observedBgmStreamVa + V304::kAppBgmStreamHandleOff) ||
+			                   IsBgmTargetLocked(base, memValid, user, obj, /*isBankHandle=*/false);
+			if (!isBgm)
+				return StopAction::AllowImmediate;
+
+			RecordBgmObjLocked(base, obj, m_heapBase, m_heapEnd);
+			const size_t cancelled = CancelDeferredBgmStopsForObjLocked(base, obj, /*onlyPause=*/false);
+			m_stats.bgmStopsCancelledOnKeyOn += cancelled;
+			m_bgmImmediateStoppedObjs.erase(obj);
+			if (auto smIt = m_stoppedMask.find(obj); smIt != m_stoppedMask.end())
+				smIt->second &= static_cast<uint8_t>(~7u);
+
+			if (m_bgmKeyOnObjs.find(obj) != m_bgmKeyOnObjs.end())
+			{
+				++m_stats.bgmKeyOnSuppressed;
+				return StopAction::Suppress;
+			}
+			m_bgmKeyOnObjs.insert(obj);
+			return StopAction::AllowImmediate;
+		}
 		// rollback trigger shifts within kBgmStreamRollbackWindowFrames): if a recent unconfirmed
 		// frame already created a live BGM stream via unhooked nusc::Stream::Play*, re-attach the
 		// live pinned SoundObj and restore BgmStream struct fields without restarting the stream.
@@ -2772,8 +2879,9 @@ namespace Smash4AudioRollback
 			}
 		}
 
-		void CancelDeferredBgmStopsForObjLocked(uint8_t* base, uint32_t obj, bool onlyPause) noexcept
+		size_t CancelDeferredBgmStopsForObjLocked(uint8_t* base, uint32_t obj, bool onlyPause) noexcept
 		{
+			size_t cancelledCount = 0u;
 			for (auto it = m_deferredBgmStops.begin(); it != m_deferredBgmStops.end() && it->first <= m_curFrame;)
 			{
 				auto& vec = it->second;
@@ -2782,9 +2890,14 @@ namespace Smash4AudioRollback
 				{
 					const bool matches = (vec[i].objPtr == obj) && (!onlyPause || vec[i].isPause);
 					if (matches)
+					{
 						ReleasePinRefLocked(base, vec[i].objPtr, true);
+						++cancelledCount;
+					}
 					else
+					{
 						vec[keep++] = vec[i];
+					}
 				}
 				vec.resize(keep);
 				if (vec.empty())
@@ -2811,6 +2924,7 @@ namespace Smash4AudioRollback
 						if (cmd.isDeferredBgm && m_stats.bgmStopsExecuted > 0u)
 							--m_stats.bgmStopsExecuted;
 						ReleasePinRefLocked(base, cmd.objPtr, true);
+						++cancelledCount;
 					}
 					else
 					{
@@ -2824,6 +2938,7 @@ namespace Smash4AudioRollback
 						smIt->second &= static_cast<uint8_t>(~clearedBits);
 				}
 			}
+			return cancelledCount;
 		}
 
 		void AcquirePostMatchPinLocked(uint8_t* base, uint32_t obj,
@@ -2903,6 +3018,7 @@ namespace Smash4AudioRollback
 			m_bgmStreamHistory.clear();
 			m_rescuedBgmStreams.clear();
 			m_bgmImmediateStoppedObjs.clear();
+			m_bgmKeyOnObjs.clear();
 			m_lastInBgmPlayStoppedObj = 0u;
 			m_deferredBgmStops.clear();
 			m_deferredBgmBankUnloads.clear();
@@ -2928,8 +3044,9 @@ namespace Smash4AudioRollback
 		uint32_t m_heapBase = 0u;
 		uint32_t m_heapEnd = 0u;
 		uint32_t m_bnfaThreadVa = 0u;
-		std::array<uint32_t, 4> m_exclBegin{};
-		std::array<uint32_t, 4> m_exclEnd{};
+		static constexpr size_t kMaxExcludedRawSpans = 16u;
+		std::array<uint32_t, kMaxExcludedRawSpans> m_exclBegin{};
+		std::array<uint32_t, kMaxExcludedRawSpans> m_exclEnd{};
 		size_t m_exclCount = 0u;
 		std::array<uint32_t, 4> m_excludedThreads{};
 		size_t m_excludedThreadsCount = 0u;
@@ -2944,6 +3061,7 @@ namespace Smash4AudioRollback
 		std::map<int32_t, std::vector<BgmStreamEntry>> m_bgmStreamHistory;
 		std::unordered_map<uint32_t, RescuedBgmStream> m_rescuedBgmStreams;
 		std::unordered_set<uint32_t> m_bgmImmediateStoppedObjs;
+		std::unordered_set<uint32_t> m_bgmKeyOnObjs;
 		std::map<int32_t, std::vector<PendingStopCmd>> m_deferredBgmStops;
 		std::map<int32_t, std::vector<uint32_t>> m_deferredBgmBankUnloads;
 		std::unordered_map<uint32_t, uint32_t> m_pinRefs;

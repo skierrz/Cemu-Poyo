@@ -1991,7 +1991,7 @@ namespace ForGloryOnline::CoreBackend
 					"4XM1V1", "4xM Ruleset (4s/8m Bo3)", "4xM",
 					3u, 4u, 8u, true, false, "stage-strike", k4xmStarters, k4xmCounterpicks, kStrikes, 3u, true);
 				r1.modKey = "4xm";
-				r1.omegaStages = { 3u, 41u, 10u };
+				r1.omegaStages = {};
 				r1.ruleset.omegaStages = r1.omegaStages;
 				r1.ruleset.hasExplicitStageExtras = true;
 				r1.handicap = false;
@@ -2006,7 +2006,7 @@ namespace ForGloryOnline::CoreBackend
 					"4XM2V2", "4xM Ruleset Doubles (4s/8m Bo3)", "4xM",
 					3u, 4u, 8u, true, false, "stage-strike", k4xmStarters, k4xmCounterpicks, kStrikes, 3u, true);
 				r2.modKey = "4xm";
-				r2.omegaStages = { 3u, 41u, 10u };
+				r2.omegaStages = {};
 				r2.ruleset.omegaStages = r2.omegaStages;
 				r2.ruleset.hasExplicitStageExtras = true;
 				r2.handicap = false;

@@ -3043,7 +3043,12 @@ void TestDeepAuditMenuAndRollbackAudioFixes()
 	{
 		using namespace Smash4AudioRollback;
 		CHECK(V304::kNuscSoundPauseVa == 0x03678EA8u);
-		CHECK(V304::kAudioHookCount == 11u);
+		CHECK(V304::kNuscSoundKeyOnVa == 0x03678C2Cu);
+		CHECK(V304::kAudioHookCount == 12u);
+		CHECK(V304::kSigNuscSoundKeyOn[0] == 0x7C0802A6u &&
+		      V304::kSigNuscSoundKeyOn[1] == 0x9421FFE8u &&
+		      V304::kSigNuscSoundKeyOn[2] == 0x93E10014u &&
+		      V304::kSigNuscSoundKeyOn[3] == 0x3FE08000u);
 		CHECK(V304::kSigNuscSoundPause[0] == 0x7C0802A6u &&
 		      V304::kSigNuscSoundPause[1] == 0x9421FFE8u &&
 		      V304::kSigNuscSoundPause[2] == 0x93C10010u &&
@@ -4298,11 +4303,13 @@ void TestMidMatchBgmPauseCancelAndSpeculativePlayRollback()
 		core.EndFrame(ram, memOk, nullptr, 5, false);
 
 		// Strict excluded audio RAM range validation (FSClient_t, FSCmdBlock_t, heap dest vs tracked/straddling).
-		std::array<std::pair<uint32_t, uint32_t>, 8> rawSpans{};
+		std::array<std::pair<uint32_t, uint32_t>, 16> rawSpans{};
 		const size_t nSpans = core.CopyExcludedRawSpans(rawSpans.data(), rawSpans.size());
-		CHECK(nSpans == 4u);
+		CHECK(nSpans == 6u);
 		CHECK(core.IsExcludedAudioRamRange(V304::kNusFsClientVa, 5888u));
 		CHECK(core.IsExcludedAudioRamRange(0x1057D128u, 2688u));
+		CHECK(core.IsExcludedAudioRamRange(V304::kAppFsClient0Va, V304::kAppFsClientSize));
+		CHECK(core.IsExcludedAudioRamRange(V304::kAppStreamBounceBufVa, 0x60u));
 		CHECK(core.IsExcludedAudioRamRange(kHeapBase + 0x100u, 0x4000u));
 		CHECK(!core.IsExcludedAudioRamRange(0u, 64u));
 		CHECK(!core.IsExcludedAudioRamRange(0x10360000u, 64u));
@@ -4313,6 +4320,173 @@ void TestMidMatchBgmPauseCancelAndSpeculativePlayRollback()
 		CHECK(core.GetStats().pinsActive == 0u);
 		CHECK(core.GetStats().pinsAcquired == core.GetStats().pinsReleased);
 		REACHED("bgm_singleton_discovery_and_audio_ipc_classify");
+	}
+
+	// (4b) Bug #400 Root Cause A: app::SoundDevice custom stream file I/O pool (g_streamFilePool[4]
+	//      at 0x10576C00, 64 B bounce buffer at 0x10576BC0, 4x 0xA88 B heap StreamFsHandle structs,
+	//      and app::GetFsClient(0) at 0x1056E488..0x1056FB88) MUST be excluded from RollbackCow via
+	//      sub-page-safe SplitSpanFor4KiBCow AND pass ValidateExcludedAudioFsaRequest() while keeping
+	//      adjacent gameplay bytes on shared 4 KiB pages strictly tracked!
+	{
+		constexpr std::array<uint32_t, 4> kHandleObjs = {{
+			0x103A0200u, 0x103A2400u, 0x103A4600u, 0x103A6800u
+		}};
+		for (uint32_t i = 0u; i < 4u; ++i)
+		{
+			WriteBe32(ram, V304::kAppStreamFilePoolVa + i * 8u, kHandleObjs[i]);
+			ram[V304::kAppStreamFilePoolVa + i * 8u + 4u] = (i == 0u) ? 1u : 0u;
+			WriteBe32(ram, kHandleObjs[i] + V304::kAppStreamHandleFdOff, (i == 0u) ? 7u : 0xFFFFFFFFu);
+			WriteBe32(ram, kHandleObjs[i] + V304::kAppStreamHandleClientPtrOff, V304::kAppFsClient0Va);
+		}
+
+		Core core;
+		core.SetHooksVerified(true);
+		CHECK(core.BeginMatch(ram, memOk, nullptr, true, false, true, 0x10301000u));
+
+		std::array<std::pair<uint32_t, uint32_t>, 16> rawSpans{};
+		const size_t nSpans = core.CopyExcludedRawSpans(rawSpans.data(), rawSpans.size());
+		CHECK(nSpans == 10u); // 5 static + 1 NUSound2 heap + 4 StreamFsHandle heap structs
+
+		CHECK(core.IsExcludedAudioRamRange(V304::kAppFsClient0Va, V304::kAppFsClientSize));
+		CHECK(core.IsExcludedAudioRamRange(V304::kAppStreamBounceBufVa, 0x40u));
+		CHECK(core.IsExcludedAudioRamRange(V304::kAppStreamFilePoolVa, 0x20u));
+		for (uint32_t h : kHandleObjs)
+		{
+			CHECK(core.IsExcludedAudioRamRange(h, 0xA80u)); // FSCmdBlock_t
+			CHECK(core.IsExcludedAudioRamRange(h + V304::kAppStreamHandleFdOff, 4u)); // fd
+			CHECK(!core.IsExcludedAudioRamRange(h + V304::kAppStreamHandleStructSize, 4u)); // neighbor tracked!
+		}
+		// Neighbor bytes on shared 4 KiB pages remain tracked (never over-excluded!).
+		CHECK(!core.IsExcludedAudioRamRange(V304::kAppFsClient0Va - 4u, 4u));
+		CHECK(!core.IsExcludedAudioRamRange(V304::kAppFsClient0Va + V304::kAppFsClientSize, 4u));
+		CHECK(!core.IsExcludedAudioRamRange(V304::kAppStreamBounceBufVa - 4u, 4u));
+		CHECK(!core.IsExcludedAudioRamRange(V304::kAppStreamFilePoolVa + 0x20u, 4u));
+
+		// CollectExcludedRamSpans produces sub-page-safe exclusion covering all 4 StreamFsHandles & FSClient[0].
+		std::vector<std::pair<uint32_t, uint32_t>> pageExcl, subPage;
+		core.CollectExcludedRamSpans(pageExcl, subPage);
+		const ExclusionLayout layout = BuildAudioExclusionLayout(pageExcl, subPage, {});
+		auto inAny = [&](uint32_t va) {
+			for (const auto& [a, b] : layout.allExcludedRam)
+				if (va >= a && va < b)
+					return true;
+			return false;
+		};
+		CHECK(inAny(kHandleObjs[0] + V304::kAppStreamHandleFdOff));
+		CHECK(inAny(V304::kAppStreamFilePoolVa + 4u));
+		CHECK(inAny(V304::kAppStreamBounceBufVa));
+		CHECK(inAny(V304::kAppFsClient0Va));
+		CHECK(!inAny(V304::kAppFsClient0Va - 4u));
+		CHECK(!inAny(kHandleObjs[0] + V304::kAppStreamHandleStructSize));
+
+		// ValidateExcludedAudioFsaRequest accepts app::StreamFsOpen & app::StreamFsRead (heap + bounce buf)
+		// and rejects a non-audio FSCmdBlock_t that shares FSClient_t[0].
+		std::array<coreinit::ExcludedAudioRange, 16> ipcSpans{};
+		for (size_t i = 0u; i < nSpans; ++i)
+			ipcSpans[i] = { rawSpans[i].first, rawSpans[i].second };
+
+		coreinit::FsaAudioIpcValidationParams openReq{};
+		openReq.fsClientVa = V304::kAppFsClient0Va;
+		openReq.fsClientSize = V304::kAppFsClientSize;
+		openReq.fsCmdBlockVa = kHandleObjs[0];
+		openReq.fsCmdBlockSize = 0xA80u;
+		openReq.ioMsgQueueVa = kHandleObjs[0] + 0x9C0u;
+		openReq.ioMsgQueueSize = 0x3Cu;
+		openReq.buffers[0] = { kHandleObjs[0] + 0x40u, 0x520u };
+		openReq.buffers[1] = { kHandleObjs[0] + 0x580u, 0x293u };
+		openReq.buffers[2] = { kHandleObjs[0] + V304::kAppStreamHandleFdOff, 4u };
+		openReq.bufferCount = 3u;
+		openReq.hasValidTransferBuffer = true;
+		CHECK(coreinit::ValidateExcludedAudioFsaRequest(openReq, ipcSpans.data(), nSpans));
+
+		coreinit::FsaAudioIpcValidationParams bounceReadReq{};
+		bounceReadReq.fsClientVa = V304::kAppFsClient0Va;
+		bounceReadReq.fsClientSize = V304::kAppFsClientSize;
+		bounceReadReq.fsCmdBlockVa = kHandleObjs[0];
+		bounceReadReq.fsCmdBlockSize = 0xA80u;
+		bounceReadReq.buffers[0] = { kHandleObjs[0] + 0x840u, 0x30u };
+		bounceReadReq.buffers[1] = { kHandleObjs[0] + 0x40u, 0x520u };
+		bounceReadReq.buffers[2] = { V304::kAppStreamBounceBufVa, 0x40u };
+		bounceReadReq.buffers[3] = { kHandleObjs[0] + 0x580u, 0x293u };
+		bounceReadReq.bufferCount = 4u;
+		bounceReadReq.hasValidTransferBuffer = true;
+		CHECK(coreinit::ValidateExcludedAudioFsaRequest(bounceReadReq, ipcSpans.data(), nSpans));
+
+		coreinit::FsaAudioIpcValidationParams nonAudioReq = openReq;
+		nonAudioReq.fsCmdBlockVa = 0x103B0000u; // non-audio loader sharing FSClient[0] -> MUST reject!
+		CHECK(!coreinit::ValidateExcludedAudioFsaRequest(nonAudioReq, ipcSpans.data(), nSpans));
+
+		// Clear pool slots so subsequent tests see clean zeroed RAM.
+		std::memset(ram + V304::kAppStreamFilePoolVa, 0, 0x20u);
+		core.EndMatch(ram, memOk, nullptr);
+		CHECK(core.GetStats().pinsActive == 0u);
+		REACHED("bgm_stream_fs_pool_and_fsclient0_excluded");
+	}
+
+	// (4c) Bug #400 Root Cause B: BgmPlayer::Update (0x0311A0E4..0x0311A20C) delayed stage BGM start
+	//      resimulates ForceStop (deferred) immediately followed by SoundHandle::KeyOn ('kyon') on the
+	//      same SoundObj. EvaluateKeyOn MUST cancel the deferred ForceStop AND suppress duplicate 'kyon'
+	//      so ConfirmFrame never kills live stage BGM!
+	{
+		constexpr uint32_t kHolderVa = 0x10380000u;
+		constexpr uint32_t kBgmPlayerVa = 0x10381000u;
+		constexpr uint32_t kPlayerHandleVa = kBgmPlayerVa + V304::kAppBgmPlayerStreamOff + V304::kAppBgmStreamHandleOff;
+		constexpr uint32_t kStageBgmObj = kHeapBase + 0x2A00u;
+
+		initObj(kStageBgmObj, 2u);
+		WriteBe32(ram, V304::kAppBgmPlayerHolderPtrVa, kHolderVa);
+		WriteBe32(ram, kHolderVa, kBgmPlayerVa);
+		PrepareTempSoundHandle(ram, kPlayerHandleVa, kStageBgmObj, kSgen);
+
+		Core core;
+		core.SetHooksVerified(true);
+		CHECK(core.BeginMatch(ram, memOk, nullptr, true, false, true, 0x10301000u));
+
+		// Live Frame 10: BgmPlayer::Update finishes delay_frames, IsPlaying()==0 -> calls KeyOn ('kyon').
+		core.BeginFrame(10, false);
+		CHECK(core.EvaluateKeyOn(ram, memOk, nullptr, kPlayerHandleVa, kMainThr, false) ==
+		      StopAction::AllowImmediate);
+		core.EndFrame(ram, memOk, nullptr, 10, false);
+
+		// Rollback to Frame 9, resim Frame 10: IsPlaying() now returns 1 in excluded NUSound2 RAM ->
+		// BgmPlayer::Update calls ForceStop (deferred) followed immediately by KeyOn on same obj!
+		core.BeforeRestore(ram, memOk, nullptr, 9);
+		core.BeginFrame(10, true);
+		CHECK(core.EvaluateStopOrKeyOff(ram, memOk, nullptr, kPlayerHandleVa, 0u, false, false, kMainThr, false) ==
+		      StopAction::DeferUntilConfirm);
+		CHECK(core.EvaluateKeyOn(ram, memOk, nullptr, kPlayerHandleVa, kMainThr, false) ==
+		      StopAction::Suppress);
+		core.EndFrame(ram, memOk, nullptr, 10, true);
+
+		// ConfirmFrame(10) MUST NOT execute the cancelled ForceStop (stage BGM stays alive!).
+		core.ConfirmFrame(ram, memOk, nullptr, 10);
+		CHECK(core.PendingStopCount() == 0u);
+		CHECK(core.GetStats().bgmStopsCancelledOnKeyOn == 1u);
+		CHECK(core.GetStats().bgmKeyOnSuppressed == 1u);
+		CHECK(core.GetStats().bgmStopsExecuted == 0u);
+
+		// Genuine match-end Stop at Frame 200 STILL defers and executes on ConfirmFrame(200),
+		// and after ReleaseStoppedCmdPins a subsequent KeyOn executes cleanly again.
+		core.BeginFrame(200, false);
+		CHECK(core.EvaluateStopOrKeyOff(ram, memOk, nullptr, kPlayerHandleVa, 0u, false, false, kMainThr, false) ==
+		      StopAction::DeferUntilConfirm);
+		core.EndFrame(ram, memOk, nullptr, 200, false);
+		core.ConfirmFrame(ram, memOk, nullptr, 200);
+		std::vector<PendingStopCmd> cmds;
+		uint32_t outGen = 0u;
+		CHECK(core.TakePendingStopCmds(cmds, outGen));
+		CHECK(cmds.size() == 1u && cmds[0].objPtr == kStageBgmObj);
+		core.ReleaseStoppedCmdPins(ram, memOk, nullptr, cmds);
+
+		core.BeginFrame(201, false);
+		CHECK(core.EvaluateKeyOn(ram, memOk, nullptr, kPlayerHandleVa, kMainThr, false) ==
+		      StopAction::AllowImmediate);
+		core.EndFrame(ram, memOk, nullptr, 201, false);
+
+		core.EndMatch(ram, memOk, nullptr);
+		CHECK(core.GetStats().pinsActive == 0u);
+		CHECK(core.GetStats().pinsAcquired == core.GetStats().pinsReleased);
+		REACHED("bgm_keyon_cancels_deferred_force_stop_and_dedupes");
 	}
 
 	// (5) Bug #3: Verified excluded-audio FS IPC read drains cleanly inside extended 250ms window
@@ -4837,6 +5011,8 @@ int main()
 		"bgm_speculative_play_rollback_no_double_kill",
 		"bgm_rescued_stream_replace_and_reattach",
 		"bgm_singleton_discovery_and_audio_ipc_classify",
+		"bgm_stream_fs_pool_and_fsclient0_excluded",
+		"bgm_keyon_cancels_deferred_force_stop_and_dedupes",
 		"bgm_excluded_audio_fs_ipc_survives_rollback",
 		"bgm_base_snapshot_restore_zero_css_ref_underflow",
 		"bgm_rescued_stopped_not_reattached",

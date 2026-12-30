@@ -296,6 +296,24 @@ namespace Smash4AudioRollback
 			return HandleNuscStopCommon(ctx, true, false);
 		}
 
+		PoyoBridge::GuestHookAction HookNuscSoundKeyOn(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+		{
+			if (!g_core.IsActiveFast() || !memory_base)
+				return PoyoBridge::GuestHookAction::RunOriginal;
+			const uint32_t curThreadVa = CurrentGuestThreadVa();
+			if (V304::ShouldBypassStopHook(g_internalDepth.Depth(curThreadVa), g_bankUnloadDepth.Depth(curThreadVa)))
+				return PoyoBridge::GuestHookAction::RunOriginal;
+			const StopAction action = g_core.EvaluateKeyOn(
+				memory_base, &MemValidCb, nullptr, ctx.gpr[3], curThreadVa,
+				g_bgmDepth.Depth(curThreadVa) > 0);
+			if (action != StopAction::AllowImmediate)
+			{
+				ctx.gpr[3] = 0u;
+				return PoyoBridge::GuestHookAction::Return;
+			}
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		}
+
 		PoyoBridge::GuestHookAction HookNuscSoundPause(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 		{
 			if (!g_core.IsActiveFast() || !memory_base)
@@ -465,6 +483,7 @@ namespace Smash4AudioRollback
 			PoyoBridge::RegisterGuestHook(V304::kNuscKeyOffVa, &HookNuscKeyOff, nullptr, false) &&
 			PoyoBridge::RegisterGuestHook(V304::kNuscSoundStopVa, &HookNuscSoundStop, nullptr, false) &&
 			PoyoBridge::RegisterGuestHook(V304::kNuscSoundKeyOffVa, &HookNuscSoundKeyOff, nullptr, false) &&
+			PoyoBridge::RegisterGuestHook(V304::kNuscSoundKeyOnVa, &HookNuscSoundKeyOn, nullptr, false) &&
 			PoyoBridge::RegisterGuestHook(V304::kNuscSoundPauseVa, &HookNuscSoundPause, nullptr, false) &&
 			PoyoBridge::RegisterGuestHook(V304::kNuscHandleBindVa, &HookNuscHandleBind, nullptr, false) &&
 			PoyoBridge::RegisterGuestHook(V304::kNuscHandleReleaseVa, &HookNuscHandleRelease, nullptr, false) &&
@@ -575,12 +594,13 @@ namespace Smash4AudioRollback
 				g_lastMatchTelemetry.leakedPins = st.pinsActive;
 			}
 			cemuLog_log(LogType::Force,
-				"[Smash4AudioRb] Match summary: plays={} reattach={} newResim={} stopped={} bgmKept={} supStops={} bind={} rel={} refRb={} bankFlush={} pins={}/{}/{} bgmDefer={} bgmCancel={} bgmExec={} bgmBankDefer={} bgmBankExec={} ringUnderrun={} ringOverflow={} ringSoftTrim={} ringReprime={} ringFade={} ringRb={}",
+				"[Smash4AudioRb] Match summary: plays={} reattach={} newResim={} stopped={} bgmKept={} supStops={} bind={} rel={} refRb={} bankFlush={} pins={}/{}/{} bgmDefer={} bgmCancel={} bgmKeyOnCancel={} bgmKeyOnSup={} bgmExec={} bgmBankDefer={} bgmBankExec={} ringUnderrun={} ringOverflow={} ringSoftTrim={} ringReprime={} ringFade={} ringRb={}",
 				st.playsRecorded, st.reattachedSfx, st.newResimSfx, st.stoppedSfx,
 				st.bgmPreserved, st.suppressedStops, st.bindOps, st.releaseOps,
 				st.refcountRollbacks, st.bankUnloadsFlushed,
 				st.pinsAcquired, st.pinsReleased, st.pinsActive,
-				st.bgmStopsDeferred, st.bgmStopsCancelledOnRollback, st.bgmStopsExecuted,
+				st.bgmStopsDeferred, st.bgmStopsCancelledOnRollback,
+				st.bgmStopsCancelledOnKeyOn, st.bgmKeyOnSuppressed, st.bgmStopsExecuted,
 				st.bgmBankUnloadsDeferred, st.bgmBankUnloadsExecuted,
 				ringDelta.underrunEvents, ringDelta.hardTrims, ringDelta.softTrims,
 				ringDelta.reprimeEvents, ringDelta.transitionFades, ringDelta.rollbackNotes);

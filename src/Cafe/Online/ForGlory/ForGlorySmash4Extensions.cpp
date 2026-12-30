@@ -899,12 +899,12 @@ namespace ForGloryOnline::Extensions
 			}
 			return out;
 		}
-		bool HasGuestTriggerPatchApplied(const ExtensionsHost& host, uint32_t& outVa, uint32_t& outLiveWord, uint32_t& outVanillaWord) noexcept
+		ForGloryOnline::Hygiene::GuestTriggerPatchScan ScanGuestTriggerPatchApplied(const ExtensionsHost& host) noexcept
 		{
 			// Mod-agnostic auto-yield: scans the verified 14-VA USA v304 trigger hook set
 			// (4f88268 11-VA Sm4shGccTriggers_v304/Project 4/4xM dev + 3 UCF_US_v288 PadGc exits
-			// at 0x03458C30/0x03458C7C/0x03458CDC) so host trigger synthesis yields cleanly.
-			// Compile-time anchor verifying OnlineHygiene::kVanillaTriggerHookSites covers all 6 core VAs:
+			// at 0x03458C30/0x03458C7C/0x03458CDC) so host trigger synthesis yields cleanly, while
+			// restricting StockEmulation strictly to Sm4shGccTriggers_v304 (#383).
 			static constexpr std::array<std::pair<uint32_t, uint32_t>, 6> kCoreTriggerHookAnchor = {{
 				{ 0x030B8F08u, 0x9421FFB8u },
 				{ 0x03458680u, 0x2C030000u },
@@ -915,14 +915,13 @@ namespace ForGloryOnline::Extensions
 			}};
 			static_assert(ForGloryOnline::Hygiene::kVanillaTriggerHookSites.size() >= kCoreTriggerHookAnchor.size());
 			(void)kCoreTriggerHookAnchor;
-			return ForGloryOnline::Hygiene::DetectGuestTriggerPatchWithReader(
+			return ForGloryOnline::Hygiene::DetectGuestTriggerPatchDetailWithReader(
 				[&host](uint32_t va, uint32_t& outWord) noexcept -> bool {
 					if (!host.is_accessible(va, 4u))
 						return false;
 					outWord = memory_readU32(va);
 					return true;
-				},
-				outVa, outLiveWord, outVanillaWord);
+				});
 		}
 
 		bool IsVanillaModKey(std::string_view raw) noexcept
@@ -987,14 +986,16 @@ namespace ForGloryOnline::Extensions
 			ExtensionsState& st,
 			const smash4_online::GcTriggerFixPolicy& basePol,
 			bool guestPatchDetected,
-			bool stockEmulationRequested) noexcept
+			bool stockEmulationRequested,
+			bool guestPatchSupportsStockEmulation) noexcept
 		{
 			const auto resolved = ForGloryOnline::Hygiene::ResolveGcTriggerFixRuntimePolicy(
 				basePol.is_vanilla_manifest,
 				basePol.effective_enabled,
 				basePol.threshold,
 				guestPatchDetected,
-				stockEmulationRequested);
+				stockEmulationRequested,
+				guestPatchSupportsStockEmulation);
 			st.gcTriggerRuntimeMode.store(static_cast<uint8_t>(resolved.mode), std::memory_order_release);
 			Rollback::SetGuestTriggerPatchAutoYield(resolved.guestTriggerAutoYield);
 			Rollback::SetLocalGcTriggerFixPolicy(resolved.effectiveHostPrewireFix, resolved.threshold);
@@ -1023,25 +1024,26 @@ namespace ForGloryOnline::Extensions
 			return;
 		if (st.guestTriggerPatchDetected.load(std::memory_order_acquire))
 			return;
-		uint32_t va = 0u, liveWord = 0u, vanillaWord = 0u;
-		if (HasGuestTriggerPatchApplied(st.host, va, liveWord, vanillaWord))
+		const auto scan = ScanGuestTriggerPatchApplied(st.host);
+		if (scan.detected)
 		{
 			st.guestTriggerPatchDetected.store(true, std::memory_order_release);
 			const auto basePol = smash4_online::resolve_gc_trigger_fix_policy(
 				CoreBackend::GetActiveManifestSha256(), std::nullopt, &st.host);
 			const bool stockRequested = st.gcTriggerStockEmulationRequested.load(std::memory_order_acquire);
-			const auto resolved = ApplyResolvedGcTriggerPolicy(st, basePol, /*guestPatchDetected=*/true, stockRequested);
+			const auto resolved = ApplyResolvedGcTriggerPolicy(
+				st, basePol, /*guestPatchDetected=*/true, stockRequested, scan.supportsStockEmulation);
 			if (resolved.mode == ForGloryOnline::Hygiene::GcTriggerFixRuntimeMode::StockEmulation)
 			{
 				cemuLog_log(LogType::Force,
 					"[ForGlory:Ext] Guest mod patches trigger hook (VA=0x{:08x} word=0x{:08x} != 0x{:08x}) + user trigger fix OFF -> enabling local pre-wire stock trigger emulation",
-					va, liveWord, vanillaWord);
+					scan.firstVa, scan.firstLiveWord, scan.firstVanillaWord);
 			}
 			else
 			{
 				cemuLog_log(LogType::Force,
 					"[ForGlory:Ext] Guest mod patches trigger hook (VA=0x{:08x} word=0x{:08x} != 0x{:08x}) -> auto-yielding host GC trigger-click synthesis",
-					va, liveWord, vanillaWord);
+					scan.firstVa, scan.firstLiveWord, scan.firstVanillaWord);
 			}
 		}
 	}
@@ -1079,27 +1081,24 @@ namespace ForGloryOnline::Extensions
 		const auto gcPol = smash4_online::resolve_gc_trigger_fix_policy(manifest, std::nullopt, &st.host);
 		const bool stockEmulationRequested = IsGcTriggerStockEmulationRequested(st.host);
 		st.gcTriggerStockEmulationRequested.store(stockEmulationRequested, std::memory_order_release);
-		bool guestPatchDetected = false;
-		uint32_t trigVa = 0u, trigLiveWord = 0u, trigVanillaWord = 0u;
-		if (HasGuestTriggerPatchApplied(st.host, trigVa, trigLiveWord, trigVanillaWord))
-		{
-			guestPatchDetected = true;
+		const auto trigScan = ScanGuestTriggerPatchApplied(st.host);
+		if (trigScan.detected)
 			st.guestTriggerPatchDetected.store(true, std::memory_order_release);
-		}
-		const auto resolvedGc = ApplyResolvedGcTriggerPolicy(st, gcPol, guestPatchDetected, stockEmulationRequested);
-		if (guestPatchDetected)
+		const auto resolvedGc = ApplyResolvedGcTriggerPolicy(
+			st, gcPol, trigScan.detected, stockEmulationRequested, trigScan.supportsStockEmulation);
+		if (trigScan.detected)
 		{
 			if (resolvedGc.mode == ForGloryOnline::Hygiene::GcTriggerFixRuntimeMode::StockEmulation)
 			{
 				cemuLog_log(LogType::Force,
 					"[ForGlory:Ext] Guest mod patches trigger hook (VA=0x{:08x} word=0x{:08x} != 0x{:08x}) + user trigger fix OFF -> enabling local pre-wire stock trigger emulation",
-					trigVa, trigLiveWord, trigVanillaWord);
+					trigScan.firstVa, trigScan.firstLiveWord, trigScan.firstVanillaWord);
 			}
 			else
 			{
 				cemuLog_log(LogType::Force,
 					"[ForGlory:Ext] Guest mod patches trigger hook (VA=0x{:08x} word=0x{:08x} != 0x{:08x}) -> auto-yielding host GC trigger-click synthesis",
-					trigVa, trigLiveWord, trigVanillaWord);
+					trigScan.firstVa, trigScan.firstLiveWord, trigScan.firstVanillaWord);
 			}
 		}
 

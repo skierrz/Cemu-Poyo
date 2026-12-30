@@ -335,11 +335,11 @@ namespace coreinit
 	{
 		if (!res || res->asyncResultFunc == nullptr || res->asyncResultUserParam == nullptr || !res->resourcePtr)
 			return false;
-		std::array<std::pair<uint32_t, uint32_t>, 8> rawSpans{};
+		std::array<std::pair<uint32_t, uint32_t>, 16> rawSpans{};
 		const size_t spanCount = OnlinePlugin::CopyRollbackExcludedAudioRawSpans(rawSpans.data(), rawSpans.size());
 		if (spanCount == 0u)
 			return false;
-		std::array<ExcludedAudioRange, 8> spans{};
+		std::array<ExcludedAudioRange, 16> spans{};
 		for (size_t i = 0u; i < spanCount; ++i)
 		{
 			spans[i].begin = rawSpans[i].first;

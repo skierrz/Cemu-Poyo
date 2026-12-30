@@ -321,7 +321,8 @@ namespace
 		CHECK(!Hygiene::DetectGuestTriggerPatchWithReader(reader, hitVa, hitLive, hitVan),
 			"Vanilla instructions never falsely trigger guest trigger auto-yield");
 
-		// Patching EVERY individual VA in the 14-VA table must trigger auto-yield cleanly.
+		// Patching EVERY individual VA in the 14-VA table must trigger auto-yield cleanly,
+		// while ONLY Sm4shGccTriggers_v304's 5 unique hook sites support StockEmulation opt-out (#383).
 		for (const auto& s : Hygiene::kVanillaTriggerHookSites)
 		{
 			mem[s.va] = 0x48001001u; // bl _modHook
@@ -329,8 +330,24 @@ namespace
 			const bool detected = Hygiene::DetectGuestTriggerPatchWithReader(reader, hitVa, hitLive, hitVan);
 			CHECK(detected && hitVa == s.va && hitLive == 0x48001001u && hitVan == s.vanillaWord,
 				"Every single trigger hook VA detects guest mod branch patch");
+			const auto detail = Hygiene::DetectGuestTriggerPatchDetailWithReader(reader);
+			CHECK(detail.detected && detail.firstVa == s.va && detail.supportsStockEmulation == s.supportsStockEmulation,
+				"DetectGuestTriggerPatchDetailWithReader distinguishes Sm4shGccTriggers_v304 from HardPressAirdodge/P4/UCF");
 			mem[s.va] = s.vanillaWord;
 		}
+
+		// Regression #383: 4xM dev HardPressAirdodge_US_v288 (0x03458680, 0x030B8F08, 0x02E71774) +
+		// UCF_US_v288 (0x03458C30, 0x03458C7C, 0x03458CDC, 0x030B8F60) MUST report detected=true
+		// and supportsStockEmulation=false so user trigger-fix OFF never breaks HardPressAirdodge!
+		for (uint32_t va : { 0x03458680u, 0x030B8F08u, 0x02E71774u, 0x03458C30u, 0x03458C7Cu, 0x03458CDCu, 0x030B8F60u })
+			mem[va] = 0x4A3A9890u;
+		{
+			const auto hpaScan = Hygiene::DetectGuestTriggerPatchDetailWithReader(reader);
+			CHECK(hpaScan.detected && !hpaScan.supportsStockEmulation,
+				"#383: 4xM dev HardPressAirdodge + UCF must NEVER be flagged as opt-out StockEmulation");
+		}
+		for (const auto& s : Hygiene::kVanillaTriggerHookSites)
+			mem[s.va] = s.vanillaWord;
 	}
 
 	void TestSuite5_U1ColorPortsPlus0x4BCParity()
@@ -3823,6 +3840,19 @@ namespace
 			CHECK(!stockEmu.guestTriggerAutoYield, "4xM off -> guestTriggerAutoYield FALSE");
 			CHECK(stockEmu.threshold == kLine, "4xM off -> preserves retail 48 threshold");
 			CHECK(std::strcmp(GcTriggerFixRuntimeModeName(stockEmu.mode), "stock_emulation") == 0, "Mode name stock_emulation");
+
+			// Regression #383: 4xM dev HardPressAirdodge_US_v288 (guestPatchSupportsStockEmulation=false)
+			// MUST stay in GuestAutoYield even if stockEmulationRequested=true!
+			const auto hpaYield = ResolveGcTriggerFixRuntimePolicy(
+				/*isVanillaManifest=*/false, /*baseHostFixEffective=*/false, kLine,
+				/*guestTriggerPatchDetected=*/true, /*stockEmulationRequested=*/true,
+				/*guestPatchSupportsStockEmulation=*/false);
+			CHECK(hpaYield.mode == GcTriggerFixRuntimeMode::GuestAutoYield,
+				"#383: 4xM dev HardPressAirdodge + user trigger fix OFF -> GuestAutoYield (never StockEmulation)");
+			CHECK(!hpaYield.effectiveHostPrewireFix,
+				"#383: 4xM dev HardPressAirdodge -> host pre-wire synthesis stays OFF");
+			CHECK(hpaYield.guestTriggerAutoYield,
+				"#383: 4xM dev HardPressAirdodge -> guestTriggerAutoYield TRUE");
 		}
 
 		// 4. Stock 4xM (73e4aad4, NO guest trigger patch):

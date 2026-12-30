@@ -2193,28 +2193,64 @@ namespace ForGloryOnline::Hygiene
 
 	// Verified USA v304 cross_f.rpx trigger hook sites scanned for mod auto-yield
 	// (4f88268 11-VA set: 4xM dev, Project 4, Sm4shGccTriggers_v304 PLUS 3 UCF_US_v288 exits).
+	// `supportsStockEmulation` is strictly TRUE only for Sm4shGccTriggers_v304's unique hook
+	// sites so user trigger-fix opt-out (StockEmulation) NEVER overrides independent gameplay
+	// trigger mods like 4xM dev HardPressAirdodge_US_v288, Project 4, or UCF_US_v288 (#383).
 	struct VanillaTriggerHookSite
 	{
 		uint32_t va = 0u;
 		uint32_t vanillaWord = 0u;
+		bool supportsStockEmulation = false;
 	};
 
 	inline constexpr std::array<VanillaTriggerHookSite, 14> kVanillaTriggerHookSites = {{
-		{ 0x03458640u, 0x7C0802A6u }, // Project 4 PadGc::update entry (mflr r0)
-		{ 0x03458680u, 0x2C030000u }, // 4xM dev _hpaClickHook
-		{ 0x03458C30u, 0x7FE3FB78u }, // UCF_US_v288 PadGc::update exit #1 (mr r3, r31)
-		{ 0x03458C34u, 0x915F0000u }, // Sm4shGccTriggers_v304 PadGc::update store #1 (stw r10, 0(r31))
-		{ 0x03458C7Cu, 0x7FE3FB78u }, // UCF_US_v288 PadGc::update exit #2 (mr r3, r31)
-		{ 0x03458C8Cu, 0x915F0000u }, // Sm4shGccTriggers_v304 PadGc::update store #2 (stw r10, 0(r31))
-		{ 0x03458CDCu, 0x7FE3FB78u }, // UCF_US_v288 PadGc::update exit #3 (mr r3, r31)
-		{ 0x03458CE0u, 0x915F0000u }, // Sm4shGccTriggers_v304 PadGc::update store #3 (stw r10, 0(r31))
-		{ 0x030B8F08u, 0x9421FFB8u }, // 4xM dev _hpaPadHook / Project 4 sub_030B8F08 entry
-		{ 0x030B8F60u, 0x8183007Cu }, // Sm4shGccTriggers_v304 / UCF_US_v288 sub_030B8F08 mapper check
-		{ 0x030B76E8u, 0x9421FFD0u }, // Project 4 sub_030B76E8 entry (stwu r1, -0x30(r1))
-		{ 0x030B7724u, 0x811A0000u }, // Sm4shGccTriggers_v304 sub_030B76E8 gc map enter (lwz r8, 0(r26))
-		{ 0x030B7A5Cu, 0xBB210014u }, // Sm4shGccTriggers_v304 sub_030B76E8 gc map exit (lmw r25, 20(r1))
-		{ 0x02E71774u, 0x9421FF90u }, // 4xM dev _hpaCmdHook / Project 4 update_command
+		{ 0x03458640u, 0x7C0802A6u, false }, // Project 4 PadGc::update entry (mflr r0)
+		{ 0x03458680u, 0x2C030000u, false }, // 4xM dev _hpaClickHook (HardPressAirdodge_US_v288)
+		{ 0x03458C30u, 0x7FE3FB78u, false }, // UCF_US_v288 PadGc::update exit #1 (mr r3, r31)
+		{ 0x03458C34u, 0x915F0000u, true  }, // Sm4shGccTriggers_v304 PadGc::update store #1 (stw r10, 0(r31))
+		{ 0x03458C7Cu, 0x7FE3FB78u, false }, // UCF_US_v288 PadGc::update exit #2 (mr r3, r31)
+		{ 0x03458C8Cu, 0x915F0000u, true  }, // Sm4shGccTriggers_v304 PadGc::update store #2 (stw r10, 0(r31))
+		{ 0x03458CDCu, 0x7FE3FB78u, false }, // UCF_US_v288 PadGc::update exit #3 (mr r3, r31)
+		{ 0x03458CE0u, 0x915F0000u, true  }, // Sm4shGccTriggers_v304 PadGc::update store #3 (stw r10, 0(r31))
+		{ 0x030B8F08u, 0x9421FFB8u, false }, // 4xM dev _hpaPadHook / Project 4 sub_030B8F08 entry
+		{ 0x030B8F60u, 0x8183007Cu, false }, // Shared Sm4shGccTriggers_v304 / UCF_US_v288 mapper check
+		{ 0x030B76E8u, 0x9421FFD0u, false }, // Project 4 sub_030B76E8 entry (stwu r1, -0x30(r1))
+		{ 0x030B7724u, 0x811A0000u, true  }, // Sm4shGccTriggers_v304 sub_030B76E8 gc map enter (lwz r8, 0(r26))
+		{ 0x030B7A5Cu, 0xBB210014u, true  }, // Sm4shGccTriggers_v304 sub_030B76E8 gc map exit (lmw r25, 20(r1))
+		{ 0x02E71774u, 0x9421FF90u, false }, // 4xM dev _hpaCmdHook / Project 4 update_command
 	}};
+
+	struct GuestTriggerPatchScan
+	{
+		bool detected = false;
+		bool supportsStockEmulation = false;
+		uint32_t firstVa = 0u;
+		uint32_t firstLiveWord = 0u;
+		uint32_t firstVanillaWord = 0u;
+	};
+
+	template <typename ReadWordFn>
+	inline GuestTriggerPatchScan DetectGuestTriggerPatchDetailWithReader(ReadWordFn&& tryReadU32) noexcept
+	{
+		GuestTriggerPatchScan scan{};
+		for (const auto& site : kVanillaTriggerHookSites)
+		{
+			uint32_t liveWord = 0u;
+			if (tryReadU32(site.va, liveWord) && liveWord != site.vanillaWord)
+			{
+				if (!scan.detected)
+				{
+					scan.detected = true;
+					scan.firstVa = site.va;
+					scan.firstLiveWord = liveWord;
+					scan.firstVanillaWord = site.vanillaWord;
+				}
+				if (site.supportsStockEmulation)
+					scan.supportsStockEmulation = true;
+			}
+		}
+		return scan;
+	}
 
 	template <typename ReadWordFn>
 	inline bool DetectGuestTriggerPatchWithReader(ReadWordFn&& tryReadU32,
@@ -2222,18 +2258,13 @@ namespace ForGloryOnline::Hygiene
 	                                              uint32_t& outLiveWord,
 	                                              uint32_t& outVanillaWord) noexcept
 	{
-		for (const auto& site : kVanillaTriggerHookSites)
-		{
-			uint32_t liveWord = 0u;
-			if (tryReadU32(site.va, liveWord) && liveWord != site.vanillaWord)
-			{
-				outVa = site.va;
-				outLiveWord = liveWord;
-				outVanillaWord = site.vanillaWord;
-				return true;
-			}
-		}
-		return false;
+		const GuestTriggerPatchScan scan = DetectGuestTriggerPatchDetailWithReader(tryReadU32);
+		if (!scan.detected)
+			return false;
+		outVa = scan.firstVa;
+		outLiveWord = scan.firstLiveWord;
+		outVanillaWord = scan.firstVanillaWord;
+		return true;
 	}
 
 	enum class GcTriggerFixRuntimeMode : uint8_t
@@ -2281,17 +2312,21 @@ namespace ForGloryOnline::Hygiene
 
 	// Resolves runtime local GC trigger-fix behavior across all 3 operating modes:
 	//  1. Vanilla Smash 4: HARD-LOCKED OFF regardless of CLI/env stock-emulation requests.
-	//  2. Non-Vanilla mod with guest trigger hooks (Sm4shGccTriggers_v304, e.g. unified CDN 4xM af58749fc80a):
-	//     - Auto/On (stockEmulationRequested=false): GuestAutoYield (host yields so Melee/P+ light-press separation works).
-	//     - Off (stockEmulationRequested=true): StockEmulation (apply pre-wire tl>=48 => BTN_L ONLY on this player's
-	//       local GC pad before wire serialization so both peers run identical guest code with 0 desyncs).
+	//  2. Non-Vanilla mod with guest trigger hooks:
+	//     - Bundled Sm4shGccTriggers_v304 (guestPatchSupportsStockEmulation=true, e.g. CDN 4xM af58749fc80a):
+	//       * Auto/On (stockEmulationRequested=false): GuestAutoYield.
+	//       * Off (stockEmulationRequested=true): StockEmulation (pre-wire tl>=48 => BTN_L on local GC pad).
+	//     - Independent mod gameplay trigger patch (guestPatchSupportsStockEmulation=false, e.g. 4xM dev
+	//       HardPressAirdodge_US_v288, Project 4, UCF_US_v288): ALWAYS GuestAutoYield, NEVER StockEmulation
+	//       (synthesizing digital L/R clicks breaks light-press vs hardpress separation, #383).
 	//  3. Non-Vanilla mod without guest trigger hooks (e.g. Stock 4xM 73e4aad4): honors baseHostFixEffective cleanly.
 	inline constexpr ResolvedGcTriggerFixRuntimePolicy ResolveGcTriggerFixRuntimePolicy(
 		bool isVanillaManifest,
 		bool baseHostFixEffective,
 		uint8_t threshold,
 		bool guestTriggerPatchDetected,
-		bool stockEmulationRequested) noexcept
+		bool stockEmulationRequested,
+		bool guestPatchSupportsStockEmulation = true) noexcept
 	{
 		ResolvedGcTriggerFixRuntimePolicy out{};
 		out.threshold = threshold;
@@ -2304,7 +2339,7 @@ namespace ForGloryOnline::Hygiene
 		}
 		if (guestTriggerPatchDetected)
 		{
-			if (stockEmulationRequested)
+			if (stockEmulationRequested && guestPatchSupportsStockEmulation)
 			{
 				out.mode = GcTriggerFixRuntimeMode::StockEmulation;
 				out.effectiveHostPrewireFix = true;
