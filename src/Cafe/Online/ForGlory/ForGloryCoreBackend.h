@@ -61,6 +61,8 @@ namespace ForGloryOnline::CoreBackend
 	                                       const DelayPolicyConfig& onlinePolicy,
 	                                       std::optional<int> lastOnlineDelay) noexcept;
 	void SetOfflineDelayChangedCallback(OfflineDelayChangedFn cb) noexcept;
+	using MuteMusicChangedFn = void (*)(bool muted) noexcept;
+	void SetMuteMusicChangedCallback(MuteMusicChangedFn cb) noexcept;
 
 	// Returns the active Rollback::ITransportAdapter backed by Rollback::WiiuNetAdapter
 	// (nullptr when compiled in standalone test mode without RollbackNet).

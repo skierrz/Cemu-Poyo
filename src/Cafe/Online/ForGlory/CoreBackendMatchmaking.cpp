@@ -3414,6 +3414,7 @@ namespace ForGloryOnline::CoreBackend
 			matchOfflineEnv ? std::string_view(matchOfflineEnv) : std::string_view{});
 		Detail::g_lastOnlineDelayFrames.reset();
 		Detail::g_lastDelayIpcReqId.clear();
+		Detail::g_lastMusicOffIpcReqId.clear();
 		if (Detail::g_offlineDelayChangedCb)
 			Detail::g_offlineDelayChangedCb(Detail::g_offlineDelayPolicy, delayPol, Detail::g_lastOnlineDelayFrames);
 

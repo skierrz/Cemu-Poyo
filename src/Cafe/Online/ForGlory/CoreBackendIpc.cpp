@@ -1,5 +1,6 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
 #include "Cafe/Online/ForGlory/CoreBackendNatTraversal.h"
+#include "smash4_online/plugins/sound_settings_plugin.h"
 
 #include <picojson.h>
 
@@ -36,6 +37,7 @@ namespace ForGloryOnline::CoreBackend
 		std::string g_lastIpcStatus;
 		std::string g_lastIpcMsg;
 		std::string g_lastDelayIpcReqId;
+		std::string g_lastMusicOffIpcReqId;
 		bool g_requestUpdateLatched = false;
 		std::string g_requestUpdateVersion;
 		bool g_seenLauncherIpcThisRun = false;
@@ -53,6 +55,7 @@ namespace ForGloryOnline::CoreBackend
 		}
 		std::optional<int> g_lastOnlineDelayFrames{};
 		OfflineDelayChangedFn g_offlineDelayChangedCb = nullptr;
+		MuteMusicChangedFn g_muteMusicChangedCb = nullptr;
 
 		OfflineDelayRuntimeState CurrentOfflineDelayRuntimeLocked() noexcept
 		{
@@ -424,6 +427,42 @@ namespace ForGloryOnline::CoreBackend
 				cb(offCopy, onCopy, lastOnCopy);
 		}
 
+		void PollMusicOffIpcLocked(bool force)
+		{
+			(void)force;
+			if (g_onlineDir.empty())
+				return;
+			std::error_code ec;
+			const std::filesystem::path ipcPath = g_onlineDir / "music-off.json";
+			if (!std::filesystem::exists(ipcPath, ec) || ec)
+				return;
+			++g_ipcPollCounter;
+			const std::filesystem::path consumedPath =
+				g_onlineDir / ("music-off.json.consumed." + std::to_string(g_ipcPollCounter));
+			std::filesystem::rename(ipcPath, consumedPath, ec);
+			const std::filesystem::path readPath = ec ? ipcPath : consumedPath;
+			std::string raw;
+			{
+				std::ifstream in(readPath, std::ios::in | std::ios::binary);
+				if (in.is_open())
+				{
+					std::ostringstream ss;
+					ss << in.rdbuf();
+					raw = ss.str();
+				}
+			}
+			std::filesystem::remove(readPath, ec);
+			smash4_online::plugins::MusicOffIpcPayload parsed{};
+			if (!smash4_online::plugins::parse_music_off_ipc_json(raw, parsed))
+				return;
+			if (parsed.id == g_lastMusicOffIpcReqId)
+				return;
+			g_lastMusicOffIpcReqId = parsed.id;
+			const MuteMusicChangedFn cb = g_muteMusicChangedCb;
+			if (cb)
+				cb(parsed.music_off);
+		}
+
 		void PollJoinRoomIpcLocked(bool force)
 		{
 			if (g_onlineDir.empty())
@@ -433,6 +472,7 @@ namespace ForGloryOnline::CoreBackend
 				return;
 			g_lastIpcPollMs = now;
 			PollInputDelayIpcLocked(force);
+			PollMusicOffIpcLocked(force);
 
 			std::error_code ec;
 			std::filesystem::path ipcPath = g_onlineDir / "join-room.json";

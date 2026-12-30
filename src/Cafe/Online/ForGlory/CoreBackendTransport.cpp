@@ -2845,6 +2845,12 @@ namespace ForGloryOnline::CoreBackend
 			toCall(offCopy, onCopy, lastOnCopy);
 	}
 
+	void SetMuteMusicChangedCallback(MuteMusicChangedFn cb) noexcept
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_muteMusicChangedCb = cb;
+	}
+
 	Rollback::ITransportAdapter* GetTransportAdapter() noexcept
 	{
 		return &Detail::g_transport;

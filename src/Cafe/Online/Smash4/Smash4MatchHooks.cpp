@@ -676,6 +676,9 @@ namespace Smash4Online::Detail
 	{
 		DisarmMatchLaunchCurtainIfTimedOut();
 		Smash4AudioRollback::DrainPendingStops(ctx);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		ForGloryOnline::Extensions::DrainPendingSoundSettingsSync(ctx);
+#endif
 		DrainAndPollNativePopup(ctx);
 		if (TryConsumePendingSceneReplace(ctx))
 			return;
@@ -3730,6 +3733,9 @@ namespace Smash4Online
 
 	void OnRollbackBeforeRestore(int32_t targetSimFrame) noexcept
 	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		ForGloryOnline::Extensions::OnRollbackRestore(targetSimFrame);
+#endif
 		if (GetMatchLifecyclePhase() == MatchLifecyclePhase::InMatchActive)
 		{
 			std::lock_guard lk(Detail::g_mtx);

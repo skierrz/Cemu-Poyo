@@ -21505,6 +21505,75 @@ namespace
 
 		std::printf("  [PASS] Suite 86: 0.3.28 PracticeScene Waiting Room Random Pick Preservation & Clean Reset\n");
 	}
+	std::vector<bool> g_v0330MusicOffReceived;
+	void OnV0330MusicOffChangedForTest(bool muted) noexcept
+	{
+		g_v0330MusicOffReceived.push_back(muted);
+	}
+
+	void TestV0330SoundSettingsAndMusicOffIpc()
+	{
+		std::error_code ec;
+		const fs::path tmpDir = fs::temp_directory_path(ec) / "forglory_v0330_music_off_ipc_test";
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+
+		g_v0330MusicOffReceived.clear();
+		ForGloryOnline::CoreBackend::SetMuteMusicChangedCallback(&OnV0330MusicOffChangedForTest);
+
+		ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 0u, "", {});
+
+		// 1. Valid musicOff=true request dispatches callback and removes the request file.
+		{
+			std::ofstream f(tmpDir / "music-off.json", std::ios::binary);
+			f << "{\"version\":1,\"id\":\"req-mute-1\",\"musicOff\":true}";
+		}
+		ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+		BFG_CHECK(g_v0330MusicOffReceived.size() == 1u);
+		BFG_CHECK(g_v0330MusicOffReceived[0] == true);
+		BFG_CHECK(!fs::exists(tmpDir / "music-off.json", ec));
+
+		// 2. Duplicate request id MUST be deduplicated (zero duplicate dispatch).
+		{
+			std::ofstream f(tmpDir / "music-off.json", std::ios::binary);
+			f << "{\"version\":1,\"id\":\"req-mute-1\",\"musicOff\":false}";
+		}
+		ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+		BFG_CHECK(g_v0330MusicOffReceived.size() == 1u);
+		BFG_CHECK(!fs::exists(tmpDir / "music-off.json", ec));
+
+		// 3. New id with musicOff=false dispatches callback cleanly.
+		{
+			std::ofstream f(tmpDir / "music-off.json", std::ios::binary);
+			f << "{\"version\":1,\"id\":\"req-mute-2\",\"musicOff\":false}";
+		}
+		ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+		BFG_CHECK(g_v0330MusicOffReceived.size() == 2u);
+		BFG_CHECK(g_v0330MusicOffReceived[1] == false);
+
+		// 4. Hostile payloads (wrong version, non-bool, oversized >8 KiB, malformed) are rejected fail-closed.
+		const std::string oversized(10000u, ' ');
+		const std::array<std::string, 4> hostile = {
+			"{\"version\":2,\"id\":\"bad-1\",\"musicOff\":true}",
+			"{\"version\":1,\"id\":\"bad-2\",\"musicOff\":1e30}",
+			"{\"version\":1,\"id\":\"bad-3\",\"musicOff\":\"true\"}",
+			"{\"version\":1,\"id\":\"bad-4\",\"musicOff\":true," + oversized + "}",
+		};
+		for (const auto& payload : hostile)
+		{
+			{
+				std::ofstream f(tmpDir / "music-off.json", std::ios::binary);
+				f << payload;
+			}
+			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+		}
+		BFG_CHECK(g_v0330MusicOffReceived.size() == 2u);
+
+		ForGloryOnline::CoreBackend::SetMuteMusicChangedCallback(nullptr);
+		ForGloryOnline::CoreBackend::Shutdown();
+		fs::remove_all(tmpDir, ec);
+	}
+
 } // namespace
 
 int main()
@@ -21766,10 +21835,13 @@ int main()
 		std::printf("[85/86] TestV0328RetailRandomLifecycleAndRoomCharPickParity...\n");
 		std::fflush(stdout);
 		TestV0328RetailRandomLifecycleAndRoomCharPickParity();
-		std::printf("[86/86] TestV0328PracticeWaitingRoomRandomPreservation...\n");
+		std::printf("[86/87] TestV0328PracticeWaitingRoomRandomPreservation...\n");
 		std::fflush(stdout);
 		TestV0328PracticeWaitingRoomRandomPreservation();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 86 SUITES PASSED\n");
+		std::printf("[87/87] TestV0330SoundSettingsAndMusicOffIpc...\n");
+		std::fflush(stdout);
+		TestV0330SoundSettingsAndMusicOffIpc();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 87 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

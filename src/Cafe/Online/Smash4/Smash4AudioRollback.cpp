@@ -632,6 +632,16 @@ namespace Smash4AudioRollback
 		g_core.OnMatchResultConfirmed();
 	}
 
+	void EnterInternalCall() noexcept
+	{
+		g_internalDepth.Enter(CurrentGuestThreadVa());
+	}
+
+	void LeaveInternalCall() noexcept
+	{
+		g_internalDepth.Leave(CurrentGuestThreadVa());
+	}
+
 	void DrainPendingStops(PoyoBridge::GuestHookContext& ctx) noexcept
 	{
 		if (g_core.IsActiveFast())

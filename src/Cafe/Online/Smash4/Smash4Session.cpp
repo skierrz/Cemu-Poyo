@@ -4181,6 +4181,10 @@ namespace Smash4Online
 						res.restoredGuestMiiSlots ? 1 : 0);
 				}
 			}
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (LaunchSettings::IsForGloryEnabled())
+				ForGloryOnline::Extensions::OnBaseSnapshotRestored();
+#endif
 			return true;
 		}
 	} // namespace Detail

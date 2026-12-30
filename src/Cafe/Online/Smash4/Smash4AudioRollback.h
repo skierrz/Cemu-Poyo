@@ -33,6 +33,11 @@ namespace Smash4AudioRollback
 	// Drain mispredicted SFX stop queue on a live guest fiber (called at top of HookMainLoopSeam).
 	void DrainPendingStops(PoyoBridge::GuestHookContext& ctx) noexcept;
 
+	// Marks nested host->guest audio control calls (e.g. SoundMgr volume sync) as internal so
+	// rollback-free audio handle bind/release hooks do not record synthetic refcount deltas.
+	void EnterInternalCall() noexcept;
+	void LeaveInternalCall() noexcept;
+
 	// Match-end rollback-free audio counters captured once inside OnMatchEnd().
 	struct AudioMatchTelemetry
 	{

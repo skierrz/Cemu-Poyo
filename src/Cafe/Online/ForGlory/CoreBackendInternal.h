@@ -738,6 +738,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern std::string g_lastIpcStatus;
 	extern std::string g_lastIpcMsg;
 	extern std::string g_lastDelayIpcReqId;
+	extern std::string g_lastMusicOffIpcReqId;
 	extern bool g_requestUpdateLatched;
 	extern std::string g_requestUpdateVersion;
 	extern bool g_seenLauncherIpcThisRun;
@@ -761,6 +762,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern OfflineDelayPolicyConfig g_offlineDelayPolicy;
 	extern std::optional<int> g_lastOnlineDelayFrames;
 	extern OfflineDelayChangedFn g_offlineDelayChangedCb;
+	extern MuteMusicChangedFn g_muteMusicChangedCb;
 
 	extern LocalStageSetupState g_stage;
 	extern uint64_t g_chatSerial;
@@ -945,6 +947,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	bool IsLaunchedViaLauncherLocked() noexcept;
 	void PollJoinRoomIpcLocked(bool force);
 	void PollInputDelayIpcLocked(bool force);
+	void PollMusicOffIpcLocked(bool force);
 	OfflineDelayRuntimeState CurrentOfflineDelayRuntimeLocked() noexcept;
 	void NotifyOfflineDelayPolicyChangedLocked(OfflineDelayChangedFn& cbOut,
 	                                           OfflineDelayPolicyConfig& offlineOut,

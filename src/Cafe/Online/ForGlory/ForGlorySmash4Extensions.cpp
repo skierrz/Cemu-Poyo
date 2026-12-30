@@ -11,6 +11,7 @@
 #include "Cafe/Online/ForGlory/ForGlorySmash4HostAdapter.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
+#include "Cafe/Online/Smash4/Smash4AudioRollback.h"
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "Cemu/Logging/CemuLogging.h"
@@ -24,6 +25,7 @@
 #include "smash4_online/msbt_utf16.h"
 #include "smash4_online/plugins/mod_ruleset_plugin.h"
 #include "smash4_online/plugins/ranked_sss_plugin.h"
+#include "smash4_online/plugins/sound_settings_plugin.h"
 #include "smash4_online/save_unlock_plugin.h"
 #include "smash4_online/stage_strike_state.h"
 #include "smash4_online/vfs_assets.h"
@@ -664,6 +666,7 @@ namespace ForGloryOnline::Extensions
 			smash4_online::plugins::SaveUnlockPlugin saveUnlock;
 			smash4_online::plugins::ModRulesetPlugin modRuleset;
 			smash4_online::plugins::RankedSssPlugin rankedSss;
+			smash4_online::plugins::SoundSettingsPlugin soundSettings;
 			smash4_online::mii_trophy::MiiTrophyFflFallback miiTrophyFallback;
 			CleanFflDbFscDevice cleanFflDbDevice;
 			std::array<std::filesystem::path, 3> fflDbHostDirs{};
@@ -724,6 +727,7 @@ namespace ForGloryOnline::Extensions
 				, saveUnlock(host)
 				, modRuleset(host)
 				, rankedSss(host, &vfsCache)
+				, soundSettings(host)
 				, miiTrophyFallback(host)
 			{
 			}
@@ -991,6 +995,21 @@ namespace ForGloryOnline::Extensions
 			if (!st.armed.load(std::memory_order_acquire))
 				return;
 			SyncModRulesetOnlineGate(st);
+		}
+
+		void EnterSoundSettingsAudioGuard(void* /*user*/) noexcept
+		{
+			Smash4AudioRollback::EnterInternalCall();
+		}
+
+		void LeaveSoundSettingsAudioGuard(void* /*user*/) noexcept
+		{
+			Smash4AudioRollback::LeaveInternalCall();
+		}
+
+		void OnCoreBackendMuteMusicChanged(bool muted) noexcept
+		{
+			State().soundSettings.set_mute_music_enabled(muted);
 		}
 		bool IsGcTriggerStockEmulationRequested(const ExtensionsHost& host) noexcept
 		{
@@ -1277,10 +1296,20 @@ namespace ForGloryOnline::Extensions
 			rankedSssHooksOk = st.rankedSss.install_hooks();
 		}
 
+		// Install SoundSettingsPlugin (preserves Options -> Sound across BaseSnapshot restore
+		// and enforces Launcher "Mute Music" cleanly via USA v304 SoundMgr Category 4).
+		st.soundSettings.reset_state();
+		st.soundSettings.set_internal_audio_guard(
+			&EnterSoundSettingsAudioGuard, &LeaveSoundSettingsAudioGuard, nullptr);
+		st.soundSettings.refresh_from_env();
+		const bool soundSettingsHooksOk = st.soundSettings.install_hooks();
+		CoreBackend::SetMuteMusicChangedCallback(&OnCoreBackendMuteMusicChanged);
+
 		st.armed.store(true, std::memory_order_release);
 		cemuLog_log(LogType::Force,
-			"[ForGlory:Ext] Armed SaveUnlockPlugin + ModRulesetPlugin(active={}) + RankedSssPlugin(hooks={}) (gcTriggerFix={}, gcTriggerMode={}, offlineDelay={}f)",
+			"[ForGlory:Ext] Armed SaveUnlockPlugin + ModRulesetPlugin(active={}) + RankedSssPlugin(hooks={}) + SoundSettingsPlugin(hooks={}, muteMusic={}) (gcTriggerFix={}, gcTriggerMode={}, offlineDelay={}f)",
 			modRulesActive ? 1 : 0, rankedSssHooksOk ? 1 : 0,
+			soundSettingsHooksOk ? 1 : 0, st.soundSettings.mute_music_enabled() ? 1 : 0,
 			resolvedGc.effectiveHostPrewireFix ? 1 : 0,
 			ForGloryOnline::Hygiene::GcTriggerFixRuntimeModeName(resolvedGc.mode),
 			GetEffectiveOfflineInputDelayFrames());
@@ -1303,6 +1332,10 @@ namespace ForGloryOnline::Extensions
 		Rollback::SetGuestTriggerPatchAutoYield(false);
 		st.roomSuspendedModRuleset.store(false, std::memory_order_release);
 		CoreBackend::SetOfflineDelayChangedCallback(nullptr);
+		CoreBackend::SetMuteMusicChangedCallback(nullptr);
+		st.soundSettings.uninstall_hooks();
+		st.soundSettings.set_internal_audio_guard(nullptr, nullptr, nullptr);
+		st.soundSettings.reset_state();
 		{
 			std::lock_guard lk(st.offlineDelayMtx);
 			st.effectiveOfflineDelayFrames.store(0, std::memory_order_release);
@@ -1385,6 +1418,7 @@ namespace ForGloryOnline::Extensions
 		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetBootSdSuppressActive(bootSdSuppress);
 		SyncModRulesetOnlineGate(st);
 		st.modRuleset.on_scene_change(sceneName);
+		st.soundSettings.on_scene_change(sceneName);
 		if (!IsOfflineMatchGameplayScene(sceneName))
 			SetOfflineDelayMatchActive(false);
 	}
@@ -1651,6 +1685,59 @@ namespace ForGloryOnline::Extensions
 				Rollback::EnsureWritable(restore.ptr + off, bytes.size());
 				std::memcpy(restore.ptr + off, bytes.data(), bytes.size());
 			}
+		}
+	}
+
+	void OnBaseSnapshotRestored() noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return;
+		st.soundSettings.on_base_snapshot_restored();
+	}
+
+	void OnRollbackRestore(int32_t targetSimFrame) noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return;
+		st.soundSettings.on_rollback_restore(targetSimFrame);
+	}
+
+	void SetMuteMusicEnabled(bool enabled) noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return;
+		st.soundSettings.set_mute_music_enabled(enabled);
+	}
+
+	bool IsMuteMusicEnabled() noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return false;
+		return st.soundSettings.mute_music_enabled();
+	}
+
+	void DrainPendingSoundSettingsSync(PoyoBridge::GuestHookContext& ctx) noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return;
+		if (!st.soundSettings.has_pending_sync())
+			return;
+		smash4_online::GuestCallContext gctx = MakeGuestCallContext(ctx.hookedPc, ctx);
+		if (st.soundSettings.drain_pending_sync(gctx))
+		{
+			const auto saved = st.soundSettings.last_applied_saved_settings();
+			const bool muted = st.soundSettings.last_applied_mute_music();
+			cemuLog_log(LogType::Force,
+				"[ForGlory:Ext] Synced live SoundMgr volumes (bgm={}{} se={} voice={})",
+				saved.bgm,
+				muted ? " [muted->0]" : "",
+				saved.se,
+				saved.voice);
 		}
 	}
 

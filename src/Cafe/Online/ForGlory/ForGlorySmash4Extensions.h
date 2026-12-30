@@ -213,6 +213,13 @@ namespace ForGloryOnline::Extensions
 	void OnSaveDataWriteBegin(const void* token, uint64_t filePos, uint8_t* data, size_t len);
 	void OnSaveDataWriteEnd(const void* token);
 
+	// SoundSettingsPlugin (Options -> Sound BaseSnapshot sync + Launcher Mute Music).
+	void OnBaseSnapshotRestored() noexcept;
+	void OnRollbackRestore(int32_t targetSimFrame) noexcept;
+	void SetMuteMusicEnabled(bool enabled) noexcept;
+	bool IsMuteMusicEnabled() noexcept;
+	void DrainPendingSoundSettingsSync(PoyoBridge::GuestHookContext& ctx) noexcept;
+
 	// RankedSssPlugin lifecycle & two-phase Vulkan-safe overlay contract.
 	HostAdapter::CemuVfsHost& GetVfsHost() noexcept;
 	HostAdapter::CemuOverlayHost& GetOverlayHost() noexcept;
