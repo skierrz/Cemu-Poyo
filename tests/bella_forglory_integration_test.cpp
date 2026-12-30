@@ -23473,10 +23473,43 @@ namespace
 			Rollback::ResetLastWiiuNetDesyncDiagnostics();
 			BFG_CHECK(!Rollback::GetLastWiiuNetRemoteLrasAbort(rf, rs));
 
-			// Ranked firewall: remote LRAS MUST NEVER be accepted in Ranked or after desync latch.
+			// Ranked firewall & desync-beats-remote-LRAS ordering:
+			// Active or same-tick desync MUST NEVER be cut short or masked by remote LRAS,
+			// Ranked MUST strictly ignore remote LRAS, and non-Ranked non-desync remote LRAS
+			// MUST override any race-latched peerDisconnected flag.
 			BFG_CHECK(!Smash4Online::ShouldAcceptRemoteLrasAbortForMatch(/*rankedMode=*/true, /*desync=*/false));
 			BFG_CHECK(!Smash4Online::ShouldAcceptRemoteLrasAbortForMatch(/*rankedMode=*/false, /*desync=*/true));
 			BFG_CHECK(Smash4Online::ShouldAcceptRemoteLrasAbortForMatch(/*rankedMode=*/false, /*desync=*/false));
+			{
+				const auto decDesyncActive = Smash4Online::ResolveRemoteLrasPollDecision(
+					/*rankedMode=*/false, /*desyncDetectedInGame=*/true,
+					/*hasRemoteLrasAbort=*/true, /*peerDisconnectedLatched=*/false);
+				BFG_CHECK(!decDesyncActive.fireRemoteLras && !decDesyncActive.clearPeerDisconnectedLatch &&
+				          !decDesyncActive.allowDisconnectWatchdog);
+
+				const auto decRanked = Smash4Online::ResolveRemoteLrasPollDecision(
+					/*rankedMode=*/true, /*desyncDetectedInGame=*/false,
+					/*hasRemoteLrasAbort=*/true, /*peerDisconnectedLatched=*/true);
+				BFG_CHECK(!decRanked.fireRemoteLras && !decRanked.clearPeerDisconnectedLatch &&
+				          decRanked.allowDisconnectWatchdog);
+
+				const auto decLrasBeatsDisc = Smash4Online::ResolveRemoteLrasPollDecision(
+					/*rankedMode=*/false, /*desyncDetectedInGame=*/false,
+					/*hasRemoteLrasAbort=*/true, /*peerDisconnectedLatched=*/true);
+				BFG_CHECK(decLrasBeatsDisc.fireRemoteLras && decLrasBeatsDisc.clearPeerDisconnectedLatch &&
+				          !decLrasBeatsDisc.allowDisconnectWatchdog);
+
+				const auto decLrasClean = Smash4Online::ResolveRemoteLrasPollDecision(
+					/*rankedMode=*/false, /*desyncDetectedInGame=*/false,
+					/*hasRemoteLrasAbort=*/true, /*peerDisconnectedLatched=*/false);
+				BFG_CHECK(decLrasClean.fireRemoteLras && !decLrasClean.clearPeerDisconnectedLatch &&
+				          !decLrasClean.allowDisconnectWatchdog);
+
+				const auto decNoLras = Smash4Online::ResolveRemoteLrasPollDecision(
+					/*rankedMode=*/false, /*desyncDetectedInGame=*/false,
+					/*hasRemoteLrasAbort=*/false, /*peerDisconnectedLatched=*/false);
+				BFG_CHECK(!decNoLras.fireRemoteLras && decNoLras.allowDisconnectWatchdog);
+			}
 
 			// Telemetry end_reason: confirmed LRAS beats race-arriving peerDisconnected in non-Ranked,
 			// while unconfirmed disconnect / Ranked / desync / normal completion preserve existing behavior.

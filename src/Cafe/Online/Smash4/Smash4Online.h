@@ -12278,6 +12278,35 @@ namespace Smash4Online
 		return IsManualLrasAllowedForMatch(rankedMode) && !desyncDetectedInGame;
 	}
 
+	struct RemoteLrasPollDecision
+	{
+		bool fireRemoteLras = false;
+		bool clearPeerDisconnectedLatch = false;
+		bool allowDisconnectWatchdog = true;
+	};
+
+	// Post-desync-latch arbitration between remote kSetupActionLrasAbort and peer disconnect:
+	// MUST run AFTER same-tick local/remote desync detection has latched desyncDetectedInGame,
+	// so active or same-tick desync always completes its 90f banner & CrossplayDigestV2 exchange,
+	// while in non-Ranked non-desync matches remote LRAS overrides race-arriving peer disconnects.
+	inline constexpr RemoteLrasPollDecision ResolveRemoteLrasPollDecision(
+		bool rankedMode,
+		bool desyncDetectedInGame,
+		bool hasRemoteLrasAbort,
+		bool peerDisconnectedLatched) noexcept
+	{
+		RemoteLrasPollDecision out{};
+		if (hasRemoteLrasAbort && ShouldAcceptRemoteLrasAbortForMatch(rankedMode, desyncDetectedInGame))
+		{
+			out.fireRemoteLras = true;
+			out.clearPeerDisconnectedLatch = peerDisconnectedLatched;
+			out.allowDisconnectWatchdog = false;
+			return out;
+		}
+		out.allowDisconnectWatchdog = !desyncDetectedInGame;
+		return out;
+	}
+
 	// Once in-game desync is latched (locally or via remote kSetupActionDesyncAbort),
 	// mutual desync ALWAYS takes priority over peer disconnect so Peer B posts kind="desync"
 	// instead of opponent_left when Peer A disconnects first (#303).

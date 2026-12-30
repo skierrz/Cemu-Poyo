@@ -6275,19 +6275,9 @@ namespace Smash4Online
 				std::lock_guard lk(g_mtx);
 				g_lrasHoldFrames = 0;
 			}
-#if defined(ENABLE_4GLORY_PLUGIN)
-			if (allowManualLras && !fireAbort && startNet && IsForGloryMode() &&
-			    Rollback::GetLastWiiuNetRemoteLrasAbort(remoteLrasAbortFrame, remoteLrasAbortSlot))
-			{
-				fireAbort = true;
-				isRemoteLrasAbort = true;
-			}
-#endif
 			bool isLocalLrasAbort = fireAbort;
 			bool isPeerDiscAbort = false;
-			const char* abortReason = isRemoteLrasAbort
-				? "remote peer LRAS"
-				: (fireAbort ? "harness LRAS" : nullptr);
+			const char* abortReason = fireAbort ? "harness LRAS" : nullptr;
 
 			if (allowManualLras && !fireAbort && !Rollback::IsResimulating())
 			{
@@ -6650,6 +6640,38 @@ namespace Smash4Online
 				(void)remoteDesyncAbortFrame;
 				(void)remoteDesyncAbortSlot;
 #endif
+				// Poll remote kSetupActionLrasAbort strictly AFTER local/remote desync latching &
+				// countdown (so active or same-tick desync always completes its 90f banner and
+				// CrossplayDigestV2 exchange), and BEFORE peerDisconnected (so non-Ranked remote
+				// LRAS overrides race-arriving kDisconnect and preserves Unranked/Direct pairing).
+				if (!fireAbort)
+				{
+#if defined(ENABLE_4GLORY_PLUGIN)
+					const bool hasRemoteLrasNow = allowManualLras && IsForGloryMode() &&
+						Rollback::GetLastWiiuNetRemoteLrasAbort(remoteLrasAbortFrame, remoteLrasAbortSlot);
+					if (hasRemoteLrasNow)
+					{
+						std::lock_guard lk(g_mtx);
+						const auto dec = ResolveRemoteLrasPollDecision(
+							rankedMode, g_desyncDetectedInGame, true, g_peerDisconnectedLatched);
+						if (dec.fireRemoteLras)
+						{
+							fireAbort = true;
+							isLocalLrasAbort = true;
+							isRemoteLrasAbort = true;
+							abortReason = "remote peer LRAS";
+							g_remoteLrasAbortLatched = true;
+							if (dec.clearPeerDisconnectedLatch)
+							{
+								g_peerDisconnectedLatched = false;
+								g_disconnectCountdownFrames = 0;
+							}
+							if (g_lrasAbortSimFrame < 0 && remoteLrasAbortFrame >= 0)
+								g_lrasAbortSimFrame = remoteLrasAbortFrame;
+						}
+					}
+#endif
+				}
 				if (!fireAbort)
 				{
 					const bool disc = netHud.peerDisconnected || (netHud.stallMs > 5000);
