@@ -22386,6 +22386,150 @@ namespace
 
 		std::printf("  [PASS] Suite 93: 0.3.30 Online Same-Skin CSS & Native Team-Ditto sub_color Overlay\n");
 	}
+
+	void TestV0330NonDlcOnlineCrossplayParity()
+	{
+		using namespace Smash4Online;
+
+		// 1. Per-slot Random wire byte encoding & rematch mask preservation (Full / No / Partial DLC):
+		{
+			BFG_CHECK(EncodeRandomSlotWireByte(0u, 0u) == 0x00u);
+			BFG_CHECK(EncodeRandomSlotWireByte(1u, 0u) == 0x01u);
+			BFG_CHECK(EncodeRandomSlotWireByte(0u, kAllDlcFightersMissingMask) == 0xFEu);
+			BFG_CHECK(EncodeRandomSlotWireByte(1u, kAllDlcFightersMissingMask) == 0xFFu);
+			BFG_CHECK(DecodeRandomSlotMissingDlcMask(0x00u) == 0u);
+			BFG_CHECK(DecodeRandomSlotMissingDlcMask(0xFEu) == kAllDlcFightersMissingMask);
+			BFG_CHECK(CanonicalizeLocalWireCostumeId(200u, 5u, 0xFEu) == 0xFEu);
+			BFG_CHECK(CanonicalizeLocalWireCostumeId(0u, 3u, 0xFFu) == 0xFFu);
+			BFG_CHECK(CanonicalizeLocalWireCostumeId(4u, 5u, 0xFEu) == 5u);
+
+			MatchSetup s{};
+			s.players[0].active = true;
+			s.players[0].fighterId = 200u;
+			s.players[0].costumeId = EncodeRandomSlotWireByte(1u, kAllDlcFightersMissingMask); // Non-DLC + Retail70 (0xFF)
+			s.players[1].active = true;
+			s.players[1].fighterId = 0u;
+			s.players[1].costumeId = EncodeRandomSlotWireByte(0u, 0u); // Full-DLC + Uniform (0x00)
+			uint8_t rpMask = 0u;
+			uint8_t rcPrefMask = 0u;
+			std::array<uint8_t, 8> wireBytes{};
+			MarkRandomPicksBeforeResolve(s, &rpMask, &rcPrefMask, &wireBytes);
+			BFG_CHECK(rpMask == 0x03u);
+			BFG_CHECK(rcPrefMask == 0x01u);
+			BFG_CHECK(wireBytes[0] == 0xFFu && wireBytes[1] == 0x00u);
+
+			// Simulate concrete resolution + Stay-Paired Rematch restore:
+			s.players[0].fighterId = 4u;
+			s.players[0].costumeId = 2u;
+			s.players[1].fighterId = 57u; // Bayonetta
+			s.players[1].costumeId = 3u;
+			RestoreRandomPicksForRematch(s, rpMask, rcPrefMask, &wireBytes);
+			BFG_CHECK(s.players[0].fighterId == 200u && s.players[0].costumeId == 0xFFu);
+			BFG_CHECK(s.players[1].fighterId == 200u && s.players[1].costumeId == 0x00u);
+		}
+
+		// 2. S4DL PreMatchDlcCapsPacket pack/unpack, CRC-32 tamper & cross-match isolation:
+		{
+			const uint32_t matchHash = 0x5A1234BCu;
+			const auto pkt = PackS4dlPacket(/*slot=*/1u, /*ownedStages=*/0x01u, /*missingFighters=*/0x7Eu, matchHash);
+			uint8_t outSlot = 0xFFu;
+			uint8_t outOwned = 0xFFu;
+			uint8_t outMissing = 0u;
+			BFG_CHECK(UnpackS4dlPacket(reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt),
+				/*localSlot=*/0u, matchHash, outSlot, outOwned, outMissing));
+			BFG_CHECK(outSlot == 1u && outOwned == 0x01u && outMissing == 0x7Eu);
+
+			// Self-slot rejected:
+			BFG_CHECK(!UnpackS4dlPacket(reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt),
+				/*localSlot=*/1u, matchHash, outSlot, outOwned, outMissing));
+			// Wrong matchIdHash rejected:
+			BFG_CHECK(!UnpackS4dlPacket(reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt),
+				/*localSlot=*/0u, matchHash ^ 1u, outSlot, outOwned, outMissing));
+			// Corrupted byte rejected via CRC-32:
+			auto tampered = pkt;
+			tampered.ownedDlcStageMask ^= 0x80u;
+			BFG_CHECK(!UnpackS4dlPacket(reinterpret_cast<const uint8_t*>(&tampered), sizeof(tampered),
+				/*localSlot=*/0u, matchHash, outSlot, outOwned, outMissing));
+		}
+
+		// 3. EvaluateS4msPreMatchBarrierDecision S4DL gating (0 UDP drop race):
+		{
+			const auto waiting = EvaluateS4msPreMatchBarrierDecision(
+				true, true, true, true, false, true, 0u, true, true, false, false, true, false,
+				/*expectDlcCaps=*/true, /*allGotDlcCaps=*/false, /*dlcCapsGraceExpired=*/false);
+			BFG_CHECK(!waiting.shouldComplete);
+
+			const auto arrived = EvaluateS4msPreMatchBarrierDecision(
+				true, true, true, true, false, true, 0u, true, true, false, false, true, false,
+				/*expectDlcCaps=*/true, /*allGotDlcCaps=*/true, /*dlcCapsGraceExpired=*/false);
+			BFG_CHECK(arrived.shouldComplete);
+		}
+
+		// 4. Match union DLC stage ownership across Vanilla & 4xM (Full/Mixed/No/Partial DLC):
+		{
+			const std::vector<uint16_t> vanillaPool = { 1u, 2u, 20u, 29u, 30u, 48u, 43u, 31u, 49u };
+			const std::vector<uint16_t> fxmPool = { 1u, 19u, 22u, 30u, 29u, 3u, 41u, 10u, 21u, 54u };
+
+			// Non-DLC P1 + Full-DLC P2 -> union = 0xFF -> pool unchanged (0.3.29 compatible!)
+			std::array<uint8_t, 8> mixedMasks{};
+			mixedMasks.fill(kAllDlcStagesOwnedMask);
+			mixedMasks[0] = 0x00u;
+			mixedMasks[1] = 0xFFu;
+			const uint8_t mixedUnion = ComputeMatchUnionOwnedDlcStageMask(0x03u, mixedMasks);
+			BFG_CHECK(mixedUnion == 0xFFu);
+			BFG_CHECK(FilterStagePoolByUnownedDlcStages(vanillaPool, static_cast<uint8_t>(~mixedUnion)) == vanillaPool);
+
+			// Non-DLC P1 + Non-DLC P2 -> union = 0x00 -> excludes 48, 49 (Vanilla) and 54 (4xM)
+			std::array<uint8_t, 8> noDlcMasks{};
+			noDlcMasks[0] = 0x00u;
+			noDlcMasks[1] = 0x00u;
+			const uint8_t noDlcUnion = ComputeMatchUnionOwnedDlcStageMask(0x03u, noDlcMasks);
+			BFG_CHECK(noDlcUnion == 0x00u);
+			const auto vanBase = FilterStagePoolByUnownedDlcStages(vanillaPool, static_cast<uint8_t>(~noDlcUnion));
+			BFG_CHECK(vanBase.size() == 7u);
+			for (uint16_t st : vanBase)
+				BFG_CHECK(!IsDlcUiStageId(st));
+			const auto fxmBase = FilterStagePoolByUnownedDlcStages(fxmPool, static_cast<uint8_t>(~noDlcUnion));
+			BFG_CHECK(fxmBase.size() == 9u);
+			for (uint16_t st : fxmBase)
+				BFG_CHECK(st != 54u);
+
+			// Partial-DLC P1 (owns ONLY DL64 = stage 48, bit 0) + Non-DLC P2 -> union = 0x01
+			std::array<uint8_t, 8> partialMasks{};
+			partialMasks[0] = 0x01u;
+			partialMasks[1] = 0x00u;
+			const uint8_t partialUnion = ComputeMatchUnionOwnedDlcStageMask(0x03u, partialMasks);
+			BFG_CHECK(partialUnion == 0x01u);
+			const auto vanPartial = FilterStagePoolByUnownedDlcStages(vanillaPool, static_cast<uint8_t>(~partialUnion));
+			BFG_CHECK(vanPartial.size() == 8u); // Includes DL64 (48), excludes Omega Suzaku (49)
+			bool has48 = false;
+			bool has49 = false;
+			for (uint16_t st : vanPartial)
+			{
+				if (st == 48u) has48 = true;
+				if (st == 49u) has49 = true;
+			}
+			BFG_CHECK(has48 && !has49);
+		}
+
+		// 5. Retail online/replay DLC BGM allow policy & FORGLORY_HAS_DLC env parser:
+		{
+			BFG_CHECK(ShouldEnableOnlineAllowDlcBgm(true, false, false));
+			BFG_CHECK(ShouldEnableOnlineAllowDlcBgm(false, true, false));
+			BFG_CHECK(ShouldEnableOnlineAllowDlcBgm(false, false, true));
+			BFG_CHECK(!ShouldEnableOnlineAllowDlcBgm(false, false, false));
+
+			BFG_CHECK(ParseLocalHasDlcFromEnv(nullptr));
+			BFG_CHECK(ParseLocalHasDlcFromEnv(""));
+			BFG_CHECK(ParseLocalHasDlcFromEnv("1"));
+			BFG_CHECK(ParseLocalHasDlcFromEnv("true"));
+			BFG_CHECK(!ParseLocalHasDlcFromEnv("0"));
+			BFG_CHECK(!ParseLocalHasDlcFromEnv("false"));
+			BFG_CHECK(!ParseLocalHasDlcFromEnv("no"));
+		}
+
+		std::printf("  [PASS] Suite 94: 0.3.30 Non-DLC Online Crossplay Parity (Random/S4DL/Stages/BGM)\n");
+	}
 } // namespace
 
 int main()
@@ -22656,22 +22800,25 @@ int main()
 		std::printf("[88/89] TestV0330CssCrashPausePhotoCustomFightersAndG2Mii...\n");
 		std::fflush(stdout);
 		TestV0330CssCrashPausePhotoCustomFightersAndG2Mii();
-		std::printf("[89/93] TestV0330ModalCloseDrainAndOfflineOnlyMode...\n");
+		std::printf("[89/94] TestV0330ModalCloseDrainAndOfflineOnlyMode...\n");
 		std::fflush(stdout);
 		TestV0330ModalCloseDrainAndOfflineOnlyMode();
-		std::printf("[90/93] TestV0330CloudTagRamSeedRumbleAndClassicAbSmash...\n");
+		std::printf("[90/94] TestV0330CloudTagRamSeedRumbleAndClassicAbSmash...\n");
 		std::fflush(stdout);
 		TestV0330CloudTagRamSeedRumbleAndClassicAbSmash();
-		std::printf("[91/93] TestV0330RankedTimeoutBayoClauseAndCustomRulesets...\n");
+		std::printf("[91/94] TestV0330RankedTimeoutBayoClauseAndCustomRulesets...\n");
 		std::fflush(stdout);
 		TestV0330RankedTimeoutBayoClauseAndCustomRulesets();
-		std::printf("[92/93] TestV0330FadeBackdropAndPopupPolicy...\n");
+		std::printf("[92/94] TestV0330FadeBackdropAndPopupPolicy...\n");
 		std::fflush(stdout);
 		TestV0330FadeBackdropAndPopupPolicy();
-		std::printf("[93/93] TestV0330OnlineSameSkinCssAndNativeSubColor...\n");
+		std::printf("[93/94] TestV0330OnlineSameSkinCssAndNativeSubColor...\n");
 		std::fflush(stdout);
 		TestV0330OnlineSameSkinCssAndNativeSubColor();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 93 SUITES PASSED\n");
+		std::printf("[94/94] TestV0330NonDlcOnlineCrossplayParity...\n");
+		std::fflush(stdout);
+		TestV0330NonDlcOnlineCrossplayParity();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 94 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

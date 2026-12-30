@@ -749,6 +749,19 @@ namespace Smash4Online::Detail
 	extern bool g_hasMenuCommonLoadSync;
 	extern bool g_hasSoundMgrSetMenuBgmFlag;
 	extern bool g_hasSoundMgrPlayBgmGroup;
+	extern bool g_hasSoundMgrSetOnlineAllowDlcBgm;
+	extern bool g_hasUnlockIsFighterAvailable;
+	extern bool g_hasUnlockIsStageAvailable;
+	extern std::atomic<bool> g_dlcEntitlementProbed;
+	extern std::atomic<uint8_t> g_localMissingDlcFighterMask;
+	extern std::atomic<uint8_t> g_localUnownedDlcStageMask;
+
+	void InitDlcEntitlementFallbackFromEnv() noexcept;
+	uint8_t GetLocalMissingDlcFighterMask() noexcept;
+	uint8_t GetLocalUnownedDlcStageMask() noexcept;
+	uint8_t GetLocalRandomWireByte() noexcept;
+	void ProbeLocalDlcEntitlementFromGuestIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept;
+	void SetSoundMgrOnlineAllowDlcBgm(PoyoBridge::GuestHookContext& ctx, bool allow) noexcept;
 	extern MeleeIntroAbortGate g_meleeIntroAbortGate;
 	extern std::atomic<bool> g_pendingMenuSeqToCss;
 	extern std::atomic<bool> g_pendingMenuViewExit;
@@ -954,6 +967,8 @@ namespace Smash4Online::Detail
 	extern uint32_t g_pairedRematchCount;
 	extern uint8_t g_randomPickMask;
 	extern uint8_t g_randomCostumePrefMask;
+	extern std::array<uint8_t, 8> g_randomSlotWireBytes;
+	extern uint8_t g_pairedAllPeersUnownedDlcStageMask;
 	extern std::string g_offlineLaunchRandomSessionId;
 	extern uint32_t g_saltyRunbackCount;
 	extern uint8_t g_pairedLastStageId;

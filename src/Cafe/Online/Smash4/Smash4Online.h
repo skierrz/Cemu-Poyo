@@ -7832,16 +7832,192 @@ namespace Smash4Online
 		return smash4_online::local_random_costume_pref_byte_from_env();
 	}
 
-	// Stamps the 1-bit Random costume preference (0u or 1u) onto wire costumeId whenever
+	// Stamps the Random wire byte (bit 0 = 1-bit Random costume preference, bits 1..7 = 7-bit
+	// missing DLC fighter mask for 52..58; full-DLC stays 0u/1u) onto wire costumeId whenever
 	// fighterId is Random (0 or 200), leaving explicit fighter costume IDs untouched.
 	inline uint8_t CanonicalizeLocalWireCostumeId(
 		uint8_t fighterId,
 		uint8_t rawCostumeId,
-		uint8_t randomPrefByte) noexcept
+		uint8_t randomWireByte) noexcept
 	{
 		return IsRandomFighterUiOrInternalId(fighterId)
-			? ((randomPrefByte == 1u) ? 1u : 0u)
+			? randomWireByte
 			: rawCostumeId;
+	}
+
+	// Non-DLC / Partial-DLC pre-match capability flag on S4MS reserved[1] when !inRoomMode.
+	// Strictly ignored by legacy 0.3.29 clients outside Room mode (0.3.29 checks `inRoomMode && (r1 & 0x20)`).
+	inline constexpr uint8_t kS4msFlagExpectDlcCaps = 0x20u;
+	inline constexpr uint8_t kDlcFighterIdFirst = 52u;
+	inline constexpr uint8_t kDlcFighterIdLast = 58u;
+	inline constexpr uint8_t kAllDlcFightersMissingMask = 0x7Fu;
+	inline constexpr uint16_t kDlcStageIdFirst = 48u;
+	inline constexpr uint16_t kDlcStageIdLast = 55u;
+	inline constexpr uint8_t kAllDlcStagesOwnedMask = 0xFFu;
+	inline constexpr uint8_t kAllDlcStagesUnownedMask = 0xFFu;
+
+	inline constexpr bool IsDlcFighterId(uint8_t fighterId) noexcept
+	{
+		return fighterId >= kDlcFighterIdFirst && fighterId <= kDlcFighterIdLast;
+	}
+
+	inline constexpr bool IsFighterExcludedByMissingDlcMask(uint8_t fighterId, uint8_t missingMask) noexcept
+	{
+		return IsDlcFighterId(fighterId) &&
+		       ((missingMask & static_cast<uint8_t>(1u << (fighterId - kDlcFighterIdFirst))) != 0u);
+	}
+
+	inline constexpr bool IsDlcUiStageId(uint16_t uiStageId) noexcept
+	{
+		return uiStageId >= kDlcStageIdFirst && uiStageId <= kDlcStageIdLast;
+	}
+
+	inline constexpr bool IsStageUnownedByDlcMask(uint16_t uiStageId, uint8_t unownedMask) noexcept
+	{
+		return IsDlcUiStageId(uiStageId) &&
+		       ((unownedMask & static_cast<uint8_t>(1u << (uiStageId - kDlcStageIdFirst))) != 0u);
+	}
+
+	inline constexpr uint8_t EncodeRandomSlotWireByte(uint8_t costumePrefByte, uint8_t missingDlcFighterMask) noexcept
+	{
+		return static_cast<uint8_t>(
+			((missingDlcFighterMask & kAllDlcFightersMissingMask) << 1u) |
+			((costumePrefByte & 0x01u) ? 1u : 0u));
+	}
+
+	inline constexpr uint8_t DecodeRandomSlotMissingDlcMask(uint8_t wireByte) noexcept
+	{
+		return static_cast<uint8_t>((wireByte >> 1u) & kAllDlcFightersMissingMask);
+	}
+
+	// Parses FORGLORY_HAS_DLC ("0"/"false"/"no" -> false; unset/"1"/"true" -> true).
+	// Used strictly as an early default before live guest Unlock::isFighterAvailable /
+	// Unlock::isStageAvailable queries confirm actual AOC ownership from cross_f.rpx.
+	inline bool ParseLocalHasDlcFromEnv(const char* rawVal) noexcept
+	{
+		if (!rawVal || !rawVal[0])
+			return true;
+		if (rawVal[0] == '0' && rawVal[1] == '\0')
+			return false;
+		if (rawVal[0] == 'f' || rawVal[0] == 'F' || rawVal[0] == 'n' || rawVal[0] == 'N')
+			return false;
+		return true;
+	}
+
+	// Retail Wii U Smash 4 v1.1.7 online/replay BGM policy (0x0311BD44 -> SoundMgr+0x34C):
+	// allow DLC stage BGM strictly during online matches, replays, and live spectating
+	// (matching retail 0x02174C34 / 0x02282A00); keep 0 during offline local Smash and Waiting Room.
+	inline constexpr bool ShouldEnableOnlineAllowDlcBgm(
+		bool isOnlineNetMatch,
+		bool isReplayPlayback,
+		bool isSpectatePlayback) noexcept
+	{
+		return isOnlineNetMatch || isReplayPlayback || isSpectatePlayback;
+	}
+
+	// Companion DLC stage ownership capability packet ("S4DL" v1, 16B) sent alongside S4MS
+	// outside Room mode ONLY by peers missing >= 1 DLC stage (localUnownedDlcStageMask != 0).
+	// Legacy 0.3.29 Full-DLC peers ignore unknown magics and default to ownedDlcStageMask=0xFF.
+	struct alignas(4) PreMatchDlcCapsPacket
+	{
+		char magic[4];                 // "S4DL"
+		uint8_t version;               // 1
+		uint8_t slot;                  // 0..7
+		uint8_t ownedDlcStageMask;     // bit k (0..7) = owns DLC stage (48 + k)
+		uint8_t missingDlcFighterMask; // bit k (0..6) = missing DLC fighter (52 + k)
+		uint32_t matchIdHash;          // FNV-1a 32-bit of matchId (cross-match isolation)
+		uint32_t crc32Be;              // big-endian IEEE CRC-32 over bytes [0..11]
+	};
+	static_assert(sizeof(PreMatchDlcCapsPacket) == 16);
+
+	inline PreMatchDlcCapsPacket PackS4dlPacket(
+		uint8_t slot,
+		uint8_t ownedDlcStageMask,
+		uint8_t missingDlcFighterMask,
+		uint32_t matchIdHash) noexcept
+	{
+		PreMatchDlcCapsPacket pkt{};
+		pkt.magic[0] = 'S';
+		pkt.magic[1] = '4';
+		pkt.magic[2] = 'D';
+		pkt.magic[3] = 'L';
+		pkt.version = 1u;
+		pkt.slot = static_cast<uint8_t>(slot & 7u);
+		pkt.ownedDlcStageMask = ownedDlcStageMask;
+		pkt.missingDlcFighterMask = static_cast<uint8_t>(missingDlcFighterMask & kAllDlcFightersMissingMask);
+		pkt.matchIdHash = matchIdHash;
+		const uint32_t crc = ComputeCrc32Ieee(reinterpret_cast<const uint8_t*>(&pkt), 12u);
+		auto* dst = reinterpret_cast<uint8_t*>(&pkt.crc32Be);
+		dst[0] = static_cast<uint8_t>((crc >> 24u) & 0xFFu);
+		dst[1] = static_cast<uint8_t>((crc >> 16u) & 0xFFu);
+		dst[2] = static_cast<uint8_t>((crc >> 8u) & 0xFFu);
+		dst[3] = static_cast<uint8_t>(crc & 0xFFu);
+		return pkt;
+	}
+
+	inline bool UnpackS4dlPacket(
+		const uint8_t* raw,
+		size_t len,
+		uint8_t localSlot,
+		uint32_t expectedMatchIdHash,
+		uint8_t& outSlot,
+		uint8_t& outOwnedDlcStageMask,
+		uint8_t& outMissingDlcFighterMask) noexcept
+	{
+		if (!raw || len != sizeof(PreMatchDlcCapsPacket))
+			return false;
+		if (raw[0] != 'S' || raw[1] != '4' || raw[2] != 'D' || raw[3] != 'L')
+			return false;
+		if (raw[4] != 1u || raw[5] >= 8u || raw[5] == localSlot)
+			return false;
+		const uint32_t gotCrc = (static_cast<uint32_t>(raw[12]) << 24u) |
+		                        (static_cast<uint32_t>(raw[13]) << 16u) |
+		                        (static_cast<uint32_t>(raw[14]) << 8u) |
+		                        static_cast<uint32_t>(raw[15]);
+		if (gotCrc != ComputeCrc32Ieee(raw, 12u))
+			return false;
+		PreMatchDlcCapsPacket pkt{};
+		std::memcpy(&pkt, raw, sizeof(pkt));
+		if (expectedMatchIdHash != 0u && pkt.matchIdHash != expectedMatchIdHash)
+			return false;
+		outSlot = pkt.slot;
+		outOwnedDlcStageMask = pkt.ownedDlcStageMask;
+		outMissingDlcFighterMask = static_cast<uint8_t>(pkt.missingDlcFighterMask & kAllDlcFightersMissingMask);
+		return true;
+	}
+
+	// Computes the union of owned DLC stages across all active match slots.
+	// A DLC stage is eligible for Unranked/Random rolling iff AT LEAST ONE active player owns it
+	// (matching retail Nintendo Network: Full-DLC <-> Non-DLC => 0xFF; Non-DLC <-> Non-DLC => 0x00).
+	inline constexpr uint8_t ComputeMatchUnionOwnedDlcStageMask(
+		uint8_t activeSlotMask,
+		const std::array<uint8_t, 8>& slotOwnedDlcStageMasks) noexcept
+	{
+		if (activeSlotMask == 0u)
+			return kAllDlcStagesOwnedMask;
+		uint8_t unionOwned = 0u;
+		for (size_t s = 0u; s < 8u; ++s)
+		{
+			if ((activeSlotMask & static_cast<uint8_t>(1u << s)) != 0u)
+				unionOwned |= slotOwnedDlcStageMasks[s];
+		}
+		return unionOwned;
+	}
+
+	inline std::vector<uint16_t> FilterStagePoolByUnownedDlcStages(
+		const std::vector<uint16_t>& stages,
+		uint8_t unownedDlcStageMask)
+	{
+		if (unownedDlcStageMask == 0u || stages.empty())
+			return stages;
+		std::vector<uint16_t> out;
+		out.reserve(stages.size());
+		for (uint16_t sid : stages)
+		{
+			if (!IsStageUnownedByDlcMask(sid, unownedDlcStageMask))
+				out.push_back(sid);
+		}
+		return out.empty() ? stages : out;
 	}
 
 	// True pre-PracticeScene CSS fighter/costume stash.
@@ -7956,27 +8132,31 @@ namespace Smash4Online
 	}
 
 	// Record whether each active slot selected Random (0u or 200u) AND capture each Random
-	// slot's 1-bit costume policy preference BEFORE ResolveRandomFighters overwrites
-	// fighterId and costumeId so SSS Hero Preview cards keep showing "? / Random" and
-	// Rematches preserve each player's exact preference bit across all peers.
+	// slot's full wire byte (bit 0 = costume policy, bits 1..7 = missing DLC fighter mask)
+	// BEFORE ResolveRandomFighters overwrites fighterId and costumeId so SSS Hero Preview
+	// cards keep showing "? / Random" and Rematches preserve each player's exact preference
+	// and DLC entitlement mask across all peers.
 	inline void MarkRandomPicksBeforeResolve(
 		MatchSetup& setup,
 		uint8_t* outRandomPickMask = nullptr,
-		uint8_t* outRandomCostumePrefMask = nullptr) noexcept
+		uint8_t* outRandomCostumePrefMask = nullptr,
+		std::array<uint8_t, 8>* outRandomSlotWireBytes = nullptr) noexcept
 	{
 		uint8_t pickMask = 0u;
 		uint8_t prefMask = 0u;
+		std::array<uint8_t, 8> wireBytes{};
 		for (size_t s = 0u; s < setup.players.size(); ++s)
 		{
 			auto& p = setup.players[s];
 			const bool isRand = p.active && IsRandomFighterUiOrInternalId(p.fighterId);
 			p.isRandomPick = isRand;
-			p.randomCostumePref = isRand ? ((p.costumeId == 1u) ? 1u : 0u) : 0u;
+			p.randomCostumePref = isRand ? p.costumeId : 0u;
+			wireBytes[s] = p.randomCostumePref;
 			if (isRand)
 			{
 				const uint8_t bit = static_cast<uint8_t>(1u << s);
 				pickMask |= bit;
-				if (p.costumeId == 1u)
+				if ((p.costumeId & 0x01u) != 0u)
 					prefMask |= bit;
 			}
 		}
@@ -7984,15 +8164,17 @@ namespace Smash4Online
 			*outRandomPickMask = pickMask;
 		if (outRandomCostumePrefMask)
 			*outRandomCostumePrefMask = prefMask;
+		if (outRandomSlotWireBytes)
+			*outRandomSlotWireBytes = wireBytes;
 	}
 
-	// Restores Random fighter ID (200u) and each Random slot's 1-bit costume policy byte
-	// (0u = Uniform, 1u = RetailDefault70) from the captured rematch masks so Game 2+
-	// rematches retain each player's independent preference across all peers.
+	// Restores Random fighter ID (200u) and each Random slot's full wire byte (costume policy
+	// + 7-bit missing DLC fighter mask) from the captured rematch state.
 	inline void RestoreRandomPicksForRematch(
 		MatchSetup& setup,
 		uint8_t randomPickMask,
-		uint8_t randomCostumePrefMask) noexcept
+		uint8_t randomCostumePrefMask,
+		const std::array<uint8_t, 8>* randomSlotWireBytes = nullptr) noexcept
 	{
 		for (size_t s = 0u; s < setup.players.size(); ++s)
 		{
@@ -8001,7 +8183,9 @@ namespace Smash4Online
 			if (!p.active || (randomPickMask & bit) == 0u)
 				continue;
 			p.fighterId = 200u;
-			p.costumeId = ((randomCostumePrefMask & bit) != 0u) ? 1u : 0u;
+			p.costumeId = (randomSlotWireBytes != nullptr)
+				? (*randomSlotWireBytes)[s]
+				: (((randomCostumePrefMask & bit) != 0u) ? 1u : 0u);
 			p.isRandomPick = true;
 			p.randomCostumePref = p.costumeId;
 		}
@@ -8039,7 +8223,8 @@ namespace Smash4Online
 	inline bool PrepareRequestMatchLaunchRandomState(
 		MatchSetup& setup,
 		uint8_t& outRandomPickMask,
-		uint8_t& outRandomCostumePrefMask) noexcept
+		uint8_t& outRandomCostumePrefMask,
+		std::array<uint8_t, 8>* outRandomSlotWireBytes = nullptr) noexcept
 	{
 		bool hasUnresolvedRandom = false;
 		for (const auto& p : setup.players)
@@ -8052,11 +8237,12 @@ namespace Smash4Online
 		}
 		if (hasUnresolvedRandom)
 		{
-			MarkRandomPicksBeforeResolve(setup, &outRandomPickMask, &outRandomCostumePrefMask);
+			MarkRandomPicksBeforeResolve(setup, &outRandomPickMask, &outRandomCostumePrefMask, outRandomSlotWireBytes);
 			return true;
 		}
 		uint8_t pickMask = 0u;
 		uint8_t prefMask = 0u;
+		std::array<uint8_t, 8> wireBytes{};
 		for (size_t s = 0u; s < setup.players.size(); ++s)
 		{
 			const auto& p = setup.players[s];
@@ -8064,11 +8250,14 @@ namespace Smash4Online
 				continue;
 			const uint8_t bit = static_cast<uint8_t>(1u << s);
 			pickMask |= bit;
-			if (p.randomCostumePref == 1u)
+			wireBytes[s] = p.randomCostumePref;
+			if ((p.randomCostumePref & 0x01u) != 0u)
 				prefMask |= bit;
 		}
 		outRandomPickMask = pickMask;
 		outRandomCostumePrefMask = prefMask;
+		if (outRandomSlotWireBytes)
+			*outRandomSlotWireBytes = wireBytes;
 		return false;
 	}
 
@@ -11998,13 +12187,17 @@ namespace Smash4Online
 		bool advertisedMiiMissing = false,
 		bool expectCustomSpecials = false,
 		bool allGotCustomSpecials = true,
-		bool customSpecialsGraceExpired = false) noexcept
+		bool customSpecialsGraceExpired = false,
+		bool expectDlcCaps = false,
+		bool allGotDlcCaps = true,
+		bool dlcCapsGraceExpired = false) noexcept
 	{
 		S4msPreMatchBarrierDecision out{};
 		if (!allGotBase)
 			return out;
 		const bool miiSatisfied = allGotMii || (!advertisedMiiMissing && miiGraceExpired);
 		const bool customSpecSatisfied = !expectCustomSpecials || allGotCustomSpecials || customSpecialsGraceExpired;
+		const bool dlcCapsSatisfied = !expectDlcCaps || allGotDlcCaps || dlcCapsGraceExpired;
 		const bool needItemMask =
 			!isHostSlot0 && expectRoomRules && receivedRoomRules &&
 			syncedItemFrequency > 0u && !receivedItemMask;
@@ -12013,7 +12206,7 @@ namespace Smash4Online
 			(isHostSlot0 || !expectRoomRules || receivedRoomRules) &&
 			itemMaskSatisfied &&
 			customSpecSatisfied;
-		if (miiSatisfied && roomRulesSatisfied)
+		if (miiSatisfied && roomRulesSatisfied && dlcCapsSatisfied)
 		{
 			out.shouldComplete = true;
 			out.applyItemMaskFallback = needItemMask && itemMaskGraceExpired;

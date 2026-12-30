@@ -646,6 +646,7 @@ namespace Smash4Online::Detail
 			if (!g_directRandomStagePool.IsInitialized())
 			{
 				std::vector<uint16_t> fallbackPool(ssForm.selectable.begin(), ssForm.selectable.end());
+				fallbackPool = FilterStagePoolByUnownedDlcStages(fallbackPool, GetLocalUnownedDlcStageMask());
 				g_directRandomStagePool.Init(
 					g_activeSetup.matchSeed, fallbackPool, Is4xmSssCompactHeader(), ssForm.linkedStages);
 			}
@@ -1253,9 +1254,13 @@ namespace Smash4Online::Detail
 		g_s4ssLocalHoverStage.store(static_cast<uint8_t>(uiStageId & 0xFFu), std::memory_order_relaxed);
 		g_s4ssLocalIsOmega.store(isNormal == 0u ? 1u : 0u, std::memory_order_relaxed);
 		const auto ss = BrawlOnlineCore::StageSetupCurrent();
+		const uint8_t localUnownedDlcStages = GetLocalUnownedDlcStageMask();
+		const bool blockedByLocalDlc =
+			(uiStageId != 0u) && (uiStageId < 256u) &&
+			IsStageUnownedByDlcMask(static_cast<uint16_t>(uiStageId), localUnownedDlcStages);
 		if (ss.active && ss.freePickAllStages)
 		{
-			const bool ok = ss.myTurn && (uiStageId < 255u);
+			const bool ok = ss.myTurn && (uiStageId < 255u) && !blockedByLocalDlc;
 			ctx.gpr[3] = ok ? 1u : 0u;
 			return PoyoBridge::GuestHookAction::Return;
 		}
@@ -1263,7 +1268,7 @@ namespace Smash4Online::Detail
 			((uiStageId < 256u) && IsOmegaAllowedForStage(ss, static_cast<uint8_t>(uiStageId)));
 		const bool isDsr = (uiStageId < 256u) && IsStageInList(ss.dsrLocked, static_cast<uint8_t>(uiStageId));
 		const bool isRandomInAnyone = ss.anyonePicks && (uiStageId == 0u);
-		const bool ok = ss.active && ss.myTurn && allowForm && !isDsr &&
+		const bool ok = ss.active && ss.myTurn && allowForm && !isDsr && !blockedByLocalDlc &&
 		                (isRandomInAnyone || ((uiStageId < 256u) && IsStageInList(ss.selectable, static_cast<uint8_t>(uiStageId))));
 		ctx.gpr[3] = ok ? 1u : 0u;
 		return PoyoBridge::GuestHookAction::Return;
@@ -1300,9 +1305,11 @@ namespace Smash4Online::Detail
 		if (ss.anyonePicks)
 		{
 			const bool isRandomTile = (stageId == 0u);
-			const bool allowStage = ss.freePickAllStages
+			const bool blockedByLocalDlc =
+				!isRandomTile && IsStageUnownedByDlcMask(stageId, GetLocalUnownedDlcStageMask());
+			const bool allowStage = !blockedByLocalDlc && (ss.freePickAllStages
 				? (stageId < 255u)
-				: (isRandomTile || IsStageInList(ss.selectable, stageId));
+				: (isRandomTile || IsStageInList(ss.selectable, stageId)));
 			const bool allowForm = (isNormal != 0u) || ss.freePickAllStages ||
 			                       (isRandomTile ? ss.alternateStages : IsOmegaAllowedForStage(ss, stageId));
 			if (!allowStage || !allowForm)
@@ -1324,9 +1331,11 @@ namespace Smash4Online::Detail
 			return PoyoBridge::GuestHookAction::Return;
 		}
 		const bool isRandomTile = ss.freePickAllStages && (stageId == 0u);
+		const bool blockedByLocalDlc =
+			!isRandomTile && IsStageUnownedByDlcMask(stageId, GetLocalUnownedDlcStageMask());
 		const bool allowForm = (isNormal != 0u) || IsOmegaAllowedForStage(ss, stageId);
 		const bool isDsr = !isRandomTile && IsStageInList(ss.dsrLocked, stageId);
-		const bool stageAllowed = ss.freePickAllStages ? (stageId < 255u) : IsStageInList(ss.selectable, stageId);
+		const bool stageAllowed = !blockedByLocalDlc && (ss.freePickAllStages ? (stageId < 255u) : IsStageInList(ss.selectable, stageId));
 		const bool isLegal = ss.myTurn && allowForm && !isDsr && stageAllowed;
 		if (!isLegal)
 		{
@@ -1348,6 +1357,7 @@ namespace Smash4Online::Detail
 			if (!g_directRandomStagePool.IsInitialized())
 			{
 				std::vector<uint16_t> fallbackPool(ss.selectable.begin(), ss.selectable.end());
+				fallbackPool = FilterStagePoolByUnownedDlcStages(fallbackPool, GetLocalUnownedDlcStageMask());
 				g_directRandomStagePool.Init(
 					g_activeSetup.matchSeed, fallbackPool, Is4xmSssCompactHeader(), ss.linkedStages);
 			}
@@ -2204,6 +2214,7 @@ namespace Smash4Online
 
 			ForGloryOnline::Extensions::SetRankedSssStageDecidedCallback(&OnRankedSssStageDecided);
 			ForGloryOnline::Extensions::SetRankedSssLocalActionCallback(&OnRankedSssLocalAction);
+			ForGloryOnline::Extensions::SetRankedSssLocalUnownedDlcStageMask(GetLocalUnownedDlcStageMask());
 
 			const bool effectiveInRoom = inRoom && !setup.rankedMode;
 			const auto acc = BrawlOnlineCore::GetAccountInfo();
@@ -2606,6 +2617,7 @@ namespace Smash4Online
 			: BuildStageRandomPoolUnion(starters, counterpicks);
 		if (randomPoolStages.empty() && inRoom)
 			randomPoolStages = BuildStageRandomPoolUnion(starters, counterpicks);
+		randomPoolStages = FilterStagePoolByUnownedDlcStages(randomPoolStages, GetLocalUnownedDlcStageMask());
 
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (!ShouldMountRankedSssForStageSelect(effectiveDirectAnyone, isAnyonePicks, ss.freePickAllStages))

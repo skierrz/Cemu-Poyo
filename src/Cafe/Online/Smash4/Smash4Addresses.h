@@ -224,6 +224,11 @@ namespace Smash4Online::Addresses
 		// SoundMgr menu BGM restoration after MeleeScene SceneReplace bypassing State5_ReturnToCSS (#321)
 		{ 0x0311BC18u, { 0x80630000u, 0x4BFFFFF4u, 0x81830000u, 0x886C02F4u }, "SoundMgr::SetMenuBgmFlag", false },
 		{ 0x0311A6E8u, { 0x80630000u, 0x4BFFF080u, 0x38000009u, 0x3D601016u }, "SoundMgr::PlayBgmGroup", false },
+		// Retail Online/Replay DLC stage BGM allow flag (0x0311BD44 -> *(0x102F7050)+0x34C)
+		// & read-only AOC fighter/stage ownership queries (0x0301BA44 / 0x0301BA8C)
+		{ 0x0311BD44u, { 0x81830000u, 0x988C034Cu, 0x4E800020u, 0x39800000u }, "SoundMgr::SetOnlineAllowDlcBgm", false },
+		{ 0x0301BA44u, { 0x7C0802A6u, 0x9421FFF0u, 0xBFC10008u, 0x7C7E1B78u }, "Unlock::IsFighterAvailable", false },
+		{ 0x0301BA8Cu, { 0x7C0802A6u, 0x9421FFF0u, 0xBFC10008u, 0x7C7E1B78u }, "Unlock::IsStageAvailable", false },
 		// Deterministic stage-load Master PRNG synchronization (Town & City / Smashville + all stages)
 		{ 0x03164A38u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }, "StageManager::onLoadComplete", false },
 		{ 0x03165510u, { 0x7C0802A6u, 0x9421FFE0u, 0xDBE10010u, 0x13FFFCA0u }, "StageManager::initPostLoad", false },
@@ -292,6 +297,12 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaSoundMgrPtr = 0x102F7050u;
 	constexpr uint32_t kVaSoundMgrSetMenuBgmFlag = 0x0311BC18u;
 	constexpr uint32_t kVaSoundMgrPlayBgmGroup = 0x0311A6E8u;
+	constexpr uint32_t kVaSoundMgrSetOnlineAllowDlcBgm = 0x0311BD44u;
+	constexpr uint32_t kSoundMgrOnlineAllowDlcBgmOff = 0x34Cu;
+	constexpr uint32_t kVaDlcParamMgrGlobalPtr = 0x102F7168u;
+	constexpr uint32_t kVaUnlockMgrGlobalPtr = 0x1034069Cu;
+	constexpr uint32_t kVaUnlockIsFighterAvailable = 0x0301BA44u;
+	constexpr uint32_t kVaUnlockIsStageAvailable = 0x0301BA8Cu;
 	constexpr uint32_t kVaMenuBgmName = 0x10020CE8u; // "Menu" in .rodata (State5_ReturnToCSS 0x02177438)
 	constexpr uint32_t kVaMeleeSceneIntroWait = 0x02FB11F4u;
 	constexpr uint32_t kVaMeleeSceneStateBattle = 0x02FB1304u;

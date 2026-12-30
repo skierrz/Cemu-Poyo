@@ -1388,13 +1388,15 @@ namespace Smash4Online
 		MatchSetup resolved = setup;
 		uint8_t rpMask = 0u;
 		uint8_t rcPrefMask = 0u;
+		std::array<uint8_t, 8> rpWireBytes{};
 		const std::string launchSessionId = "launch-" + std::to_string(resolved.matchSeed);
-		if (PrepareRequestMatchLaunchRandomState(resolved, rpMask, rcPrefMask))
+		if (PrepareRequestMatchLaunchRandomState(resolved, rpMask, rcPrefMask, &rpWireBytes))
 			ResolveRandomFighters(resolved, launchSessionId, 0u);
 		ResolveColorClashes(resolved);
 		std::lock_guard lk(g_mtx);
 		g_randomPickMask = rpMask;
 		g_randomCostumePrefMask = rcPrefMask;
+		g_randomSlotWireBytes = rpWireBytes;
 		g_saltyRunbackCount = 0u;
 		if (!resolved.startNetSession)
 			g_offlineLaunchRandomSessionId = launchSessionId;
@@ -3251,7 +3253,7 @@ namespace Smash4Online
 			uint8_t sendFid = 0xFFu;
 			uint8_t sendCid = 0u;
 			ResolveRoomMemberBroadcastFighter(coinPlaced, liveFid, liveCid, ready, remFid, remCid, sendFid, sendCid);
-			sendCid = CanonicalizeLocalWireCostumeId(sendFid, sendCid, GetLocalRandomCostumePrefByte());
+			sendCid = CanonicalizeLocalWireCostumeId(sendFid, sendCid, GetLocalRandomWireByte());
 			BrawlOnlineCore::RoomSetLocalLock(ready, snap.gameNumber, sendFid, sendCid, stocks);
 		}
 		UpdateOnlineCssMsbtOverrides();
@@ -5556,7 +5558,7 @@ namespace Smash4Online
 					const bool hasCoin = ReadLocalCssPick(coinFid, coinCid);
 					const uint8_t reportFid = (coinPlacedSnap && hasCoin) ? coinFid : 0xFFu;
 					const uint8_t reportCid = (coinPlacedSnap && hasCoin)
-						? CanonicalizeLocalWireCostumeId(reportFid, coinCid, GetLocalRandomCostumePrefByte())
+						? CanonicalizeLocalWireCostumeId(reportFid, coinCid, GetLocalRandomWireByte())
 						: 0u;
 					const uint32_t lockSig =
 						(localReadySnap ? 0x80000000u : 0u) ^
@@ -6841,7 +6843,7 @@ namespace Smash4Online
 				++g_saltyRunbackCount;
 				if (g_randomPickMask != 0u)
 				{
-					RestoreRandomPicksForRematch(g_activeSetup, g_randomPickMask, g_randomCostumePrefMask);
+					RestoreRandomPicksForRematch(g_activeSetup, g_randomPickMask, g_randomCostumePrefMask, &g_randomSlotWireBytes);
 					std::string srRandomTag;
 					uint32_t srRandomCounter = 0u;
 					BuildSaltyRunbackRandomResolveContext(

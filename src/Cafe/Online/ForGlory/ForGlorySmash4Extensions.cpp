@@ -2587,6 +2587,13 @@ namespace ForGloryOnline::Extensions
 	}
 
 	// ---- Local / Offline Input Delay ("Match Online Delay", 0..6f, 0f fast-path default) ----
+	void SetRankedSssLocalUnownedDlcStageMask(uint8_t unownedMask) noexcept
+	{
+		auto& st = State();
+		std::lock_guard lk(st.rankedSssMtx);
+		st.rankedSss.set_local_unowned_dlc_stage_mask(unownedMask);
+	}
+
 	void ConfigureTwoPageFreePickSss(bool enabled, const std::vector<uint16_t>& legalStages) noexcept
 	{
 		auto& st = State();

@@ -1268,7 +1268,7 @@ namespace Smash4Online::Detail
 				pkt.costumeId = g_charPickMyLocked ? ps.costumeId : (g_localCoinPlaced ? g_localLiveCostumeId : 0u);
 			}
 			pkt.costumeId = CanonicalizeLocalWireCostumeId(
-				pkt.fighterId, pkt.costumeId, GetLocalRandomCostumePrefByte());
+				pkt.fighterId, pkt.costumeId, GetLocalRandomWireByte());
 			pkt.hasKeyConfig = ps.hasKeyConfig ? 1u : 0u;
 			const auto activeSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
 			bool localIsGc = ResolveLocalIsGcForNetplay(IsForGloryMode(), activeSrc);
@@ -1739,7 +1739,7 @@ namespace Smash4Online::Detail
 		{
 			std::lock_guard lk(g_mtx);
 			g_activeSetup = prevSetup;
-			RestoreRandomPicksForRematch(g_activeSetup, g_randomPickMask, g_randomCostumePrefMask);
+			RestoreRandomPicksForRematch(g_activeSetup, g_randomPickMask, g_randomCostumePrefMask, &g_randomSlotWireBytes);
 			g_pairedRematchState = PairedRematchState::ActiveOnCss;
 			g_pairedOpponentName = peerName;
 			g_pairedLastPeerRxAt = nowStart;
@@ -2677,7 +2677,7 @@ namespace Smash4Online::Detail
 				else
 					dst.costumeId = g_rememberedCostumeId;
 				dst.costumeId = CanonicalizeLocalWireCostumeId(
-					dst.fighterId, dst.costumeId, GetLocalRandomCostumePrefByte());
+					dst.fighterId, dst.costumeId, GetLocalRandomWireByte());
 				if (g_charPickWinnerSlot >= 0 && mySlot == g_charPickWinnerSlot)
 				{
 					// Winner auto-locked at 45s+3s grace: grant loser a full 45s counterpick window (+3s grace +15s wait).
@@ -2987,7 +2987,9 @@ namespace Smash4Online::Detail
 					const auto& linkedPool = (!ho.linkedStages.empty() || ho.hasOfficialOmegaStages)
 						? ho.linkedStages
 						: fallbackOfficialLinkedStages;
-					ComputeRematchStageAndSeed(baseSeed, g_pairedRematchCount, ho.stages,
+					const std::vector<uint16_t> effectiveRematchStages =
+						FilterStagePoolByUnownedDlcStages(ho.stages, g_pairedAllPeersUnownedDlcStageMask);
+					ComputeRematchStageAndSeed(baseSeed, g_pairedRematchCount, effectiveRematchStages,
 					                           g_pairedLastStageId, nextStage, nextSeed, linkedPool);
 					g_activeSetup.stageId = nextStage;
 					const auto& omegaPool = ho.hasOfficialOmegaStages
@@ -2998,14 +3000,14 @@ namespace Smash4Online::Detail
 					g_pairedLastStageId = nextStage;
 				}
 				if (IsRandomFighterId(g_activeSetup.players[mySlot].fighterId))
-					g_activeSetup.players[mySlot].costumeId = GetLocalRandomCostumePrefByte();
+					g_activeSetup.players[mySlot].costumeId = GetLocalRandomWireByte();
 				std::string randomTag;
 				uint32_t randomGameCounter = 0u;
 				smash4_online::build_random_fighter_resolve_context(
 					ho.matchId, isRematch, g_pairedRematchCount, g_charPickWinnerSlot,
 					g_activeGameNumber, inRoomNow, g_roomMatchSeq, randomTag, randomGameCounter,
 					NormalizeRoomBestOf(g_roomRules.bestOf));
-				MarkRandomPicksBeforeResolve(g_activeSetup, &g_randomPickMask, &g_randomCostumePrefMask);
+				MarkRandomPicksBeforeResolve(g_activeSetup, &g_randomPickMask, &g_randomCostumePrefMask, &g_randomSlotWireBytes);
 				ResolveRandomFighters(g_activeSetup, randomTag, randomGameCounter);
 				ResolveColorClashes(g_activeSetup, g_activeSetup.teamBattle);
 				uint8_t rematchGcMask = g_gcSlotMask.load(std::memory_order_acquire);
@@ -3166,11 +3168,13 @@ namespace Smash4Online::Detail
 					randomTag, randomGameCounter, roomBestOfLocal);
 				uint8_t rpMask = 0u;
 				uint8_t rcPrefMask = 0u;
-				MarkRandomPicksBeforeResolve(setup, &rpMask, &rcPrefMask);
+				std::array<uint8_t, 8> rpWireBytes{};
+				MarkRandomPicksBeforeResolve(setup, &rpMask, &rcPrefMask, &rpWireBytes);
 				{
 					std::lock_guard lk(g_mtx);
 					g_randomPickMask = rpMask;
 					g_randomCostumePrefMask = rcPrefMask;
+					g_randomSlotWireBytes = rpWireBytes;
 				}
 				ResolveRandomFighters(setup, randomTag, randomGameCounter);
 			}
@@ -3215,11 +3219,13 @@ namespace Smash4Online::Detail
 					randomTag, randomGameCounter, roomBestOfLocal);
 				uint8_t rpMask = 0u;
 				uint8_t rcPrefMask = 0u;
-				MarkRandomPicksBeforeResolve(setup, &rpMask, &rcPrefMask);
+				std::array<uint8_t, 8> rpWireBytes{};
+				MarkRandomPicksBeforeResolve(setup, &rpMask, &rcPrefMask, &rpWireBytes);
 				{
 					std::lock_guard lk(g_mtx);
 					g_randomPickMask = rpMask;
 					g_randomCostumePrefMask = rcPrefMask;
+					g_randomSlotWireBytes = rpWireBytes;
 				}
 				ResolveRandomFighters(setup, randomTag, randomGameCounter);
 			}
@@ -3250,7 +3256,7 @@ namespace Smash4Online::Detail
 		localPkt.costumeId = enableCharPick
 			? 0u
 			: CanonicalizeLocalWireCostumeId(
-				  localPkt.fighterId, setup.players[localPkt.slot].costumeId, GetLocalRandomCostumePrefByte());
+				  localPkt.fighterId, setup.players[localPkt.slot].costumeId, GetLocalRandomWireByte());
 		if (!enableCharPick && IsRandomFighterId(setup.players[localPkt.slot].fighterId))
 			setup.players[localPkt.slot].costumeId = localPkt.costumeId;
 		localPkt.hasKeyConfig = setup.players[localPkt.slot].hasKeyConfig ? 1u : 0u;
@@ -3314,7 +3320,18 @@ namespace Smash4Online::Detail
 		PreMatchItemMaskPacket localItemMaskPkt{};
 		bool hasLocalCustomSpecPkt = false;
 		PreMatchCustomSpecialsPacket localCustomSpecPkt{};
+		bool hasLocalDlcCapsPkt = false;
+		PreMatchDlcCapsPacket localDlcCapsPkt{};
 		const uint32_t preMatchIdHash = static_cast<uint32_t>(Fnv1a64(ho.matchId) & 0xFFFFFFFFu);
+		const uint8_t localUnownedDlcStages = GetLocalUnownedDlcStageMask();
+		const uint8_t localOwnedDlcStages = static_cast<uint8_t>(~localUnownedDlcStages);
+		if (!inRoomMode && localUnownedDlcStages != 0u)
+		{
+			localDlcCapsPkt = PackS4dlPacket(
+				localPkt.slot, localOwnedDlcStages, GetLocalMissingDlcFighterMask(), preMatchIdHash);
+			hasLocalDlcCapsPkt = true;
+			localPkt.reserved[1] |= kS4msFlagExpectDlcCaps;
+		}
 		auto rebuildLocalCustomSpecPkt = [&](bool roomCustomFightersOn) {
 			hasLocalCustomSpecPkt = false;
 			if (!inRoomMode || !roomCustomFightersOn)
@@ -3379,12 +3396,37 @@ namespace Smash4Online::Detail
 				/*hasHandicapPolicy=*/true,
 				hostHc.handicapMode == 2u && hostHc.maxHandicapPct > 0u,
 				hostHc.maxHandicapPct);
-			pkt.starterCount = static_cast<uint8_t>(std::min<size_t>(rrCopy.starters.size(), kS4rmMaxStages));
+			std::vector<uint16_t> s4rmStarters = rrCopy.starters;
+			std::vector<uint16_t> s4rmCps = rrCopy.counterpicks;
+			if (rrCopy.stageChoice == 3u && localUnownedDlcStages != 0u)
+			{
+				// In RandomLegal rooms hosted by a non-DLC/partial-DLC Host, exclude unowned DLC
+				// stages from the S4RM random pool so Host and Guests compute identical S4SK and
+				// never roll unowned DLC stages when neither player owns them.
+				std::vector<uint16_t> filteredStarters;
+				for (uint16_t stId : s4rmStarters)
+				{
+					if (!IsStageUnownedByDlcMask(stId, localUnownedDlcStages))
+						filteredStarters.push_back(stId);
+				}
+				std::vector<uint16_t> filteredCps;
+				for (uint16_t cpId : s4rmCps)
+				{
+					if (!IsStageUnownedByDlcMask(cpId, localUnownedDlcStages))
+						filteredCps.push_back(cpId);
+				}
+				if (!filteredStarters.empty() || !filteredCps.empty())
+				{
+					s4rmStarters = std::move(filteredStarters);
+					s4rmCps = std::move(filteredCps);
+				}
+			}
+			pkt.starterCount = static_cast<uint8_t>(std::min<size_t>(s4rmStarters.size(), kS4rmMaxStages));
 			for (uint8_t i = 0u; i < pkt.starterCount; ++i)
-				pkt.starters[i] = static_cast<uint8_t>(rrCopy.starters[i] & 0xFFu);
-			pkt.cpCount = static_cast<uint8_t>(std::min<size_t>(rrCopy.counterpicks.size(), kS4rmMaxStages));
+				pkt.starters[i] = static_cast<uint8_t>(s4rmStarters[i] & 0xFFu);
+			pkt.cpCount = static_cast<uint8_t>(std::min<size_t>(s4rmCps.size(), kS4rmMaxStages));
 			for (uint8_t i = 0u; i < pkt.cpCount; ++i)
-				pkt.counterpicks[i] = static_cast<uint8_t>(rrCopy.counterpicks[i] & 0xFFu);
+				pkt.counterpicks[i] = static_cast<uint8_t>(s4rmCps[i] & 0xFFu);
 			pkt.strikeCount = static_cast<uint8_t>(std::min<size_t>(rrCopy.strikes.size(), 8u));
 			for (uint8_t i = 0u; i < pkt.strikeCount; ++i)
 				pkt.strikes[i] = rrCopy.strikes[i];
@@ -3624,6 +3666,13 @@ namespace Smash4Online::Detail
 		};
 		std::array<bool, 8> peerNeedRoomCharPick{};
 		std::array<bool, 8> peerRoomCharPickCapable{};
+		std::array<bool, 8> expectDlcCaps{};
+		std::array<bool, 8> receivedDlcCaps{};
+		std::array<uint8_t, 8> peerOwnedDlcStageMasks{};
+		peerOwnedDlcStageMasks.fill(kAllDlcStagesOwnedMask);
+		peerOwnedDlcStageMasks[localPkt.slot] = localOwnedDlcStages;
+		receivedDlcCaps[localPkt.slot] = true;
+		auto dlcCapsGraceDeadline = std::chrono::steady_clock::time_point::max();
 		bool expectRoomRules = (inRoomMode && localPkt.slot != 0u);
 		bool receivedRoomRules = (localPkt.slot == 0u);
 		bool receivedItemMask = (localPkt.slot == 0u);
@@ -3663,6 +3712,8 @@ namespace Smash4Online::Detail
 						sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), ra);
 					if (hasLocalCustomSpecPkt)
 						sock.SendTo(&localCustomSpecPkt, sizeof(localCustomSpecPkt), ra);
+					if (hasLocalDlcCapsPkt)
+						sock.SendTo(&localDlcCapsPkt, sizeof(localDlcCapsPkt), ra);
 				}
 				nextSend = now + std::chrono::milliseconds(50);
 			}
@@ -3672,6 +3723,8 @@ namespace Smash4Online::Detail
 			bool advertisedMiiMissing = false;
 			bool anyExpectCustomSpec = false;
 			bool allGotCustomSpec = true;
+			bool anyExpectDlcCaps = false;
+			bool allGotDlcCaps = true;
 			for (const auto& [rslot, ra] : remotes)
 			{
 				if (rslot >= 0 && rslot < 8)
@@ -3681,6 +3734,7 @@ namespace Smash4Online::Detail
 						allGotBase = false;
 						allGotMii = false;
 						allGotCustomSpec = false;
+						allGotDlcCaps = false;
 						break;
 					}
 					if (expectMii[rslot] && !receivedMii[rslot])
@@ -3696,6 +3750,12 @@ namespace Smash4Online::Detail
 						if (!receivedCustomSpec[rslot])
 							allGotCustomSpec = false;
 					}
+					if (!inRoomMode && expectDlcCaps[rslot])
+					{
+						anyExpectDlcCaps = true;
+						if (!receivedDlcCaps[rslot])
+							allGotDlcCaps = false;
+					}
 				}
 			}
 			if (allGotBase && !allBasePicksSeen)
@@ -3704,17 +3764,25 @@ namespace Smash4Online::Detail
 				miiGraceDeadline = now + std::chrono::milliseconds(450);
 				if (anyExpectCustomSpec)
 					customSpecGraceDeadline = now + std::chrono::milliseconds(1500);
+				if (anyExpectDlcCaps)
+					dlcCapsGraceDeadline = now + std::chrono::milliseconds(1500);
 			}
 			else if (allGotBase && anyExpectCustomSpec && !allGotCustomSpec &&
 			         customSpecGraceDeadline == std::chrono::steady_clock::time_point::max())
 			{
 				customSpecGraceDeadline = now + std::chrono::milliseconds(1500);
 			}
+			if (allGotBase && anyExpectDlcCaps && !allGotDlcCaps &&
+			    dlcCapsGraceDeadline == std::chrono::steady_clock::time_point::max())
+			{
+				dlcCapsGraceDeadline = now + std::chrono::milliseconds(1500);
+			}
 			const auto barrier = EvaluateS4msPreMatchBarrierDecision(
 				localPkt.slot == 0u, allGotBase, allGotMii, now >= miiGraceDeadline,
 				expectRoomRules, receivedRoomRules, receivedRoomItemFreq,
 				receivedItemMask, now >= itemMaskGraceDeadline, advertisedMiiMissing,
-				anyExpectCustomSpec, allGotCustomSpec, now >= customSpecGraceDeadline);
+				anyExpectCustomSpec, allGotCustomSpec, now >= customSpecGraceDeadline,
+				anyExpectDlcCaps, allGotDlcCaps, now >= dlcCapsGraceDeadline);
 			if (barrier.shouldComplete)
 			{
 				if (barrier.applyItemMaskFallback)
@@ -3740,6 +3808,8 @@ namespace Smash4Online::Detail
 							sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), ra);
 						if (hasLocalCustomSpecPkt)
 							sock.SendTo(&localCustomSpecPkt, sizeof(localCustomSpecPkt), ra);
+						if (hasLocalDlcCapsPkt)
+							sock.SendTo(&localDlcCapsPkt, sizeof(localDlcCapsPkt), ra);
 					}
 				cemuLog_log(LogType::Force, "[Smash4S4MS] Pick exchange COMPLETE (P1 f={}/c={} t={}, P2 f={}/c={} t={}, P3 f={}/c={} t={}, P4 f={}/c={} t={}, teams={}, gcMask=0x{:x})",
 					setup.players[0].fighterId, setup.players[0].costumeId, setup.players[0].teamId,
@@ -3790,6 +3860,8 @@ namespace Smash4Online::Detail
 					}
 					peerNeedRoomCharPick[rx.slot] = inRoomMode && ((rx.reserved[1] & 0x20u) != 0u);
 					peerRoomCharPickCapable[rx.slot] = inRoomMode && ((rx.reserved[1] & 0x40u) != 0u);
+					if (!inRoomMode && (rx.reserved[1] & kS4msFlagExpectDlcCaps) != 0u)
+						expectDlcCaps[rx.slot] = true;
 					if (rx.hasKeyConfig)
 					{
 						dst.hasKeyConfig = true;
@@ -4136,11 +4208,25 @@ namespace Smash4Online::Detail
 						setup.players[csSlot].customSpecials = csSp;
 				}
 			}
+			else if (n == static_cast<int>(sizeof(PreMatchDlcCapsPacket)) &&
+			         std::memcmp(rxRaw, "S4DL", 4) == 0 && !inRoomMode)
+			{
+				uint8_t dlSlot = 0u;
+				uint8_t dlOwnedStages = kAllDlcStagesOwnedMask;
+				uint8_t dlMissingFighters = 0u;
+				if (UnpackS4dlPacket(rxRaw, static_cast<size_t>(n),
+				                     localPkt.slot, preMatchIdHash,
+				                     dlSlot, dlOwnedStages, dlMissingFighters))
+				{
+					peerOwnedDlcStageMasks[dlSlot] = dlOwnedStages;
+					receivedDlcCaps[dlSlot] = true;
+				}
+			}
 			else if (n == static_cast<int>(sizeof(SetupKeyPacket)) &&
 			         std::memcmp(rxRaw, "S4SK", 4) == 0 && rxRaw[4] == 1u && rxRaw[5] < 8u)
 			{
-				// Peer already advanced to S4SK while we still await S4RM/S4IM/S4MP/S4CS/S4MS:
-				// immediately pull by sending our S4MS back so peer echoes S4MS+S4MP+S4RM+S4IM+S4CS!
+				// Peer already advanced to S4SK while we still await S4RM/S4IM/S4MP/S4CS/S4DL/S4MS:
+				// immediately pull by sending our S4MS back so peer echoes all companion packets!
 				sock.SendTo(&localPkt, sizeof(localPkt), fromEp);
 				if (hasLocalMiiPkt)
 					sock.SendTo(&localMiiPkt, sizeof(localMiiPkt), fromEp);
@@ -4150,10 +4236,56 @@ namespace Smash4Online::Detail
 					sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), fromEp);
 				if (hasLocalCustomSpecPkt)
 					sock.SendTo(&localCustomSpecPkt, sizeof(localCustomSpecPkt), fromEp);
+				if (hasLocalDlcCapsPkt)
+					sock.SendTo(&localDlcCapsPkt, sizeof(localDlcCapsPkt), fromEp);
 			}
 			else
 			{
 				sock.WaitReadable(20);
+			}
+		}
+
+		// Apply peer-union DLC stage ownership filter for Unranked / 2v2 random stage rolling BEFORE S4SK:
+		// - Full-DLC <-> Full-DLC or Non-DLC <-> Full-DLC (incl. 0.3.29): union == 0xFF -> bit-identical!
+		// - Non-DLC <-> Non-DLC (or Partial <-> Non-DLC): excludes DLC stages owned by NEITHER player!
+		{
+			uint8_t activeSlotMask = 0u;
+			for (size_t s = 0u; s < setup.players.size(); ++s)
+			{
+				if (setup.players[s].active)
+					activeSlotMask |= static_cast<uint8_t>(1u << s);
+			}
+			const uint8_t matchUnionOwnedDlc = inRoomMode
+				? kAllDlcStagesOwnedMask
+				: ComputeMatchUnionOwnedDlcStageMask(activeSlotMask, peerOwnedDlcStageMasks);
+			const uint8_t matchUnownedDlc = static_cast<uint8_t>(~matchUnionOwnedDlc);
+			{
+				std::lock_guard lk(g_mtx);
+				g_pairedAllPeersUnownedDlcStageMask = matchUnownedDlc;
+			}
+			if (!inRoomMode && matchUnownedDlc != 0u &&
+			    (ho.mode == BrawlOnlineCore::SearchMode::Unranked || ho.mode == BrawlOnlineCore::SearchMode::Twos))
+			{
+				const auto& rawPool = !ho.stages.empty() ? ho.stages : ho.starters;
+				const auto filteredPool = FilterStagePoolByUnownedDlcStages(rawPool, matchUnownedDlc);
+				std::vector<std::vector<uint8_t>> fallbackLinkedStages;
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (ho.linkedStages.empty() && !ho.hasOfficialOmegaStages && IsForGloryMode())
+				{
+					const auto officialMode = (ho.mode == BrawlOnlineCore::SearchMode::Twos)
+						? smash4_online::OfficialPlayMode::kDoubles2v2
+						: smash4_online::OfficialPlayMode::kUnranked1v1;
+					const auto official = ForGloryOnline::CoreBackend::GetOfficialModeRuleset(
+						ForGloryOnline::CoreBackend::ResolveActiveOfficialGameSlug(), officialMode);
+					fallbackLinkedStages = official.ruleset.linked_stages;
+				}
+#endif
+				const auto& effLinked = (!ho.linkedStages.empty() || ho.hasOfficialOmegaStages)
+					? ho.linkedStages
+					: fallbackLinkedStages;
+				setup.stageId = SelectUnrankedRandomBagStage(filteredPool, effLinked, Fnv1a64(ho.matchId), 0u);
+				setup.stageForm = ResolveInitialMatchStageForm(
+					false, setup.stageId, false, {}, ho.hasOfficialOmegaStages, ho.omegaStages);
 			}
 		}
 
@@ -4200,11 +4332,13 @@ namespace Smash4Online::Detail
 				randomTag, randomGameCounter, effRoomBestOf);
 			uint8_t rpMask = 0u;
 			uint8_t rcPrefMask = 0u;
-			MarkRandomPicksBeforeResolve(setup, &rpMask, &rcPrefMask);
+			std::array<uint8_t, 8> rpWireBytes{};
+			MarkRandomPicksBeforeResolve(setup, &rpMask, &rcPrefMask, &rpWireBytes);
 			{
 				std::lock_guard lk(g_mtx);
 				g_randomPickMask = rpMask;
 				g_randomCostumePrefMask = rcPrefMask;
+				g_randomSlotWireBytes = rpWireBytes;
 			}
 			ResolveRandomFighters(setup, randomTag, randomGameCounter);
 		}
@@ -4262,6 +4396,8 @@ namespace Smash4Online::Detail
 							sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), ra);
 						if (hasLocalCustomSpecPkt)
 							sock.SendTo(&localCustomSpecPkt, sizeof(localCustomSpecPkt), ra);
+						if (hasLocalDlcCapsPkt)
+							sock.SendTo(&localDlcCapsPkt, sizeof(localDlcCapsPkt), ra);
 					}
 				}
 				nextSkSend = now + std::chrono::milliseconds(50);
@@ -4453,6 +4589,8 @@ namespace Smash4Online::Detail
 						sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), ra);
 					if (hasLocalCustomSpecPkt)
 						sock.SendTo(&localCustomSpecPkt, sizeof(localCustomSpecPkt), ra);
+					if (hasLocalDlcCapsPkt)
+						sock.SendTo(&localDlcCapsPkt, sizeof(localDlcCapsPkt), ra);
 				}
 			}
 			else

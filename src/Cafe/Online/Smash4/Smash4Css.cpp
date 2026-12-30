@@ -2319,6 +2319,30 @@ namespace Smash4Online::Detail
 			const auto hasRes = PoyoBridge::CallGuestFull(ctx, kVaPanelMgrHasFighterIcon, iconArgs, 2u, nullptr, 0u);
 			if ((hasRes.r3 & 0xFFu) == 0u)
 			{
+				// On non-DLC or partial-DLC clients, a remote peer's DLC fighter has no tile on
+				// this local CSS grid while retail CSS::commitSlotEntry (0x0290ADA4) still renders
+				// their portrait cleanly. Park the remote coin cleanly off-screen and return true
+				// so g_cssCoinPosSync settles with zero stale-tile overlap or retry churn.
+				int localCssSlot = 0;
+				{
+					std::lock_guard lk(g_mtx);
+					if (g_inRoomSessionMode && g_lastRoomLocalSlot >= 0 && g_lastRoomLocalSlot < 4)
+						localCssSlot = g_lastRoomLocalSlot;
+				}
+				if (slotIdx != localCssSlot && IsDlcFighterId(fighterId))
+				{
+					WriteU8(coin + 0x24u, 0u);
+					WriteBE32(coin + 0x28u, 0u);
+					if (g_hasCssCoinSetFighterId && ReadU8(coin + 0x1Cu) != fighterId)
+						PoyoBridge::CallGuest(ctx, kVaCssCoinSetFighterId, coin, static_cast<uint32_t>(fighterId));
+					constexpr uint32_t kOffscreenCoordBits = 0xC3480000u; // -200.0f
+					WriteBE32(posVa + 0u, kOffscreenCoordBits);
+					WriteBE32(posVa + 4u, kOffscreenCoordBits);
+					PoyoBridge::CallGuest(ctx, kVaCssCoinSetPos, coin, posVa);
+					ctx.gpr[3] = savedR3;
+					ctx.gpr[4] = savedR4;
+					return true;
+				}
 				ctx.gpr[3] = savedR3;
 				ctx.gpr[4] = savedR4;
 				return false;
@@ -4410,7 +4434,7 @@ namespace Smash4Online::Detail
 				auto& dst = g_activeSetup.players[cpMySlot];
 				dst.fighterId = lockedFid;
 				dst.costumeId = CanonicalizeLocalWireCostumeId(
-					lockedFid, liveCid, GetLocalRandomCostumePrefByte());
+					lockedFid, liveCid, GetLocalRandomWireByte());
 				dst.portColor = lockedPortCol;
 				dst.handicapIdx = ResolveS4cpLockedHandicapIdx(
 					liveHcPol, /*onCssLive=*/true, rawLiveHcIdx, g_rememberedRoomHandicapIdx);
@@ -5003,6 +5027,13 @@ namespace Smash4Online::Detail
 								restoreRoomPostMatch, g_hasRememberedPick,
 								g_rememberedFighterId, g_rememberedCostumeId, g_rememberedMiiSlot,
 								hasRemPick, remFid, remCid, initMiiSlot);
+							if (hasRemPick && IsFighterExcludedByMissingDlcMask(remFid, GetLocalMissingDlcFighterMask()))
+							{
+								hasRemPick = false;
+								remFid = 0xFFu;
+								g_hasRememberedPick = false;
+								g_rememberedFighterId = 0xFFu;
+							}
 							transitioned = true;
 						}
 					}
@@ -6208,7 +6239,7 @@ namespace Smash4Online::Detail
 				{
 					const uint8_t repFid = coinPlaced ? liveFid : 0xFFu;
 					const uint8_t repCid = coinPlaced
-						? CanonicalizeLocalWireCostumeId(repFid, liveCid, GetLocalRandomCostumePrefByte())
+						? CanonicalizeLocalWireCostumeId(repFid, liveCid, GetLocalRandomWireByte())
 						: 0u;
 					BrawlOnlineCore::RoomSetLocalLock(localReadyCopy, room.gameNumber, repFid, repCid, stocksCopy);
 				}

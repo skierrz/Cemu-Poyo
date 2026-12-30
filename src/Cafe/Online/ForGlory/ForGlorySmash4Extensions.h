@@ -290,6 +290,7 @@ namespace ForGloryOnline::Extensions
 	bool ApplyRemoteRankedSss2v2Sync(const Teams2v2StageSyncPacket& pkt);
 	size_t PumpTeams2v2StageSync();
 	void ClearRankedSssSet() noexcept;
+	void SetRankedSssLocalUnownedDlcStageMask(uint8_t unownedMask) noexcept;
 	void ConfigureTwoPageFreePickSss(bool enabled, const std::vector<uint16_t>& legalStages = {}) noexcept;
 	void PrepareOverlay(float presentX, float presentY, float presentW, float presentH,
 	                    float windowW, float windowH);

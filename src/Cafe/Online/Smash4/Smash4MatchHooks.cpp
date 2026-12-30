@@ -856,9 +856,15 @@ namespace Smash4Online::Detail
 					const bool includeDlc = ResolveRandomRosterIncludesDlc();
 					std::vector<uint8_t> dynamicRoster;
 					Smash4Theme::GetEligibleRandomFighters(includeDlc, dynamicRoster);
-					const std::span<const uint8_t> roster = !dynamicRoster.empty()
+					const std::span<const uint8_t> baseRoster = !dynamicRoster.empty()
 						? std::span<const uint8_t>(dynamicRoster)
 						: smash4_online::eligible_random_fighter_roster(includeDlc);
+					std::vector<uint8_t> ownedRoster;
+					smash4_online::filter_roster_by_missing_dlc_mask(
+						baseRoster, GetLocalMissingDlcFighterMask(), ownedRoster);
+					const std::span<const uint8_t> roster = !ownedRoster.empty()
+						? std::span<const uint8_t>(ownedRoster)
+						: baseRoster;
 					const auto costumePolicy = smash4_online::decode_random_slot_costume_policy(
 						GetLocalRandomCostumePrefByte());
 					const auto roll = smash4_online::roll_random_fighter_for_slot(
@@ -1181,6 +1187,7 @@ namespace Smash4Online::Detail
 						ctx.gpr[4] = savedR4;
 					}
 					WriteBE32(kVaGlobalModeId, 0x01u);
+					SetSoundMgrOnlineAllowDlcBgm(ctx, false);
 					// Route PracticeScene through retail With Friends Online Practice BattleModeInfo (0x14)
 					// so BattleLoad spawns P1 (including Mii Brawler/Swordfighter/Gunner) natively in
 					// FIGHTER_STATUS_KIND_WAIT (0x00) with full motion/control init instead of frozen ENTRY (0xFF).
@@ -1243,6 +1250,7 @@ namespace Smash4Online::Detail
 		}
 		if (g_state.load(std::memory_order_relaxed) == State::LaunchingMatch)
 		{
+			ProbeLocalDlcEntitlementFromGuestIfNeeded(ctx);
 			g_meleeIntroAbortGate.Reset();
 			MatchSetup setupCopy;
 			int localMatchSlot = 0;
@@ -1254,6 +1262,14 @@ namespace Smash4Online::Detail
 				if (g_hasActiveHandover && g_activeHandover.localSlot >= 0 && g_activeHandover.localSlot < 8)
 					localMatchSlot = g_activeHandover.localSlot;
 			}
+			// Retail Wii U Smash 4 v1.1.7 online/replay BGM allow flag (0x0311BD44 -> *(0x102F7050)+0x34C):
+			// enables full stage BGM on DLC stages picked by a DLC peer or played in Replays/Spectate
+			// (matching retail 0x02174C34 & 0x02282A00; audio PRNG 0x105759F0 never touches MasterPrng).
+			const bool allowOnlineDlcBgm = ShouldEnableOnlineAllowDlcBgm(
+				setupCopy.startNetSession,
+				Rollback::IsReplayPlaybackActive(),
+				Smash4Spectate::IsEnabled());
+			SetSoundMgrOnlineAllowDlcBgm(ctx, allowOnlineDlcBgm);
 			// Re-arm mapped shoulder routing on EVERY match launch (Game 1, Ranked Bo3 Game 2/3,
 			// Direct/Room Rematch, Salty Runback) because ReturningToCss resets shoulder routing.
 			{
@@ -1348,8 +1364,9 @@ namespace Smash4Online::Detail
 		}
 		else
 		{
-			// Never let local offline Smash inherit Waiting Room BattleModeInfo 0x14;
-			// preserve non-0x14 vanilla modes (e.g. 8-Player Smash, Special Smash).
+			// Never let local offline Smash inherit Waiting Room BattleModeInfo 0x14
+			// or online/replay DLC BGM bypass flag; preserve non-0x14 vanilla modes.
+			SetSoundMgrOnlineAllowDlcBgm(ctx, false);
 			RestoreMeleeBattleModeInGuest(/*onlyIfWaitingRoomMode=*/true);
 		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
@@ -2416,6 +2433,7 @@ namespace Smash4Online::Detail
 	{
 		g_meleeIntroAbortGate.Reset();
 		g_inMeleeScene.store(false, std::memory_order_release);
+		SetSoundMgrOnlineAllowDlcBgm(ctx, false);
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 			ForGloryOnline::Extensions::SetOfflineDelayMatchActive(false);
@@ -2474,6 +2492,7 @@ namespace Smash4Online::Detail
 		g_sceneReplaceFadeState.restoreMenuBgmOnCssPush.store(false, std::memory_order_release);
 		g_meleeIntroAbortGate.Reset();
 		g_inMeleeScene.store(false, std::memory_order_release);
+		SetSoundMgrOnlineAllowDlcBgm(ctx, false);
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 			ForGloryOnline::Extensions::SetOfflineDelayMatchActive(false);
@@ -2514,6 +2533,8 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookPushCss(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
+		ProbeLocalDlcEntitlementFromGuestIfNeeded(ctx);
+		SetSoundMgrOnlineAllowDlcBgm(ctx, false);
 		ClearMatchLaunchTransitionCurtain();
 		g_onlineMenuTransitionState.sssPreBuildSetup.store(false, std::memory_order_release);
 		if (g_state.load(std::memory_order_acquire) != State::InMatchRollback)
@@ -2521,6 +2542,7 @@ namespace Smash4Online::Detail
 		g_liveMatchFrameCached.store(0u, std::memory_order_release);
 		g_meleeIntroAbortGate.Reset();
 		g_inMeleeScene.store(false, std::memory_order_release);
+		SetSoundMgrOnlineAllowDlcBgm(ctx, false);
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 			ForGloryOnline::Extensions::SetOfflineDelayMatchActive(false);
@@ -3517,6 +3539,13 @@ namespace Smash4Online
 			g_hasSoundMgrSetMenuBgmFlag = true;
 		if (PoyoBridge::VerifyGuestSig4(kVaSoundMgrPlayBgmGroup, { 0x80630000u, 0x4BFFF080u, 0x38000009u, 0x3D601016u }))
 			g_hasSoundMgrPlayBgmGroup = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaSoundMgrSetOnlineAllowDlcBgm, { 0x81830000u, 0x988C034Cu, 0x4E800020u, 0x39800000u }))
+			g_hasSoundMgrSetOnlineAllowDlcBgm = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaUnlockIsFighterAvailable, { 0x7C0802A6u, 0x9421FFF0u, 0xBFC10008u, 0x7C7E1B78u }))
+			g_hasUnlockIsFighterAvailable = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaUnlockIsStageAvailable, { 0x7C0802A6u, 0x9421FFF0u, 0xBFC10008u, 0x7C7E1B78u }))
+			g_hasUnlockIsStageAvailable = true;
+		InitDlcEntitlementFallbackFromEnv();
 		// Layer C: Runtime MSBT override + Online menu button hooks (verified above)
 		if (PoyoBridge::VerifyGuestSig4(0x0337A100u, { 0x7C0802A6u, 0x9421FFE8u, 0xBF810008u, 0x7C7C1B78u }))
 			PoyoBridge::RegisterGuestHook(0x0337A100u, &HookMsbtGetTextByLabel, nullptr, true);

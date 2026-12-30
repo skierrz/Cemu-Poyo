@@ -1652,6 +1652,12 @@ namespace Smash4Online::Detail
 			std::vector<uint16_t> roomPool = BuildS4rmCappedRoomStagePool(rules.starters, rules.counterpicks);
 			if (roomPool.empty())
 				roomPool = !ho.stages.empty() ? ho.stages : ho.starters;
+			if (ho.localSlot == 0 && rules.stageChoice == 3u)
+			{
+				const uint8_t localUnownedStages = GetLocalUnownedDlcStageMask();
+				if (localUnownedStages != 0u)
+					roomPool = FilterStagePoolByUnownedDlcStages(roomPool, localUnownedStages);
+			}
 			const auto& roomLinked = ResolveRoomEffectiveLinkedStages(
 				rules.hasExplicitStageExtras, rules.linkedStages,
 				rm.ruleset.hasExplicitStageExtras, rm.ruleset.linkedStages,
@@ -1823,7 +1829,7 @@ namespace Smash4Online::Detail
 					liveCssCid,
 					rememberedFidSnap,
 					rememberedCidSnap,
-					GetLocalRandomCostumePrefByte());
+					GetLocalRandomWireByte());
 				dst.fighterId = resolvedLocal.fighterId;
 				dst.costumeId = resolvedLocal.costumeId;
 			}

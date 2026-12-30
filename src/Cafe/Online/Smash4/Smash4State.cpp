@@ -554,6 +554,12 @@ namespace Smash4Online::Detail
 	bool g_hasMenuCommonLoadSync = false;
 	bool g_hasSoundMgrSetMenuBgmFlag = false;
 	bool g_hasSoundMgrPlayBgmGroup = false;
+	bool g_hasSoundMgrSetOnlineAllowDlcBgm = false;
+	bool g_hasUnlockIsFighterAvailable = false;
+	bool g_hasUnlockIsStageAvailable = false;
+	std::atomic<bool> g_dlcEntitlementProbed{ false };
+	std::atomic<uint8_t> g_localMissingDlcFighterMask{ 0u };
+	std::atomic<uint8_t> g_localUnownedDlcStageMask{ 0u };
 	MeleeIntroAbortGate g_meleeIntroAbortGate{};
 	std::atomic<bool> g_pendingMenuSeqToCss{ false };
 	std::atomic<bool> g_pendingMenuViewExit{ false };
@@ -794,6 +800,8 @@ namespace Smash4Online::Detail
 	uint32_t g_pairedRematchCount = 0u;
 	uint8_t g_randomPickMask = 0u;
 	uint8_t g_randomCostumePrefMask = 0u;
+	std::array<uint8_t, 8> g_randomSlotWireBytes{};
+	uint8_t g_pairedAllPeersUnownedDlcStageMask = 0u;
 	std::string g_offlineLaunchRandomSessionId;
 	uint32_t g_saltyRunbackCount = 0u;
 	uint8_t g_pairedLastStageId = 0xFFu;
@@ -1061,6 +1069,94 @@ namespace Smash4Online::Detail
 	bool IsSceneLoadSyncCompileWindowActive() noexcept
 	{
 		return g_sceneLoadBakeWindow.IsActive();
+	}
+
+	void InitDlcEntitlementFallbackFromEnv() noexcept
+	{
+		const bool envHasDlc = ParseLocalHasDlcFromEnv(std::getenv("FORGLORY_HAS_DLC"));
+		g_dlcEntitlementProbed.store(false, std::memory_order_release);
+		g_localMissingDlcFighterMask.store(envHasDlc ? 0u : kAllDlcFightersMissingMask, std::memory_order_release);
+		g_localUnownedDlcStageMask.store(envHasDlc ? 0u : kAllDlcStagesUnownedMask, std::memory_order_release);
+	}
+
+	uint8_t GetLocalMissingDlcFighterMask() noexcept
+	{
+		return g_localMissingDlcFighterMask.load(std::memory_order_acquire);
+	}
+
+	uint8_t GetLocalUnownedDlcStageMask() noexcept
+	{
+		return g_localUnownedDlcStageMask.load(std::memory_order_acquire);
+	}
+
+	uint8_t GetLocalRandomWireByte() noexcept
+	{
+		return EncodeRandomSlotWireByte(GetLocalRandomCostumePrefByte(), GetLocalMissingDlcFighterMask());
+	}
+
+	void ProbeLocalDlcEntitlementFromGuestIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept
+	{
+		if (g_dlcEntitlementProbed.load(std::memory_order_acquire))
+			return;
+		if (Rollback::IsResimulating() || g_inMeleeScene.load(std::memory_order_acquire))
+			return;
+		if (!g_hasUnlockIsFighterAvailable || !g_hasUnlockIsStageAvailable)
+			return;
+		if (!memory_isAddressRangeAccessible(kVaUnlockMgrGlobalPtr, 4u) ||
+		    !memory_isAddressRangeAccessible(kVaDlcParamMgrGlobalPtr, 4u) ||
+		    !memory_isAddressRangeAccessible(kVaStageParamMgrGlobalPtr, 4u))
+		{
+			return;
+		}
+		const uint32_t unlockMgr = ReadBE32(kVaUnlockMgrGlobalPtr);
+		const uint32_t dlcParamMgr = ReadBE32(kVaDlcParamMgrGlobalPtr);
+		const uint32_t stageParamMgr = ReadBE32(kVaStageParamMgrGlobalPtr);
+		if (unlockMgr < 0x10000000u || dlcParamMgr < 0x10000000u || stageParamMgr < 0x10000000u)
+			return;
+
+		const uint32_t savedR3 = ctx.gpr[3];
+		const uint32_t savedR4 = ctx.gpr[4];
+		uint8_t missingFighters = 0u;
+		for (uint8_t fid = kDlcFighterIdFirst; fid <= kDlcFighterIdLast; ++fid)
+		{
+			const uint32_t args[2] = { static_cast<uint32_t>(fid), 4u };
+			const auto res = PoyoBridge::CallGuestFull(ctx, kVaUnlockIsFighterAvailable, args, 2u, nullptr, 0u);
+			if ((res.r3 & 0xFFu) == 0u)
+				missingFighters |= static_cast<uint8_t>(1u << (fid - kDlcFighterIdFirst));
+		}
+		uint8_t unownedStages = 0u;
+		for (uint16_t sid = kDlcStageIdFirst; sid <= kDlcStageIdLast; ++sid)
+		{
+			const uint32_t args[2] = { static_cast<uint32_t>(sid), 4u };
+			const auto res = PoyoBridge::CallGuestFull(ctx, kVaUnlockIsStageAvailable, args, 2u, nullptr, 0u);
+			if ((res.r3 & 0xFFu) == 0u)
+				unownedStages |= static_cast<uint8_t>(1u << (sid - kDlcStageIdFirst));
+		}
+		ctx.gpr[3] = savedR3;
+		ctx.gpr[4] = savedR4;
+
+		g_localMissingDlcFighterMask.store(missingFighters, std::memory_order_release);
+		g_localUnownedDlcStageMask.store(unownedStages, std::memory_order_release);
+		g_dlcEntitlementProbed.store(true, std::memory_order_release);
+		cemuLog_log(LogType::Force,
+			"[Smash4Online] Probed live AOC DLC ownership: missingFighterMask=0x{:02x} unownedStageMask=0x{:02x}",
+			static_cast<unsigned>(missingFighters), static_cast<unsigned>(unownedStages));
+	}
+
+	void SetSoundMgrOnlineAllowDlcBgm(PoyoBridge::GuestHookContext& ctx, bool allow) noexcept
+	{
+		if (!g_hasSoundMgrSetOnlineAllowDlcBgm || Rollback::IsResimulating())
+			return;
+		if (!memory_isAddressRangeAccessible(kVaSoundMgrPtr, 4u))
+			return;
+		const uint32_t soundMgr = ReadBE32(kVaSoundMgrPtr);
+		if (soundMgr < 0x10000000u || !memory_isAddressRangeAccessible(soundMgr + kSoundMgrOnlineAllowDlcBgmOff, 1u))
+			return;
+		const uint32_t savedR3 = ctx.gpr[3];
+		const uint32_t savedR4 = ctx.gpr[4];
+		PoyoBridge::CallGuest(ctx, kVaSoundMgrSetOnlineAllowDlcBgm, kVaSoundMgrPtr, allow ? 1u : 0u);
+		ctx.gpr[3] = savedR3;
+		ctx.gpr[4] = savedR4;
 	}
 
 
