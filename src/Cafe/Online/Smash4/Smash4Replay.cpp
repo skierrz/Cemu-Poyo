@@ -242,6 +242,7 @@ namespace Smash4Online
 			out.autoSkipResults = true;
 			out.saltyRunback = false;
 			out.rankedMode = false;
+			out.competitiveTimeoutTiebreak = bl("competitiveTimeoutTiebreak", bl("rankedMode", false));
 			out.startNetSession = false;
 			if (ruleOverridesOut)
 			{
@@ -419,6 +420,7 @@ namespace Smash4Online
 			o["teamBattle"] = picojson::value(s.teamBattle);
 			o["teamAttack"] = picojson::value(s.teamAttack);
 			o["rankedMode"] = picojson::value(s.rankedMode);
+			o["competitiveTimeoutTiebreak"] = picojson::value(s.competitiveTimeoutTiebreak);
 			o["allowCustomMiiSize"] = picojson::value(s.allowCustomMiiSize);
 			o["customSpecialsEnabled"] = picojson::value(s.customSpecialsEnabled);
 			o["gcSlotMask"] = picojson::value(static_cast<double>(gcMask));

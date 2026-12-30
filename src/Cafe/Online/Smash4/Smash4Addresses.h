@@ -610,6 +610,7 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaMatchResult = 0x10475A18u;
 	constexpr uint32_t kVaMatchResultPlayers = 0x10475A40u;
 	constexpr uint32_t kMatchResultPlayerStride = 0x24CCu;
+	constexpr uint32_t kVaBattleControllerComputeMatchRanks = 0x02FD4A48u;
 	constexpr uint32_t kVaNameTagTablePtr = 0x1048EC94u; // sub_03008BD8(0x104D162C) -> 120 x 0x4100 NameTag SaveData entries
 	constexpr uint32_t kNameTagProfilesOff = 0x027388u;  // offset of 120-entry profile table inside system_data.bin
 	constexpr uint32_t kSystemDataHeaderSize = 0x00284030u;
@@ -626,6 +627,7 @@ namespace Smash4Online::Addresses
 	constexpr uint8_t kRandomFighterId = 0u;
 	constexpr uint8_t kRandomFighterInternalId = 200u; // 0xC8
 	constexpr uint8_t kLittleMacFighterId = 39u; // 16 costumes; standard fighters have 8.
+	constexpr uint8_t kBayonettaFighterId = 57u; // USA v304 ui_character_db.bin ID for Bayonetta (0x39).
 	constexpr uint8_t kUnlockedStarterFighterIds[] = {
 		4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 15u, 16u, 17u, 18u, 19u,
 		24u, 25u, 26u, 27u, 28u, 29u, 30u, 31u, 33u, 34u, 35u, 37u, 38u, 39u,

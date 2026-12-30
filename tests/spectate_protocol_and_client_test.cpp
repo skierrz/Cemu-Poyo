@@ -1077,11 +1077,24 @@ namespace
 
 			// On Vanilla, mod substick byte 0x81 MUST be clamped to 0.
 			smash4_online::SpectateStreamHeader hdrVan = hdr4xm;
-			hdrVan.meta_json = R"({"modKey":"vanilla","isMod":false})";
+			hdrVan.meta_json = R"({"modKey":"vanilla","isMod":false,"competitiveTimeoutTiebreak":true})";
 			Smash4Online::MatchSetup setupVan{};
 			uint8_t gcMaskVan = 0u;
 			CHECK(Smash4Spectate::BuildMatchSetupFromSpectateHeader(hdrVan, s4ms, setupVan, gcMaskVan));
 			CHECK(setupVan.players[0].keyConfig[0] == 0u);
+			CHECK(!setupVan.rankedMode);
+			CHECK(setupVan.competitiveTimeoutTiebreak);
+
+			// Casual Free-Play room spectate with explicit competitiveTimeoutTiebreak=false stays false.
+			smash4_online::SpectateStreamHeader hdrRoom = hdrVan;
+			hdrRoom.meta_json = R"({"modKey":"vanilla","isMod":false,"competitiveTimeoutTiebreak":false})";
+			smash4_online::MatchSetupPacket s4msRoom = s4ms;
+			s4msRoom.mode = smash4_online::kMatchModeRoom;
+			Smash4Online::MatchSetup setupRoom{};
+			uint8_t gcMaskRoom = 0u;
+			CHECK(Smash4Spectate::BuildMatchSetupFromSpectateHeader(hdrRoom, s4msRoom, setupRoom, gcMaskRoom));
+			CHECK(!setupRoom.rankedMode);
+			CHECK(!setupRoom.competitiveTimeoutTiebreak);
 
 			// Dense-to-guest playback check for sparse slots 0 (GC) & 2 (Pro/KPAD ch 1)
 			std::vector<uint8_t> sparseLive;

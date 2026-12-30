@@ -560,6 +560,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		bool alternateStages = false;
 		bool freePickAllStages = false;
 		bool isDoubles = false;
+		int bayoClausePickerSide = -1; // Supernova Bayo Clause: 0 or 1 when active, -1 otherwise
 		std::vector<uint8_t> omegaStages{ 43u, 31u, 49u };
 		std::vector<std::vector<uint8_t>> linkedStages{ { 1u, 48u }, { 2u, 43u, 31u, 49u } };
 		std::vector<uint8_t> starters{ 1u, 2u, 30u, 29u, 20u };

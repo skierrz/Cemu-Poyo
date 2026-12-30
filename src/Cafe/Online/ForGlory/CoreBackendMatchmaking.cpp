@@ -1133,7 +1133,8 @@ namespace ForGloryOnline::CoreBackend
 			}
 
 			bool ParseCustomRulesetEntry(const picojson::object& obj, std::vector<RoomRulesetDefinition>& catalog,
-			                             const std::string& activeModKey, RoomRulesetDefinition* outParsed = nullptr)
+			                             const std::string& activeModKey, RoomRulesetDefinition* outParsed = nullptr,
+			                             const std::string& fallbackCode = {})
 			{
 				const picojson::object* rulesObj = nullptr;
 				if (auto it = obj.find("rules"); it != obj.end() && it->second.is<picojson::object>())
@@ -1222,16 +1223,24 @@ namespace ForGloryOnline::CoreBackend
 				std::string entryModKey = ToLowerAscii(getStrFrom(&obj, "game"));
 				if (entryModKey.empty())
 					entryModKey = ToLowerAscii(getStrFrom(&obj, "modKey"));
+				if (entryModKey == "vanilla" || entryModKey == "default")
+					entryModKey = "smash4";
 				if (!activeModKey.empty() && !entryModKey.empty() && entryModKey != activeModKey)
 					return false;
 
 				std::string code = ToUpperAscii(getStrFrom(&obj, "code"));
 				if (code.empty())
 					code = ToUpperAscii(getStrFrom(&obj, "id"));
+				std::string name = getStrFrom(&obj, "name");
+				if (code.empty())
+				{
+					const std::string fb = ToUpperAscii(TrimAscii(fallbackCode));
+					if (!fb.empty() && (!name.empty() || rulesObj != nullptr || stagesObj != nullptr))
+						code = fb;
+				}
 				if (code.empty())
 					return false;
 
-				std::string name = getStrFrom(&obj, "name");
 				if (name.empty())
 					name = code;
 				std::string by = getStrFrom(&obj, "by");
@@ -1353,6 +1362,79 @@ namespace ForGloryOnline::CoreBackend
 				bool dsr = getBoolFrom(stagesObj, "dsr", true, &fDsr);
 				if (!fDsr) dsr = getBoolFrom(&obj, "dsr", true, &fDsr);
 
+				bool fAltStages = false;
+				bool alternateStages = getBoolFrom(stagesObj, "alternateStages", false, &fAltStages);
+				if (!fAltStages) alternateStages = getBoolFrom(&obj, "alternateStages", false, &fAltStages);
+
+				// Parse full Smash 4 match rules (style, damageRatio, itemFrequency, customFighters, etc.)
+				// so Launcher Custom Rulesets preserve Custom Specials (#393) and all rule toggles!
+				uint8_t style = 1u; // Stock
+				{
+					std::string styleStr = ToLowerAscii(getStrFrom(rulesObj, "style"));
+					if (styleStr.empty()) styleStr = ToLowerAscii(getStrFrom(&obj, "style"));
+					if (styleStr == "time")
+						style = 0u;
+					else if (styleStr == "stock")
+						style = 1u;
+					else if (styleStr == "coin")
+						style = 2u;
+					else
+					{
+						bool fStyleNum = false;
+						uint32_t sNum = getU32From(rulesObj, "style", 1u, &fStyleNum);
+						if (!fStyleNum) sNum = getU32From(&obj, "style", 1u, &fStyleNum);
+						if (fStyleNum && sNum <= 2u)
+							style = static_cast<uint8_t>(sNum);
+					}
+				}
+
+				uint8_t damageRatio = 10u;
+				{
+					auto parseDamageRatio = [](const picojson::object* src, const char* k, uint8_t& out) -> bool {
+						if (!src) return false;
+						auto it = src->find(k);
+						if (it == src->end() || !it->second.is<double>()) return false;
+						const double v = it->second.get<double>();
+						if (!std::isfinite(v) || v <= 0.0) return false;
+						const long scaled = (v <= 3.0) ? std::lround(v * 10.0) : std::lround(v);
+						out = static_cast<uint8_t>(std::clamp<long>(scaled, 5L, 20L));
+						return true;
+					};
+					if (!parseDamageRatio(rulesObj, "damageRatio", damageRatio))
+						(void)parseDamageRatio(&obj, "damageRatio", damageRatio);
+				}
+
+				bool fItemFreq = false;
+				uint32_t itemFreqRaw = getU32From(rulesObj, "itemFrequency", 0u, &fItemFreq);
+				if (!fItemFreq) itemFreqRaw = getU32From(&obj, "itemFrequency", 0u, &fItemFreq);
+				const uint8_t itemFrequency = static_cast<uint8_t>(std::min<uint32_t>(itemFreqRaw, 3u));
+
+				bool fHaz = false;
+				bool hazards = getBoolFrom(rulesObj, "hazards", false, &fHaz);
+				if (!fHaz) hazards = getBoolFrom(&obj, "hazards", false, &fHaz);
+
+				bool fScore = false;
+				bool scoreDisplay = getBoolFrom(rulesObj, "scoreDisplay", false, &fScore);
+				if (!fScore) scoreDisplay = getBoolFrom(&obj, "scoreDisplay", false, &fScore);
+
+				bool fGauge = false;
+				bool damageGauge = getBoolFrom(rulesObj, "damageGauge", true, &fGauge);
+				if (!fGauge) damageGauge = getBoolFrom(&obj, "damageGauge", true, &fGauge);
+
+				bool fStockCtrl = false;
+				bool stockControl = getBoolFrom(rulesObj, "stockControl", false, &fStockCtrl);
+				if (!fStockCtrl) stockControl = getBoolFrom(&obj, "stockControl", false, &fStockCtrl);
+
+				bool fCustom = false;
+				bool customFighters = getBoolFrom(rulesObj, "customFighters", false, &fCustom);
+				if (!fCustom) customFighters = getBoolFrom(rulesObj, "custom_fighters", false, &fCustom);
+				if (!fCustom) customFighters = getBoolFrom(rulesObj, "customSpecials", false, &fCustom);
+				if (!fCustom) customFighters = getBoolFrom(rulesObj, "custom_specials", false, &fCustom);
+				if (!fCustom) customFighters = getBoolFrom(&obj, "customFighters", false, &fCustom);
+				if (!fCustom) customFighters = getBoolFrom(&obj, "custom_fighters", false, &fCustom);
+				if (!fCustom) customFighters = getBoolFrom(&obj, "customSpecials", false, &fCustom);
+				if (!fCustom) customFighters = getBoolFrom(&obj, "custom_specials", false, &fCustom);
+
 				bool fHc = false;
 				bool handicap = getBoolFrom(rulesObj, "handicap", false, &fHc);
 				if (!fHc) handicap = getBoolFrom(&obj, "handicap", false, &fHc);
@@ -1371,6 +1453,15 @@ namespace ForGloryOnline::CoreBackend
 					stageChoice.c_str(), starters, counterpicks, strikes, bans, dsr);
 				def.entry.version = version;
 				def.ruleset.version = version;
+				def.ruleset.alternateStages = alternateStages;
+				def.rules.style = style;
+				def.rules.damageRatio = damageRatio;
+				def.rules.itemFrequency = itemFrequency;
+				def.rules.hazards = hazards;
+				def.rules.scoreDisplay = scoreDisplay;
+				def.rules.damageGauge = damageGauge;
+				def.rules.stockControl = stockControl;
+				def.rules.customFighters = customFighters;
 				def.modKey = entryModKey;
 				def.omegaStages = std::move(omegaStages);
 				def.ruleset.omegaStages = def.omegaStages;
@@ -2003,7 +2094,8 @@ namespace ForGloryOnline::CoreBackend
 					}
 					else
 					{
-						(void)ParseCustomRulesetEntry(obj, g_roomRulesetCatalog, activeModKey);
+						const std::string stemFb = path.stem().string();
+						(void)ParseCustomRulesetEntry(obj, g_roomRulesetCatalog, activeModKey, nullptr, stemFb);
 					}
 				}
 			};
@@ -2052,7 +2144,7 @@ namespace ForGloryOnline::CoreBackend
 				return false;
 			const std::string activeModKey = ActiveModRulesetKeyLocked();
 			RoomRulesetDefinition parsed{};
-			if (!ParseCustomRulesetEntry(v.get<picojson::object>(), g_roomRulesetCatalog, activeModKey, &parsed))
+			if (!ParseCustomRulesetEntry(v.get<picojson::object>(), g_roomRulesetCatalog, activeModKey, &parsed, "LOCAL"))
 				return false;
 			g_room.ruleset = parsed.ruleset;
 			g_room.rules = parsed.rules;
@@ -2771,7 +2863,7 @@ namespace ForGloryOnline::CoreBackend
 								g_room.rules.style = s4rxCfg.style;
 								g_room.rules.scoreDisplay = s4rxCfg.score_display;
 								g_room.rules.damageGauge = s4rxCfg.damage_gauge;
-								g_room.rules.customFighters = s4rxCfg.custom_specials || s4rr.custom_specials;
+								g_room.rules.customFighters = s4rxCfg.custom_specials;
 								g_room.ruleset.bans = s4rxCfg.bans;
 								g_room.ruleset.dsr = s4rxCfg.dsr;
 								if (!s4rxCfg.starters.empty())

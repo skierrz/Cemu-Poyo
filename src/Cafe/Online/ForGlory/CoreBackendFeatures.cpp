@@ -1497,6 +1497,16 @@ namespace ForGloryOnline::CoreBackend
 		{
 			if (!g_stage.active)
 				return;
+			const bool bayoActive = (g_stage.bayoClausePickerSide == 0 || g_stage.bayoClausePickerSide == 1) &&
+			                        !g_stage.teamsPlan.valid && !g_stage.anyonePicks && !g_stage.freePickAllStages;
+			if (bayoActive)
+			{
+				g_stage.stepIdx = 0u;
+				g_stage.stepRemaining = 1u;
+				g_stage.currentActor = g_stage.bayoClausePickerSide;
+				g_stage.struck.clear();
+				return;
+			}
 			const auto& pool = (g_stage.game == 1u) ? g_stage.starters : g_stage.counterpicks;
 			if (pool.empty())
 			{
@@ -1579,21 +1589,40 @@ namespace ForGloryOnline::CoreBackend
 			v.alternateStages = g_stage.alternateStages;
 			v.freePickAllStages = g_stage.freePickAllStages;
 			v.isDoubles = g_stage.isDoubles || g_stage.teamsPlan.valid;
+			const bool bayoActive = (g_stage.bayoClausePickerSide == 0 || g_stage.bayoClausePickerSide == 1) &&
+			                        !g_stage.teamsPlan.valid && !g_stage.anyonePicks && !g_stage.freePickAllStages;
+			v.bayoClauseActive = bayoActive;
 			v.omegaStages = g_stage.omegaStages;
 			v.linkedStages = g_stage.linkedStages;
 			v.dsrMode = static_cast<uint8_t>(g_stage.dsrMode);
 			v.struck = g_stage.struck;
 			v.decidedStage = g_stage.decidedStage;
-			v.page = (g_stage.game == 1u) ? g_stage.starters : g_stage.counterpicks;
-			if (g_stage.game > 1u && !g_stage.freePickAllStages)
+			if (bayoActive)
 			{
+				auto appendUnique = [&](uint8_t sid) {
+					if (std::find(v.page.begin(), v.page.end(), sid) == v.page.end())
+						v.page.push_back(sid);
+				};
+				for (uint8_t s : g_stage.starters)
+					appendUnique(s);
+				for (uint8_t c : g_stage.counterpicks)
+					appendUnique(c);
 				for (uint8_t om : g_stage.omegaStages)
+					appendUnique(om);
+			}
+			else
+			{
+				v.page = (g_stage.game == 1u) ? g_stage.starters : g_stage.counterpicks;
+				if (g_stage.game > 1u && !g_stage.freePickAllStages)
 				{
-					if (std::find(v.page.begin(), v.page.end(), om) == v.page.end())
-						v.page.push_back(om);
+					for (uint8_t om : g_stage.omegaStages)
+					{
+						if (std::find(v.page.begin(), v.page.end(), om) == v.page.end())
+							v.page.push_back(om);
+					}
 				}
 			}
-			if (g_stage.stepIdx > 0u || g_stage.bans == 0u)
+			if (!bayoActive && (g_stage.stepIdx > 0u || g_stage.bans == 0u))
 				ComputeDsrLockedForSideLocked(g_stage.currentActor, v.dsrLocked);
 			for (uint8_t s : v.page)
 			{
@@ -1644,7 +1673,12 @@ namespace ForGloryOnline::CoreBackend
 				v.myTurn = g_stage.anyonePicks || (g_stage.currentActor == g_stage.localPort);
 			}
 			v.count = g_stage.stepRemaining;
-			if (g_stage.game == 1u && !g_stage.anyonePicks && !g_stage.strikePattern.empty())
+			if (bayoActive)
+			{
+				v.type = BrawlOnlineCore::StageStepType::Pick;
+				v.isStriking = false;
+			}
+			else if (g_stage.game == 1u && !g_stage.anyonePicks && !g_stage.strikePattern.empty())
 			{
 				v.type = BrawlOnlineCore::StageStepType::Strike;
 				v.isStriking = true;
@@ -1681,6 +1715,7 @@ namespace ForGloryOnline::CoreBackend
 			g_stage.winnerPrev = winnerSide;
 			++g_stage.game;
 			g_stage.stepIdx = 0u;
+			g_stage.bayoClausePickerSide = -1;
 			g_stage.struck.clear();
 			g_stage.actions.clear();
 			g_stage.decidedStage = 0xFFFFu;
@@ -2214,6 +2249,19 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_stage.active = true;
 		Detail::g_stage.decidedStage = stageId;
 		(void)stageForm;
+	}
+
+	void StageSetupSetBayoClause(int pickerSide)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_stage.active || Detail::g_stage.decidedStage != 0xFFFFu)
+			return;
+		if (!Detail::g_stage.actions.empty() || !Detail::g_stage.struck.empty())
+			return;
+		const int norm = (pickerSide == 0 || pickerSide == 1) ? pickerSide : -1;
+		Detail::g_stage.bayoClausePickerSide = norm;
+		Detail::RebuildStageStepLocked();
+		Detail::g_stage.stepStartSteady = std::chrono::steady_clock::now();
 	}
 
 	void StageSetupRefreshStepTimer()

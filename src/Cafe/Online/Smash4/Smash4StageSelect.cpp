@@ -494,6 +494,8 @@ namespace Smash4Online::Detail
 		}
 		if (ss.type == BrawlOnlineCore::StageStepType::Pick)
 		{
+			if (ss.bayoClauseActive)
+				return ss.myTurn ? "Bayo Clause: Pick any stage" : "Opponent picking any stage (Bayo Clause)";
 			if (ss.myTurn)
 				std::snprintf(buf, sizeof(buf), "%s: Pick Stage", actor);
 			else
@@ -2104,10 +2106,17 @@ namespace Smash4Online
 					effCps.push_back(c);
 			}
 
+			const bool isVanillaRanked1v1 =
+				setup.rankedMode && !setup.teamBattle && !inRoom &&
+				!Is4xmSssCompactHeader() &&
+				(gameSlug == "smash4") &&
+				(ForGloryOnline::CoreBackend::GetActiveModName().empty() ||
+				 ForGloryOnline::CoreBackend::GetActiveModName() == "vanilla");
 			if (effStarters.empty() && effCps.empty())
 			{
 				auto cfg = offRuleset.to_ranked_stage_ruleset_config(inRoom ? 1 : -1);
 				cfg.allow_omega_fd_alias = (!setup.rankedMode) && ss.alternateStages;
+				cfg.enable_bayo_stage_clause = isVanillaRanked1v1;
 				return cfg;
 			}
 
@@ -2142,6 +2151,7 @@ namespace Smash4Online
 			// Owner-locked policy: Ranked NEVER allows dynamic Omega toggling; Rooms allow Y-toggle
 			// on Pick ONLY when alternateStages is enabled.
 			cfg.allow_omega_fd_alias = (!setup.rankedMode) && ss.alternateStages;
+			cfg.enable_bayo_stage_clause = isVanillaRanked1v1;
 			cfg.require_post_pick_char_counterpick = false;
 			if (inRoom && rr.stageChoice == 2u && !rr.strikes.empty())
 				cfg.strike_pattern = rr.strikes;
@@ -2569,6 +2579,24 @@ namespace Smash4Online
 				ForGloryOnline::CoreBackend::StageSetupConfigureTeams2v2(teamsPlan);
 		}
 #endif
+		{
+			bool nonVanillaMod = Is4xmSssCompactHeader();
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (!nonVanillaMod && IsForGloryMode())
+			{
+				const std::string slug = ForGloryOnline::CoreBackend::ResolveActiveOfficialGameSlug();
+				const std::string modName = ForGloryOnline::CoreBackend::GetActiveModName();
+				nonVanillaMod = (slug != "smash4") || (!modName.empty() && modName != "vanilla");
+			}
+#endif
+			const bool isVanillaRanked1v1 =
+				setup.rankedMode && !setup.teamBattle && !effectiveInRoom && !nonVanillaMod;
+			const uint8_t effP1Fid = ShouldShowSssCardAsRandom(setup.players[0]) ? 0u : setup.players[0].fighterId;
+			const uint8_t effP2Fid = ShouldShowSssCardAsRandom(setup.players[1]) ? 0u : setup.players[1].fighterId;
+			const int bayoPickerSide = ResolveVanillaRankedBayoClausePickerSide(
+				isVanillaRanked1v1, effP1Fid, effP2Fid);
+			BrawlOnlineCore::StageSetupSetBayoClause(bayoPickerSide);
+		}
 		BrawlOnlineCore::StageSetupRefreshStepTimer();
 		s_sssPeerTimeout.Reset();
 		const auto ss = BrawlOnlineCore::StageSetupCurrent();

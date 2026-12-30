@@ -15,6 +15,7 @@
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#include "smash4_online/guest_layout.h"
 #endif
 
 namespace Smash4Online::Detail
@@ -2061,6 +2062,162 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
+	// 0.3.30 Competitive Stock-mode TIME! tiebreak (USA v304 BattleController::ComputeMatchRanks 0x02FD4A48):
+	// Runs right after retail ranking inside BattleController::OnMatchEnd (0x02FD6420), strictly
+	// BEFORE BattleController::NeedsSuddenDeath (0x02FD1934) and MatchResult::FinalizeWinner (0x02FD5158).
+	// When stocks are tied on TIME! (endReason == 1) in Ranked / competitive modes, awards the win to
+	// the lower displayed integer percent (or lower summed surviving team percent in 2v2 Teams) inside
+	// CoW-tracked MatchResult MEM2 so retail Smash 4 cleanly skips Sudden Death across both peers,
+	// replays (sim_version >= 4), live spectate, and Ranked Elo reporting.
+	PoyoBridge::GuestHookAction HookComputeMatchRanks(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		const uint32_t bcPtr = ctx.gpr[3];
+		PoyoBridge::CallOriginal(ctx);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (g_state.load(std::memory_order_relaxed) != State::InMatchRollback || bcPtr < 0x10000000u)
+			return PoyoBridge::GuestHookAction::Return;
+
+		bool applyTiebreak = false;
+		{
+			const bool isReplay = Rollback::IsReplayPlaybackActive();
+			const uint32_t replaySimVer = isReplay ? GetActiveReplaySimVersion() : smash4_online::kSm4RepSimVersion;
+			std::lock_guard lk(g_mtx);
+			applyTiebreak = ShouldApplyCompetitiveTimeoutTiebreakNow(
+				g_activeSetup.competitiveTimeoutTiebreak || g_activeSetup.rankedMode,
+				isReplay,
+				replaySimVer);
+		}
+		if (!applyTiebreak)
+			return PoyoBridge::GuestHookAction::Return;
+
+		if (!memory_isAddressRangeAccessible(bcPtr + kBattleCtrlRuleSetupPtrOff, 4u) ||
+		    !memory_isAddressRangeAccessible(bcPtr + kBattleCtrlMatchResultPtrOff, 4u))
+		{
+			return PoyoBridge::GuestHookAction::Return;
+		}
+		const uint32_t ruleSetupPtr = ReadBE32(bcPtr + kBattleCtrlRuleSetupPtrOff);
+		const uint32_t mrPtr = ReadBE32(bcPtr + kBattleCtrlMatchResultPtrOff);
+		namespace gl = smash4_online::guest_layout;
+		if (ruleSetupPtr < 0x10000000u || mrPtr < 0x10000000u ||
+		    !memory_isAddressRangeAccessible(ruleSetupPtr + gl::kMatchRuleSetupInSdOff, 4u) ||
+		    !memory_isAddressRangeAccessible(mrPtr, 0x28u) ||
+		    !memory_isAddressRangeAccessible(mrPtr + gl::kMatchResultEndReasonOff, 1u))
+		{
+			return PoyoBridge::GuestHookAction::Return;
+		}
+
+		gl::CompetitiveTimeoutTiebreakInput in{};
+		in.enabled = true;
+		in.match_style = ReadU8(mrPtr + gl::kMatchResultStyleOff);
+		in.is_team_battle = (ReadU8(mrPtr + gl::kMatchResultIsTeamOff) != 0u);
+		in.num_winners = ReadU8(mrPtr + gl::kMatchResultNumWinnersOff);
+		in.num_win_teams = ReadU8(mrPtr + gl::kMatchResultNumWinTeamsOff);
+		in.end_reason = ReadU8(mrPtr + gl::kMatchResultEndReasonOff);
+		in.in_sudden_death = ReadBE32(ruleSetupPtr + gl::kMatchRuleSetupInSdOff);
+
+		const uint32_t fmPtr = memory_isAddressRangeAccessible(kVaFighterManagerPtr, 4u)
+			? ReadBE32(kVaFighterManagerPtr)
+			: 0u;
+		for (uint32_t s = 0u; s < 8u; ++s)
+		{
+			const uint32_t pbase = mrPtr + gl::kMatchResultPlayersOff +
+			                       s * static_cast<uint32_t>(gl::kMatchResultPlayerStride);
+			if (!memory_isAddressRangeAccessible(pbase, 0x18u))
+				break;
+			const int8_t kind = static_cast<int8_t>(ReadU8(pbase + gl::kMatchResultPlayerKindOff));
+			if (kind == 2)
+				continue;
+			auto& sl = in.slots[s];
+			sl.active = true;
+			sl.team_id = ReadU8(pbase + gl::kMatchResultPlayerTeamIdOff);
+			sl.stamina_mode = (ReadU8(pbase + gl::kMatchResultPlayerStaminaFlagOff) != 0u);
+			sl.rank_raw = ReadU8(pbase + gl::kMatchResultPlayerRankRawOff);
+			sl.rank_final = ReadU8(pbase + gl::kMatchResultPlayerRankFinalOff);
+			sl.stocks = static_cast<int8_t>(ReadU8(pbase + gl::kMatchResultPlayerStocksOff));
+			if (fmPtr >= 0x10000000u &&
+			    memory_isAddressRangeAccessible(fmPtr + gl::kFighterMgrEntriesOff + s * 4u, 4u))
+			{
+				const uint32_t entry = ReadBE32(fmPtr + gl::kFighterMgrEntriesOff + s * 4u);
+				if (entry >= 0x10000000u &&
+				    memory_isAddressRangeAccessible(entry + gl::kFighterEntryStocksOff, 4u) &&
+				    memory_isAddressRangeAccessible(entry + gl::kFighterEntryUseAltDamageOff, 1u))
+				{
+					sl.stocks = static_cast<int32_t>(ReadBE32(entry + gl::kFighterEntryStocksOff));
+					const bool useAlt = (ReadU8(entry + gl::kFighterEntryUseAltDamageOff) != 0u);
+					const uint32_t dmgOff = useAlt ? gl::kFighterEntryDamageAltOff
+					                               : gl::kFighterEntryDamageMainOff;
+					const uint32_t dmgBits = ReadBE32(entry + dmgOff);
+					float dmg = 0.0f;
+					std::memcpy(&dmg, &dmgBits, sizeof(dmg));
+					sl.damage = dmg;
+				}
+			}
+		}
+		if (in.is_team_battle &&
+		    memory_isAddressRangeAccessible(mrPtr + gl::kMatchResultTeamsOff, 4u * gl::kMatchResultTeamStride))
+		{
+			for (uint32_t t = 0u; t < 4u; ++t)
+			{
+				const uint32_t tbase = mrPtr + gl::kMatchResultTeamsOff +
+				                       t * gl::kMatchResultTeamStride;
+				in.team_active[t] = (ReadU8(tbase + gl::kMatchResultTeamActiveOff) != 0u);
+				in.team_rank_raw[t] = ReadU8(tbase + gl::kMatchResultTeamRankRawOff);
+				in.team_rank_final[t] = ReadU8(tbase + gl::kMatchResultTeamRankFinalOff);
+			}
+		}
+
+		const auto res = gl::resolve_competitive_stock_timeout_tiebreak(in);
+		if (!res.resolved)
+			return PoyoBridge::GuestHookAction::Return;
+
+		auto cowWriteU8 = [](uint32_t va, uint8_t val) noexcept {
+			if (!IsGuestWritable(va, 1u))
+				return;
+			uint8_t* p = memory_getPointerFromVirtualOffset(va);
+			Rollback::EnsureWritable(p, 1u);
+			*p = val;
+		};
+		cowWriteU8(mrPtr + gl::kMatchResultNumWinnersOff, res.new_num_winners);
+		cowWriteU8(mrPtr + gl::kMatchResultMaxPlayerRankOff, res.new_max_player_rank);
+		cowWriteU8(mrPtr + gl::kMatchResultWinnerSlotsOff, res.winner_slot);
+		for (uint32_t s = 0u; s < 8u; ++s)
+		{
+			if (!in.slots[s].active)
+				continue;
+			const uint32_t pbase = mrPtr + gl::kMatchResultPlayersOff +
+			                       s * static_cast<uint32_t>(gl::kMatchResultPlayerStride);
+			cowWriteU8(pbase + gl::kMatchResultPlayerRankRawOff, res.new_player_rank_raw[s]);
+			cowWriteU8(pbase + gl::kMatchResultPlayerRankFinalOff, res.new_player_rank_final[s]);
+		}
+		if (res.is_team_battle)
+		{
+			cowWriteU8(mrPtr + gl::kMatchResultNumWinTeamsOff, res.new_num_win_teams);
+			cowWriteU8(mrPtr + gl::kMatchResultMaxTeamRankOff, res.new_max_team_rank);
+			cowWriteU8(mrPtr + gl::kMatchResultWinnerTeamsOff, res.winner_team);
+			for (uint32_t t = 0u; t < 4u; ++t)
+			{
+				if (!in.team_active[t])
+					continue;
+				const uint32_t tbase = mrPtr + gl::kMatchResultTeamsOff +
+				                       t * gl::kMatchResultTeamStride;
+				cowWriteU8(tbase + gl::kMatchResultTeamRankRawOff, res.new_team_rank_raw[t]);
+				cowWriteU8(tbase + gl::kMatchResultTeamRankFinalOff, res.new_team_rank_final[t]);
+			}
+		}
+		if (!Rollback::IsResimulating())
+		{
+			cemuLog_log(LogType::Force,
+				"[Smash4Online] Competitive Stock TIME! tiebreak resolved (team={}, winnerSlot={}, winnerTeam={}, winPct={}%, oppPct={}%) -> Sudden Death skipped",
+				res.is_team_battle ? 1 : 0,
+				static_cast<unsigned>(res.winner_slot),
+				static_cast<unsigned>(res.winner_team),
+				res.winner_percent,
+				res.runner_up_percent);
+		}
+#endif
+		return PoyoBridge::GuestHookAction::Return;
+	}
+
 	PoyoBridge::GuestHookAction HookFinalizeWinner(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		PoyoBridge::CallOriginal(ctx);
@@ -2511,6 +2668,7 @@ namespace Smash4Online::Detail
 			uint8_t remCid = 0u;
 			uint32_t remMiiSlot = ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
 			uint8_t remRoomHcIdx = 0u;
+			bool roomCustomFightersRet = false;
 			{
 				std::lock_guard lk(g_mtx);
 				stayPairedActive = (g_pairedRematchState != PairedRematchState::Idle);
@@ -2519,6 +2677,7 @@ namespace Smash4Online::Detail
 				remCid = g_rememberedCostumeId;
 				remMiiSlot = g_rememberedMiiSlot;
 				remRoomHcIdx = g_rememberedRoomHandicapIdx;
+				roomCustomFightersRet = ResolveEffectiveRoomCustomFighters(inRoomNow, g_roomRules.customFighters);
 			}
 			const bool wasAbortReturn = g_abortingToCss.load(std::memory_order_acquire);
 			(void)stayPairedActive;
@@ -2576,7 +2735,7 @@ namespace Smash4Online::Detail
 						WriteU8(sbOther + 0x18u + 0x07u, oFid);
 						WriteU8(sbOther + 0x18u + 0x08u, oCid);
 						WriteU8(sbOther + 0x18u + 0x09u, static_cast<uint8_t>(s));
-						ClearNonMiiCssSlotCustomMoveFields(sbOther, oKind, oFid);
+						ClearNonMiiCssSlotCustomMoveFields(sbOther, oKind, oFid, roomCustomFightersRet);
 					}
 					WriteLocalCssSlotNameTagUtf16Be(s, {});
 				}
@@ -2634,7 +2793,7 @@ namespace Smash4Online::Detail
 				}
 				else
 				{
-					ClearNonMiiCssSlotCustomMoveFields(sb0, (resetFid == 0xFFu) ? 1u : 2u, resetFid);
+					ClearNonMiiCssSlotCustomMoveFields(sb0, (resetFid == 0xFFu) ? 1u : 2u, resetFid, roomCustomFightersRet);
 				}
 			}
 			// Preserve clamped Room/Direct handicap across post-match return; zero strictly outside handicap-enabled modes.
@@ -3305,6 +3464,8 @@ namespace Smash4Online
 		if (PoyoBridge::VerifyGuestSig4(0x02FC5D54u, { 0x9421FFC0u, 0xBF210024u, 0x7C0802A6u, 0x7C7E1B78u }))
 			PoyoBridge::RegisterGuestHook(0x02FC5D54u, &HookMeleePauseUnpaused, nullptr, true);
 		// Layer A/C Phase 4: MatchResult winner finalization, BattleController end & LRAS/abort hooks
+		if (PoyoBridge::VerifyGuestSig4(kVaBattleControllerComputeMatchRanks, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x90010014u }))
+			PoyoBridge::RegisterGuestHook(kVaBattleControllerComputeMatchRanks, &HookComputeMatchRanks, nullptr, false);
 		if (PoyoBridge::VerifyGuestSig4(0x02FD5158u, { 0x7C0802A6u, 0x9421FFE8u, 0x93A1000Cu, 0x93C10010u }))
 			PoyoBridge::RegisterGuestHook(0x02FD5158u, &HookFinalizeWinner, nullptr, false);
 		if (PoyoBridge::VerifyGuestSig4(0x02FD6420u, { 0x9421FFE0u, 0xBF61000Cu, 0x7C0802A6u, 0x7C7F1B78u }))

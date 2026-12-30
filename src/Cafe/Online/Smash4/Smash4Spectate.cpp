@@ -1692,6 +1692,14 @@ namespace Smash4Spectate
 		outSetup.autoSkipResults = true;
 		outSetup.saltyRunback = false;
 		outSetup.rankedMode = false;
+		outSetup.competitiveTimeoutTiebreak = Smash4Online::ShouldUseCompetitiveTimeoutTiebreak(
+			/*isOnlineMatch=*/true,
+			s4ms.mode == smash4_online::kMatchModeRanked,
+			s4ms.mode == smash4_online::kMatchModeRoom || s4ms.mode == smash4_online::kMatchModeRoomSet,
+			s4ms.mode == smash4_online::kMatchModeUnranked || s4ms.mode == smash4_online::kMatchModeDirect,
+			s4ms.mode == smash4_online::kMatchModeRoomSet ? 3u : 0u,
+			outSetup.teamBattle,
+			static_cast<uint8_t>(s4ms.players.size()));
 		outSetup.startNetSession = false;
 		outSetup.matchSeed = s4ms.match_seed;
 
@@ -1706,6 +1714,8 @@ namespace Smash4Spectate
 			{
 				hasMetaObj = true;
 				const auto& mo = parsedMeta.get<picojson::object>();
+				if (auto it = mo.find("competitiveTimeoutTiebreak"); it != mo.end() && it->second.is<bool>())
+					outSetup.competitiveTimeoutTiebreak = it->second.get<bool>();
 				if (auto it = mo.find("isMod"); it != mo.end() && it->second.is<bool>() && it->second.get<bool>())
 					allowModKeyConfig = true;
 				if (auto it = mo.find("modKey"); it != mo.end() && it->second.is<std::string>())

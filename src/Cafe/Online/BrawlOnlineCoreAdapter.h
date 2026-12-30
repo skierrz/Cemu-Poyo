@@ -351,6 +351,7 @@ namespace BrawlOnlineCore
 		bool alternateStages = false;
 		bool freePickAllStages = false;
 		bool isDoubles = false;
+		bool bayoClauseActive = false;
 		std::vector<uint8_t> omegaStages;
 		std::vector<std::vector<uint8_t>> linkedStages;
 		uint8_t dsrMode = 1u; // 0=None, 1=Modified(mDSR), 2=Full
@@ -385,6 +386,7 @@ namespace BrawlOnlineCore
 	void StageSetupOnGameResult(uint8_t winnerPort, uint16_t stageId);
 	void StageSetupOnGameNotCounted();
 	void StageSetupOnGameDesyncRestart(uint16_t stageId, uint8_t stageForm = 0u);
+	void StageSetupSetBayoClause(int pickerSide);
 	void StageSetupRefreshStepTimer();
 	StageSetupView StageSetupCurrent();
 

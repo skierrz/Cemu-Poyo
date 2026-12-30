@@ -1669,6 +1669,26 @@ namespace Smash4Online::Detail
 		s.autoSkipResults = ResolveDefaultAutoSkipResults();
 		s.saltyRunback = false;
 		s.rankedMode = (!inRoom && ho.mode == BrawlOnlineCore::SearchMode::Ranked);
+		{
+			uint8_t activeSlotCount = 0u;
+			for (const auto& p : ho.players)
+			{
+				if (p.slot >= 0 && p.slot < 8)
+					++activeSlotCount;
+			}
+			const uint8_t roomBestOf = inRoom ? NormalizeRoomBestOf(rm.ruleset.bestOf) : 0u;
+			const bool isCompetitiveQueueOrDirect =
+				(ho.mode == BrawlOnlineCore::SearchMode::Unranked ||
+				 ho.mode == BrawlOnlineCore::SearchMode::Direct);
+			s.competitiveTimeoutTiebreak = ShouldUseCompetitiveTimeoutTiebreak(
+				/*isOnlineMatch=*/true,
+				s.rankedMode,
+				inRoom,
+				isCompetitiveQueueOrDirect,
+				roomBestOf,
+				s.teamBattle,
+				activeSlotCount);
+		}
 		s.startNetSession = true;
 		s.allowCustomMiiSize = GetActiveOnlineCustomMiiSize();
 		s.customSpecialsEnabled = ResolveEffectiveRoomCustomFighters(inRoom, rules.customFighters);

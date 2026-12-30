@@ -1595,6 +1595,12 @@ namespace BrawlOnlineCore
 #endif
 	}
 
+	void StageSetupSetBayoClause(int pickerSide)
+	{
+		FORGLORY_DELEGATE_VOID(StageSetupSetBayoClause, pickerSide);
+		(void)pickerSide;
+	}
+
 	void StageSetupRefreshStepTimer()
 	{
 		FORGLORY_DELEGATE_VOID(StageSetupRefreshStepTimer);

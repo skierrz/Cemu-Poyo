@@ -22046,6 +22046,169 @@ namespace
 
 		std::printf("  [PASS] Suite 90: 0.3.30 Cloud Tag Boot RAM Seed, +0x40F4 Rumble Sync & Classic A+B Smash 0x80\n");
 	}
+
+	// Suite 91: 0.3.30 Competitive Stock TIME! Tiebreak (Bacon P0), Supernova Bayonetta Stage Clause
+	//           (javi/average P1), and Launcher Custom Rulesets Custom Fighters (Keldeo #393 P1).
+	void TestV0330RankedTimeoutBayoClauseAndCustomRulesets()
+	{
+		// ---- 1. Competitive Stock TIME! tiebreak policy & Replay/Spectate sim_version parity ----
+		{
+			// Ranked, Unranked, Direct, and Room Sets (Bo3+ 1v1 or Teams) enable tiebreak;
+			// Room 4P FFA, Free-Play Rooms, and Offline Local Smash keep retail Sudden Death intact.
+			BFG_CHECK(Smash4Online::ShouldUseCompetitiveTimeoutTiebreak(true, true, false, false, 0u, false, 2u));
+			BFG_CHECK(Smash4Online::ShouldUseCompetitiveTimeoutTiebreak(true, false, false, true, 0u, false, 2u));
+			BFG_CHECK(Smash4Online::ShouldUseCompetitiveTimeoutTiebreak(true, false, false, true, 0u, true, 4u));
+			BFG_CHECK(Smash4Online::ShouldUseCompetitiveTimeoutTiebreak(true, false, true, false, 3u, false, 2u));
+			BFG_CHECK(Smash4Online::ShouldUseCompetitiveTimeoutTiebreak(true, false, true, false, 5u, true, 4u));
+			BFG_CHECK(!Smash4Online::ShouldUseCompetitiveTimeoutTiebreak(true, false, true, false, 3u, false, 4u));
+			BFG_CHECK(!Smash4Online::ShouldUseCompetitiveTimeoutTiebreak(true, false, true, false, 0u, false, 2u));
+			BFG_CHECK(!Smash4Online::ShouldUseCompetitiveTimeoutTiebreak(false, false, false, false, 0u, false, 2u));
+
+			// Replay playback gates on sim_version >= 4 so 0.3.25..0.3.29 replays stay bit-exact.
+			BFG_CHECK(Smash4Online::ShouldApplyCompetitiveTimeoutTiebreakNow(true, false, 0u));
+			BFG_CHECK(!Smash4Online::ShouldApplyCompetitiveTimeoutTiebreakNow(false, false, 0u));
+			BFG_CHECK(!Smash4Online::ShouldApplyCompetitiveTimeoutTiebreakNow(true, true, 2u));
+			BFG_CHECK(!Smash4Online::ShouldApplyCompetitiveTimeoutTiebreakNow(true, true, 3u));
+			BFG_CHECK(Smash4Online::ShouldApplyCompetitiveTimeoutTiebreakNow(true, true, 4u));
+			BFG_CHECK(!Smash4Online::ShouldApplyCompetitiveTimeoutTiebreakNow(false, true, 4u));
+		}
+
+		// ---- 2. Supernova Bayonetta Stage Clause (Vanilla Ranked 1v1 G1 + G2+ + Bayo Ditto + Switch-Off) ----
+		{
+			BFG_CHECK(Smash4Online::Addresses::kBayonettaFighterId == 57u);
+			BFG_CHECK(Smash4Online::ResolveVanillaRankedBayoClausePickerSide(true, 57u, 18u) == 1);
+			BFG_CHECK(Smash4Online::ResolveVanillaRankedBayoClausePickerSide(true, 18u, 57u) == 0);
+			BFG_CHECK(Smash4Online::ResolveVanillaRankedBayoClausePickerSide(true, 57u, 57u) == -1);
+			BFG_CHECK(Smash4Online::ResolveVanillaRankedBayoClausePickerSide(true, 4u, 18u) == -1);
+			BFG_CHECK(Smash4Online::ResolveVanillaRankedBayoClausePickerSide(false, 57u, 18u) == -1);
+
+			// Game 1 Bayo Clause: P1 picked Bayo -> P2 (side 1) picks ANY legal Ranked stage (including DL64=48 & Omega Wily=43).
+			ForGloryOnline::CoreBackend::StageSetupBegin(/*localPort=*/1,
+				{ 1u, 2u, 30u, 29u, 20u },
+				{ 48u, 43u, 31u, 49u });
+			ForGloryOnline::CoreBackend::StageSetupSetBayoClause(1);
+			const auto g1View = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(g1View.active);
+			BFG_CHECK(g1View.bayoClauseActive);
+			BFG_CHECK(g1View.type == BrawlOnlineCore::StageStepType::Pick);
+			BFG_CHECK(!g1View.isStriking);
+			BFG_CHECK(g1View.actorSlot == 1);
+			BFG_CHECK(g1View.myTurn);
+			BFG_CHECK(g1View.dsrLocked.empty());
+			BFG_CHECK(std::find(g1View.selectable.begin(), g1View.selectable.end(), static_cast<uint8_t>(48u)) != g1View.selectable.end());
+			BFG_CHECK(std::find(g1View.selectable.begin(), g1View.selectable.end(), static_cast<uint8_t>(43u)) != g1View.selectable.end());
+			// P2 picks Dream Land 64 (48) directly on Game 1!
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(48u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupCurrent().decidedStage == 48u);
+
+			// Game 2 Bayo Clause: P2 WON Game 1 on DL64 (48), P1 stays Bayo -> P2 STILL picks any stage ignoring mDSR!
+			ForGloryOnline::CoreBackend::StageSetupOnGameResult(/*winnerPort=*/1u, 48u);
+			ForGloryOnline::CoreBackend::StageSetupSetBayoClause(1);
+			const auto g2View = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(g2View.bayoClauseActive);
+			BFG_CHECK(g2View.type == BrawlOnlineCore::StageStepType::Pick);
+			BFG_CHECK(g2View.actorSlot == 1);
+			BFG_CHECK(g2View.dsrLocked.empty());
+			BFG_CHECK(std::find(g2View.selectable.begin(), g2View.selectable.end(), static_cast<uint8_t>(48u)) != g2View.selectable.end());
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupAct(48u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupCurrent().decidedStage == 48u);
+
+			// Game 3: P1 switches OFF Bayo -> Bayo Clause cleared, normal Winner Ban resumes,
+			// and P2's mDSR history (DL64=48 + linked BF=1) is preserved!
+			ForGloryOnline::CoreBackend::StageSetupOnGameResult(/*winnerPort=*/0u, 30u);
+			ForGloryOnline::CoreBackend::StageSetupSetBayoClause(-1);
+			const auto g3Ban = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(!g3Ban.bayoClauseActive);
+			BFG_CHECK(g3Ban.type == BrawlOnlineCore::StageStepType::Ban);
+			BFG_CHECK(g3Ban.actorSlot == 0);
+			BFG_CHECK(ForGloryOnline::CoreBackend::StageSetupSyncRemoteAction(0, 29u));
+			const auto g3Pick = ForGloryOnline::CoreBackend::StageSetupCurrent();
+			BFG_CHECK(!g3Pick.bayoClauseActive);
+			BFG_CHECK(g3Pick.type == BrawlOnlineCore::StageStepType::Pick);
+			BFG_CHECK(g3Pick.actorSlot == 1);
+			BFG_CHECK(std::find(g3Pick.dsrLocked.begin(), g3Pick.dsrLocked.end(), static_cast<uint8_t>(48u)) != g3Pick.dsrLocked.end());
+			BFG_CHECK(std::find(g3Pick.dsrLocked.begin(), g3Pick.dsrLocked.end(), static_cast<uint8_t>(1u)) != g3Pick.dsrLocked.end());
+			ForGloryOnline::CoreBackend::StageSetupEnd();
+		}
+
+		// ---- 3. Keldeo #393: Launcher Custom Ruleset (unpublished rulesetData w/o code) Custom Fighters ----
+		{
+			// Verify non-Mii CSS custom move preservation gate for slot swap & post-match CSS return.
+			BFG_CHECK(!Smash4Online::ShouldClearNonMiiCssSlotCustomMoves(2u, 4u, /*customFightersEnabled=*/true));
+			BFG_CHECK(Smash4Online::ShouldClearNonMiiCssSlotCustomMoves(2u, 4u, /*customFightersEnabled=*/false));
+			BFG_CHECK(Smash4Online::ShouldClearNonMiiCssSlotCustomMoves(1u, 0xFFu, /*customFightersEnabled=*/true));
+			BFG_CHECK(!Smash4Online::ShouldClearNonMiiCssSlotCustomMoves(2u, 1u, /*customFightersEnabled=*/false));
+
+			const fs::path tmpDir = fs::temp_directory_path() / "forglory_test_v0330_custom_ruleset";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			{
+				std::ofstream uf(tmpDir / "user.json", std::ios::binary | std::ios::trunc);
+				uf << R"({"uid":"11111111-2222-4333-8444-555555555555","playKey":"test-play-key-v0330-custom-ok","connectCode":"KLD#393","displayName":"Keldeo"})";
+			}
+
+			wiiunet::udp::ensure_wsa();
+			wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(mockMm != wiiunet::udp::kBadSock);
+			sockaddr_in bindAddr{};
+			bindAddr.sin_family = AF_INET;
+			bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			bindAddr.sin_port = 0;
+			BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
+			sockaddr_in boundAddr{};
+			wiiunet::udp::SockLen boundLen = sizeof(boundAddr);
+			BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&boundAddr), &boundLen) == 0);
+			const uint16_t mmPort = ntohs(boundAddr.sin_port);
+
+			ForGloryOnline::CoreBackend::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", mmPort, "http://127.0.0.1:1");
+
+			// Write unpublished Launcher Custom Ruleset join-room.json (NO "code"/"id" in rulesetData!)
+			const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::system_clock::now().time_since_epoch()).count();
+			const std::string joinJson =
+				"{\"id\":\"req-custom-393\",\"kind\":\"create\",\"public\":false,"
+				"\"maxPlayers\":4,\"teams\":false,\"createdAt\":" + std::to_string(nowMs) + ","
+				"\"rulesetData\":{\"format\":1,\"game\":\"smash4\",\"name\":\"Customs Night\","
+				"\"bestOf\":3,\"stageChoice\":\"loser-picks\",\"strikes\":[1,2,1],\"bans\":1,\"dsr\":true,"
+				"\"alternateStages\":true,"
+				"\"stages\":{\"starters\":[1,2,30,29,20],\"counterpicks\":[48,43,31,49]},"
+				"\"rules\":{\"style\":\"stock\",\"stocks\":3,\"timeMinutes\":7,\"damageRatio\":1.2,"
+				"\"teamAttack\":true,\"pause\":true,\"itemFrequency\":1,\"hazards\":true,"
+				"\"scoreDisplay\":true,\"damageGauge\":false,\"customFighters\":true}}}";
+			{
+				std::ofstream jf(tmpDir / "join-room.json", std::ios::binary | std::ios::trunc);
+				jf << joinJson;
+			}
+			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+			const auto rm = ForGloryOnline::CoreBackend::GetRoomSnapshot();
+			BFG_CHECK(rm.inRoom);
+			BFG_CHECK(rm.rules.valid);
+			BFG_CHECK(rm.rules.customFighters);
+			BFG_CHECK(rm.rules.style == 1u);
+			BFG_CHECK(rm.rules.stocks == 3u);
+			BFG_CHECK(rm.rules.timeMinutes == 7u);
+			BFG_CHECK(rm.rules.damageRatio == 12u);
+			BFG_CHECK(rm.rules.pauseNormal);
+			BFG_CHECK(rm.rules.itemFrequency == 1u);
+			BFG_CHECK(rm.rules.hazards);
+			BFG_CHECK(rm.rules.scoreDisplay);
+			BFG_CHECK(!rm.rules.damageGauge);
+			BFG_CHECK(rm.ruleset.bestOf == 3u);
+			BFG_CHECK(rm.ruleset.alternateStages);
+			BFG_CHECK(!rm.ruleset.code.empty());
+			BFG_CHECK(rm.ruleset.name == "Customs Night");
+
+			ForGloryOnline::CoreBackend::RoomLeave();
+			ForGloryOnline::CoreBackend::Shutdown();
+			wiiunet::udp::close_sock(mockMm);
+			fs::remove_all(tmpDir, ec);
+		}
+
+		std::printf("  [PASS] Suite 91: 0.3.30 Ranked Stock Timeout Tiebreak, Bayo Clause & Custom Rulesets\n");
+	}
 } // namespace
 
 int main()
@@ -22316,13 +22479,16 @@ int main()
 		std::printf("[88/89] TestV0330CssCrashPausePhotoCustomFightersAndG2Mii...\n");
 		std::fflush(stdout);
 		TestV0330CssCrashPausePhotoCustomFightersAndG2Mii();
-		std::printf("[89/90] TestV0330ModalCloseDrainAndOfflineOnlyMode...\n");
+		std::printf("[89/91] TestV0330ModalCloseDrainAndOfflineOnlyMode...\n");
 		std::fflush(stdout);
 		TestV0330ModalCloseDrainAndOfflineOnlyMode();
-		std::printf("[90/90] TestV0330CloudTagRamSeedRumbleAndClassicAbSmash...\n");
+		std::printf("[90/91] TestV0330CloudTagRamSeedRumbleAndClassicAbSmash...\n");
 		std::fflush(stdout);
 		TestV0330CloudTagRamSeedRumbleAndClassicAbSmash();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 90 SUITES PASSED\n");
+		std::printf("[91/91] TestV0330RankedTimeoutBayoClauseAndCustomRulesets...\n");
+		std::fflush(stdout);
+		TestV0330RankedTimeoutBayoClauseAndCustomRulesets();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 91 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

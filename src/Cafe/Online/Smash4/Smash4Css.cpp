@@ -5186,7 +5186,12 @@ namespace Smash4Online::Detail
 						WriteU8(sbNew + 0x18u + 0x07u, initFid);
 						WriteU8(sbNew + 0x18u + 0x08u, initCid);
 						WriteU8(sbNew + 0x18u + 0x09u, static_cast<uint8_t>(newSlot));
-						ClearNonMiiCssSlotCustomMoveFields(sbNew, 2u, initFid);
+						bool swapCustomFighters = false;
+						{
+							std::lock_guard lkSwap(g_mtx);
+							swapCustomFighters = ResolveEffectiveRoomCustomFighters(g_inRoomSessionMode, g_roomRules.customFighters);
+						}
+						ClearNonMiiCssSlotCustomMoveFields(sbNew, 2u, initFid, swapCustomFighters);
 					}
 					std::lock_guard lk(g_mtx);
 					g_lastCommittedPanel.fill({});

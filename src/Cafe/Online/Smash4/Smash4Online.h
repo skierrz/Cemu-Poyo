@@ -87,6 +87,7 @@ namespace Smash4Online
 		bool autoSkipResults = true;
 		bool saltyRunback = false;
 		bool rankedMode = false;
+		bool competitiveTimeoutTiebreak = false;
 		bool startNetSession = false;
 		bool allowCustomMiiSize = false;
 		bool customSpecialsEnabled = false;
@@ -11041,6 +11042,63 @@ namespace Smash4Online
 		if (isReplayPlayback)
 			return replaySimVersion >= kMinReplaySimVersionForV0330PreFrame0Prng;
 		return isOnlineOrSpectate;
+	}
+
+	// Competitive Stock-mode TIME! tiebreak policy (0.3.30):
+	// Ranked 1v1/2v2, Unranked 1v1/2v2, Direct 1v1/2v2, and competitive Room Sets (Bo3+ 1v1 or Teams)
+	// award tied-stock TIME! matches to the lower displayed integer percent instead of entering
+	// Sudden Death; exact stock + integer-percent ties, double KOs, casual FFA, Free-Play Rooms,
+	// and Offline Local Smash keep retail Sudden Death untouched.
+	inline constexpr bool ShouldUseCompetitiveTimeoutTiebreak(
+		bool isOnlineMatch,
+		bool isRanked,
+		bool inRoom,
+		bool isCompetitiveQueueOrDirect,
+		uint8_t roomBestOf,
+		bool teamBattle,
+		uint8_t activePlayerCount) noexcept
+	{
+		if (!isOnlineMatch)
+			return false;
+		if (isRanked)
+			return true;
+		if (!inRoom && isCompetitiveQueueOrDirect)
+			return true;
+		if (inRoom && roomBestOf >= 3u && (activePlayerCount == 2u || teamBattle))
+			return true;
+		return false;
+	}
+
+	// Replay playback gates competitive Stock TIME! tiebreak on sim_version >= 4 so legacy
+	// 0.3.25..0.3.29 replays (sim_version <= 3) stay bit-exact on Sudden Death playback.
+	inline constexpr bool ShouldApplyCompetitiveTimeoutTiebreakNow(
+		bool setupCompetitiveTimeout,
+		bool isReplayPlayback,
+		uint32_t replaySimVersion) noexcept
+	{
+		if (!setupCompetitiveTimeout)
+			return false;
+		if (isReplayPlayback)
+			return replaySimVersion >= kMinReplaySimVersionForV0330PreFrame0Prng;
+		return true;
+	}
+
+	// Supernova Bayonetta Stage Clause (Vanilla Ranked 1v1):
+	// If exactly one player picked Bayonetta (USA v304 ID 57), returns the non-Bayo side (0 or 1)
+	// who gets immediate free pick of any legal Ranked stage (ignoring strikes, bans, linked bans,
+	// and mDSR). Returns -1 if disabled, neither picked Bayo, or both picked Bayo (Bayo ditto).
+	inline constexpr int ResolveVanillaRankedBayoClausePickerSide(
+		bool enabled,
+		uint8_t p1FighterId,
+		uint8_t p2FighterId) noexcept
+	{
+		if (!enabled)
+			return -1;
+		const bool p1Bayo = (p1FighterId == 57u);
+		const bool p2Bayo = (p2FighterId == 57u);
+		if (p1Bayo == p2Bayo)
+			return -1;
+		return p1Bayo ? 1 : 0;
 	}
 
 	// Online, live spectate, and format_version >= 3 (.sm4rep v3, 0.3.25+) replays
