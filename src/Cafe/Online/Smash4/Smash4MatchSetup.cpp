@@ -2620,8 +2620,20 @@ namespace Smash4Online
 		const uint32_t mask = g_activeTagRumbleMask.load(std::memory_order_acquire);
 		if (mask == 0xFFFFFFFFu)
 			return false;
+		const bool onlineMode =
+			ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode();
+		const bool inStageStrike = g_inOnlineStageStrike.load(std::memory_order_acquire);
+		const State curState = g_state.load(std::memory_order_acquire);
+		const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
 		const auto activeSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
-		return IsActiveTagRumbleMutedForSource(/*hasActiveTag=*/true, mask, activeSrc);
+		return ShouldApplyLocalTagHostRumbleMute(
+			onlineMode,
+			inStageStrike,
+			curState,
+			inPractice,
+			/*hasActiveTag=*/true,
+			mask,
+			activeSrc);
 	}
 
 

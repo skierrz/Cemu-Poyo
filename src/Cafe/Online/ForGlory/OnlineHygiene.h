@@ -1972,13 +1972,44 @@ namespace ForGloryOnline::Hygiene
 	// =========================================================================
 	// 7. Single Authoritative OnlineSessionBoundary & Zero-Bleed Scene Policy
 	// =========================================================================
+	inline constexpr bool IsTrainingModeScene(std::string_view sceneName) noexcept
+	{
+		return sceneName == "SingleTrainingSeqCtrlScene" ||
+		       sceneName == "CharacterSelectTrainingScene" ||
+		       sceneName == "TrainingScene" ||
+		       sceneName == "MeleeTrainingScene";
+	}
+
+	inline constexpr bool ShouldUseVanillaFallbackLinkedStages(
+		bool modOverlayActive,
+		bool nonVanillaManifestActive) noexcept
+	{
+		return !modOverlayActive && !nonVanillaManifestActive;
+	}
+
 	inline bool IsOfflineBoundaryScene(std::string_view sceneName, bool inOnlineRoom = false) noexcept
 	{
-		if (sceneName == "MenuSequenceScene" ||
+		if (IsTrainingModeScene(sceneName) ||
+		    sceneName == "MenuSequenceScene" ||
 		    sceneName == "CharacterSelectMeleeScene" ||
-		    sceneName == "CharacterSelectTrainingScene" ||
 		    sceneName == "CharacterSelect8PlayerScene" ||
 		    sceneName == "CharacterSelectSpecialScene" ||
+		    sceneName == "CharacterSelectSimpleScene" ||
+		    sceneName == "CharacterSelectAllStarScene" ||
+		    sceneName == "CharacterSelectEventScene" ||
+		    sceneName == "CharacterSelectEventMultiScene" ||
+		    sceneName == "CharacterSelectStadiumScene" ||
+		    sceneName == "CharacterSelectBoardScene" ||
+		    sceneName == "BoardSequenceScene" ||
+		    sceneName == "ClassicSequenceScene" ||
+		    sceneName == "AllStarSequenceScene" ||
+		    sceneName == "EventSequenceScene" ||
+		    sceneName == "StadiumSequenceScene" ||
+		    sceneName == "OrderSequenceScene" ||
+		    sceneName == "VaultSequenceScene" ||
+		    sceneName == "OptionSequenceScene" ||
+		    sceneName == "MiiFactorySequenceScene" ||
+		    sceneName == "ClearGetterScene" ||
 		    sceneName == "TitleSequenceScene" ||
 		    sceneName == "TitleViewTitleScene" ||
 		    sceneName == "ModeMenuScene")

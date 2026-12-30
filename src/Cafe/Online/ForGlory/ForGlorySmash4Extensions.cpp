@@ -939,6 +939,18 @@ namespace ForGloryOnline::Extensions
 		{
 			const bool online = ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode();
 			const bool roomSusp = st.roomSuspendedModRuleset.load(std::memory_order_acquire);
+			// Restore live guest sys_buf switches [0x1074..0x1097] (+ bit 29 of 0x1098) from the
+			// pristine pre-online baseline BEFORE disabling disk sanitization on Online -> Offline
+			// exit so offline RuleViewStageSwitchScene and subsequent offline auto-saves never
+			// inherit or persist an online mod ruleset overlay.
+			if (!online && st.modRuleset.has_live_sys_buf_overlay())
+			{
+				{
+					std::lock_guard lk(st.saveRestoreMtx);
+					(void)st.saveUnlock.restore_live_sys_buf_switches_from_baseline();
+				}
+				st.modRuleset.on_live_sys_buf_overlay_restored();
+			}
 			// Only allow ModRulesetPlugin online overlay to mutate guest appState/sys_buf when actively
 			// in Online Mode and not suspended for a custom Online Room; offline 4xM/mods always persist untouched,
 			// while Vanilla local competitive seeding runs strictly offline on verified Vanilla hashes only.
@@ -1492,14 +1504,33 @@ namespace ForGloryOnline::Extensions
 	std::vector<std::vector<uint8_t>> GetActiveModRulesetLinkedStages() noexcept
 	{
 		auto& st = State();
+		const bool nonVanilla = smash4_online::derive_non_vanilla_mod_active(
+			CoreBackend::GetActiveManifestSha256());
 		if (!st.armed.load(std::memory_order_acquire))
-			return smash4_online::plugins::ModRulesetConfig::vanilla_smash4().ranked_linked_stages;
+		{
+			return ForGloryOnline::Hygiene::ShouldUseVanillaFallbackLinkedStages(false, nonVanilla)
+				? smash4_online::plugins::ModRulesetConfig::vanilla_smash4().ranked_linked_stages
+				: std::vector<std::vector<uint8_t>>{};
+		}
+		if (!st.modRuleset.is_overlay_active())
+		{
+			return ForGloryOnline::Hygiene::ShouldUseVanillaFallbackLinkedStages(false, nonVanilla)
+				? smash4_online::plugins::ModRulesetConfig::vanilla_smash4().ranked_linked_stages
+				: std::vector<std::vector<uint8_t>>{};
+		}
 		return st.modRuleset.config().ranked_linked_stages;
 	}
 
 	std::vector<uint8_t> GetActiveModRulesetOmegaStages() noexcept
 	{
 		auto& st = State();
+		const bool nonVanilla = smash4_online::derive_non_vanilla_mod_active(
+			CoreBackend::GetActiveManifestSha256());
+		if (!st.armed.load(std::memory_order_acquire) || !st.modRuleset.is_overlay_active())
+		{
+			if (!ForGloryOnline::Hygiene::ShouldUseVanillaFallbackLinkedStages(false, nonVanilla))
+				return {};
+		}
 		const auto cfg = st.armed.load(std::memory_order_acquire)
 			? st.modRuleset.config()
 			: smash4_online::plugins::ModRulesetConfig::vanilla_smash4();

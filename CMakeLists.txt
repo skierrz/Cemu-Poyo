@@ -795,6 +795,21 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 	endif()
 	add_test(NAME CemuZeroBleedAnd4xmRegression COMMAND CemuZeroBleedAnd4xmRegressionTest)
 
+	add_executable(CemuOfflineZeroInterferenceAuditTest
+		tests/offline_zero_interference_audit_test.cpp
+	)
+	target_compile_definitions(CemuOfflineZeroInterferenceAuditTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_include_directories(CemuOfflineZeroInterferenceAuditTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuOfflineZeroInterferenceAuditTest PRIVATE
+		smash4_online::all
+	)
+	if(MSVC)
+		set_property(TARGET CemuOfflineZeroInterferenceAuditTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuOfflineZeroInterferenceAudit COMMAND CemuOfflineZeroInterferenceAuditTest)
+
 	add_executable(CemuNativeTagMultiportTest
 		tests/native_tag_multiport_test.cpp
 		src/Cafe/Online/Smash4/Smash4Persistence.cpp

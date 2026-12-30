@@ -1428,7 +1428,8 @@ namespace Smash4Online::Detail
 			std::lock_guard lk(g_mtx);
 			if (ShouldBypassOfflineRandomStageHook(
 			        false, false, false, false, false, false,
-			        g_onlineCssSession, g_inRoomSessionMode, g_hasActiveHandover))
+			        g_onlineCssSession, g_inRoomSessionMode, g_hasActiveHandover,
+			        ForGloryOnline::Hygiene::IsTrainingModeScene(g_currentScene)))
 				return PoyoBridge::GuestHookAction::RunOriginal;
 		}
 
