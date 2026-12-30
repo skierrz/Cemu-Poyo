@@ -23451,6 +23451,111 @@ namespace
 		BFG_CHECK(!HitTestOfflineCssMiiSpecialsBadgeByLumenCursor(
 			OfflineCssSceneKind::Training, 0, std::numeric_limits<float>::quiet_NaN(), 660.0f, false, 0.378f));
 
+		// 7. Regression: VPAD 0, KPAD 0, and active KPAD 1..3 route through RouteToOnlineFilter on
+		// offline scenes; ShouldRunOfflineCssMiiSpecialsInputFilter MUST reach FilterOfflineCssMiiSpecialsInput
+		// once FilterCanonicalMenuInput returns false, while failing closed on online/modal/launch/neutralized paths.
+		{
+			LocalOnlinePadBinding gcBinding{};
+			gcBinding.source = LocalPadSource::GameCube;
+			gcBinding.gcPort = 0u;
+			gcBinding.explicitlyChosen = true;
+
+			// VPAD 0 (GamePad / keyboard / mapped controller) -> RouteToOnlineFilter on offline CSS, MUST reach offline Mii filter!
+			const auto vpad0Route = EvaluatePadChannelOnlineRoute(
+				LocalPadSource::Vpad, 0, gcBinding, false, false, false, CodePromptKind::None, false, true, true);
+			BFG_CHECK(vpad0Route == PadChannelOnlineRoute::RouteToOnlineFilter);
+			BFG_CHECK(ShouldRunOfflineCssMiiSpecialsInputFilter(
+				vpad0Route, false, false, CodePromptKind::None, false, false, false, true));
+
+			// KPAD 0 and KPAD 1..3 (with active input -> RouteToOnlineFilter, or idle -> PassThroughOffline): MUST reach offline Mii filter!
+			for (int ch = 0; ch <= 3; ++ch)
+			{
+				const auto rAct = EvaluatePadChannelOnlineRoute(
+					LocalPadSource::Kpad, ch, gcBinding, false, false, false, CodePromptKind::None, false, true, true);
+				BFG_CHECK(rAct == PadChannelOnlineRoute::RouteToOnlineFilter);
+				BFG_CHECK(ShouldRunOfflineCssMiiSpecialsInputFilter(
+					rAct, false, false, CodePromptKind::None, false, false, false, true));
+
+				const auto rIdle = EvaluatePadChannelOnlineRoute(
+					LocalPadSource::Kpad, ch, gcBinding, false, false, false, CodePromptKind::None, false, false, true);
+				BFG_CHECK(ShouldRunOfflineCssMiiSpecialsInputFilter(
+					rIdle, false, false, CodePromptKind::None, false, false, false, true));
+			}
+
+			// Fail-closed negative cases: online CSS, NeutralizeSecondary, LaunchingMatch, StageStrike, Practice, Modal, alreadyHandled, inactive.
+			const auto onlineNeutral = EvaluatePadChannelOnlineRoute(
+				LocalPadSource::Kpad, 2, gcBinding, true, false, false, CodePromptKind::None, false, false, false);
+			BFG_CHECK(onlineNeutral == PadChannelOnlineRoute::NeutralizeSecondary);
+			BFG_CHECK(!ShouldRunOfflineCssMiiSpecialsInputFilter(
+				onlineNeutral, false, false, CodePromptKind::None, false, false, false, true));
+			BFG_CHECK(!ShouldRunOfflineCssMiiSpecialsInputFilter(
+				vpad0Route, true, false, CodePromptKind::None, false, false, false, true));
+			BFG_CHECK(!ShouldRunOfflineCssMiiSpecialsInputFilter(
+				vpad0Route, false, true, CodePromptKind::None, false, false, false, true));
+			BFG_CHECK(!ShouldRunOfflineCssMiiSpecialsInputFilter(
+				vpad0Route, false, false, CodePromptKind::DirectConnectCode, false, false, false, true));
+			BFG_CHECK(!ShouldRunOfflineCssMiiSpecialsInputFilter(
+				vpad0Route, false, false, CodePromptKind::None, true, false, false, true));
+			BFG_CHECK(!ShouldRunOfflineCssMiiSpecialsInputFilter(
+				vpad0Route, false, false, CodePromptKind::None, false, true, false, true));
+			BFG_CHECK(!ShouldRunOfflineCssMiiSpecialsInputFilter(
+				vpad0Route, false, false, CodePromptKind::None, false, false, true, true));
+			BFG_CHECK(!ShouldRunOfflineCssMiiSpecialsInputFilter(
+				vpad0Route, false, false, CodePromptKind::None, false, false, false, false));
+		}
+
+		// 8. Regression: Scene-change reset boundary preserves overrides strictly across the offline
+		// Local Smash / Training loop (CSS -> Rules -> SSS -> Battle -> Result -> CSS) and resets
+		// cleanly on Main Menu, Title, Online, Events, Orders, Mii Fighter Customization, Stage Builder, and Smash Tour.
+		{
+			for (const char* keepScene : {
+				"CharacterSelectNormalScene",
+				"CharacterSelectMelee8Scene",
+				"CharacterSelectTrainingScene",
+				"MeleeLocalSequenceScene",
+				"SingleTrainingSeqCtrlScene",
+				"StageSelectScene",
+				"MeleeScene",
+				"TrainingScene",
+				"MeleeViewResultScene",
+				"ResultScene",
+				"MeleeViewClearGetterScene",
+				"RuleSequenceScene",
+				"RuleViewRuleScene",
+				"RuleViewRuleSpScene",
+				"RuleViewItemSwitchScene",
+				"RuleViewStageSwitchScene",
+			})
+			{
+				BFG_CHECK(!ShouldResetOfflineCssMiiSpecialsOnSceneChange(keepScene));
+			}
+			for (const char* resetScene : {
+				"MenuSequenceScene",
+				"MenuButtonSequenceScene",
+				"MenuViewMainScene",
+				"MenuViewWifiScene",
+				"TitleSequenceScene",
+				"TitleViewTitleScene",
+				"PracticeScene",
+				"MeleeViewAnyoneMatchingScene",
+				"SingleEventSeqCtrlScene",
+				"CharacterSelectEventScene",
+				"SingleOrderMasterSeqCtrlScene",
+				"SingleOrderCrazySeqCtrlScene",
+				"CustomizeSequenceScene",
+				"CharaMakeViewMiiEditMenuScene",
+				"CharacterSelectCustomizeScene",
+				"CharacterSelectStageMakeScene",
+				"WorldSmashViewSelectMiiScene",
+				"CharacterSelectSimpleScene",
+				"CharacterSelectAllstarScene",
+			})
+			{
+				BFG_CHECK(ShouldResetOfflineCssMiiSpecialsOnSceneChange(resetScene));
+			}
+			BFG_CHECK(!ShouldResetOfflineCssMiiSpecialsOnSceneChange(""));
+		}
+
 		std::printf("  [PASS] Suite 99: Bug #407 Offline Local Smash (1P-4P) & Training Mode CSS Mii Specials Picker\n");
 	}
 } // namespace

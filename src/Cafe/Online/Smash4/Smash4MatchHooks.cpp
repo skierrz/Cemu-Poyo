@@ -458,6 +458,10 @@ namespace Smash4Online::Detail
 				std::lock_guard lk(g_mtx);
 				inRoomNow = g_inRoomSessionMode && g_onlineCssSession;
 				onlineCssNow = g_onlineCssSession || playbackBootActive;
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (ShouldResetOfflineCssMiiSpecialsOnSceneChange(targetScene))
+					ResetAllOfflineCssMiiSpecialsLocked();
+#endif
 			}
 			const int32_t curViewId = g_activeMenuViewId.load(std::memory_order_acquire);
 			const uint32_t curViewVtbl = g_activeMenuViewVtbl.load(std::memory_order_acquire);

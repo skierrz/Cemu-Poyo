@@ -2796,8 +2796,10 @@ namespace Smash4Online
 				LocalPadSource::Vpad, channel, hold, trig, release, lx, ly, rx, ry, &snap, !dualGc.suppressSourceSwitch);
 		}
 #if defined(ENABLE_4GLORY_PLUGIN)
-		else if (route == PadChannelOnlineRoute::PassThroughOffline &&
-		         g_offlineCssMiiActive.load(std::memory_order_acquire))
+		if (ShouldRunOfflineCssMiiSpecialsInputFilter(
+		        route, menuModified, snap.onlineCssSession, snap.prompt,
+		        inStageStrike, inPractice, isLaunching,
+		        g_offlineCssMiiActive.load(std::memory_order_acquire)))
 		{
 			menuModified = FilterOfflineCssMiiSpecialsInput(
 				LocalPadSource::Vpad, channel, hold, trig, release, lx, ly, rx, ry);
@@ -2907,8 +2909,10 @@ namespace Smash4Online
 			}
 		}
 #if defined(ENABLE_4GLORY_PLUGIN)
-		else if (route == PadChannelOnlineRoute::PassThroughOffline &&
-		         g_offlineCssMiiActive.load(std::memory_order_acquire))
+		if (ShouldRunOfflineCssMiiSpecialsInputFilter(
+		        route, modified, snap.onlineCssSession, snap.prompt,
+		        inStageStrike, inPractice, isLaunching,
+		        g_offlineCssMiiActive.load(std::memory_order_acquire)))
 		{
 			modified = FilterOfflineCssMiiSpecialsInput(
 				LocalPadSource::Kpad, channel, ch, ct, cr, lx, ly, rx, ry);

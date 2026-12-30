@@ -90,10 +90,14 @@ namespace Smash4Online::Detail
 			        g_pendingMenuViewExit.load(std::memory_order_acquire)))
 			{
 				g_currentScene = "MenuButtonSequenceScene";
+			}
 #if defined(ENABLE_4GLORY_PLUGIN)
+			// MenuButtonSequenceScene is never an offline CSS scene: unconditionally reset cached
+			// offline Mii Specials overrides when backing out to Main Menu (independent of g_wasOnCss,
+			// which is only set by Online CSS), so overrides never leak into Events/Orders/Mii Test.
+			if (!g_onlineCssSession)
 				ResetAllOfflineCssMiiSpecialsLocked();
 #endif
-			}
 		}
 		// After MenuButtonSequenceScene::switchView(kMenuViewIdOnlineWifi) finishes its async
 		// load (state 0x029AD518 -> 0x029AD050 commits +0x90=2, +0x94=-1 and restores update

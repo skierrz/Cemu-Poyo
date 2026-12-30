@@ -2465,6 +2465,35 @@ namespace Smash4Online
 		return OfflineCssSceneKind::None;
 	}
 
+	// Returns true when a SceneManager transition leaves the Offline Local Smash / Training Mode
+	// loop (CSS <-> Rules <-> StageSelect <-> Melee/Training <-> Result) and therefore MUST reset
+	// all cached offline Mii Specials overrides so stale specials never leak into Main Menu,
+	// Event Match, Master/Crazy Orders, Mii Fighter Test, Stage Builder, Smash Tour, or Online.
+	inline constexpr bool ShouldResetOfflineCssMiiSpecialsOnSceneChange(
+		std::string_view targetScene) noexcept
+	{
+		if (targetScene.empty())
+			return false;
+		const bool keepInOfflineLoop =
+			targetScene == "CharacterSelectNormalScene" ||
+			targetScene == "CharacterSelectMelee8Scene" ||
+			targetScene == "CharacterSelectTrainingScene" ||
+			targetScene == "MeleeLocalSequenceScene" ||
+			targetScene == "SingleTrainingSeqCtrlScene" ||
+			targetScene == "StageSelectScene" ||
+			targetScene == "MeleeScene" ||
+			targetScene == "TrainingScene" ||
+			targetScene == "MeleeViewResultScene" ||
+			targetScene == "ResultScene" ||
+			targetScene == "MeleeViewClearGetterScene" ||
+			targetScene == "RuleSequenceScene" ||
+			targetScene == "RuleViewRuleScene" ||
+			targetScene == "RuleViewRuleSpScene" ||
+			targetScene == "RuleViewItemSwitchScene" ||
+			targetScene == "RuleViewStageSwitchScene";
+		return !keepInOfflineLoop;
+	}
+
 	inline constexpr int MaxOfflineMiiSpecialsSlots(OfflineCssSceneKind kind) noexcept
 	{
 		switch (kind)
@@ -7566,6 +7595,31 @@ namespace Smash4Online
 		if (isActiveChannel || channel == 0 || hasActiveInputNow)
 			return PadChannelOnlineRoute::RouteToOnlineFilter;
 		return PadChannelOnlineRoute::PassThroughOffline;
+	}
+
+	// Returns true when FilterVpadInput / FilterKpadInput should invoke the isolated offline/Training
+	// CSS Mii Specials picker controller router. Must run after FilterCanonicalMenuInput's non-blocking
+	// source-tracking pass returns false (because EvaluatePadChannelOnlineRoute routes VPAD 0, KPAD 0,
+	// and active KPAD 1..6 through RouteToOnlineFilter on offline scenes), while strictly failing closed
+	// on online CSS, stage strike, waiting room practice, match launch, modals, or neutralized pads.
+	inline constexpr bool ShouldRunOfflineCssMiiSpecialsInputFilter(
+		PadChannelOnlineRoute route,
+		bool alreadyHandledByOnlineFilter,
+		bool onlineCssSession,
+		CodePromptKind prompt,
+		bool inStageStrike,
+		bool inPractice,
+		bool isLaunching,
+		bool offlineCssMiiActive) noexcept
+	{
+		return !alreadyHandledByOnlineFilter &&
+		       route != PadChannelOnlineRoute::NeutralizeSecondary &&
+		       !onlineCssSession &&
+		       prompt == CodePromptKind::None &&
+		       !inStageStrike &&
+		       !inPractice &&
+		       !isLaunching &&
+		       offlineCssMiiActive;
 	}
 
 	// Muted dark transition curtain opacity during launcher join-room.json CSS boot.
