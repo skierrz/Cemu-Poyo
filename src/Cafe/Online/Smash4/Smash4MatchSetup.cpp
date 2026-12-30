@@ -897,12 +897,13 @@ namespace Smash4Online::Detail
 		}
 
 		bool ReadSaveDataNameTagAtIndex(uint32_t tableVa, uint8_t idx,
-		                                std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out) noexcept
+		                                std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out,
+		                                uint32_t* rumbleMaskOut = nullptr) noexcept
 		{
 			if (idx >= ForGloryOnline::Hygiene::kNoNameTagIdx || tableVa < 0x10000000u)
 				return false;
 			const uint32_t entryVa = tableVa + static_cast<uint32_t>(idx) * kNameTagEntryStride;
-			if (!memory_isAddressRangeAccessible(entryVa, kNameTagKeyConfigOff + 60u))
+			if (!memory_isAddressRangeAccessible(entryVa, kNameTagRumbleMaskOff + 4u))
 				return false;
 			DecodeSaveDataNameTagUtf16Be(entryVa, tagUtf8Out);
 			// Empty/deleted SaveData profile slot has first UTF-16BE unit == 0x0000:
@@ -910,6 +911,8 @@ namespace Smash4Online::Detail
 			if (tagUtf8Out.empty())
 				return false;
 			std::memcpy(kcOut.data(), memory_getPointerFromVirtualOffset(entryVa + kNameTagKeyConfigOff), 60u);
+			if (rumbleMaskOut)
+				*rumbleMaskOut = ReadBE32(entryVa + kNameTagRumbleMaskOff) & kNameTagValidRumbleMask;
 			return true;
 		}
 	} // namespace
@@ -929,11 +932,14 @@ namespace Smash4Online::Detail
 	}
 
 	bool LookupSaveDataNameTagEntry(uint8_t preferredIdx, const std::string& expectedTagUtf8,
-	                                uint8_t& resolvedIdxOut, std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out) noexcept
+	                                uint8_t& resolvedIdxOut, std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out,
+	                                uint32_t* rumbleMaskOut) noexcept
 	{
 		resolvedIdxOut = ForGloryOnline::Hygiene::kNoNameTagIdx;
 		kcOut.fill(0);
 		tagUtf8Out.clear();
+		if (rumbleMaskOut)
+			*rumbleMaskOut = kNameTagDefaultRumbleMask;
 		if (!IsSaveDataNameTagTableLoaded())
 			return false;
 		const uint32_t table = ReadBE32(kVaNameTagTablePtr);
@@ -944,13 +950,16 @@ namespace Smash4Online::Detail
 		{
 			std::array<uint8_t, 60> prefKc{};
 			std::string prefTag;
-			if (ReadSaveDataNameTagAtIndex(table, preferredIdx, prefKc, prefTag))
+			uint32_t prefRumble = kNameTagDefaultRumbleMask;
+			if (ReadSaveDataNameTagAtIndex(table, preferredIdx, prefKc, prefTag, &prefRumble))
 			{
 				if (expectedTagUtf8.empty() || prefTag == expectedTagUtf8)
 				{
 					resolvedIdxOut = preferredIdx;
 					kcOut = prefKc;
 					tagUtf8Out = std::move(prefTag);
+					if (rumbleMaskOut)
+						*rumbleMaskOut = prefRumble;
 					return true;
 				}
 			}
@@ -965,11 +974,14 @@ namespace Smash4Online::Detail
 					continue;
 				std::array<uint8_t, 60> candKc{};
 				std::string candTag;
-				if (ReadSaveDataNameTagAtIndex(table, idx, candKc, candTag) && candTag == expectedTagUtf8)
+				uint32_t candRumble = kNameTagDefaultRumbleMask;
+				if (ReadSaveDataNameTagAtIndex(table, idx, candKc, candTag, &candRumble) && candTag == expectedTagUtf8)
 				{
 					resolvedIdxOut = idx;
 					kcOut = candKc;
 					tagUtf8Out = std::move(candTag);
+					if (rumbleMaskOut)
+						*rumbleMaskOut = candRumble;
 					return true;
 				}
 			}
@@ -983,18 +995,52 @@ namespace Smash4Online::Detail
 				{
 					std::array<uint8_t, 60> candKc{};
 					std::string candTag;
-					if (ReadSaveDataNameTagAtIndex(table, idx, candKc, candTag) &&
+					uint32_t candRumble = kNameTagDefaultRumbleMask;
+					if (ReadSaveDataNameTagAtIndex(table, idx, candKc, candTag, &candRumble) &&
 					    Smash4Persistence::SanitizeTagUtf8(candTag) == expectedClean)
 					{
 						resolvedIdxOut = idx;
 						kcOut = candKc;
 						tagUtf8Out = std::move(candTag);
+						if (rumbleMaskOut)
+							*rumbleMaskOut = candRumble;
 						return true;
 					}
 				}
 			}
 		}
 		return false;
+	}
+
+	bool SeedCloudTagsIntoGuestSaveDataRam(const Smash4Persistence::CloudTagsSeedFile& seed,
+	                                       Smash4Persistence::CloudTagSeedApplyResult* resultOut) noexcept
+	{
+		if (resultOut)
+			*resultOut = {};
+		if (seed.tags.empty() || !IsSaveDataNameTagTableLoaded())
+			return false;
+		const uint32_t tableVa = ReadBE32(kVaNameTagTablePtr);
+		if (tableVa < 0x10000000u ||
+		    !memory_isAddressRangeAccessible(tableVa, Smash4Persistence::kNameTagProfilesSize))
+			return false;
+		uint8_t* profilesPtr = memory_getPointerFromVirtualOffset(tableVa);
+		if (!profilesPtr)
+			return false;
+		Rollback::EnsureWritable(profilesPtr, Smash4Persistence::kNameTagProfilesSize);
+		const auto apply = Smash4Persistence::SeedCloudTagsIntoProfileTable(
+			profilesPtr, Smash4Persistence::kNameTagProfilesSize, seed, seed.overwriteExisting);
+		if (resultOut)
+			*resultOut = apply;
+		return (apply.inserted > 0u || apply.updated > 0u);
+	}
+
+	bool IsActiveTagRumbleMutedForCurrentPad() noexcept
+	{
+		const uint32_t mask = g_activeTagRumbleMask.load(std::memory_order_acquire);
+		if (mask == 0xFFFFFFFFu)
+			return false;
+		const auto activeSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
+		return IsActiveTagRumbleMutedForSource(/*hasActiveTag=*/true, mask, activeSrc);
 	}
 
 	void WriteLocalCssSlotNameTagUtf16Be(int slotIdx, const std::string& utf8) noexcept
@@ -1028,7 +1074,8 @@ namespace Smash4Online::Detail
 		uint8_t resolvedIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
 		std::array<uint8_t, 60> liveKc{};
 		std::string liveTag;
-		if (!LookupSaveDataNameTagEntry(prefIdx, prefTag, resolvedIdx, liveKc, liveTag) ||
+		uint32_t liveRumbleMask = kNameTagDefaultRumbleMask;
+		if (!LookupSaveDataNameTagEntry(prefIdx, prefTag, resolvedIdx, liveKc, liveTag, &liveRumbleMask) ||
 		    resolvedIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx)
 			return false;
 
@@ -1062,6 +1109,7 @@ namespace Smash4Online::Detail
 			g_rememberedKeyConfig = liveKc;
 			g_rememberedNameTag = liveTag;
 		}
+		g_activeTagRumbleMask.store(liveRumbleMask, std::memory_order_release);
 		return true;
 	}
 
@@ -1187,6 +1235,60 @@ namespace Smash4Online::Detail
 				else
 					g_rememberedKeyConfig.fill(0);
 				g_rememberedNameTag = rem.nameTag;
+			}
+		}
+
+		if (!testOverride && !hasKcOut)
+		{
+			// Ranked Game 1 / fast-lock guard: if boot cloud-tag RAM seed or tag-selection
+			// resolution has not yet hydrated g_rememberedKeyConfig, resolve just-in-time from
+			// live SaveData RAM before locking S4CP / MatchPlayerSetup so Game 1 never launches
+			// on default controls when a Default Name Tag is configured.
+			bool shouldTryBootSeed = false;
+			uint8_t jitIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+			std::string jitTag;
+			{
+				std::lock_guard lk(g_mtx);
+				shouldTryBootSeed = !g_tagPersistenceSync.userExplicitlyPickedTagThisBoot &&
+				                    g_rememberedNameTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx &&
+				                    (g_rememberedNameTag.empty() || g_tagPersistenceSync.bootInitialTag.has_value());
+				jitIdx = g_rememberedNameTagIdx;
+				jitTag = g_rememberedNameTag;
+			}
+			if (shouldTryBootSeed)
+			{
+				TrySeedBootInitialNameTagFromPersistence();
+				std::lock_guard lk(g_mtx);
+				jitIdx = g_rememberedNameTagIdx;
+				jitTag = g_rememberedNameTag;
+				if (g_hasRememberedKeyConfig)
+				{
+					hasKcOut = true;
+					kcOut = g_rememberedKeyConfig;
+					tagOut = g_rememberedNameTag;
+				}
+			}
+			if (!hasKcOut && (jitIdx < ForGloryOnline::Hygiene::kNoNameTagIdx || !jitTag.empty()))
+			{
+				uint8_t resolvedIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+				std::array<uint8_t, 60> liveKc{};
+				std::string liveTag;
+				uint32_t liveRumbleMask = kNameTagDefaultRumbleMask;
+				if (LookupSaveDataNameTagEntry(jitIdx, jitTag, resolvedIdx, liveKc, liveTag, &liveRumbleMask) &&
+				    resolvedIdx < ForGloryOnline::Hygiene::kNoNameTagIdx)
+				{
+					hasKcOut = true;
+					kcOut = liveKc;
+					tagOut = liveTag;
+					{
+						std::lock_guard lk(g_mtx);
+						g_rememberedNameTagIdx = resolvedIdx;
+						g_hasRememberedKeyConfig = true;
+						g_rememberedKeyConfig = liveKc;
+						g_rememberedNameTag = liveTag;
+					}
+					g_activeTagRumbleMask.store(liveRumbleMask, std::memory_order_release);
+				}
 			}
 		}
 

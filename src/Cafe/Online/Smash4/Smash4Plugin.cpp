@@ -917,7 +917,9 @@ namespace Smash4Online
 					env = std::getenv("FORGLORY_NO_RUMBLE");
 				if (!env || !env[0])
 					env = std::getenv("SM4SHNET_DISABLE_RUMBLE");
-				return env && env[0] && env[0] != '0';
+				if (env && env[0] && env[0] != '0')
+					return true;
+				return Smash4Online::IsActiveTagRumbleMutedForCurrentPad();
 #else
 				return false;
 #endif

@@ -3436,6 +3436,9 @@ namespace Smash4Online
 
 	inline bool IsClassicKeyConfigSliceEdited(const std::array<uint8_t, 60>& kc) noexcept
 	{
+		// USA v304 cross_f.rpx 0x030C8A00 / 0x030C8A10: Classic Controller A+B Smash is bit 7 (0x80).
+		if ((kc[0x3Bu] & 0x80u) == 0u)
+			return true;
 		for (size_t i = 0u; i < kDefaultSmash4KeyConfigClassicSlice.size(); ++i)
 		{
 			if (kc[0x2Eu + i] != kDefaultSmash4KeyConfigClassicSlice[i])
@@ -3486,7 +3489,9 @@ namespace Smash4Online
 			kc[0x0Au] = kc[0x38u]; // X -> GC X
 			kc[0x0Bu] = kc[0x3Au]; // Tap Jump
 			SpillFourthShoulderToFaceOrDpadSlot(kc, kc[0x2Fu], kc[0x30u], kc[0x2Eu], kc[0x31u]);
-			if ((kc[0x3Bu] & 0x20u) != 0u)
+			// USA v304 cross_f.rpx 0x030C8A00: Classic Controller A+B Smash is bit 7 (0x80),
+			// whereas bit 5 (0x20) is Wii Remote + Nunchuk A+B Smash (0x030C86A8).
+			if ((kc[0x3Bu] & 0x80u) != 0u)
 				kc[0x3Bu] |= 0x40u;
 			else
 				kc[0x3Bu] &= static_cast<uint8_t>(~0x40u);
@@ -3534,6 +3539,21 @@ namespace Smash4Online
 			Rollback::ResetActiveMappedShoulderRouting();
 		return projected;
 	}
+
+	// Returns true when an active Smash 4 control tag explicitly disabled rumble in its
+	// retail +0x40F4 be32 bitmask (sub_03021790: GC=0x8000, Wiimote=0x4000, Nunchuk=0x2000,
+	// GamePad/Pro=0x1000, Classic/Aux=0x0800) for the local player's active controller source.
+	inline constexpr bool IsActiveTagRumbleMutedForSource(bool hasActiveTag,
+	                                                      uint32_t rumbleMask,
+	                                                      LocalPadSource activeSrc) noexcept
+	{
+		if (!hasActiveTag)
+			return false;
+		const uint32_t bit = (activeSrc == LocalPadSource::GameCube) ? 0x00008000u : 0x00001000u;
+		return (rumbleMask & bit) == 0u;
+	}
+
+	bool IsActiveTagRumbleMutedForCurrentPad() noexcept;
 
 	// Verified USA v304 ui_character_db char_id (0..58, 200=Random) display names,
 	// matching libs/smash4_online/src/vfs_assets.cpp (kUsaV304Fighters).

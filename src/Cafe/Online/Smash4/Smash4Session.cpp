@@ -4628,17 +4628,17 @@ namespace Smash4Online
 			}
 		}
 
-		// Flush throttled persisted CSS pick & active tag, seed boot initial tag once SaveData mounts,
-		// and reload if user logged in after initial boot.
-		FlushPendingSavedPick();
-		FlushPendingSavedTag();
-		TrySeedBootInitialNameTagFromPersistence();
+		// Reload account tag selection BEFORE boot RAM seeding so async login resolves
+		// cloud tags + default tag on the exact same frame (never leaving Ranked Game 1 on default controls).
 		if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 		{
 			const auto accNow = BrawlOnlineCore::GetAccountInfo();
 			if (accNow.loggedIn && !accNow.uid.empty())
 				EnsurePersistedPickLoaded(accNow.uid);
 		}
+		FlushPendingSavedPick();
+		FlushPendingSavedTag();
+		TrySeedBootInitialNameTagFromPersistence();
 
 		// Milestone 3: Sync Rooms scene/screen + local CSS lock + QuickChat + StageSelectScene striking
 		if (BrawlOnlineCore::IsAvailable() && g_coreInited)

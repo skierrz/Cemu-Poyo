@@ -21911,6 +21911,141 @@ namespace
 
 		std::printf("  [PASS] Suite 89: 0.3.30 Modal-Close Drain (All 17 Pad Channels) & Offline-Only Env Policy\n");
 	}
+
+	static void TestV0330CloudTagRamSeedRumbleAndClassicAbSmash()
+	{
+		// 1. Classic Controller A+B Smash bit 0x80 fix (Smash4Online.h:3385 & 3436):
+		//    - Bit 7 (0x80) = Classic A+B Smash (0x030C8A00)
+		//    - Bit 6 (0x40) = GC A+B Smash (0x030C83D8)
+		//    - Bit 5 (0x20) = Wii Remote + Nunchuk A+B Smash (0x030C86A8)
+		//    - Bit 4 (0x10) = Wii U GamePad / Pro A+B Smash (0x030C8858)
+		{
+			auto kcClassicOff = Smash4Persistence::kDefaultSmash4KeyConfig60;
+			// Turn ONLY Classic A+B Smash OFF (clear 0x80 -> 0x70; Nunchuk bit 0x20 stays ON!).
+			kcClassicOff[0x3Bu] = 0x70u;
+			BFG_CHECK(Smash4Online::IsClassicKeyConfigSliceEdited(kcClassicOff));
+			BFG_CHECK(!Smash4Online::IsProKeyConfigSliceEdited(kcClassicOff));
+			auto projOff = kcClassicOff;
+			BFG_CHECK(Smash4Online::ProjectActiveControllerKeyConfigToGc(
+				projOff, Smash4Online::LocalPadSource::Kpad));
+			// Classic A+B Smash OFF MUST clear GC bit 6 (0x40), NOT copy Nunchuk bit 5 (0x20)!
+			BFG_CHECK((projOff[0x3Bu] & 0x40u) == 0u);
+
+			// Classic A+B Smash ON (0x80 set) with Nunchuk OFF (0x20 cleared) + Classic L=Jump (0x02):
+			auto kcClassicOn = Smash4Persistence::kDefaultSmash4KeyConfig60;
+			kcClassicOn[0x2Fu] = 0x02u; // Classic L = Jump
+			kcClassicOn[0x3Bu] = 0xD0u; // bit 7=1 (Classic ON), bit 6=1, bit 5=0 (Nunchuk OFF), bit 4=1
+			BFG_CHECK(Smash4Online::IsClassicKeyConfigSliceEdited(kcClassicOn));
+			auto projOn = kcClassicOn;
+			BFG_CHECK(Smash4Online::ProjectActiveControllerKeyConfigToGc(
+				projOn, Smash4Online::LocalPadSource::Kpad));
+			// Classic A+B Smash ON MUST keep GC bit 6 (0x40) ON even when Nunchuk bit 5 (0x20) is OFF!
+			BFG_CHECK((projOn[0x3Bu] & 0x40u) != 0u);
+		}
+
+		// 2. +0x40F4 per-controller rumble bitmask gating (GC=0x8000, Pro/GamePad=0x1000).
+		{
+			constexpr uint32_t kGcOffMask = Smash4Persistence::kDefaultRumbleMask & ~0x00008000u;
+			constexpr uint32_t kProOffMask = Smash4Persistence::kDefaultRumbleMask & ~0x00001000u;
+			BFG_CHECK(!Smash4Online::IsActiveTagRumbleMutedForSource(
+				false, 0u, Smash4Online::LocalPadSource::GameCube));
+			BFG_CHECK(Smash4Online::IsActiveTagRumbleMutedForSource(
+				true, kGcOffMask, Smash4Online::LocalPadSource::GameCube));
+			BFG_CHECK(!Smash4Online::IsActiveTagRumbleMutedForSource(
+				true, kGcOffMask, Smash4Online::LocalPadSource::Kpad));
+			BFG_CHECK(Smash4Online::IsActiveTagRumbleMutedForSource(
+				true, kProOffMask, Smash4Online::LocalPadSource::Kpad));
+			BFG_CHECK(Smash4Online::IsActiveTagRumbleMutedForSource(
+				true, kProOffMask, Smash4Online::LocalPadSource::Vpad));
+			BFG_CHECK(!Smash4Online::IsActiveTagRumbleMutedForSource(
+				true, kProOffMask, Smash4Online::LocalPadSource::GameCube));
+		}
+
+		// 3. Boot #1 cloud-tags-seed.json persistence & non-destructive SaveData RAM seeding
+		//    (preserves local Vs stats +0x0016..+0x40B7, preserves other local tags, syncs +0x40F4 rumble).
+		{
+			const auto tmpDir = std::filesystem::temp_directory_path() / "cemu_bfg_suite89_cloud_tags";
+			std::error_code ec;
+			std::filesystem::remove_all(tmpDir, ec);
+			std::filesystem::create_directories(tmpDir, ec);
+
+			Smash4Persistence::CloudTagsSeedFile seed{};
+			seed.version = 1;
+			seed.revision = 7;
+			seed.updatedAtMs = 1798500002000ll;
+			seed.overwriteExisting = false;
+
+			Smash4Persistence::CloudTagSeedEntry e1{};
+			e1.name = "TAG1";
+			e1.keyConfig = Smash4Persistence::kDefaultSmash4KeyConfig60;
+			e1.keyConfig[0x08u] = 0x00u; // C-Stick Tilt Attack
+			e1.keyConfig[0x0Bu] = 0x00u; // Tap Jump OFF
+			e1.keyConfig[0x3Bu] = 0x70u; // Classic A+B Smash OFF
+			e1.rumbleMask = 0x00007800u; // GC rumble OFF
+			e1.updatedAtMs = 1798500001500ll;
+
+			Smash4Persistence::CloudTagSeedEntry eDel{};
+			eDel.name = "DELETED";
+			eDel.keyConfig = Smash4Persistence::kDefaultSmash4KeyConfig60;
+			eDel.deleted = true;
+
+			seed.tags = { e1, eDel };
+			BFG_CHECK(Smash4Persistence::SaveCloudTagsSeed(tmpDir.string(), "acct_suite89", seed));
+
+			Smash4Persistence::CloudTagsSeedFile loaded{};
+			BFG_CHECK(Smash4Persistence::LoadCloudTagsSeed(tmpDir.string(), "acct_suite89", loaded));
+			BFG_CHECK(loaded.revision == 7);
+			BFG_CHECK(loaded.tags.size() == 2u);
+			BFG_CHECK(loaded.tags[0].name == "TAG1");
+			BFG_CHECK(loaded.tags[0].keyConfig == e1.keyConfig);
+			BFG_CHECK(loaded.tags[0].rumbleMask == 0x00007800u);
+			BFG_CHECK(loaded.tags[1].deleted);
+
+			std::vector<uint8_t> profiles(Smash4Persistence::kNameTagProfilesSize, 0u);
+			// Pre-existing local player tag "HOST" in slot 0 with Vs stats sentinel byte at +0x0050.
+			profiles[0] = 0u; profiles[1] = 'H';
+			profiles[2] = 0u; profiles[3] = 'O';
+			profiles[4] = 0u; profiles[5] = 'S';
+			profiles[6] = 0u; profiles[7] = 'T';
+			profiles[0x0050u] = 0xC3u;
+
+			const auto r1 = Smash4Persistence::SeedCloudTagsIntoProfileTable(
+				profiles.data(), profiles.size(), loaded, /*overwriteExisting=*/false);
+			BFG_CHECK(r1.inserted == 1u && r1.updated == 0u);
+			BFG_CHECK(profiles[1] == 'H' && profiles[0x0050u] == 0xC3u);
+
+			const size_t s1 = 1u * Smash4Persistence::kNameTagEntryStride;
+			BFG_CHECK(profiles[s1 + 1u] == 'T');
+			BFG_CHECK(profiles[s1 + Smash4Persistence::kNameTagKeyConfigOff + 0x08u] == 0x00u);
+			BFG_CHECK(profiles[s1 + Smash4Persistence::kNameTagKeyConfigOff + 0x3Bu] == 0x70u);
+			const uint32_t rmb1 =
+				(static_cast<uint32_t>(profiles[s1 + Smash4Persistence::kNameTagRumbleMaskOff + 0u]) << 24u) |
+				(static_cast<uint32_t>(profiles[s1 + Smash4Persistence::kNameTagRumbleMaskOff + 1u]) << 16u) |
+				(static_cast<uint32_t>(profiles[s1 + Smash4Persistence::kNameTagRumbleMaskOff + 2u]) << 8u) |
+				static_cast<uint32_t>(profiles[s1 + Smash4Persistence::kNameTagRumbleMaskOff + 3u]);
+			BFG_CHECK(rmb1 == 0x00007800u);
+
+			// Update with overwriteExisting=true must preserve local Vs stats (+0x0016..+0x40B7).
+			profiles[s1 + 0x0088u] = 0x9Du;
+			loaded.tags[0].keyConfig[0x08u] = 0x05u;
+			loaded.tags[0].rumbleMask = Smash4Persistence::kDefaultRumbleMask;
+			const auto r2 = Smash4Persistence::SeedCloudTagsIntoProfileTable(
+				profiles.data(), profiles.size(), loaded, /*overwriteExisting=*/true);
+			BFG_CHECK(r2.inserted == 0u && r2.updated == 1u);
+			BFG_CHECK(profiles[s1 + 0x0088u] == 0x9Du);
+			BFG_CHECK(profiles[s1 + Smash4Persistence::kNameTagKeyConfigOff + 0x08u] == 0x05u);
+			const uint32_t rmb2 =
+				(static_cast<uint32_t>(profiles[s1 + Smash4Persistence::kNameTagRumbleMaskOff + 0u]) << 24u) |
+				(static_cast<uint32_t>(profiles[s1 + Smash4Persistence::kNameTagRumbleMaskOff + 1u]) << 16u) |
+				(static_cast<uint32_t>(profiles[s1 + Smash4Persistence::kNameTagRumbleMaskOff + 2u]) << 8u) |
+				static_cast<uint32_t>(profiles[s1 + Smash4Persistence::kNameTagRumbleMaskOff + 3u]);
+			BFG_CHECK(rmb2 == Smash4Persistence::kDefaultRumbleMask);
+
+			std::filesystem::remove_all(tmpDir, ec);
+		}
+
+		std::printf("  [PASS] Suite 90: 0.3.30 Cloud Tag Boot RAM Seed, +0x40F4 Rumble Sync & Classic A+B Smash 0x80\n");
+	}
 } // namespace
 
 int main()
@@ -22181,10 +22316,13 @@ int main()
 		std::printf("[88/89] TestV0330CssCrashPausePhotoCustomFightersAndG2Mii...\n");
 		std::fflush(stdout);
 		TestV0330CssCrashPausePhotoCustomFightersAndG2Mii();
-		std::printf("[89/89] TestV0330ModalCloseDrainAndOfflineOnlyMode...\n");
+		std::printf("[89/90] TestV0330ModalCloseDrainAndOfflineOnlyMode...\n");
 		std::fflush(stdout);
 		TestV0330ModalCloseDrainAndOfflineOnlyMode();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 89 SUITES PASSED\n");
+		std::printf("[90/90] TestV0330CloudTagRamSeedRumbleAndClassicAbSmash...\n");
+		std::fflush(stdout);
+		TestV0330CloudTagRamSeedRumbleAndClassicAbSmash();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 90 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

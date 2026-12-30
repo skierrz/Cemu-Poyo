@@ -411,6 +411,7 @@ namespace Smash4Online::Detail
 	std::atomic<uint8_t> g_activePhysicalGcInputMask{ 0u };
 	ForGloryOnline::Hygiene::OnlinePersistentTagOverlay g_persistentTagOverlay{};
 	TagPersistenceSyncState g_tagPersistenceSync{};
+	std::atomic<uint32_t> g_activeTagRumbleMask{ 0xFFFFFFFFu };
 	std::atomic<bool> g_onSimStartReached{ false };
 	std::atomic<uint32_t> g_preFrame0StageUpdateTicks{ 0u };
 	std::atomic<bool> g_hasStageUpdateMainHook{ false };

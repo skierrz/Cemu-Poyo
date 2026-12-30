@@ -749,6 +749,10 @@ namespace Smash4Online::Detail
 				g_tagPersistenceSync.currentTagIsBootSeeded = true;
 				g_tagPersistenceSync.bootSeedAppliedToAppDbc = false;
 				g_tagPersistenceSync.bootSeededAppDbcIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+				g_tagPersistenceSync.cloudSeedAppliedUid.clear();
+				g_tagPersistenceSync.cloudSeedAppliedRevision = -1;
+				if (!g_tagPersistenceSync.userExplicitlyPickedTagThisBoot)
+					g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 			}
 			else if (action == ForGloryOnline::Hygiene::AccountTagReloadAction::ClearPreLoginBootSeed)
 			{
@@ -762,6 +766,11 @@ namespace Smash4Online::Detail
 				g_tagPersistenceSync.currentTagIsBootSeeded = false;
 				g_tagPersistenceSync.bootSeedAppliedToAppDbc = false;
 				g_tagPersistenceSync.bootSeededAppDbcIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+				g_tagPersistenceSync.cloudSeedAppliedUid.clear();
+				g_tagPersistenceSync.cloudSeedAppliedRevision = -1;
+				g_activeTagRumbleMask.store(0xFFFFFFFFu, std::memory_order_release);
+				if (!g_tagPersistenceSync.userExplicitlyPickedTagThisBoot)
+					g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 			}
 		}
 		if (clearAppDbcIdx < ForGloryOnline::Hygiene::kNoNameTagIdx &&
@@ -908,6 +917,61 @@ namespace Smash4Online::Detail
 		}
 	}
 
+	void TrySeedBootCloudTagsIntoSaveDataRam() noexcept
+	{
+		if (!ForGloryOnline::Hygiene::ShouldAllowLocalTagPersistenceMutation(
+		        IsCliReplayModeEnabled(),
+		        Rollback::IsReplayPlaybackActive(),
+		        Smash4Spectate::IsEnabled(),
+		        Smash4Spectate::IsActiveMatchPlayback(),
+		        false))
+			return;
+		if (!IsSaveDataNameTagTableLoaded())
+			return;
+
+		std::string onlineDir;
+		std::string uid;
+		if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+		{
+			const auto acc = BrawlOnlineCore::GetAccountInfo();
+			if (acc.loggedIn && !acc.uid.empty())
+				uid = acc.uid;
+		}
+		std::string safeUid = uid.empty() ? std::string("local") : uid;
+		{
+			std::lock_guard lk(g_mtx);
+			if (g_testKeyConfigOverride || g_onlineDir.empty())
+				return;
+			if (g_tagPersistenceSync.cloudSeedAppliedUid == safeUid &&
+			    g_tagPersistenceSync.cloudSeedAppliedRevision >= 0)
+				return;
+			onlineDir = g_onlineDir;
+		}
+
+		Smash4Persistence::CloudTagsSeedFile seed{};
+		const bool loaded = Smash4Persistence::LoadCloudTagsSeed(onlineDir, uid, seed) ||
+		                    (!uid.empty() && Smash4Persistence::LoadCloudTagsSeed(onlineDir, std::string{}, seed));
+		Smash4Persistence::CloudTagSeedApplyResult applyRes{};
+		bool mutated = false;
+		if (loaded && !seed.tags.empty())
+		{
+			mutated = SeedCloudTagsIntoGuestSaveDataRam(seed, &applyRes);
+			if (mutated)
+			{
+				cemuLog_log(LogType::Force,
+					"[Smash4OnlineUI] Boot RAM cloud tag seed applied (uid={}, rev={}, inserted={}, updated={})",
+					safeUid, seed.revision, applyRes.inserted, applyRes.updated);
+			}
+		}
+		{
+			std::lock_guard lk(g_mtx);
+			g_tagPersistenceSync.cloudSeedAppliedUid = safeUid;
+			g_tagPersistenceSync.cloudSeedAppliedRevision = loaded ? seed.revision : 0;
+			if (mutated && applyRes.updated > 0u)
+				g_tagPersistenceSync.profilesDirtyRefreshPending.store(true, std::memory_order_release);
+		}
+	}
+
 	void TrySeedBootInitialNameTagFromPersistence() noexcept
 	{
 		if (!ForGloryOnline::Hygiene::ShouldAllowLocalTagPersistenceMutation(
@@ -917,6 +981,9 @@ namespace Smash4Online::Detail
 		        Smash4Spectate::IsActiveMatchPlayback(),
 		        false))
 			return;
+		// Run Boot #1 cloud tag RAM seed BEFORE resolving bootInitialTag against guest SaveData RAM
+		// so a fresh PC with no prior system_data.bin has all synced tags & controls ready immediately!
+		TrySeedBootCloudTagsIntoSaveDataRam();
 		ReconcileSaveDataProfilesIfDirty();
 
 		// 1. Resolve pending cross-boot initial tag once system_data.bin header is valid in RAM
@@ -945,8 +1012,9 @@ namespace Smash4Online::Detail
 				uint8_t resolvedIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
 				std::array<uint8_t, 60> kc{};
 				std::string liveTag;
+				uint32_t liveRumbleMask = kNameTagDefaultRumbleMask;
 				const bool found = LookupSaveDataNameTagEntry(
-					ForGloryOnline::Hygiene::kNoNameTagIdx, bootTag, resolvedIdx, kc, liveTag);
+					ForGloryOnline::Hygiene::kNoNameTagIdx, bootTag, resolvedIdx, kc, liveTag, &liveRumbleMask);
 				std::lock_guard lk(g_mtx);
 				g_tagPersistenceSync.bootInitialTag.reset();
 				if (found && resolvedIdx < ForGloryOnline::Hygiene::kNoNameTagIdx &&
@@ -960,6 +1028,7 @@ namespace Smash4Online::Detail
 						g_rememberedKeyConfig = kc;
 						g_rememberedNameTag = liveTag;
 						g_tagPersistenceSync.currentTagIsBootSeeded = true;
+						g_activeTagRumbleMask.store(liveRumbleMask, std::memory_order_release);
 					}
 				}
 				else if (!found && g_rememberedNameTagIdx >= ForGloryOnline::Hygiene::kNoNameTagIdx &&
@@ -967,6 +1036,7 @@ namespace Smash4Online::Detail
 				{
 					g_rememberedNameTag.clear();
 					g_tagPersistenceSync.currentTagIsBootSeeded = false;
+					g_activeTagRumbleMask.store(0xFFFFFFFFu, std::memory_order_release);
 				}
 			}
 		}

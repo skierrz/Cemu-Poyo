@@ -520,6 +520,381 @@ namespace Smash4Persistence
         }
     }
 
+    namespace
+    {
+        int HexNibbleVal(char ch) noexcept
+        {
+            if (ch >= '0' && ch <= '9') return ch - '0';
+            if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+            if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+            return -1;
+        }
+
+        bool DecodeUtf8ToUtf16BeUnits(std::string_view utf8, std::array<uint16_t, 10>& out, size_t& lenOut) noexcept
+        {
+            out.fill(0u);
+            lenOut = 0u;
+            const std::string clean = SanitizeTagUtf8(utf8);
+            if (clean.empty())
+                return false;
+            size_t i = 0u;
+            while (i < clean.size() && lenOut < 10u)
+            {
+                const uint8_t b0 = static_cast<uint8_t>(clean[i]);
+                uint32_t cp = 0u;
+                if (b0 < 0x80u)
+                {
+                    cp = b0;
+                    i += 1u;
+                }
+                else if ((b0 & 0xE0u) == 0xC0u && i + 1u < clean.size())
+                {
+                    cp = ((static_cast<uint32_t>(b0 & 0x1Fu)) << 6u) |
+                         (static_cast<uint32_t>(static_cast<uint8_t>(clean[i + 1u])) & 0x3Fu);
+                    i += 2u;
+                }
+                else if ((b0 & 0xF0u) == 0xE0u && i + 2u < clean.size())
+                {
+                    cp = ((static_cast<uint32_t>(b0 & 0x0Fu)) << 12u) |
+                         ((static_cast<uint32_t>(static_cast<uint8_t>(clean[i + 1u])) & 0x3Fu) << 6u) |
+                         (static_cast<uint32_t>(static_cast<uint8_t>(clean[i + 2u])) & 0x3Fu);
+                    i += 3u;
+                }
+                else
+                {
+                    return false;
+                }
+                out[lenOut++] = static_cast<uint16_t>(cp);
+            }
+            return lenOut > 0u;
+        }
+
+        std::string DecodeProfileSlotNameUtf8(const uint8_t* entry)
+        {
+            std::string out;
+            out.reserve(30u);
+            for (size_t i = 0u; i < 10u; ++i)
+            {
+                const uint16_t cu =
+                    (static_cast<uint16_t>(entry[i * 2u]) << 8u) | static_cast<uint16_t>(entry[i * 2u + 1u]);
+                if (cu == 0u)
+                    break;
+                if (cu >= 0xD800u && cu <= 0xDFFFu)
+                    continue;
+                AppendBmpUtf8(out, cu);
+            }
+            return out;
+        }
+
+        void WriteBe32Buf(uint8_t* dst, uint32_t v) noexcept
+        {
+            dst[0] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+            dst[1] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+            dst[2] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+            dst[3] = static_cast<uint8_t>(v & 0xFFu);
+        }
+
+        void WriteBe64Buf(uint8_t* dst, uint64_t v) noexcept
+        {
+            WriteBe32Buf(dst, static_cast<uint32_t>(v >> 32u));
+            WriteBe32Buf(dst + 4u, static_cast<uint32_t>(v & 0xFFFFFFFFu));
+        }
+
+        uint64_t DeriveRetailTagTimestamp(int64_t updatedAtMs) noexcept
+        {
+            return (updatedAtMs > 0) ? static_cast<uint64_t>(updatedAtMs) : 0x7EAC51C8540B0001ull;
+        }
+    } // namespace
+
+    std::string EncodeKeyConfigHex(const std::array<uint8_t, 60>& kc)
+    {
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string out;
+        out.reserve(120u);
+        for (uint8_t b : kc)
+        {
+            out.push_back(kHex[(b >> 4u) & 0x0Fu]);
+            out.push_back(kHex[b & 0x0Fu]);
+        }
+        return out;
+    }
+
+    bool DecodeKeyConfigHex(std::string_view hex, std::array<uint8_t, 60>& out) noexcept
+    {
+        if (hex.size() != 120u)
+            return false;
+        for (size_t i = 0u; i < 60u; ++i)
+        {
+            const int hi = HexNibbleVal(hex[i * 2u]);
+            const int lo = HexNibbleVal(hex[i * 2u + 1u]);
+            if (hi < 0 || lo < 0)
+                return false;
+            out[i] = static_cast<uint8_t>((hi << 4) | lo);
+        }
+        return true;
+    }
+
+    bool IsValidKeyConfigBytes(const std::array<uint8_t, 60>& kc) noexcept
+    {
+        for (size_t i = 0u; i < 60u; ++i)
+        {
+            const uint8_t b = kc[i];
+            if (i == 0x3Bu)
+            {
+                if ((b & 0x0Fu) != 0u)
+                    return false;
+            }
+            else if (i == 0x0Bu || i == 0x20u || i == 0x2Du || i == 0x3Au)
+            {
+                if (b > 1u)
+                    return false;
+            }
+            else
+            {
+                const bool valid = (b <= 0x1Fu) || (b >= 0x80u && b <= 0x8Fu);
+                if (!valid)
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    bool LoadCloudTagsSeed(const std::string& onlineDir, const std::string& uid, CloudTagsSeedFile& out)
+    {
+        try
+        {
+            if (onlineDir.empty())
+                return false;
+            const std::string safeUid = SanitizeUid(uid);
+            const auto path = std::filesystem::path(onlineDir) / safeUid / "cloud-tags-seed.json";
+            if (!PathExistsOnDisk(path))
+                return false;
+            std::string contents;
+            if (!ReadFileToString(path, contents))
+                return false;
+            if (contents.size() >= 3u &&
+                static_cast<uint8_t>(contents[0]) == 0xEFu &&
+                static_cast<uint8_t>(contents[1]) == 0xBBu &&
+                static_cast<uint8_t>(contents[2]) == 0xBFu)
+            {
+                contents.erase(0, 3u);
+            }
+            if (contents.empty() || contents.size() > 64u * 1024u)
+                return false;
+            picojson::value root;
+            if (!ForGloryOnline::Hygiene::ValidateJsonNestingDepth(contents) ||
+                !picojson::parse(root, contents).empty() || !root.is<picojson::object>())
+                return false;
+
+            const auto& obj = root.get<picojson::object>();
+            CloudTagsSeedFile parsed{};
+            if (auto it = obj.find("version"); it != obj.end() && it->second.is<double>())
+            {
+                int64_t v = 0;
+                if (!ForGloryOnline::Hygiene::TryDoubleToInt64Clamped(it->second.get<double>(), v) || v != 1)
+                    return false;
+                parsed.version = 1;
+            }
+            if (auto it = obj.find("revision"); it != obj.end() && it->second.is<double>())
+            {
+                int64_t v = 0;
+                if (ForGloryOnline::Hygiene::TryDoubleToInt64Clamped(it->second.get<double>(), v) && v >= 0)
+                    parsed.revision = v;
+            }
+            if (auto it = obj.find("updatedAtMs"); it != obj.end() && it->second.is<double>())
+            {
+                int64_t v = 0;
+                if (ForGloryOnline::Hygiene::TryDoubleToInt64Clamped(it->second.get<double>(), v) && v >= 0)
+                    parsed.updatedAtMs = v;
+            }
+            if (auto it = obj.find("overwriteExisting"); it != obj.end() && it->second.is<bool>())
+            {
+                parsed.overwriteExisting = it->second.get<bool>();
+            }
+            if (auto it = obj.find("tags"); it != obj.end())
+            {
+                if (!it->second.is<picojson::array>())
+                    return false;
+                for (const auto& item : it->second.get<picojson::array>())
+                {
+                    if (!item.is<picojson::object>())
+                        continue;
+                    if (parsed.tags.size() >= kNameTagCount)
+                        break;
+                    const auto& eo = item.get<picojson::object>();
+                    CloudTagSeedEntry entry{};
+                    auto nameIt = eo.find("name");
+                    auto kcIt = eo.find("keyConfigHex");
+                    if (nameIt == eo.end() || !nameIt->second.is<std::string>() ||
+                        kcIt == eo.end() || !kcIt->second.is<std::string>())
+                        continue;
+                    entry.name = SanitizeTagUtf8(nameIt->second.get<std::string>());
+                    if (entry.name.empty())
+                        continue;
+                    if (!DecodeKeyConfigHex(kcIt->second.get<std::string>(), entry.keyConfig) ||
+                        !IsValidKeyConfigBytes(entry.keyConfig))
+                        continue;
+                    if (auto rIt = eo.find("rumbleMask"); rIt != eo.end() && rIt->second.is<double>())
+                    {
+                        int64_t rm = static_cast<int64_t>(kDefaultRumbleMask);
+                        if (ForGloryOnline::Hygiene::TryDoubleToInt64Clamped(rIt->second.get<double>(), rm) && rm >= 0)
+                            entry.rumbleMask = static_cast<uint32_t>(rm) & kValidRumbleMask;
+                    }
+                    if (auto tsIt = eo.find("updatedAtMs"); tsIt != eo.end() && tsIt->second.is<double>())
+                    {
+                        int64_t ts = 0;
+                        if (ForGloryOnline::Hygiene::TryDoubleToInt64Clamped(tsIt->second.get<double>(), ts) && ts >= 0)
+                            entry.updatedAtMs = ts;
+                    }
+                    if (auto dIt = eo.find("deleted"); dIt != eo.end() && dIt->second.is<bool>())
+                    {
+                        entry.deleted = dIt->second.get<bool>();
+                    }
+                    parsed.tags.push_back(std::move(entry));
+                }
+            }
+            out = std::move(parsed);
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    bool SaveCloudTagsSeed(const std::string& onlineDir, const std::string& uid, const CloudTagsSeedFile& seed)
+    {
+        try
+        {
+            const auto path = FilePathFor(onlineDir, uid, "cloud-tags-seed.json");
+            if (path.empty())
+                return false;
+            picojson::object root;
+            root["version"] = picojson::value(1.0);
+            root["revision"] = picojson::value(static_cast<double>(seed.revision >= 0 ? seed.revision : 0));
+            root["updatedAtMs"] = picojson::value(static_cast<double>(seed.updatedAtMs >= 0 ? seed.updatedAtMs : 0));
+            root["overwriteExisting"] = picojson::value(seed.overwriteExisting);
+            picojson::array arr;
+            size_t count = 0u;
+            for (const auto& t : seed.tags)
+            {
+                if (count >= kNameTagCount)
+                    break;
+                const std::string clean = SanitizeTagUtf8(t.name);
+                if (clean.empty() || !IsValidKeyConfigBytes(t.keyConfig))
+                    continue;
+                picojson::object eo;
+                eo["name"] = picojson::value(clean);
+                eo["keyConfigHex"] = picojson::value(EncodeKeyConfigHex(t.keyConfig));
+                eo["rumbleMask"] = picojson::value(static_cast<double>(t.rumbleMask & kValidRumbleMask));
+                eo["updatedAtMs"] = picojson::value(static_cast<double>(t.updatedAtMs >= 0 ? t.updatedAtMs : 0));
+                eo["deleted"] = picojson::value(t.deleted);
+                arr.push_back(picojson::value(std::move(eo)));
+                ++count;
+            }
+            root["tags"] = picojson::value(std::move(arr));
+            return WriteFileAtomic(path, picojson::value(root).serialize());
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    CloudTagSeedApplyResult SeedCloudTagsIntoProfileTable(uint8_t* profilesBase,
+                                                          size_t profilesBytes,
+                                                          const CloudTagsSeedFile& seed,
+                                                          bool overwriteExisting) noexcept
+    {
+        CloudTagSeedApplyResult res{};
+        if (!profilesBase || profilesBytes < kNameTagProfilesSize)
+            return res;
+        const bool doOverwrite = overwriteExisting || seed.overwriteExisting;
+
+        std::array<std::string, kNameTagCount> slotNames{};
+        std::array<bool, kNameTagCount> slotUsed{};
+        for (uint32_t i = 0u; i < kNameTagCount; ++i)
+        {
+            const uint8_t* entry = profilesBase + static_cast<size_t>(i) * kNameTagEntryStride;
+            if (entry[0] != 0u || entry[1] != 0u)
+            {
+                slotNames[i] = DecodeProfileSlotNameUtf8(entry);
+                slotUsed[i] = !slotNames[i].empty();
+            }
+        }
+
+        for (const auto& t : seed.tags)
+        {
+            if (t.deleted)
+                continue;
+            const std::string cleanName = SanitizeTagUtf8(t.name);
+            if (cleanName.empty() || !IsValidKeyConfigBytes(t.keyConfig))
+                continue;
+
+            int existingIdx = -1;
+            for (uint32_t i = 0u; i < kNameTagCount; ++i)
+            {
+                if (slotUsed[i] && slotNames[i] == cleanName)
+                {
+                    existingIdx = static_cast<int>(i);
+                    break;
+                }
+            }
+
+            if (existingIdx >= 0)
+            {
+                if (!doOverwrite)
+                {
+                    ++res.skippedExisting;
+                    continue;
+                }
+                uint8_t* entry = profilesBase + static_cast<size_t>(existingIdx) * kNameTagEntryStride;
+                // Preserve local Vs stats (+0x0016..+0x40B7) byte-for-byte; update only KeyConfig + rumble + timestamp.
+                std::memcpy(entry + kNameTagKeyConfigOff, t.keyConfig.data(), 60u);
+                WriteBe32Buf(entry + kNameTagRumbleMaskOff, t.rumbleMask & kValidRumbleMask);
+                if (t.updatedAtMs > 0)
+                    WriteBe64Buf(entry + kNameTagTimestampOff, DeriveRetailTagTimestamp(t.updatedAtMs));
+                ++res.updated;
+                continue;
+            }
+
+            int freeIdx = -1;
+            for (uint32_t i = 0u; i < kNameTagCount; ++i)
+            {
+                if (!slotUsed[i])
+                {
+                    freeIdx = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (freeIdx < 0)
+            {
+                ++res.skippedFull;
+                continue;
+            }
+
+            std::array<uint16_t, 10> units{};
+            size_t unitLen = 0u;
+            if (!DecodeUtf8ToUtf16BeUnits(cleanName, units, unitLen))
+                continue;
+
+            uint8_t* entry = profilesBase + static_cast<size_t>(freeIdx) * kNameTagEntryStride;
+            std::memset(entry, 0, kNameTagEntryStride);
+            for (size_t k = 0u; k < unitLen; ++k)
+            {
+                entry[k * 2u] = static_cast<uint8_t>((units[k] >> 8u) & 0xFFu);
+                entry[k * 2u + 1u] = static_cast<uint8_t>(units[k] & 0xFFu);
+            }
+            std::memcpy(entry + kNameTagKeyConfigOff, t.keyConfig.data(), 60u);
+            WriteBe32Buf(entry + kNameTagRumbleMaskOff, t.rumbleMask & kValidRumbleMask);
+            WriteBe64Buf(entry + kNameTagTimestampOff, DeriveRetailTagTimestamp(t.updatedAtMs));
+            slotUsed[static_cast<size_t>(freeIdx)] = true;
+            slotNames[static_cast<size_t>(freeIdx)] = cleanName;
+            ++res.inserted;
+        }
+        return res;
+    }
+
     std::vector<std::string> LoadDirectCodes(const std::string& onlineDir, const std::string& uid)
     {
         try

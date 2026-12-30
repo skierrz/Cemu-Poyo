@@ -2872,6 +2872,7 @@ namespace Smash4Online::Detail
 							g_tagPersistenceSync.userExplicitlyClearedOfflineSlot0 = true;
 							g_tagPersistenceSync.bootInitialTag.reset();
 						}
+						g_activeTagRumbleMask.store(0xFFFFFFFFu, std::memory_order_release);
 						QueueSaveActiveNameTag(std::string{});
 					}
 					else
@@ -2879,7 +2880,8 @@ namespace Smash4Online::Detail
 						uint8_t resolvedIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
 						std::array<uint8_t, 60> liveKc{};
 						std::string liveTag;
-						if (LookupSaveDataNameTagEntry(reqTagIdx, std::string{}, resolvedIdx, liveKc, liveTag) &&
+						uint32_t liveRumbleMask = kNameTagDefaultRumbleMask;
+						if (LookupSaveDataNameTagEntry(reqTagIdx, std::string{}, resolvedIdx, liveKc, liveTag, &liveRumbleMask) &&
 						    resolvedIdx == reqTagIdx)
 						{
 							{
@@ -2894,6 +2896,7 @@ namespace Smash4Online::Detail
 								g_tagPersistenceSync.userExplicitlyClearedOfflineSlot0 = false;
 								g_tagPersistenceSync.bootInitialTag.reset();
 							}
+							g_activeTagRumbleMask.store(liveRumbleMask, std::memory_order_release);
 							QueueSaveActiveNameTag(liveTag);
 						}
 					}
@@ -2931,6 +2934,7 @@ namespace Smash4Online::Detail
 						g_tagPersistenceSync.bootInitialTag.reset();
 					}
 				}
+				g_activeTagRumbleMask.store(0xFFFFFFFFu, std::memory_order_release);
 				QueueSaveActiveNameTag(std::string{});
 				g_restoredNameTagThisCssVisit.store(true, std::memory_order_release);
 			}
@@ -2939,7 +2943,8 @@ namespace Smash4Online::Detail
 				uint8_t resolvedIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
 				std::array<uint8_t, 60> liveKc{};
 				std::string liveTag;
-				if (LookupSaveDataNameTagEntry(reqTagIdx, std::string{}, resolvedIdx, liveKc, liveTag) &&
+				uint32_t liveRumbleMask = kNameTagDefaultRumbleMask;
+				if (LookupSaveDataNameTagEntry(reqTagIdx, std::string{}, resolvedIdx, liveKc, liveTag, &liveRumbleMask) &&
 				    resolvedIdx == reqTagIdx)
 				{
 					{
@@ -2958,6 +2963,7 @@ namespace Smash4Online::Detail
 							g_tagPersistenceSync.bootInitialTag.reset();
 						}
 					}
+					g_activeTagRumbleMask.store(liveRumbleMask, std::memory_order_release);
 					QueueSaveActiveNameTag(liveTag);
 				}
 			}

@@ -531,6 +531,8 @@ namespace Smash4Online::Detail
 		bool userExplicitlyClearedOfflineSlot0 = false;
 		bool bootSeedAppliedToAppDbc = false;
 		uint8_t bootSeededAppDbcIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+		std::string cloudSeedAppliedUid;
+		int64_t cloudSeedAppliedRevision = -1;
 		std::atomic<bool> profilesDirtyRefreshPending{ false };
 
 		void Reset() noexcept
@@ -543,6 +545,8 @@ namespace Smash4Online::Detail
 			userExplicitlyClearedOfflineSlot0 = false;
 			bootSeedAppliedToAppDbc = false;
 			bootSeededAppDbcIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+			cloudSeedAppliedUid.clear();
+			cloudSeedAppliedRevision = -1;
 			profilesDirtyRefreshPending.store(false, std::memory_order_release);
 		}
 	};
@@ -555,6 +559,7 @@ namespace Smash4Online::Detail
 	extern std::atomic<uint8_t> g_activePhysicalGcInputMask;
 	extern ForGloryOnline::Hygiene::OnlinePersistentTagOverlay g_persistentTagOverlay;
 	extern TagPersistenceSyncState g_tagPersistenceSync;
+	extern std::atomic<uint32_t> g_activeTagRumbleMask; // 0xFFFFFFFFu = no active tag; else +0x40F4 mask (0x0000F800)
 	extern std::atomic<bool> g_onSimStartReached;
 	extern std::atomic<uint32_t> g_preFrame0StageUpdateTicks;
 	extern std::atomic<bool> g_hasStageUpdateMainHook;
@@ -1084,7 +1089,12 @@ namespace Smash4Online::Detail
 	bool ReadLocalCssKeyConfigForSlot(int localSlot, uint8_t& idxOut, std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out) noexcept;
 	bool IsSaveDataNameTagTableLoaded() noexcept;
 	bool LookupSaveDataNameTagEntry(uint8_t preferredIdx, const std::string& expectedTagUtf8,
-	                                uint8_t& resolvedIdxOut, std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out) noexcept;
+	                                uint8_t& resolvedIdxOut, std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out,
+	                                uint32_t* rumbleMaskOut = nullptr) noexcept;
+	bool SeedCloudTagsIntoGuestSaveDataRam(const Smash4Persistence::CloudTagsSeedFile& seed,
+	                                       Smash4Persistence::CloudTagSeedApplyResult* resultOut = nullptr) noexcept;
+	void TrySeedBootCloudTagsIntoSaveDataRam() noexcept;
+	bool IsActiveTagRumbleMutedForCurrentPad() noexcept;
 	void WriteLocalCssSlotNameTagUtf16Be(int slotIdx, const std::string& utf8) noexcept;
 	bool RestoreRememberedNameTagToCssSlot(int slotIdx) noexcept;
 	bool IsCssNameTagTransitionPendingLocked() noexcept;

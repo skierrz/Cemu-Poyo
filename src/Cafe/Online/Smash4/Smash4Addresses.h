@@ -616,6 +616,10 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kSystemDataFormatVersion = 0x00010015u;
 	constexpr uint32_t kNameTagEntryStride = 0x4100u;
 	constexpr uint32_t kNameTagKeyConfigOff = 0x40B8u;   // sub_030C8CFC -> 60-byte KeyConfig
+	constexpr uint32_t kNameTagRumbleMaskOff = 0x40F4u;  // sub_03021790 -> be32 per-controller rumble bits (0x0000F800)
+	constexpr uint32_t kNameTagTimestampOff = 0x40F8u;   // sub_030C8E38 -> be64 last-used sort timestamp
+	constexpr uint32_t kNameTagValidRumbleMask = 0x0000F800u;
+	constexpr uint32_t kNameTagDefaultRumbleMask = 0x0000F800u;
 	constexpr uint32_t kBtnLrasMask = 0x8038u; // A (0x8000) | L (0x0020) | R (0x0010) | PLUS/START (0x0008)
 
 	// Canonical Smash 4 USA v304 ui_character_db.bin IDs
