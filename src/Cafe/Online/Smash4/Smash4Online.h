@@ -3624,7 +3624,8 @@ namespace Smash4Online
 	{
 		const bool onlineActive =
 			onlineMode || inOnlineStageStrike || inPracticeQueue ||
-			state == State::Searching || state == State::StageStriking ||
+			state == State::Searching || state == State::RankedCharPick ||
+			state == State::StageStriking ||
 			state == State::LaunchingMatch || state == State::InMatchRollback;
 		if (!onlineActive)
 			return false;
@@ -10502,7 +10503,8 @@ namespace Smash4Online
 
 	// Offline Local Random Stage Switch hook (USA v304 0x030197FC) MUST remain 100% bypassed
 	// during all online sessions, rooms, --replay / in-client replay playback, --spectate,
-	// and offline Training Mode so retail Training stage selection stays untouched.
+	// Training Mode (globalMode == 11u / SingleTrainingSeqCtrlScene -> StageSelectScene),
+	// and any non-Local-VS global mode so retail stage selection stays untouched.
 	inline constexpr bool ShouldBypassOfflineRandomStageHook(
 		bool inOnlineStageStrike,
 		bool isOnlineMode,
@@ -10513,13 +10515,15 @@ namespace Smash4Online
 		bool onlineCssSession,
 		bool inRoomSessionMode,
 		bool hasActiveHandover,
-		bool isTrainingModeScene = false) noexcept
+		bool isTrainingModeScene = false,
+		uint32_t globalMode = ForGloryOnline::Hygiene::kGlobalModeLocal4pSmash) noexcept
 	{
 		return inOnlineStageStrike || isOnlineMode ||
 		       isCliReplay || isReplayPlaybackActive ||
 		       isSpectateEnabled || isSpectatePlaybackActive ||
 		       onlineCssSession || inRoomSessionMode || hasActiveHandover ||
-		       isTrainingModeScene;
+		       isTrainingModeScene ||
+		       !ForGloryOnline::Hygiene::IsOfflineLocalVsGlobalMode(globalMode);
 	}
 
 	// Scopes linked-stage families for offline Random Stage Switch (0x030197FC):

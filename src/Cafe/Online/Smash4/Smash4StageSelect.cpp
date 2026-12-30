@@ -1424,12 +1424,19 @@ namespace Smash4Online::Detail
 		if (checkMin20 != 0u)
 			return PoyoBridge::GuestHookAction::RunOriginal;
 
+		// Read live retail GlobalModeId (0x104882A8, appState + 0x68): Training Mode is 11u
+		// (SingleTrainingSeqCtrlScene -> CharacterSelectTrainingScene -> StageSelectScene -> MeleeScene),
+		// whereas Local VS Smash is 0x01 (4P), 0x31 (49 Special), or 0x32 (50 8P).
+		const uint32_t liveGlobalMode = memory_isAddressRangeAccessible(kVaGlobalModeId, 4u)
+			? ReadBE32(kVaGlobalModeId)
+			: ForGloryOnline::Hygiene::kGlobalModeLocal4pSmash;
 		{
 			std::lock_guard lk(g_mtx);
 			if (ShouldBypassOfflineRandomStageHook(
 			        false, false, false, false, false, false,
 			        g_onlineCssSession, g_inRoomSessionMode, g_hasActiveHandover,
-			        ForGloryOnline::Hygiene::IsTrainingModeScene(g_currentScene)))
+			        ForGloryOnline::Hygiene::IsTrainingModeScene(g_currentScene),
+			        liveGlobalMode))
 				return PoyoBridge::GuestHookAction::RunOriginal;
 		}
 

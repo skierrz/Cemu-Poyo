@@ -63,17 +63,18 @@ namespace
 		buf[off + 3u] = static_cast<uint8_t>(v & 0xFFu);
 	}
 
-	// Suite 1: Exhaustive Offline Scene Boundary Matrix (Training, Local Smash, Solo/Group)
+	// Suite 1: Exhaustive Offline Scene Boundary Matrix (Verified USA v304 cross_f.rpx Scenes)
 	void TestSuite1_OfflineSceneBoundaryMatrix()
 	{
 		Hygiene::OnlineSessionBoundary boundary;
 
-		// Training Mode scenes MUST be recognized by IsTrainingModeScene AND clear IsOnlineMode().
-		const std::array<const char*, 4> kTrainingScenes = {
+		// Verified USA v304 cross_f.rpx Training Mode scenes MUST be recognized by
+		// IsTrainingModeScene AND clear IsOnlineMode().
+		// (Real Training sequence is SingleTrainingSeqCtrlScene -> CharacterSelectTrainingScene
+		//  -> StageSelectScene -> MeleeScene with GlobalModeId == 0x0B.)
+		const std::array<const char*, 2> kTrainingScenes = {
 			"SingleTrainingSeqCtrlScene",
 			"CharacterSelectTrainingScene",
-			"TrainingScene",
-			"MeleeTrainingScene",
 		};
 		for (const char* sc : kTrainingScenes)
 		{
@@ -82,42 +83,77 @@ namespace
 			CHECK(boundary.OnSceneEntered(sc, false, false, false), "Training scene clears OnlineSessionBoundary");
 			CHECK(!boundary.IsOnlineMode(), "IsOnlineMode() is false in Training Mode");
 		}
+		CHECK(!Hygiene::IsTrainingModeScene("StageSelectScene"), "Shared StageSelectScene is gated by GlobalModeId, not IsTrainingModeScene");
 		CHECK(!Hygiene::IsTrainingModeScene("MeleeScene"), "Local VS MeleeScene is not Training Mode");
 		CHECK(!Hygiene::IsTrainingModeScene("PracticeScene"), "Online waiting-room PracticeScene is not offline Training Mode");
 
-		// ALL offline Solo/Group/Smash Tour/Classic/All-Star/Events/Stadium/Orders/Vault/Options scenes
-		// MUST clear IsOnlineMode().
-		const std::array<const char*, 24> kOfflineScenes = {
+		// Verified USA v304 cross_f.rpx offline Solo/Group/Smash Tour/Classic/All-Star/Events/
+		// Stadium/Orders/Vault/Mii/Options/Challenges scenes MUST clear IsOnlineMode().
+		const std::array<const char*, 43> kOfflineScenes = {
 			"MenuSequenceScene",
 			"TitleSequenceScene",
 			"TitleViewTitleScene",
 			"ModeMenuScene",
 			"CharacterSelectMeleeScene",
+			"CharacterSelectMelee8Scene",
 			"CharacterSelect8PlayerScene",
 			"CharacterSelectSpecialScene",
+			"SingleSimpleSeqCtrlScene",
 			"CharacterSelectSimpleScene",
-			"CharacterSelectAllStarScene",
+			"CharacterSelectSimpleMultiScene",
+			"SingleAllstarSeqCtrlScene",
+			"CharacterSelectAllstarScene",
+			"CharacterSelectAllstarMultiScene",
+			"SingleEventSeqCtrlScene",
 			"CharacterSelectEventScene",
 			"CharacterSelectEventMultiScene",
-			"CharacterSelectStadiumScene",
-			"CharacterSelectBoardScene",
-			"BoardSequenceScene",
-			"ClassicSequenceScene",
-			"AllStarSequenceScene",
-			"EventSequenceScene",
-			"StadiumSequenceScene",
-			"OrderSequenceScene",
-			"VaultSequenceScene",
-			"OptionSequenceScene",
-			"MiiFactorySequenceScene",
-			"ClearGetterScene",
-			"RuleSequenceScene",
+			"WorldSmashSequenceScene",
+			"WorldSmashViewSelectMiiScene",
+			"WorldSmashViewSelectMapScene",
+			"WorldSmashScene",
+			"SingleKumiteSeqCtrlScene",
+			"CharacterSelectKumiteScene",
+			"CharacterSelectKumiteMultiScene",
+			"BombSeqScene",
+			"CharacterSelectBombScene",
+			"CharacterSelectBombMultiScene",
+			"HomerunSeqScene",
+			"CharacterSelectHomerunContestScene",
+			"CharacterSelectHomerunContestMultiVsScene",
+			"CharacterSelectHomerunContestMultiCombiScene",
+			"SingleOrderMasterSeqCtrlScene",
+			"SingleOrderCrazySeqCtrlScene",
+			"CharacterSelectOrderMasterScene",
+			"CharacterSelectOrderCrazyScene",
+			"ColSequenceScene",
+			"ColFigShopSequenceScene",
+			"ColRecordVsSequenceScene",
+			"ColReplaySequenceScene",
+			"RushSeqScene",
+			"StageMakeSequenceScene",
+			"CustomizeSequenceScene",
+			"NfpSequenceScene",
 		};
 		for (const char* sc : kOfflineScenes)
 		{
 			boundary.SetOnlineMode(true);
 			CHECK(boundary.OnSceneEntered(sc, false, false, false), "Offline scene triggers boundary exit");
 			CHECK(!boundary.IsOnlineMode(), "Offline scene clears IsOnlineMode()");
+		}
+
+		const std::array<const char*, 6> kMoreOfflineScenes = {
+			"CharaMakeSequenceScene",
+			"OptionSequenceScene",
+			"MenuCleargetterSequenceScene",
+			"CommonClearGetterScene",
+			"MeleeViewClearGetterScene",
+			"RuleSequenceScene",
+		};
+		for (const char* sc : kMoreOfflineScenes)
+		{
+			boundary.SetOnlineMode(true);
+			CHECK(boundary.OnSceneEntered(sc, false, false, false), "Offline utility/challenge scene triggers boundary exit");
+			CHECK(!boundary.IsOnlineMode(), "Offline utility/challenge scene clears IsOnlineMode()");
 		}
 
 		// Offline MeleeLocalSequenceScene (onlineCssSession=false) clears online mode.
@@ -215,6 +251,10 @@ namespace
 			/*onlineMode=*/false, false, S4::State::LocalCssIdle, /*inPracticeQueue=*/true,
 			true, proRumbleOffMask, S4::LocalPadSource::Kpad),
 			"Online Practice Queue honors local tag Pro rumble-off");
+		CHECK(S4::ShouldApplyLocalTagHostRumbleMute(
+			/*onlineMode=*/false, false, S4::State::RankedCharPick, false,
+			true, gcRumbleOffMask, S4::LocalPadSource::GameCube),
+			"Ranked blind character pick honors local tag GC rumble-off");
 
 		// Offline Local Smash 2P-8P: secondary VPAD/KPAD channels and GC ports MUST NEVER be neutralized.
 		CHECK(!S4::ShouldFilterGcAdapterBlockSecondaryPorts(
@@ -270,24 +310,45 @@ namespace
 	// Suite 4: Stage Select, Training Mode Random Stage & Mod-Agnostic Linked Stages
 	void TestSuite4_StageSelectTrainingAndModAgnosticLinkedStages()
 	{
-		// Offline Local VS Random Stage Switch runs when genuinely offline (not Training/Online/Replay/Spectate).
-		CHECK(!S4::ShouldBypassOfflineRandomStageHook(
-			false, false, false, false, false, false, false, false, false, false),
-			"Offline Local VS Random Stage Switch runs normally");
+		// Offline Local VS Random Stage Switch runs for Local 4P (0x01), Special (0x31), and 8P (0x32).
+		CHECK(Hygiene::IsOfflineLocalVsGlobalMode(Hygiene::kGlobalModeLocal4pSmash), "0x01 is Local 4P Smash");
+		CHECK(Hygiene::IsOfflineLocalVsGlobalMode(Hygiene::kGlobalModeSpecialSmash), "0x31 is Special Smash");
+		CHECK(Hygiene::IsOfflineLocalVsGlobalMode(Hygiene::kGlobalMode8pSmash), "0x32 is 8-Player Smash");
+		CHECK(!Hygiene::IsOfflineLocalVsGlobalMode(Hygiene::kGlobalModeTraining), "0x0B Training is NOT Local VS");
+		CHECK(!Hygiene::IsOfflineLocalVsGlobalMode(0x00u), "0x00 is NOT Local VS");
 
-		// Training Mode MUST bypass HookStageRandomPickStage (0x030197FC) so retail Training stage pick stays untouched.
+		for (uint32_t vsMode : { Hygiene::kGlobalModeLocal4pSmash, Hygiene::kGlobalModeSpecialSmash, Hygiene::kGlobalMode8pSmash })
+		{
+			CHECK(!S4::ShouldBypassOfflineRandomStageHook(
+				false, false, false, false, false, false, false, false, false,
+				Hygiene::IsTrainingModeScene("StageSelectScene"), vsMode),
+				"Offline Local VS Random Stage Switch runs normally on shared StageSelectScene");
+		}
+
+		// Real retail USA v304 Training Mode sequence:
+		// SingleTrainingSeqCtrlScene -> CharacterSelectTrainingScene -> StageSelectScene (g_currentScene = "StageSelectScene")
+		// with GlobalModeId (0x104882A8) == 11u (0x0B). HookStageRandomPickStage MUST bypass!
 		CHECK(S4::ShouldBypassOfflineRandomStageHook(
-			false, false, false, false, false, false, false, false, false, /*isTrainingModeScene=*/true),
-			"Training Mode bypasses offline Local VS Random Stage Switch hook");
+			false, false, false, false, false, false, false, false, false,
+			Hygiene::IsTrainingModeScene("StageSelectScene"), Hygiene::kGlobalModeTraining),
+			"Training Mode on shared StageSelectScene (GlobalModeId=11) bypasses offline Random Stage Switch hook");
+		CHECK(S4::ShouldBypassOfflineRandomStageHook(
+			false, false, false, false, false, false, false, false, false,
+			Hygiene::IsTrainingModeScene("CharacterSelectTrainingScene"), Hygiene::kGlobalModeLocal4pSmash),
+			"Training CSS scene also bypasses offline Random Stage Switch hook");
+		CHECK(S4::ShouldBypassOfflineRandomStageHook(
+			false, false, false, false, false, false, false, false, false,
+			false, /*non-VS mode e.g. Classic/Solo=*/0x02u),
+			"Non-Local-VS global modes bypass offline Local VS Random Stage Switch hook");
 
 		// Online / Replay / Spectate all bypass offline Random Stage Switch hook.
-		CHECK(S4::ShouldBypassOfflineRandomStageHook(true, false, false, false, false, false, false, false, false, false),
+		CHECK(S4::ShouldBypassOfflineRandomStageHook(true, false, false, false, false, false, false, false, false, false, Hygiene::kGlobalModeLocal4pSmash),
 			"Online stage strike bypasses offline random hook");
-		CHECK(S4::ShouldBypassOfflineRandomStageHook(false, true, false, false, false, false, false, false, false, false),
+		CHECK(S4::ShouldBypassOfflineRandomStageHook(false, true, false, false, false, false, false, false, false, false, Hygiene::kGlobalModeLocal4pSmash),
 			"Online mode bypasses offline random hook");
-		CHECK(S4::ShouldBypassOfflineRandomStageHook(false, false, true, false, false, false, false, false, false, false),
+		CHECK(S4::ShouldBypassOfflineRandomStageHook(false, false, true, false, false, false, false, false, false, false, Hygiene::kGlobalModeLocal4pSmash),
 			"CLI replay bypasses offline random hook");
-		CHECK(S4::ShouldBypassOfflineRandomStageHook(false, false, false, false, true, false, false, false, false, false),
+		CHECK(S4::ShouldBypassOfflineRandomStageHook(false, false, false, false, true, false, false, false, false, false, Hygiene::kGlobalModeLocal4pSmash),
 			"Spectate bypasses offline random hook");
 
 		// Regression for Bug #4: Vanilla linked-stage fallback applies ONLY to Vanilla,
@@ -634,12 +695,49 @@ namespace
 			mr.on_scene_change("MeleeLocalSequenceScene");
 			CHECK(mr.has_live_sys_buf_overlay(), "4xM 1.8.2 online overlays live sys_buf");
 
-			// Exit Online -> Offline restores live sys_buf byte-for-byte
-			CHECK(su.restore_live_sys_buf_switches_from_baseline(), "Online->Offline restores live sys_buf switches");
+			// Cross-thread race window: SetOnlineMode(false) flipped before live sys_buf restore runs.
+			// Protection MUST stay armed fail-closed and local baseline sync MUST stay blocked!
+			CHECK(Hygiene::ShouldProtectModRulesetDiskWrite(
+				/*onlineMode=*/false, /*modOverlayActive=*/true, /*hasLiveSysBufOverlay=*/mr.has_live_sys_buf_overlay()),
+				"Disk write protection stays armed across SetOnlineMode(false) -> restore race window");
+			CHECK(!Hygiene::ShouldRecordLocalSaveWriteSwitches(
+				/*onlineMode=*/false, /*protectModRuleset=*/true, /*hasLiveSysBufOverlay=*/mr.has_live_sys_buf_overlay()),
+				"Baseline sync blocked while live sys_buf overlay is still present");
+
+			// Failed restore path (e.g., sys_buf temporarily unmapped): restore returns false ->
+			// has_live_sys_buf_overlay() MUST stay true, disk protection MUST stay armed fail-closed,
+			// and any FSA disk write during this window MUST still be sanitized back to pre-online baseline!
+			(void)host.write_be32(kSaveManagerPtrVa, 0u);
+			CHECK(!su.restore_live_sys_buf_switches_from_baseline(),
+				"Unmapped SaveManager pointer causes restore_live_sys_buf_switches_from_baseline() to return false");
+			CHECK(mr.has_live_sys_buf_overlay(),
+				"Failed restore keeps has_live_sys_buf_overlay() true (fail-closed)");
+			const bool protectAfterFailedRestore = Hygiene::ShouldProtectModRulesetDiskWrite(
+				false, mr.is_overlay_active(), mr.has_live_sys_buf_overlay());
+			CHECK(protectAfterFailedRestore,
+				"Failed restore keeps disk protection armed fail-closed");
+			su.set_mod_ruleset_overlay_active(protectAfterFailedRestore);
+			std::vector<uint8_t> dirtyDiskWrite = host.DumpSys();
+			CHECK(std::memcmp(dirtyDiskWrite.data() + kSaveModRulesetSpanStart, pre.data() + kSaveModRulesetSpanStart, 36u) != 0,
+				"Unrestored sys_buf still carries 4xM 1.8.2 online switches");
+			CHECK(su.sanitize_disk_write_range(0u, dirtyDiskWrite.data(), dirtyDiskWrite.size()),
+				"FSA disk write sanitized while restore is pending");
+			CHECK(std::memcmp(dirtyDiskWrite.data() + kSaveModRulesetSpanStart, pre.data() + kSaveModRulesetSpanStart, 36u) == 0,
+				"Sanitized disk write preserves pre-existing [0x1074..0x1097] even when restore transiently failed");
+
+			// Re-map SaveManager pointer -> retry restore succeeds cleanly -> protection disarms!
+			(void)host.write_be32(kSaveManagerPtrVa, GuestSaveMockHost::kSaveMgrVa);
+			CHECK(su.restore_live_sys_buf_switches_from_baseline(), "Online->Offline retry restores live sys_buf switches");
 			mr.on_live_sys_buf_overlay_restored();
+			CHECK(!mr.has_live_sys_buf_overlay(), "Successful restore clears has_live_sys_buf_overlay()");
 			mr.set_online_mode(false);
 			mr.set_suspended_for_online_room(true);
-			su.set_mod_ruleset_overlay_active(false);
+			const bool protectAfterCleanRestore = Hygiene::ShouldProtectModRulesetDiskWrite(
+				false, mr.is_overlay_active(), mr.has_live_sys_buf_overlay());
+			CHECK(!protectAfterCleanRestore, "Clean restore disarms mod ruleset disk protection offline");
+			CHECK(Hygiene::ShouldRecordLocalSaveWriteSwitches(false, protectAfterCleanRestore, mr.has_live_sys_buf_overlay()),
+				"Clean restore re-enables recording genuine offline local switch edits");
+			su.set_mod_ruleset_overlay_active(protectAfterCleanRestore);
 
 			const auto after = host.DumpSys();
 			CHECK(std::memcmp(after.data() + kSaveModRulesetSpanStart, pre.data() + kSaveModRulesetSpanStart, 36u) == 0,

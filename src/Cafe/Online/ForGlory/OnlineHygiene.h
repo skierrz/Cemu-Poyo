@@ -1972,12 +1972,27 @@ namespace ForGloryOnline::Hygiene
 	// =========================================================================
 	// 7. Single Authoritative OnlineSessionBoundary & Zero-Bleed Scene Policy
 	// =========================================================================
+	// Verified USA v304 cross_f.rpx GlobalModeId (appState + 0x68, VA 0x104882A8):
+	//   0x01 = Local 4P Smash, 0x0B (11) = Training Mode (0x02C88F4C -> SingleTrainingSeqCtrlScene),
+	//   0x31 (49) = Special Smash, 0x32 (50) = 8-Player Smash.
+	inline constexpr uint32_t kGlobalModeLocal4pSmash = 0x01u;
+	inline constexpr uint32_t kGlobalModeTraining = 0x0Bu;
+	inline constexpr uint32_t kGlobalModeSpecialSmash = 0x31u;
+	inline constexpr uint32_t kGlobalMode8pSmash = 0x32u;
+
+	inline constexpr bool IsOfflineLocalVsGlobalMode(uint32_t globalMode) noexcept
+	{
+		return globalMode == kGlobalModeLocal4pSmash ||
+		       globalMode == kGlobalModeSpecialSmash ||
+		       globalMode == kGlobalMode8pSmash;
+	}
+
+	// Verified USA v304 cross_f.rpx Training Mode scenes (SingleTrainingSeqCtrlScene ->
+	// CharacterSelectTrainingScene -> StageSelectScene -> MeleeScene with globalMode == 11).
 	inline constexpr bool IsTrainingModeScene(std::string_view sceneName) noexcept
 	{
 		return sceneName == "SingleTrainingSeqCtrlScene" ||
-		       sceneName == "CharacterSelectTrainingScene" ||
-		       sceneName == "TrainingScene" ||
-		       sceneName == "MeleeTrainingScene";
+		       sceneName == "CharacterSelectTrainingScene";
 	}
 
 	inline constexpr bool ShouldUseVanillaFallbackLinkedStages(
@@ -1987,29 +2002,73 @@ namespace ForGloryOnline::Hygiene
 		return !modOverlayActive && !nonVanillaManifestActive;
 	}
 
+	// Cross-thread fail-closed disk-write protection for ModRulesetPlugin sys_buf [0x1074..0x1097]
+	// overlay: stays active while online with an overlay OR whenever live sys_buf has not yet been
+	// restored back to the pristine pre-online baseline (closes SetOnlineMode(false) -> FSA write race).
+	inline constexpr bool ShouldProtectModRulesetDiskWrite(
+		bool onlineMode,
+		bool modOverlayActive,
+		bool hasLiveSysBufOverlay) noexcept
+	{
+		return (onlineMode && modOverlayActive) || hasLiveSysBufOverlay;
+	}
+
+	inline constexpr bool ShouldRecordLocalSaveWriteSwitches(
+		bool onlineMode,
+		bool protectModRuleset,
+		bool hasLiveSysBufOverlay) noexcept
+	{
+		return !onlineMode && !protectModRuleset && !hasLiveSysBufOverlay;
+	}
+
 	inline bool IsOfflineBoundaryScene(std::string_view sceneName, bool inOnlineRoom = false) noexcept
 	{
 		if (IsTrainingModeScene(sceneName) ||
 		    sceneName == "MenuSequenceScene" ||
 		    sceneName == "CharacterSelectMeleeScene" ||
+		    sceneName == "CharacterSelectMelee8Scene" ||
 		    sceneName == "CharacterSelect8PlayerScene" ||
 		    sceneName == "CharacterSelectSpecialScene" ||
+		    sceneName == "SingleSimpleSeqCtrlScene" ||
 		    sceneName == "CharacterSelectSimpleScene" ||
-		    sceneName == "CharacterSelectAllStarScene" ||
+		    sceneName == "CharacterSelectSimpleMultiScene" ||
+		    sceneName == "SingleAllstarSeqCtrlScene" ||
+		    sceneName == "CharacterSelectAllstarScene" ||
+		    sceneName == "CharacterSelectAllstarMultiScene" ||
+		    sceneName == "SingleEventSeqCtrlScene" ||
 		    sceneName == "CharacterSelectEventScene" ||
 		    sceneName == "CharacterSelectEventMultiScene" ||
-		    sceneName == "CharacterSelectStadiumScene" ||
-		    sceneName == "CharacterSelectBoardScene" ||
-		    sceneName == "BoardSequenceScene" ||
-		    sceneName == "ClassicSequenceScene" ||
-		    sceneName == "AllStarSequenceScene" ||
-		    sceneName == "EventSequenceScene" ||
-		    sceneName == "StadiumSequenceScene" ||
-		    sceneName == "OrderSequenceScene" ||
-		    sceneName == "VaultSequenceScene" ||
+		    sceneName == "WorldSmashSequenceScene" ||
+		    sceneName == "WorldSmashViewSelectMiiScene" ||
+		    sceneName == "WorldSmashViewSelectMapScene" ||
+		    sceneName == "WorldSmashScene" ||
+		    sceneName == "SingleKumiteSeqCtrlScene" ||
+		    sceneName == "CharacterSelectKumiteScene" ||
+		    sceneName == "CharacterSelectKumiteMultiScene" ||
+		    sceneName == "BombSeqScene" ||
+		    sceneName == "CharacterSelectBombScene" ||
+		    sceneName == "CharacterSelectBombMultiScene" ||
+		    sceneName == "HomerunSeqScene" ||
+		    sceneName == "CharacterSelectHomerunContestScene" ||
+		    sceneName == "CharacterSelectHomerunContestMultiVsScene" ||
+		    sceneName == "CharacterSelectHomerunContestMultiCombiScene" ||
+		    sceneName == "SingleOrderMasterSeqCtrlScene" ||
+		    sceneName == "SingleOrderCrazySeqCtrlScene" ||
+		    sceneName == "CharacterSelectOrderMasterScene" ||
+		    sceneName == "CharacterSelectOrderCrazyScene" ||
+		    sceneName == "ColSequenceScene" ||
+		    sceneName == "ColFigShopSequenceScene" ||
+		    sceneName == "ColRecordVsSequenceScene" ||
+		    sceneName == "ColReplaySequenceScene" ||
+		    sceneName == "RushSeqScene" ||
+		    sceneName == "StageMakeSequenceScene" ||
+		    sceneName == "CustomizeSequenceScene" ||
+		    sceneName == "NfpSequenceScene" ||
+		    sceneName == "CharaMakeSequenceScene" ||
 		    sceneName == "OptionSequenceScene" ||
-		    sceneName == "MiiFactorySequenceScene" ||
-		    sceneName == "ClearGetterScene" ||
+		    sceneName == "MenuCleargetterSequenceScene" ||
+		    sceneName == "CommonClearGetterScene" ||
+		    sceneName == "MeleeViewClearGetterScene" ||
 		    sceneName == "TitleSequenceScene" ||
 		    sceneName == "TitleViewTitleScene" ||
 		    sceneName == "ModeMenuScene")
