@@ -3671,6 +3671,7 @@ namespace
 			fs::create_directories(tmpDir, ec);
 			ForGloryOnline::CoreBackend::SetActive(true);
 			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", 39991, "http://127.0.0.1:1");
+			ForGloryOnline::CoreBackend::ResetOfficialRulesetsToDefaultForTest();
 
 			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
 				smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
@@ -3696,17 +3697,19 @@ namespace
 			BFG_CHECK(isSel(1u) && isSel(48u));
 			BrawlOnlineCore::StageSetupEnd();
 
+			ForGloryOnline::CoreBackend::ResetOfficialRulesetsToDefaultForTest();
 			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
 				smash4_online::kCanonicalListedModManifests[0]);
 			BrawlOnlineCore::StageSetupBegin(0, { 1u, 19u, 22u, 30u, 29u }, { 1u, 19u, 22u, 30u, 29u, 3u, 41u, 10u, 21u, 54u });
 			const auto fourxmView = BrawlOnlineCore::StageSetupCurrent();
 			BFG_CHECK(fourxmView.active);
 			BFG_CHECK(!fourxmView.alternateStages);
-			BFG_CHECK(fourxmView.omegaStages.size() == 3u);
-			BFG_CHECK(fourxmView.omegaStages[0] == 3u && fourxmView.omegaStages[1] == 41u && fourxmView.omegaStages[2] == 10u);
-			BFG_CHECK(Smash4Online::IsStageOmegaAllowed(fourxmView.freePickAllStages, fourxmView.alternateStages, fourxmView.omegaStages, 3u));
-			BFG_CHECK(Smash4Online::IsStageOmegaAllowed(fourxmView.freePickAllStages, fourxmView.alternateStages, fourxmView.omegaStages, 41u));
-			BFG_CHECK(Smash4Online::IsStageOmegaAllowed(fourxmView.freePickAllStages, fourxmView.alternateStages, fourxmView.omegaStages, 10u));
+			// 4xM 1.8.2 competitive stages (including Yoshi's Story=3, Yoshi's Island=41, Pokemon Stadium 2=10)
+			// all use Normal form (stageForm=0), never Omega (#378/#380).
+			BFG_CHECK(fourxmView.omegaStages.empty());
+			BFG_CHECK(!Smash4Online::IsStageOmegaAllowed(fourxmView.freePickAllStages, fourxmView.alternateStages, fourxmView.omegaStages, 3u));
+			BFG_CHECK(!Smash4Online::IsStageOmegaAllowed(fourxmView.freePickAllStages, fourxmView.alternateStages, fourxmView.omegaStages, 41u));
+			BFG_CHECK(!Smash4Online::IsStageOmegaAllowed(fourxmView.freePickAllStages, fourxmView.alternateStages, fourxmView.omegaStages, 10u));
 			BFG_CHECK(!Smash4Online::IsStageOmegaAllowed(fourxmView.freePickAllStages, fourxmView.alternateStages, fourxmView.omegaStages, 1u));
 			BFG_CHECK(fourxmView.dsrMode == static_cast<uint8_t>(smash4_online::stage_strike::StrikeDsrMode::kFull));
 			BrawlOnlineCore::StageSetupOnGameResult(0u, 1u);
@@ -22078,6 +22081,38 @@ namespace
 		// ---- 2. Supernova Bayonetta Stage Clause (Vanilla Ranked 1v1 G1 + G2+ + Bayo Ditto + Switch-Off) ----
 		{
 			BFG_CHECK(Smash4Online::Addresses::kBayonettaFighterId == 57u);
+			// Regression: ResolveActiveOfficialGameSlug() returns "vanilla" on unmodified Vanilla Smash 4,
+			// which must enable Vanilla Ranked 1v1 Bayo Clause while still excluding 4xM, custom mods, Rooms, and 2v2.
+			BFG_CHECK(Smash4Online::IsVanillaOfficialGameSlug("vanilla"));
+			BFG_CHECK(Smash4Online::IsVanillaOfficialGameSlug("smash4"));
+			BFG_CHECK(Smash4Online::IsVanillaOfficialGameSlug(""));
+			BFG_CHECK(!Smash4Online::IsVanillaOfficialGameSlug("4xm"));
+			BFG_CHECK(!Smash4Online::IsVanillaOfficialGameSlug("custom-mod"));
+			const std::string liveVanillaSlug = ForGloryOnline::CoreBackend::ResolveActiveOfficialGameSlug();
+			BFG_CHECK(Smash4Online::IsVanillaRanked1v1BayoClauseEligible(true, false, false, false, liveVanillaSlug, ""));
+			// Regression: live launcher sets FORGLORY_MANIFEST_SHA256 = kCanonicalVanillaUsaV304DlcManifestSha256;
+			// GetActiveModName() MUST return "vanilla" (never "custom") so Bayo Clause activates on live Vanilla Ranked 1v1!
+			const auto prevManifest = ForGloryOnline::CoreBackend::GetActiveManifestSha256();
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+			BFG_CHECK(ForGloryOnline::CoreBackend::GetActiveModName() == "vanilla");
+			BFG_CHECK(Smash4Online::IsVanillaRanked1v1BayoClauseEligible(
+				true, false, false, false,
+				ForGloryOnline::CoreBackend::ResolveActiveOfficialGameSlug(),
+				ForGloryOnline::CoreBackend::GetActiveModName()));
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalListedModManifests[0]);
+			BFG_CHECK(ForGloryOnline::CoreBackend::GetActiveModName() == "4xm");
+			BFG_CHECK(!Smash4Online::IsVanillaRanked1v1BayoClauseEligible(
+				true, false, false, false,
+				ForGloryOnline::CoreBackend::ResolveActiveOfficialGameSlug(),
+				ForGloryOnline::CoreBackend::GetActiveModName()));
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(prevManifest);
+			BFG_CHECK(Smash4Online::IsVanillaRanked1v1BayoClauseEligible(true, false, false, false, "vanilla", "vanilla"));
+			BFG_CHECK(Smash4Online::IsVanillaRanked1v1BayoClauseEligible(true, false, false, false, "smash4", ""));
+			BFG_CHECK(!Smash4Online::IsVanillaRanked1v1BayoClauseEligible(true, false, false, false, "4xm", "4xm-1.8.2"));
+			BFG_CHECK(!Smash4Online::IsVanillaRanked1v1BayoClauseEligible(true, false, false, true, "vanilla", ""));
+			BFG_CHECK(!Smash4Online::IsVanillaRanked1v1BayoClauseEligible(true, true, false, false, "vanilla", ""));
+			BFG_CHECK(!Smash4Online::IsVanillaRanked1v1BayoClauseEligible(true, false, true, false, "vanilla", ""));
+			BFG_CHECK(!Smash4Online::IsVanillaRanked1v1BayoClauseEligible(false, false, false, false, "vanilla", ""));
 			BFG_CHECK(Smash4Online::ResolveVanillaRankedBayoClausePickerSide(true, 57u, 18u) == 1);
 			BFG_CHECK(Smash4Online::ResolveVanillaRankedBayoClausePickerSide(true, 18u, 57u) == 0);
 			BFG_CHECK(Smash4Online::ResolveVanillaRankedBayoClausePickerSide(true, 57u, 57u) == -1);

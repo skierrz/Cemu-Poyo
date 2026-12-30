@@ -3361,7 +3361,7 @@ namespace ForGloryOnline::CoreBackend
 				break;
 			}
 		}
-		if (allZero)
+		if (allZero || smash4_online::is_canonical_vanilla_manifest(manifest))
 			return "vanilla";
 		if (smash4_online::plugins::mod_ruleset_v304::is_canonical_4xm_manifest(manifest))
 			return "4xm";

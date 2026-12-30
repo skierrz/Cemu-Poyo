@@ -2116,12 +2116,13 @@ namespace Smash4Online
 					effCps.push_back(c);
 			}
 
-			const bool isVanillaRanked1v1 =
-				setup.rankedMode && !setup.teamBattle && !inRoom &&
-				!Is4xmSssCompactHeader() &&
-				(gameSlug == "smash4") &&
-				(ForGloryOnline::CoreBackend::GetActiveModName().empty() ||
-				 ForGloryOnline::CoreBackend::GetActiveModName() == "vanilla");
+			const bool isVanillaRanked1v1 = IsVanillaRanked1v1BayoClauseEligible(
+				setup.rankedMode,
+				setup.teamBattle,
+				inRoom,
+				Is4xmSssCompactHeader(),
+				gameSlug,
+				ForGloryOnline::CoreBackend::GetActiveModName());
 			if (effStarters.empty() && effCps.empty())
 			{
 				auto cfg = offRuleset.to_ranked_stage_ruleset_config(inRoom ? 1 : -1);
@@ -2591,17 +2592,22 @@ namespace Smash4Online
 		}
 #endif
 		{
-			bool nonVanillaMod = Is4xmSssCompactHeader();
+			std::string activeSlug;
+			std::string activeModName;
 #if defined(ENABLE_4GLORY_PLUGIN)
-			if (!nonVanillaMod && IsForGloryMode())
+			if (IsForGloryMode())
 			{
-				const std::string slug = ForGloryOnline::CoreBackend::ResolveActiveOfficialGameSlug();
-				const std::string modName = ForGloryOnline::CoreBackend::GetActiveModName();
-				nonVanillaMod = (slug != "smash4") || (!modName.empty() && modName != "vanilla");
+				activeSlug = ForGloryOnline::CoreBackend::ResolveActiveOfficialGameSlug();
+				activeModName = ForGloryOnline::CoreBackend::GetActiveModName();
 			}
 #endif
-			const bool isVanillaRanked1v1 =
-				setup.rankedMode && !setup.teamBattle && !effectiveInRoom && !nonVanillaMod;
+			const bool isVanillaRanked1v1 = IsVanillaRanked1v1BayoClauseEligible(
+				setup.rankedMode,
+				setup.teamBattle,
+				effectiveInRoom,
+				Is4xmSssCompactHeader(),
+				activeSlug,
+				activeModName);
 			const uint8_t effP1Fid = ShouldShowSssCardAsRandom(setup.players[0]) ? 0u : setup.players[0].fighterId;
 			const uint8_t effP2Fid = ShouldShowSssCardAsRandom(setup.players[1]) ? 0u : setup.players[1].fighterId;
 			const int bayoPickerSide = ResolveVanillaRankedBayoClausePickerSide(

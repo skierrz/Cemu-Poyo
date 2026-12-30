@@ -11412,6 +11412,28 @@ namespace Smash4Online
 		return true;
 	}
 
+	// Returns true when an official game slug / mod name represents unmodified Vanilla Smash 4.
+	// ResolveActiveOfficialGameSlug() returns "vanilla" when no mod overlay is active, whereas
+	// normalized official rulesets use "smash4". Accepting all canonical vanilla spellings keeps
+	// Vanilla-only rules (e.g. Supernova Bayonetta Stage Clause) active while excluding 4xM & mods.
+	inline bool IsVanillaOfficialGameSlug(std::string_view slug) noexcept
+	{
+		return slug.empty() || slug == "vanilla" || slug == "smash4" || slug == "default";
+	}
+
+	inline bool IsVanillaRanked1v1BayoClauseEligible(
+		bool rankedMode,
+		bool teamBattle,
+		bool inRoom,
+		bool compact4xmHeader,
+		std::string_view activeGameSlug,
+		std::string_view activeModName) noexcept
+	{
+		return rankedMode && !teamBattle && !inRoom && !compact4xmHeader &&
+		       IsVanillaOfficialGameSlug(activeGameSlug) &&
+		       IsVanillaOfficialGameSlug(activeModName);
+	}
+
 	// Supernova Bayonetta Stage Clause (Vanilla Ranked 1v1):
 	// If exactly one player picked Bayonetta (USA v304 ID 57), returns the non-Bayo side (0 or 1)
 	// who gets immediate free pick of any legal Ranked stage (ignoring strikes, bans, linked bans,
