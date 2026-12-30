@@ -1156,8 +1156,11 @@ namespace Smash4Online::Detail
 			}
 		}
 
-		// 1. 4Glory Wave 1 queue gate (in-place Ranked denial when FORGLORY_RANKED_ENABLED != 1,
-		//    mod public-queue gate, and retail "Coming soon!" dead-tile notice popups with zero softlock).
+		// 1. 4Glory Wave 1/2 queue gate (in-place Ranked DLC gate across Vanilla/4xM/mods,
+		//    FORGLORY_RANKED_ENABLED kill-switch, mod public-queue gate, and retail "Coming soon!"
+		//    dead-tile notice popups via native Smash 4 PopupManager with ClearImmediate fade).
+		if (vtable == 0x1010F20Cu || vtable == 0x1010F05Cu)
+			ProbeLocalDlcEntitlementFromGuestIfNeeded(ctx);
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 		{
@@ -1166,7 +1169,7 @@ namespace Smash4Online::Detail
 			if (ForGloryOnline::Extensions::EvaluateOnlineMenuButtonClick(vtable, globalButtonId, pol, gateNotice) ==
 			    ForGloryOnline::Extensions::OnlineMenuClickOutcome::BlockedWithPopup)
 			{
-				CancelMenuViewDecisionAndFade(ctx, viewThis);
+				CancelMenuViewDecisionAndFade(ctx, viewThis, MenuPopupFadePolicy::ClearImmediate);
 				g_pendingCssSfx.store(3u, std::memory_order_release);
 				QueueNativePopup(0u, gateNotice, 0u, NativePopupPurpose::OnlineMenuNotice);
 				{
@@ -1278,6 +1281,8 @@ namespace Smash4Online::Detail
 			if (g_codePrompt != CodePromptKind::None)
 				isDeniedTile = true;
 		}
+		if (!isDeniedTile && (vtable == 0x1010F20Cu || vtable == 0x1010F05Cu))
+			ProbeLocalDlcEntitlementFromGuestIfNeeded(ctx);
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (!isDeniedTile && IsForGloryMode())
 		{
@@ -1410,6 +1415,16 @@ namespace Smash4Online::Detail
 		//    Skip unnecessary Smash / Team Smash / 1-on-1 / Records sub-screen -> jump IMMEDIATELY to Ranked 1v1 CSS (IDLE until START)!
 		if (vtable == 0x1010F05Cu && globalButtonId == 24u)
 		{
+			if (!HasFullRankedDlcEntitlement())
+			{
+				CancelMenuViewDecisionAndFade(ctx, viewThis, MenuPopupFadePolicy::ClearImmediate);
+				g_pendingCssSfx.store(3u, std::memory_order_release);
+				const std::string dlcNotice =
+					"Ranked requires Smash 4 USA DLC for the full tournament stage list. Unranked, Direct, and Rooms work without DLC.";
+				QueueNativePopup(0u, dlcNotice, 0u, NativePopupPurpose::OnlineMenuNotice);
+				cemuLog_log(LogType::Force, "[Smash4OnlineUI] For Glory (btnId=24) blocked: missing Smash 4 USA DLC");
+				return PoyoBridge::GuestHookAction::Return;
+			}
 			cancelWithoutReopen();
 			SaveOfflineRulesIfNeeded();
 			WriteBE32(kVaGlobalModeId, 0x01u);

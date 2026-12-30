@@ -759,6 +759,7 @@ namespace Smash4Online::Detail
 	void InitDlcEntitlementFallbackFromEnv() noexcept;
 	uint8_t GetLocalMissingDlcFighterMask() noexcept;
 	uint8_t GetLocalUnownedDlcStageMask() noexcept;
+	bool HasFullRankedDlcEntitlement() noexcept;
 	uint8_t GetLocalRandomWireByte() noexcept;
 	void ProbeLocalDlcEntitlementFromGuestIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept;
 	void SetSoundMgrOnlineAllowDlcBgm(PoyoBridge::GuestHookContext& ctx, bool allow) noexcept;

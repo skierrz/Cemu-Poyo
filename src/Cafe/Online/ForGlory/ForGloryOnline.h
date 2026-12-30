@@ -468,6 +468,22 @@ namespace ForGloryOnline
 		bool paired = false;
 	};
 
+	inline bool IsRankedQueueToken(std::string_view raw) noexcept
+	{
+		std::string s = detail::TrimLowerAscii(raw);
+		if (s.empty())
+			return false;
+		if (s.size() > 7u && (s.compare(s.size() - 7u, 7u, "-paired") == 0 ||
+		                      s.compare(s.size() - 7u, 7u, "_paired") == 0))
+		{
+			s.resize(s.size() - 7u);
+		}
+		return s == "ranked" || s == "ranked_1v1" || s == "ranked-1v1" || s == "ranked1v1" ||
+		       s == "ranked_2v2" || s == "ranked-2v2" || s == "ranked2v2" ||
+		       s == "ranked_twos" || s == "ranked-twos" || s == "rankedtwos" ||
+		       s == "ranked_teams" || s == "ranked-teams";
+	}
+
 	inline bool IsKnownQueueToken(std::string_view raw, std::string& canonicalQueueOut, bool& pairedSuffixOut) noexcept
 	{
 		canonicalQueueOut.clear();
@@ -488,9 +504,16 @@ namespace ForGloryOnline
 			canonicalQueueOut = "unranked";
 			return true;
 		}
-		if (s == "ranked" || s == "ranked_1v1")
+		if (s == "ranked" || s == "ranked_1v1" || s == "ranked-1v1" || s == "ranked1v1")
 		{
 			canonicalQueueOut = "ranked";
+			return true;
+		}
+		if (s == "ranked_2v2" || s == "ranked-2v2" || s == "ranked2v2" ||
+		    s == "ranked_twos" || s == "ranked-twos" || s == "rankedtwos" ||
+		    s == "ranked_teams" || s == "ranked-teams")
+		{
+			canonicalQueueOut = "ranked_2v2";
 			return true;
 		}
 		if (s == "twos" || s == "2v2" || s == "unranked_2v2" || s == "for_glory_team" || s == "teams")

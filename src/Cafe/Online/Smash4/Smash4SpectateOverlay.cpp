@@ -66,6 +66,10 @@ namespace Smash4SpectateOverlay
 		case Smash4Spectate::UiPillPhase::kError:
 			plan.badgeLabel = "STREAM ERROR";
 			break;
+		case Smash4Spectate::UiPillPhase::kDlcStageStandby:
+			plan.showAmberDot = true;
+			plan.badgeLabel = "DLC STAGE";
+			break;
 		case Smash4Spectate::UiPillPhase::kHidden:
 		default:
 			break;
@@ -84,6 +88,15 @@ namespace Smash4SpectateOverlay
 		else
 			std::snprintf(buf, sizeof(buf), "Stream ended - closing in %us", sec);
 		return std::string(buf);
+	}
+
+	std::string BuildDlcStageStandbyText(const Smash4Spectate::OverlaySnapshot& snap)
+	{
+		if (snap.endCountdownActive || snap.phase != Smash4Spectate::UiPillPhase::kDlcStageStandby)
+			return {};
+		const uint32_t g = std::max<uint32_t>(1u, snap.gameNumber);
+		return "Game " + std::to_string(g) +
+		       " is on a DLC stage - waiting for the next base-stage game (or close to return)";
 	}
 
 	std::string BuildBetweenGamesText(const Smash4Spectate::OverlaySnapshot& snap)
@@ -368,6 +381,7 @@ namespace Smash4SpectateOverlay
 				const ImU32 labelCol = (snap.phase == Smash4Spectate::UiPillPhase::kBuffering ||
 				                        snap.phase == Smash4Spectate::UiPillPhase::kLoading ||
 				                        snap.phase == Smash4Spectate::UiPillPhase::kBetweenGames ||
+				                        snap.phase == Smash4Spectate::UiPillPhase::kDlcStageStandby ||
 				                        snap.catchingUp)
 					? IM_COL32(230, 234, 242, 255)
 					: (snap.phase == Smash4Spectate::UiPillPhase::kError ? pal.accentCoral : IM_COL32(242, 244, 248, 255));
@@ -399,9 +413,10 @@ namespace Smash4SpectateOverlay
 		// between-games hold, 15s busy explainer, or catch-up %/ETA with clickable/B-button watch-here).
 		// Zero colored accent bars.
 		const std::string countdownText = BuildEndCountdownText(snap);
-		const std::string betweenText = countdownText.empty() ? BuildBetweenGamesText(snap) : std::string{};
-		const std::string busyText = (countdownText.empty() && betweenText.empty()) ? BuildBusyWaitExplainerText(snap) : std::string{};
-		const std::string catchupText = (countdownText.empty() && betweenText.empty() && busyText.empty()) ? BuildCatchupText(snap) : std::string{};
+		const std::string dlcStandbyText = countdownText.empty() ? BuildDlcStageStandbyText(snap) : std::string{};
+		const std::string betweenText = (countdownText.empty() && dlcStandbyText.empty()) ? BuildBetweenGamesText(snap) : std::string{};
+		const std::string busyText = (countdownText.empty() && dlcStandbyText.empty() && betweenText.empty()) ? BuildBusyWaitExplainerText(snap) : std::string{};
+		const std::string catchupText = (countdownText.empty() && dlcStandbyText.empty() && betweenText.empty() && busyText.empty()) ? BuildCatchupText(snap) : std::string{};
 		const char* sepGlyph = "|";
 		const float sepW = std::ceil(ImGui::CalcTextSize(sepGlyph).x);
 
@@ -522,7 +537,24 @@ namespace Smash4SpectateOverlay
 		else
 		{
 			s_countdownCancelTracker = {};
-			if (!betweenText.empty())
+			if (!dlcStandbyText.empty())
+			{
+				s_catchupCancelTracker = {};
+				const float msgW = std::ceil(ImGui::CalcTextSize(dlcStandbyText.c_str()).x);
+				const float centerW = 2.0f * padX + msgW;
+				const PillBounds cb = ComputeTopCenterPillBounds(safe, centerW, pillH);
+				ImGui::SetNextWindowPos(ImVec2(cb.x0, cb.y0), ImGuiCond_Always);
+				ImGui::SetNextWindowSize(ImVec2(cb.x1 - cb.x0, cb.y1 - cb.y0), ImGuiCond_Always);
+				if (ImGui::Begin("##4GlorySpectateDlcStandbyPill", nullptr, kFlags))
+				{
+					ImGui::AlignTextToFramePadding();
+					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(236.0f / 255.0f, 238.0f / 255.0f, 244.0f / 255.0f, 1.0f));
+					ImGui::TextUnformatted(dlcStandbyText.c_str());
+					ImGui::PopStyleColor();
+				}
+				ImGui::End();
+			}
+			else if (!betweenText.empty())
 			{
 				s_catchupCancelTracker = {};
 				const float msgW = std::ceil(ImGui::CalcTextSize(betweenText.c_str()).x);

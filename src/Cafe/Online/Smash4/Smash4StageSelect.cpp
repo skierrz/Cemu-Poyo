@@ -2215,7 +2215,6 @@ namespace Smash4Online
 
 			ForGloryOnline::Extensions::SetRankedSssStageDecidedCallback(&OnRankedSssStageDecided);
 			ForGloryOnline::Extensions::SetRankedSssLocalActionCallback(&OnRankedSssLocalAction);
-			ForGloryOnline::Extensions::SetRankedSssLocalUnownedDlcStageMask(GetLocalUnownedDlcStageMask());
 
 			const bool effectiveInRoom = inRoom && !setup.rankedMode;
 			const auto acc = BrawlOnlineCore::GetAccountInfo();

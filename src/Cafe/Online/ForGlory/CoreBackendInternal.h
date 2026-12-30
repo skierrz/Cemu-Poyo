@@ -947,6 +947,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 
 	void WriteGameStatusLocked(bool force);
 	bool IsLaunchedViaLauncherLocked() noexcept;
+	void PushPendingIpcPopupNoticeLocked(std::string notice);
 	void PollJoinRoomIpcLocked(bool force);
 	void PollInputDelayIpcLocked(bool force);
 	void PollMusicOffIpcLocked(bool force);

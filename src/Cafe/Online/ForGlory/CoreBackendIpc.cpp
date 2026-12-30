@@ -36,7 +36,15 @@ namespace ForGloryOnline::CoreBackend
 		std::string g_lastIpcReqId;
 		std::string g_lastIpcStatus;
 		std::string g_lastIpcMsg;
+		std::string g_pendingIpcPopupNotice;
+		std::atomic<uint8_t> g_localUnownedDlcStageMask{ 0u };
 		std::string g_lastDelayIpcReqId;
+
+		void PushPendingIpcPopupNoticeLocked(std::string notice)
+		{
+			if (!notice.empty())
+				g_pendingIpcPopupNotice = std::move(notice);
+		}
 		std::string g_lastMusicOffIpcReqId;
 		bool g_requestUpdateLatched = false;
 		std::string g_requestUpdateVersion;
@@ -878,16 +886,41 @@ namespace ForGloryOnline::CoreBackend
 			}
 			else if (plan.dispatch == JoinRoomIpcDispatchKind::Queue)
 			{
+				const auto pol = ResolveEffectiveQueueGatePolicy(
+					g_activeManifestSha256, nullptr, GetLocalUnownedDlcStageMask());
+				const bool isRankedToken = IsRankedQueueToken(plan.queueToken);
+				if (isRankedToken)
+				{
+					std::string gateNotice;
+					if (!smash4_online::evaluate_ranked_dlc_gate(true, pol.has_full_ranked_dlc, gateNotice))
+					{
+						g_lastIpcStatus = "refused";
+						g_lastIpcMsg = gateNotice;
+						PushPendingIpcPopupNoticeLocked(gateNotice);
+						WriteGameStatusLocked(true);
+						EmitLog("[ForGlory:IPC] Refused ranked queue '" + plan.queueToken + "' (missing DLC): " + gateNotice);
+						return;
+					}
+					if (!smash4_online::evaluate_wave1_queue_gate(smash4_online::MatchQueueMode::kRanked1v1, pol, gateNotice))
+					{
+						g_lastIpcStatus = "refused";
+						g_lastIpcMsg = gateNotice;
+						PushPendingIpcPopupNoticeLocked(gateNotice);
+						WriteGameStatusLocked(true);
+						EmitLog("[ForGlory:IPC] Refused ranked queue '" + plan.queueToken + "': " + gateNotice);
+						return;
+					}
+				}
 				smash4_online::MatchQueueMode qmode = smash4_online::MatchQueueMode::kForGlory1v1;
 				uint8_t defMax = 2u;
 				if (ParseQueueModeFromName(plan.queueToken, qmode, defMax))
 				{
-					const auto pol = ResolveEffectiveQueueGatePolicy(g_activeManifestSha256, nullptr);
 					std::string gateNotice;
 					if (!smash4_online::evaluate_wave1_queue_gate(qmode, pol, gateNotice))
 					{
 						g_lastIpcStatus = "refused";
 						g_lastIpcMsg = gateNotice;
+						PushPendingIpcPopupNoticeLocked(gateNotice);
 						WriteGameStatusLocked(true);
 						EmitLog("[ForGlory:IPC] Refused queue '" + plan.queueToken + "': " + gateNotice);
 						return;
@@ -946,6 +979,27 @@ namespace ForGloryOnline::CoreBackend
 			return;
 		Detail::PollJoinRoomIpcLocked(true);
 		Detail::FlushAndPumpMmLocked();
+	}
+
+	void SetLocalUnownedDlcStageMask(uint8_t unownedMask) noexcept
+	{
+		Detail::g_localUnownedDlcStageMask.store(unownedMask, std::memory_order_release);
+	}
+
+	uint8_t GetLocalUnownedDlcStageMask() noexcept
+	{
+		return Detail::g_localUnownedDlcStageMask.load(std::memory_order_acquire);
+	}
+
+	bool ConsumePendingIpcPopupNotice(std::string& outNotice)
+	{
+		outNotice.clear();
+		std::lock_guard lk(Detail::g_mtx);
+		if (Detail::g_pendingIpcPopupNotice.empty())
+			return false;
+		outNotice = std::move(Detail::g_pendingIpcPopupNotice);
+		Detail::g_pendingIpcPopupNotice.clear();
+		return true;
 	}
 
 	bool AtomicWriteFileBytes(const std::filesystem::path& finalPath, std::string_view content)

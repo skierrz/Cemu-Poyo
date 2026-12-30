@@ -1520,10 +1520,14 @@ namespace Smash4Online
 			const auto pol = ForGloryOnline::Extensions::GetWave1QueueGatePolicy();
 			if (!smash4_online::evaluate_wave1_queue_gate(qmode, pol, gateNotice))
 			{
-				std::lock_guard lk(g_mtx);
-				g_deferredQueue.Clear();
-				g_onlineCssLock = false;
-				SetTransientCssErrorLocked(gateNotice);
+				{
+					std::lock_guard lk(g_mtx);
+					g_deferredQueue.Clear();
+					g_onlineCssLock = false;
+					SetTransientCssErrorLocked(gateNotice);
+				}
+				if (qmode == smash4_online::MatchQueueMode::kRanked1v1 && !pol.has_full_ranked_dlc)
+					QueueNativePopup(0u, gateNotice, 0u, NativePopupPurpose::OnlineMenuNotice);
 				return false;
 			}
 		}
@@ -4618,6 +4622,17 @@ namespace Smash4Online
 
 		// Pump active S4PG high-ping popup and S4CP Ranked / Paired Rematch sockets.
 		PumpS4pgSocket();
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode() && !g_inMeleeScene.load(std::memory_order_acquire))
+		{
+			std::string pendingIpcPopup;
+			if (ForGloryOnline::CoreBackend::ConsumePendingIpcPopupNotice(pendingIpcPopup))
+			{
+				g_pendingCssSfx.store(3u, std::memory_order_release);
+				QueueNativePopup(0u, pendingIpcPopup, 0u, NativePopupPurpose::OnlineMenuNotice);
+			}
+		}
+#endif
 		{
 			bool pumpS4cp = (curState == State::RankedCharPick);
 			if (!pumpS4cp)
@@ -5259,7 +5274,15 @@ namespace Smash4Online
 					else if (q == 2u) { lmode = BrawlOnlineCore::SearchMode::Ranked; lcode.clear(); }
 					else if (q == 3u) { lmode = BrawlOnlineCore::SearchMode::Twos; lcode.clear(); }
 
-					if (!autoQueueOptIn || lmode == BrawlOnlineCore::SearchMode::Direct)
+					if (lmode == BrawlOnlineCore::SearchMode::Ranked && !HasFullRankedDlcEntitlement())
+					{
+						g_pendingCssSfx.store(3u, std::memory_order_release);
+						const std::string dlcNotice =
+							"Ranked requires Smash 4 USA DLC for the full tournament stage list. Unranked, Direct, and Rooms work without DLC.";
+						QueueNativePopup(0u, dlcNotice, 0u, NativePopupPurpose::OnlineMenuNotice);
+						cemuLog_log(LogType::Force, "[Smash4OnlineUI] Refused launcher Ranked handoff: missing Smash 4 USA DLC");
+					}
+					else if (!autoQueueOptIn || lmode == BrawlOnlineCore::SearchMode::Direct)
 					{
 						// Normal launcher handoffs (Unranked / Ranked / 2v2 / Direct 1v1 invite) ALWAYS
 						// land IDLE on the target mode's Online CSS so the player picks their fighter

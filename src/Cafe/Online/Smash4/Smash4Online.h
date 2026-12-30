@@ -7904,15 +7904,41 @@ namespace Smash4Online
 		return true;
 	}
 
+	// Ranked requires full Smash 4 USA DLC (0005000C-10144F00) so the tournament stagelist
+	// stays 100% untouched across Ranked 1v1 and Ranked 2v2 (Vanilla, 4xM, and future mods).
+	inline constexpr bool HasFullRankedDlcEntitlementFromState(
+		bool envHasDlc,
+		uint8_t localUnownedDlcStageMask) noexcept
+	{
+		return envHasDlc && (localUnownedDlcStageMask == 0u);
+	}
+
+	// Replays and Live Spectate allow base stages (even with DLC fighters!) without DLC,
+	// and fail closed on unowned DLC stages (ui_stage_db 48..55).
+	inline constexpr bool ShouldBlockPlaybackForUnownedDlcStage(
+		uint16_t stageId,
+		uint8_t localUnownedDlcStageMask) noexcept
+	{
+		return IsStageUnownedByDlcMask(stageId, localUnownedDlcStageMask);
+	}
+
 	// Retail Wii U Smash 4 v1.1.7 online/replay BGM policy (0x0311BD44 -> SoundMgr+0x34C):
-	// allow DLC stage BGM strictly during online matches, replays, and live spectating
-	// (matching retail 0x02174C34 / 0x02282A00); keep 0 during offline local Smash and Waiting Room.
+	// allow DLC stage BGM during online matches (including DLC stages picked by a DLC peer)
+	// and during authorized replay/spectate playback ONLY when the stage is locally owned
+	// (never enabling unowned DLC stage BGM on blocked spectate/replay stages); keep 0 during
+	// offline local Smash and Waiting Room.
 	inline constexpr bool ShouldEnableOnlineAllowDlcBgm(
 		bool isOnlineNetMatch,
 		bool isReplayPlayback,
-		bool isSpectatePlayback) noexcept
+		bool isSpectatePlayback,
+		uint16_t stageId = 0u,
+		uint8_t localUnownedDlcStageMask = 0u) noexcept
 	{
-		return isOnlineNetMatch || isReplayPlayback || isSpectatePlayback;
+		if (isOnlineNetMatch)
+			return true;
+		if (isReplayPlayback || isSpectatePlayback)
+			return !IsStageUnownedByDlcMask(stageId, localUnownedDlcStageMask);
+		return false;
 	}
 
 	// Companion DLC stage ownership capability packet ("S4DL" v1, 16B) sent alongside S4MS

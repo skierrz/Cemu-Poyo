@@ -94,6 +94,11 @@ namespace ForGloryOnline::CoreBackend
 	uint64_t GetMmPacketsReceived() noexcept;
 	std::string GetLastIpcStatus();
 	void GetActiveMmEndpoint(std::string& hostOut, uint16_t& portOut);
+	// Local AOC DLC stage entitlement mask (bit k = stage 48+k unowned; 0 = full DLC) and
+	// native Smash 4 PopupManager notice handoff for refused IPC requests (e.g. non-DLC Ranked).
+	void SetLocalUnownedDlcStageMask(uint8_t unownedMask) noexcept;
+	uint8_t GetLocalUnownedDlcStageMask() noexcept;
+	bool ConsumePendingIpcPopupNotice(std::string& outNotice);
 
 	// ---- Full BrawlOnlineCore backend surface ----
 	void Init(const std::string& onlineDir, const std::string& mmHost, uint16_t mmPort,
@@ -531,11 +536,16 @@ namespace ForGloryOnline::CoreBackend
 	// (4xM 1.8.2 + 4xM 1.8.2 Trigger Fix af58749f...) are enabled for both Ranked and
 	// Unranked public queues unless explicitly disabled via FORGLORY_RANKED_ENABLED=0
 	// or FORGLORY_MODS_ROOMS_ONLY=1, while unlisted custom mods stay Rooms + Direct only.
+	// Missing Smash 4 USA DLC (FORGLORY_HAS_DLC=0 or localUnownedDlcStageMask != 0) ALWAYS
+	// blocks Ranked queues (1v1 & 2v2 across Vanilla, 4xM, and any Ranked-enabled mod).
 	inline smash4_online::Wave1QueueGatePolicy ResolveEffectiveQueueGatePolicy(
 		const std::array<uint8_t, 32>& manifestSha256,
-		const smash4_online::ISmash4Host* host = nullptr) noexcept
+		const smash4_online::ISmash4Host* host = nullptr,
+		uint8_t localUnownedDlcStageMask = 0u) noexcept
 	{
 		auto pol = smash4_online::resolve_wave1_queue_gate_policy(manifestSha256, host);
+		if (localUnownedDlcStageMask != 0u)
+			pol.has_full_ranked_dlc = false;
 		if (pol.listed_mod_profile_active)
 		{
 			bool explicitRanked = false;

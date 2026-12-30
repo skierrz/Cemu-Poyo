@@ -2,6 +2,7 @@
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/ForGlory/TerminateDiagnostics.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #endif
 
@@ -1074,9 +1075,13 @@ namespace Smash4Online::Detail
 	void InitDlcEntitlementFallbackFromEnv() noexcept
 	{
 		const bool envHasDlc = ParseLocalHasDlcFromEnv(std::getenv("FORGLORY_HAS_DLC"));
+		const uint8_t initStageMask = envHasDlc ? 0u : kAllDlcStagesUnownedMask;
 		g_dlcEntitlementProbed.store(false, std::memory_order_release);
 		g_localMissingDlcFighterMask.store(envHasDlc ? 0u : kAllDlcFightersMissingMask, std::memory_order_release);
-		g_localUnownedDlcStageMask.store(envHasDlc ? 0u : kAllDlcStagesUnownedMask, std::memory_order_release);
+		g_localUnownedDlcStageMask.store(initStageMask, std::memory_order_release);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		ForGloryOnline::CoreBackend::SetLocalUnownedDlcStageMask(initStageMask);
+#endif
 	}
 
 	uint8_t GetLocalMissingDlcFighterMask() noexcept
@@ -1087,6 +1092,12 @@ namespace Smash4Online::Detail
 	uint8_t GetLocalUnownedDlcStageMask() noexcept
 	{
 		return g_localUnownedDlcStageMask.load(std::memory_order_acquire);
+	}
+
+	bool HasFullRankedDlcEntitlement() noexcept
+	{
+		const bool envHasDlc = ParseLocalHasDlcFromEnv(std::getenv("FORGLORY_HAS_DLC"));
+		return HasFullRankedDlcEntitlementFromState(envHasDlc, GetLocalUnownedDlcStageMask());
 	}
 
 	uint8_t GetLocalRandomWireByte() noexcept
@@ -1137,6 +1148,9 @@ namespace Smash4Online::Detail
 
 		g_localMissingDlcFighterMask.store(missingFighters, std::memory_order_release);
 		g_localUnownedDlcStageMask.store(unownedStages, std::memory_order_release);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		ForGloryOnline::CoreBackend::SetLocalUnownedDlcStageMask(unownedStages);
+#endif
 		g_dlcEntitlementProbed.store(true, std::memory_order_release);
 		cemuLog_log(LogType::Force,
 			"[Smash4Online] Probed live AOC DLC ownership: missingFighterMask=0x{:02x} unownedStageMask=0x{:02x}",

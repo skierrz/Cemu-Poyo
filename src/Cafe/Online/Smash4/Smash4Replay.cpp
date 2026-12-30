@@ -1035,6 +1035,16 @@ namespace Smash4Online
 				}
 			}
 
+			if (ShouldBlockPlaybackForUnownedDlcStage(setup.stageId, GetLocalUnownedDlcStageMask()))
+			{
+				errOut = "This replay is on a DLC stage. Add your Smash 4 USA DLC folder in Settings to watch DLC-stage replays.";
+				cemuLog_log(LogType::Force,
+					"[Smash4Replay] Blocked replay '{}' on unowned DLC stage {} (unownedMask=0x{:02x})",
+					path, static_cast<unsigned>(setup.stageId),
+					static_cast<unsigned>(GetLocalUnownedDlcStageMask()));
+				return false;
+			}
+
 			{
 				std::lock_guard lk(g_mtx);
 				g_replayRuleOverrides = replayRules;

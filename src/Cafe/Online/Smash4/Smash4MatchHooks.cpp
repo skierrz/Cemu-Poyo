@@ -1268,7 +1268,9 @@ namespace Smash4Online::Detail
 			const bool allowOnlineDlcBgm = ShouldEnableOnlineAllowDlcBgm(
 				setupCopy.startNetSession,
 				Rollback::IsReplayPlaybackActive(),
-				Smash4Spectate::IsEnabled());
+				Smash4Spectate::IsEnabled(),
+				setupCopy.stageId,
+				GetLocalUnownedDlcStageMask());
 			SetSoundMgrOnlineAllowDlcBgm(ctx, allowOnlineDlcBgm);
 			// Re-arm mapped shoulder routing on EVERY match launch (Game 1, Ranked Bo3 Game 2/3,
 			// Direct/Room Rematch, Salty Runback) because ReturningToCss resets shoulder routing.

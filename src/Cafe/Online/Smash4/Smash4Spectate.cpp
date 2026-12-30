@@ -135,6 +135,21 @@ namespace Smash4Spectate
 
 		std::atomic<bool> g_useTestClockAtomic{ false };
 		std::atomic<uint64_t> g_testClockMsAtomic{ 0u };
+		std::atomic<int> g_testUnownedDlcStageMaskAtomic{ -1 };
+
+		uint8_t ResolveLocalSpectateUnownedDlcStageMask() noexcept
+		{
+			const int overrideMask = g_testUnownedDlcStageMaskAtomic.load(std::memory_order_acquire);
+			if (overrideMask >= 0)
+				return static_cast<uint8_t>(overrideMask & 0xFF);
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+			return Smash4Online::Detail::GetLocalUnownedDlcStageMask();
+#else
+			return Smash4Online::ParseLocalHasDlcFromEnv(std::getenv("FORGLORY_HAS_DLC"))
+				? 0u
+				: Smash4Online::kAllDlcStagesUnownedMask;
+#endif
+		}
 
 		uint64_t SteadyNowMs() noexcept
 		{
@@ -323,8 +338,13 @@ namespace Smash4Spectate
 
 			smash4_online::SpectateClient client;
 			bool baseSnapshotReady = false;
+			bool hasLaunchedAnyBaseGame = false;
 			bool matchLaunchedForCurrentFile = false;
 			bool matchSimStarted = false;
+			bool dlcStageStandby = false;
+			bool dlcStageColdBlocked = false;
+			uint16_t dlcStandbyStageId = 0u;
+			std::string dlcColdBlockError;
 			bool bootCssDispatched = false;
 			bool forceCatchUp = false;
 			bool userDroppedCatchUp = false;
@@ -433,6 +453,8 @@ namespace Smash4Spectate
 			in.forceCatchUp = g_sp.forceCatchUp && !g_sp.userDroppedCatchUp;
 			in.userDroppedCatchUp = g_sp.userDroppedCatchUp;
 			in.holdEndedFrame = (g_sp.comm.closeOnEnd || g_sp.comm.autoPlay) && !g_sp.endCountdown.expired;
+			in.dlcStageStandby = g_sp.dlcStageStandby;
+			in.dlcStageColdBlocked = g_sp.dlcStageColdBlocked;
 			in.clientPhase = st.phase;
 			in.bufferedAheadFrames = st.buffered_ahead_frames;
 			return ComputeSpectateStatusState(in);
@@ -475,12 +497,23 @@ namespace Smash4Spectate
 						: smash4_online::kSpectateCatchupPresentStride)
 				: 1u;
 			g_sp.overlay.closeOnEnd = g_sp.comm.closeOnEnd;
+			g_sp.overlay.dlcStageStandby = g_sp.dlcStageStandby;
+			g_sp.overlay.dlcStandbyStageId = g_sp.dlcStandbyStageId;
 			g_sp.overlay.banner = g_sp.comm.banner;
-			g_sp.overlay.errorMessage = st.error_message;
+			g_sp.overlay.errorMessage = !g_sp.dlcColdBlockError.empty() ? g_sp.dlcColdBlockError : st.error_message;
 
-			if (st.phase == smash4_online::SpectatePlaybackPhase::kError)
+			if (g_sp.dlcStageColdBlocked || st.phase == smash4_online::SpectatePlaybackPhase::kError)
 			{
 				g_sp.overlay.phase = UiPillPhase::kError;
+				if (g_sp.dlcStageColdBlocked)
+					g_sp.overlay.muteAudio = true;
+			}
+			else if (g_sp.dlcStageStandby)
+			{
+				g_sp.overlay.muteAudio = true;
+				g_sp.overlay.phase = (g_sp.comm.streamOver && !hasNextQueued)
+					? UiPillPhase::kEnded
+					: UiPillPhase::kDlcStageStandby;
 			}
 			else if (gameFinished)
 			{
@@ -515,7 +548,7 @@ namespace Smash4Spectate
 
 			// 1. 5-second cancellable end countdown (closeOnEnd or autoPlay) while holding final frame.
 			const bool countdownEligible =
-				gameFinished && g_sp.comm.streamOver && !hasNextQueued &&
+				(gameFinished || g_sp.dlcStageStandby) && g_sp.comm.streamOver && !hasNextQueued &&
 				(g_sp.comm.closeOnEnd || g_sp.comm.autoPlay) && !g_sp.exitRequested;
 			const bool wasExpired = g_sp.endCountdown.expired;
 			const bool expiredNow = AdvanceEndCountdown(g_sp.endCountdown, countdownEligible, g_sp.comm.autoPlay, nowMs);
@@ -593,8 +626,9 @@ namespace Smash4Spectate
 			o["game"] = picojson::value(static_cast<double>((st.game_number > 0u) ? st.game_number : g_sp.activeGameNumber));
 			o["viewers"] = picojson::value(static_cast<double>(std::max(g_sp.chat.viewers, g_sp.chat.spectatorsListCount)));
 			o["closeOnEnd"] = picojson::value(g_sp.comm.closeOnEnd);
-			if (!st.error_message.empty())
-				o["error"] = picojson::value(st.error_message);
+			const std::string& effectiveErr = !g_sp.dlcColdBlockError.empty() ? g_sp.dlcColdBlockError : st.error_message;
+			if (!effectiveErr.empty())
+				o["error"] = picojson::value(effectiveErr);
 
 			if (!g_sp.chatOutbox.empty())
 			{
@@ -645,6 +679,10 @@ namespace Smash4Spectate
 			g_sp.activeGameNumber = std::max<uint32_t>(1u, gameNum);
 			g_sp.matchLaunchedForCurrentFile = false;
 			g_sp.matchSimStarted = false;
+			g_sp.dlcStageStandby = false;
+			g_sp.dlcStageColdBlocked = false;
+			g_sp.dlcStandbyStageId = 0u;
+			g_sp.dlcColdBlockError.clear();
 			g_sp.forceCatchUp = false;
 			g_sp.userDroppedCatchUp = false;
 			g_sp.endCountdown = {};
@@ -707,6 +745,8 @@ namespace Smash4Spectate
 
 			if (firstLoad || commandChanged || flatGameIncremented || flatFileChanged)
 			{
+				if (firstLoad || commandChanged)
+					g_sp.hasLaunchedAnyBaseGame = false;
 				const uint32_t targetGame = (g_sp.comm.explicitGame > 0u) ? g_sp.comm.explicitGame : 1u;
 				if (!g_sp.comm.queue.empty())
 				{
@@ -822,6 +862,7 @@ namespace Smash4Spectate
 			const auto st = g_sp.client.status();
 			const bool curCut = g_sp.comm.queue[g_sp.activeQueueIndex].cut;
 			const bool finishedCurrent =
+				g_sp.dlcStageStandby ||
 				IsCurrentSpectateGameFinished(
 					g_sp.matchLaunchedForCurrentFile,
 					st.phase,
@@ -1306,8 +1347,24 @@ namespace Smash4Spectate
 	{
 		if (in.exitRequested)
 			return "close";
-		if (in.clientPhase == smash4_online::SpectatePlaybackPhase::kError)
+		if (in.dlcStageColdBlocked || in.clientPhase == smash4_online::SpectatePlaybackPhase::kError)
 			return "error";
+		if (in.dlcStageStandby)
+		{
+			if (in.hasNextQueued)
+				return "between";
+			if (in.streamOver)
+			{
+				if (in.holdEndedFrame)
+					return "ended";
+				if (in.autoPlay)
+					return "next";
+				if (in.closeOnEnd)
+					return "close";
+				return "ended";
+			}
+			return "between";
+		}
 
 		const bool gameFinished = IsCurrentSpectateGameFinished(
 			in.matchLaunchedForCurrentFile,
@@ -1902,8 +1959,13 @@ namespace Smash4Spectate
 		g_sp.activeFileOffset = 0u;
 		g_sp.activeGameNumber = 1u;
 		g_sp.baseSnapshotReady = false;
+		g_sp.hasLaunchedAnyBaseGame = false;
 		g_sp.matchLaunchedForCurrentFile = false;
 		g_sp.matchSimStarted = false;
+		g_sp.dlcStageStandby = false;
+		g_sp.dlcStageColdBlocked = false;
+		g_sp.dlcStandbyStageId = 0u;
+		g_sp.dlcColdBlockError.clear();
 		g_sp.bootCssDispatched = false;
 		g_sp.forceCatchUp = false;
 		g_sp.userDroppedCatchUp = false;
@@ -1984,6 +2046,11 @@ namespace Smash4Spectate
 			g_hostAudioMute.SetMuted(false);
 			g_sp.enabled = false;
 			g_sp.baseSnapshotReady = false;
+			g_sp.hasLaunchedAnyBaseGame = false;
+			g_sp.dlcStageStandby = false;
+			g_sp.dlcStageColdBlocked = false;
+			g_sp.dlcStandbyStageId = 0u;
+			g_sp.dlcColdBlockError.clear();
 			g_sp.hasActiveStep = false;
 			g_sp.activeFrameIndex = -1;
 			g_sp.wasBuffering = false;
@@ -2183,17 +2250,57 @@ namespace Smash4Spectate
 				TailActiveSm4LiveLocked();
 			}
 
-			// Launch immediately into BattleScene once S4SH header arrives for current .sm4live!
-			if (!g_sp.matchLaunchedForCurrentFile && g_sp.client.is_header_armed())
+			// Launch immediately into BattleScene once S4SH header arrives for current .sm4live,
+			// EXCEPT when the incoming stage is an unowned paid DLC stage (48..55):
+			//   - Cold launch (no base-stage game launched yet): fail closed with clear error and exit cleanly.
+			//   - Mid-set transition (e.g. G1 Smashville -> G2 Dream Land 64): hold calmly in DLC-stage
+			//     standby (host audio muted, never load stage), keep listening for next game, and resume
+			//     automatically if G3 returns to a base stage!
+			if (!g_sp.matchLaunchedForCurrentFile &&
+			    !g_sp.dlcStageStandby &&
+			    !g_sp.dlcStageColdBlocked &&
+			    g_sp.client.is_header_armed())
 			{
-				if (BuildMatchSetupFromSpectateHeader(
-				        g_sp.client.stream_header(),
-				        g_sp.client.match_setup(),
-				        launchSetup,
-				        launchGcMask))
+				const uint16_t incomingStageId = g_sp.client.match_setup().stage_id;
+				const uint8_t unownedMask = ResolveLocalSpectateUnownedDlcStageMask();
+				if (Smash4Online::ShouldBlockPlaybackForUnownedDlcStage(incomingStageId, unownedMask))
+				{
+					g_hostAudioMute.SetMuted(true);
+					g_sp.dlcStandbyStageId = incomingStageId;
+					g_sp.statusDirty = true;
+					if (!g_sp.hasLaunchedAnyBaseGame)
+					{
+						g_sp.dlcStageColdBlocked = true;
+						g_sp.dlcColdBlockError =
+							"This match is currently on a DLC stage. Add your Smash 4 USA DLC folder in Settings to spectate DLC stages.";
+						if (!g_sp.closeTriggered && !g_shutdownRequestedAtomic.load(std::memory_order_acquire))
+						{
+							g_sp.closeTriggered = true;
+							needCloseApp = true;
+						}
+						cemuLog_log(LogType::Force,
+							"[Smash4Spectate] Blocked cold-launch live spectate on unowned DLC stage {} (unownedMask=0x{:02x})",
+							static_cast<unsigned>(incomingStageId), static_cast<unsigned>(unownedMask));
+					}
+					else
+					{
+						g_sp.dlcStageStandby = true;
+						cemuLog_log(LogType::Force,
+							"[Smash4Spectate] Mid-set Game {} moved to unowned DLC stage {} -> entering calm spectator standby (waiting for next base-stage game)",
+							static_cast<unsigned>(g_sp.activeGameNumber), static_cast<unsigned>(incomingStageId));
+					}
+				}
+				else if (BuildMatchSetupFromSpectateHeader(
+				             g_sp.client.stream_header(),
+				             g_sp.client.match_setup(),
+				             launchSetup,
+				             launchGcMask))
 				{
 					g_sp.matchLaunchedForCurrentFile = true;
+					g_sp.hasLaunchedAnyBaseGame = true;
 					g_sp.matchSimStarted = false;
+					g_sp.dlcStageStandby = false;
+					g_sp.dlcStageColdBlocked = false;
 					g_sp.activePortsMask = g_sp.client.match_setup().active_player_mask;
 					g_sp.activeGcMask = launchGcMask;
 					launchPortsMask = g_sp.activePortsMask;
@@ -2560,6 +2667,13 @@ namespace Smash4Spectate
 		}
 	}
 
+	void SetLocalUnownedDlcStageMaskForTest(std::optional<uint8_t> unownedMask) noexcept
+	{
+		g_testUnownedDlcStageMaskAtomic.store(
+			unownedMask.has_value() ? static_cast<int>(*unownedMask) : -1,
+			std::memory_order_release);
+	}
+
 	bool IsHostAudioMutedForTest() noexcept
 	{
 		return g_hostAudioMute.IsMuted();
@@ -2585,22 +2699,50 @@ namespace Smash4Spectate
 			TailActiveSm4LiveLocked();
 		}
 
-		if (launchReady && !g_sp.matchLaunchedForCurrentFile && g_sp.client.is_header_armed())
+		if (launchReady &&
+		    !g_sp.matchLaunchedForCurrentFile &&
+		    !g_sp.dlcStageStandby &&
+		    !g_sp.dlcStageColdBlocked &&
+		    g_sp.client.is_header_armed())
 		{
-			Smash4Online::MatchSetup s{};
-			uint8_t gcMask = 0u;
-			if (BuildMatchSetupFromSpectateHeader(g_sp.client.stream_header(), g_sp.client.match_setup(), s, gcMask))
+			const uint16_t incomingStageId = g_sp.client.match_setup().stage_id;
+			const uint8_t unownedMask = ResolveLocalSpectateUnownedDlcStageMask();
+			if (Smash4Online::ShouldBlockPlaybackForUnownedDlcStage(incomingStageId, unownedMask))
 			{
-				g_sp.matchLaunchedForCurrentFile = true;
-				g_sp.matchSimStarted = inMatch;
-				g_sp.activePortsMask = g_sp.client.match_setup().active_player_mask;
-				g_sp.activeGcMask = gcMask;
-				ArmDenseSlotMapLocked(g_sp.client.match_setup());
+				g_hostAudioMute.SetMuted(true);
+				g_sp.dlcStandbyStageId = incomingStageId;
 				g_sp.statusDirty = true;
-				if (outRequestedLaunch)
-					*outRequestedLaunch = true;
-				if (outSetup)
-					*outSetup = std::move(s);
+				if (!g_sp.hasLaunchedAnyBaseGame)
+				{
+					g_sp.dlcStageColdBlocked = true;
+					g_sp.dlcColdBlockError =
+						"This match is currently on a DLC stage. Add your Smash 4 USA DLC folder in Settings to spectate DLC stages.";
+				}
+				else
+				{
+					g_sp.dlcStageStandby = true;
+				}
+			}
+			else
+			{
+				Smash4Online::MatchSetup s{};
+				uint8_t gcMask = 0u;
+				if (BuildMatchSetupFromSpectateHeader(g_sp.client.stream_header(), g_sp.client.match_setup(), s, gcMask))
+				{
+					g_sp.matchLaunchedForCurrentFile = true;
+					g_sp.hasLaunchedAnyBaseGame = true;
+					g_sp.matchSimStarted = inMatch;
+					g_sp.dlcStageStandby = false;
+					g_sp.dlcStageColdBlocked = false;
+					g_sp.activePortsMask = g_sp.client.match_setup().active_player_mask;
+					g_sp.activeGcMask = gcMask;
+					ArmDenseSlotMapLocked(g_sp.client.match_setup());
+					g_sp.statusDirty = true;
+					if (outRequestedLaunch)
+						*outRequestedLaunch = true;
+					if (outSetup)
+						*outSetup = std::move(s);
+				}
 			}
 		}
 

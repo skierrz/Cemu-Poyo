@@ -5042,6 +5042,236 @@ namespace
 		CHECK(!Smash4Spectate::IsHostAudioMutedForTest());
 		fs::remove_all(tmpDir, ec);
 	}
+
+	void TestV0330NonDlcSpectateDlcStageGateAndMidSetStandby()
+	{
+		std::cout << "[Test] 0.3.30 Non-DLC Live Spectate DLC-Stage Gate (Base+DLC fighters OK, Cold DLC blocked, Mid-Set G1->G2 standby->G3 resume)\n";
+		const fs::path tmpDir = fs::temp_directory_path() / "cemu_spectate_v0330_nondlc_stage_gate";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+
+		auto buildGameStream = [](uint32_t matchId,
+		                          uint32_t gameNum,
+		                          uint16_t stageId,
+		                          uint16_t p1FighterId,
+		                          uint16_t p2FighterId,
+		                          uint32_t frameCount,
+		                          bool includeEnd,
+		                          uint64_t seed) -> std::vector<uint8_t> {
+			smash4_online::MatchSetupPacket s4ms{};
+			s4ms.mode = smash4_online::kMatchModeRanked;
+			s4ms.stage_id = stageId;
+			s4ms.stage_form = 0u;
+			s4ms.stock_count = 2u;
+			s4ms.time_seconds = 360u;
+			s4ms.ruleset_bits = smash4_online::kRuleSkipResults;
+			s4ms.match_index = gameNum;
+			s4ms.set_game_number = gameNum;
+			s4ms.session_seed = seed;
+			s4ms.match_seed = smash4_online::derive_match_seed_v1(seed, gameNum);
+			s4ms.active_player_mask = 0x03u;
+			for (uint8_t s = 0u; s < 2u; ++s)
+			{
+				smash4_online::MatchPlayerSetup mp{};
+				mp.slot = s;
+				mp.pad_type = smash4_online::PadType::kGcc;
+				mp.fighter_id = (s == 0u) ? p1FighterId : p2FighterId;
+				mp.costume_id = s;
+				mp.team_id = 0xFFu;
+				s4ms.players.push_back(std::move(mp));
+			}
+			smash4_online::SpectateStreamHeader hdr{};
+			hdr.match_id = matchId;
+			hdr.game_number = gameNum;
+			CHECK(smash4_online::encode_match_setup_packet(s4ms, hdr.match_setup_bytes));
+			std::vector<uint8_t> out;
+			smash4_online::SpectateUploader up;
+			smash4_online::SpectateUploaderConfig ucfg{};
+			ucfg.initial_role = smash4_online::SpectateRole::kPrimary;
+			ucfg.num_players = 2u;
+			ucfg.chunk_frames = 30u;
+			ucfg.warmup_rate_bps = 1000000u;
+			ucfg.steady_rate_bps = 1000000u;
+			ucfg.drain_rate_bps = 1000000u;
+			ucfg.max_unacked_bytes = 1024u * 1024u;
+			ucfg.max_queue_bytes = 1024u * 1024u;
+			smash4_online::SpectateUploaderCallbacks cbs{};
+			cbs.on_chunk = [&](smash4_online::SpectateChunkKind, uint32_t, const std::vector<uint8_t>& b) {
+				out.insert(out.end(), b.begin(), b.end());
+				up.ack_bytes(b.size());
+				return true;
+			};
+			CHECK(up.start(ucfg, hdr, std::move(cbs), 1000ull));
+			std::array<smash4_online::ReplaySlotInput, wiiunet::kMaxPlayers> slots{};
+			for (uint32_t f = 0u; f < frameCount; ++f)
+			{
+				slots[0].pad.buttons = 0x0100u;
+				slots[0].input_flags = smash4_online::kReplayInputFlagConnected;
+				slots[1].pad.buttons = 0x0200u;
+				slots[1].input_flags = smash4_online::kReplayInputFlagConnected;
+				CHECK(up.push_confirmed_frame(static_cast<int32_t>(f), slots, 2u, 0ull, 0x100u + f, true));
+			}
+			if (includeEnd)
+			{
+				smash4_online::ReplayEndSummary endSummary{};
+				endSummary.final_frame = frameCount;
+				endSummary.end_method = smash4_online::ReplayEndMethod::kGame;
+				endSummary.winner_slot = 0u;
+				up.stop(&endSummary, 2000000ull);
+			}
+			else
+			{
+				up.pump_once(5000000ull);
+			}
+			return out;
+		};
+
+		// 1. Cold launch on an unowned DLC stage (stage 48 Dream Land 64) MUST fail closed:
+		//    never requests match launch, sets kError with DLC message, keeps audio muted!
+		{
+			const fs::path commPath = tmpDir / "cold_dlc_comm.json";
+			const fs::path statusPath = tmpDir / "cold_dlc_comm.json.status.json";
+			const fs::path g1Path = tmpDir / "cold_dlc_g1.sm4live";
+			WriteAllBytes(g1Path, buildGameStream(701u, 1u, /*stageId=*/48u, /*Cloud=*/55u, /*Bayo=*/58u, 240u, false, 0xAA01ULL));
+			WriteAllText(commPath, R"({"mode":"mirror","commandId":"cmd-cold-dlc","queue":[{"path":"cold_dlc_g1.sm4live","cut":false}]})");
+
+			Smash4Spectate::SetLocalUnownedDlcStageMaskForTest(Smash4Online::kAllDlcStagesUnownedMask);
+			Smash4Spectate::InitWithCommPathForTest(commPath);
+			bool reqLaunch = false;
+			Smash4Online::MatchSetup sOut{};
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/false, &reqLaunch, &sOut));
+			CHECK(!reqLaunch);
+			CHECK(Smash4Spectate::IsHostAudioMutedForTest());
+			const auto ov = Smash4Spectate::GetOverlaySnapshot();
+			CHECK(ov.phase == Smash4Spectate::UiPillPhase::kError);
+			CHECK(ov.errorMessage.find("DLC stage") != std::string::npos);
+
+			const std::string stTxt = ReadAllText(statusPath);
+			picojson::value sv;
+			CHECK(picojson::parse(sv, stTxt).empty() && sv.is<picojson::object>());
+			if (sv.is<picojson::object>())
+			{
+				const auto& so = sv.get<picojson::object>();
+				CHECK(so.at("state").get<std::string>() == "error");
+				CHECK(so.at("error").get<std::string>().find("DLC stage") != std::string::npos);
+			}
+			Smash4Spectate::Shutdown();
+		}
+
+		// 2. Mid-Set Transition on Non-DLC spectator (unownedMask=0xFF):
+		//    - G1: Base stage Smashville (30) with DLC fighters Cloud (55) vs Bayonetta (58) -> LAUNCHES cleanly!
+		//    - G2: Unowned DLC stage Dream Land 64 (48) -> DOES NOT LAUNCH! Enters calm spectator standby
+		//          (audio muted, "DLC STAGE" pill, "Game 2 is on a DLC stage - waiting for the next base-stage game (or close to return)",
+		//           status.json state == "between")!
+		//    - G3: Base stage Battlefield (1) with Ryu (54) vs Corrin (57) -> RESUMES AUTOMATICALLY!
+		{
+			const fs::path commPath = tmpDir / "midset_comm.json";
+			const fs::path statusPath = tmpDir / "midset_comm.json.status.json";
+			const fs::path g1Path = tmpDir / "midset_g1.sm4live";
+			const fs::path g2Path = tmpDir / "midset_g2.sm4live";
+			const fs::path g3Path = tmpDir / "midset_g3.sm4live";
+
+			WriteAllBytes(g1Path, buildGameStream(702u, 1u, /*Smashville=*/30u, /*Cloud=*/55u, /*Bayo=*/58u, 200u, true, 0xBB01ULL));
+			WriteAllBytes(g2Path, buildGameStream(702u, 2u, /*DreamLand64=*/48u, /*Cloud=*/55u, /*Bayo=*/58u, 200u, false, 0xBB02ULL));
+			WriteAllBytes(g3Path, buildGameStream(702u, 3u, /*Battlefield=*/1u, /*Ryu=*/54u, /*Corrin=*/57u, 200u, false, 0xBB03ULL));
+
+			WriteAllText(commPath, R"({"mode":"mirror","commandId":"cmd-midset","queue":[{"path":"midset_g1.sm4live","cut":false}]})");
+
+			Smash4Spectate::SetLocalUnownedDlcStageMaskForTest(Smash4Online::kAllDlcStagesUnownedMask);
+			Smash4Spectate::InitWithCommPathForTest(commPath);
+
+			// G1 launches cleanly on Smashville (30) even though both fighters are DLC (Cloud 55 & Bayonetta 58)!
+			bool req1 = false;
+			Smash4Online::MatchSetup s1{};
+			CHECK(Smash4Spectate::PollOnceForTest(true, false, &req1, &s1));
+			CHECK(req1);
+			CHECK(s1.stageId == 30u);
+			CHECK(s1.players[0].fighterId == 55u);
+			CHECK(s1.players[1].fighterId == 58u);
+			Smash4Spectate::OnMatchSimStarted();
+
+			// Queue G2 (Dream Land 64, stage 48) and mark G1 cut -> drain G1 until advancing into G2.
+			WriteAllText(commPath,
+				R"({"mode":"mirror","commandId":"cmd-midset","queue":[{"path":"midset_g1.sm4live","cut":true},{"path":"midset_g2.sm4live","cut":false}]})");
+
+			bool sawDlcStandby = false;
+			bool unexpectedG2Launch = false;
+			for (int i = 0; i < 260 && !sawDlcStandby; ++i)
+			{
+				bool req = false;
+				Smash4Online::MatchSetup s{};
+				CHECK(Smash4Spectate::PollOnceForTest(true, true, &req, &s));
+				if (req)
+					unexpectedG2Launch = true;
+				if (Smash4Spectate::GetOverlaySnapshot().phase == Smash4Spectate::UiPillPhase::kDlcStageStandby)
+					sawDlcStandby = true;
+			}
+			CHECK(!unexpectedG2Launch);
+			CHECK(sawDlcStandby);
+			CHECK(Smash4Spectate::IsHostAudioMutedForTest());
+			{
+				const auto ov2 = Smash4Spectate::GetOverlaySnapshot();
+				CHECK(ov2.dlcStageStandby);
+				CHECK(ov2.dlcStandbyStageId == 48u);
+				CHECK(ov2.gameNumber == 2u);
+				CHECK(ov2.muteAudio);
+				const auto pill2 = Smash4SpectateOverlay::BuildPillTextPlan(ov2);
+				CHECK(pill2.showAmberDot);
+				CHECK(pill2.badgeLabel == "DLC STAGE");
+				const std::string standbyMsg = Smash4SpectateOverlay::BuildDlcStageStandbyText(ov2);
+				CHECK(standbyMsg == "Game 2 is on a DLC stage - waiting for the next base-stage game (or close to return)");
+
+				const std::string stTxt = ReadAllText(statusPath);
+				picojson::value sv;
+				CHECK(picojson::parse(sv, stTxt).empty() && sv.is<picojson::object>());
+				if (sv.is<picojson::object>())
+					CHECK(sv.get<picojson::object>().at("state").get<std::string>() == "between");
+			}
+
+			// Now G3 arrives on Battlefield (1) -> advances out of standby and RESUMES AUTOMATICALLY!
+			WriteAllText(commPath,
+				R"({"mode":"mirror","commandId":"cmd-midset","queue":[{"path":"midset_g1.sm4live","cut":true},{"path":"midset_g2.sm4live","cut":true},{"path":"midset_g3.sm4live","cut":false}]})");
+			bool req3 = false;
+			Smash4Online::MatchSetup s3{};
+			CHECK(Smash4Spectate::PollOnceForTest(true, false, &req3, &s3));
+			CHECK(req3);
+			CHECK(s3.stageId == 1u);
+			CHECK(s3.players[0].fighterId == 54u);
+			CHECK(s3.players[1].fighterId == 57u);
+			const auto ov3 = Smash4Spectate::GetOverlaySnapshot();
+			CHECK(!ov3.dlcStageStandby);
+			CHECK(ov3.gameNumber == 3u);
+
+			// Verify set ending during DLC standby (no G3) transitions cleanly to kEnded!
+			WriteAllText(commPath,
+				R"({"mode":"mirror","commandId":"cmd-midset","streamOver":false,"queue":[{"path":"midset_g1.sm4live","cut":true},{"path":"midset_g2.sm4live","cut":false}]})");
+			Smash4Spectate::Shutdown();
+			Smash4Spectate::InitWithCommPathForTest(commPath);
+			// Re-run quick G1 -> G2 standby -> streamOver=true check:
+			WriteAllText(commPath, R"({"mode":"mirror","commandId":"cmd-midset-end","queue":[{"path":"midset_g1.sm4live","cut":false}]})");
+			bool reqEnd1 = false;
+			CHECK(Smash4Spectate::PollOnceForTest(true, false, &reqEnd1));
+			CHECK(reqEnd1);
+			WriteAllText(commPath,
+				R"({"mode":"mirror","commandId":"cmd-midset-end","streamOver":true,"queue":[{"path":"midset_g1.sm4live","cut":true},{"path":"midset_g2.sm4live","cut":true}]})");
+			bool sawEnded = false;
+			for (int i = 0; i < 260 && !sawEnded; ++i)
+			{
+				bool req = false;
+				CHECK(Smash4Spectate::PollOnceForTest(true, true, &req));
+				CHECK(!req);
+				if (Smash4Spectate::GetOverlaySnapshot().phase == Smash4Spectate::UiPillPhase::kEnded)
+					sawEnded = true;
+			}
+			CHECK(sawEnded);
+
+			Smash4Spectate::Shutdown();
+		}
+
+		Smash4Spectate::SetLocalUnownedDlcStageMaskForTest(std::nullopt);
+		fs::remove_all(tmpDir, ec);
+	}
 } // namespace
 
 int main()
@@ -5066,6 +5296,7 @@ int main()
 	TestSpectateBoUiBlindReviewRegressions();
 	TestPrivateRoomWatchDecoupledUpload();
 	TestV0330SpectateGoLiveAndBootAudioSuppression();
+	TestV0330NonDlcSpectateDlcStageGateAndMidSetStandby();
 
 #if defined(_WIN32)
 	::WSACleanup();

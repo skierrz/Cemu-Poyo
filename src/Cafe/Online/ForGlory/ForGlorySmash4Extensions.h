@@ -137,6 +137,22 @@ namespace ForGloryOnline::Extensions
 		return OnlineMenuClickOutcome::PassThrough;
 	}
 
+	// Evaluates any Ranked queue entry (Ranked 1v1 or Ranked 2v2 across Vanilla, 4xM 1.8.2,
+	// and any Ranked-enabled mod) under the resolved Wave1QueueGatePolicy so missing Smash 4
+	// USA DLC always triggers the native Smash 4 PopupManager notice and never queues Ranked.
+	inline OnlineMenuClickOutcome EvaluateRankedQueueClick(
+		bool /*isRanked2v2*/,
+		const smash4_online::Wave1QueueGatePolicy& policy,
+		std::string& outNotice)
+	{
+		outNotice.clear();
+		if (!smash4_online::evaluate_ranked_dlc_gate(true, policy.has_full_ranked_dlc, outNotice))
+			return OnlineMenuClickOutcome::BlockedWithPopup;
+		if (!smash4_online::evaluate_wave1_queue_gate(smash4_online::MatchQueueMode::kRanked1v1, policy, outNotice))
+			return OnlineMenuClickOutcome::BlockedWithPopup;
+		return OnlineMenuClickOutcome::PassThrough;
+	}
+
 	// ---- Runtime lifecycle (wired by Smash4Online when --4glory is active) ----
 	void OnTitleLoaded(const std::filesystem::path& onlineDir);
 	void Shutdown();
@@ -290,7 +306,6 @@ namespace ForGloryOnline::Extensions
 	bool ApplyRemoteRankedSss2v2Sync(const Teams2v2StageSyncPacket& pkt);
 	size_t PumpTeams2v2StageSync();
 	void ClearRankedSssSet() noexcept;
-	void SetRankedSssLocalUnownedDlcStageMask(uint8_t unownedMask) noexcept;
 	void ConfigureTwoPageFreePickSss(bool enabled, const std::vector<uint16_t>& legalStages = {}) noexcept;
 	void PrepareOverlay(float presentX, float presentY, float presentW, float presentH,
 	                    float windowW, float windowH);

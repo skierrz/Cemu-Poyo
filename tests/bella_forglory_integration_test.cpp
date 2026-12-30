@@ -22549,10 +22549,28 @@ namespace
 
 		// 5. Retail online/replay DLC BGM allow policy & FORGLORY_HAS_DLC env parser:
 		{
-			BFG_CHECK(ShouldEnableOnlineAllowDlcBgm(true, false, false));
-			BFG_CHECK(ShouldEnableOnlineAllowDlcBgm(false, true, false));
-			BFG_CHECK(ShouldEnableOnlineAllowDlcBgm(false, false, true));
-			BFG_CHECK(!ShouldEnableOnlineAllowDlcBgm(false, false, false));
+			// Online match allows DLC stage BGM even on non-DLC peer (e.g. DLC peer picked Dream Land 64).
+			BFG_CHECK(ShouldEnableOnlineAllowDlcBgm(true, false, false, 48u, kAllDlcStagesUnownedMask));
+			// Replay & Spectate allow base stages (even with unownedMask=0xFF) and owned DLC stages (unownedMask=0).
+			BFG_CHECK(ShouldEnableOnlineAllowDlcBgm(false, true, false, 30u, kAllDlcStagesUnownedMask));
+			BFG_CHECK(ShouldEnableOnlineAllowDlcBgm(false, false, true, 1u, kAllDlcStagesUnownedMask));
+			BFG_CHECK(ShouldEnableOnlineAllowDlcBgm(false, true, false, 48u, 0u));
+			BFG_CHECK(ShouldEnableOnlineAllowDlcBgm(false, false, true, 55u, 0u));
+			// Replay & Spectate MUST NOT enable 0x0311BD44 DLC BGM on unowned DLC stages (48..55)!
+			for (uint16_t sid = kDlcStageIdFirst; sid <= kDlcStageIdLast; ++sid)
+			{
+				BFG_CHECK(!ShouldEnableOnlineAllowDlcBgm(false, true, false, sid, kAllDlcStagesUnownedMask));
+				BFG_CHECK(!ShouldEnableOnlineAllowDlcBgm(false, false, true, sid, kAllDlcStagesUnownedMask));
+				BFG_CHECK(ShouldBlockPlaybackForUnownedDlcStage(sid, kAllDlcStagesUnownedMask));
+				BFG_CHECK(!ShouldBlockPlaybackForUnownedDlcStage(sid, 0u));
+			}
+			BFG_CHECK(!ShouldBlockPlaybackForUnownedDlcStage(30u, kAllDlcStagesUnownedMask));
+			BFG_CHECK(!ShouldEnableOnlineAllowDlcBgm(false, false, false, 30u, 0u));
+
+			BFG_CHECK(HasFullRankedDlcEntitlementFromState(true, 0u));
+			BFG_CHECK(!HasFullRankedDlcEntitlementFromState(false, 0u));
+			BFG_CHECK(!HasFullRankedDlcEntitlementFromState(true, 0x01u));
+			BFG_CHECK(!HasFullRankedDlcEntitlementFromState(true, kAllDlcStagesUnownedMask));
 
 			BFG_CHECK(ParseLocalHasDlcFromEnv(nullptr));
 			BFG_CHECK(ParseLocalHasDlcFromEnv(""));
@@ -22632,6 +22650,118 @@ namespace
 		}
 
 		std::printf("  [PASS] Suite 94: 0.3.30 Non-DLC Online Crossplay Parity (Random/S4DL/Stages/BGM)\n");
+	}
+
+	void TestV0330OptionARankedDlcGateAndIpcNativePopup()
+	{
+		using namespace ForGloryOnline;
+		using namespace ForGloryOnline::Extensions;
+
+		// 1. Online menu Ranked button (For Glory, btnId=24) & Ranked 1v1 / 2v2 click evaluators
+		//    MUST block fail-closed with native PopupManager notice across BOTH Vanilla AND 4xM 1.8.2
+		//    when unowned DLC stages != 0, while keeping Unranked (btnId=23) OPEN!
+		const std::array<std::array<uint8_t, 32>, 2> rankedManifests = {
+			smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256,
+			smash4_online::kCanonicalListedModManifests[0], // 4xM 1.8.2
+		};
+		for (const auto& manifest : rankedManifests)
+		{
+			const auto noDlcPol = CoreBackend::ResolveEffectiveQueueGatePolicy(
+				manifest, nullptr, Smash4Online::kAllDlcStagesUnownedMask);
+			BFG_CHECK(!noDlcPol.has_full_ranked_dlc);
+			std::string notice;
+			// In-game Online menu For Glory (Ranked 1v1) -> BlockedWithPopup
+			BFG_CHECK(EvaluateOnlineMenuButtonClick(kVtblMenuViewWifiOtherScene, 24u, noDlcPol, notice) ==
+			          OnlineMenuClickOutcome::BlockedWithPopup);
+			BFG_CHECK(notice == smash4_online::kRankedRequiresDlcPopup);
+			// Generic Ranked 1v1 & Ranked 2v2 click gates -> BlockedWithPopup
+			BFG_CHECK(EvaluateRankedQueueClick(/*isRanked2v2=*/false, noDlcPol, notice) ==
+			          OnlineMenuClickOutcome::BlockedWithPopup);
+			BFG_CHECK(notice == smash4_online::kRankedRequiresDlcPopup);
+			BFG_CHECK(EvaluateRankedQueueClick(/*isRanked2v2=*/true, noDlcPol, notice) ==
+			          OnlineMenuClickOutcome::BlockedWithPopup);
+			BFG_CHECK(notice == smash4_online::kRankedRequiresDlcPopup);
+			// Unranked (For Fun, btnId=23) stays OPEN!
+			BFG_CHECK(EvaluateOnlineMenuButtonClick(kVtblMenuViewWifiOtherScene, 23u, noDlcPol, notice) ==
+			          OnlineMenuClickOutcome::PassThrough);
+
+			// Full DLC (unownedMask == 0): Ranked 1v1 & 2v2 PASS on both Vanilla and 4xM 1.8.2!
+			const auto fullDlcPol = CoreBackend::ResolveEffectiveQueueGatePolicy(manifest, nullptr, 0u);
+			BFG_CHECK(fullDlcPol.has_full_ranked_dlc);
+			BFG_CHECK(EvaluateOnlineMenuButtonClick(kVtblMenuViewWifiOtherScene, 24u, fullDlcPol, notice) ==
+			          OnlineMenuClickOutcome::PassThrough);
+			BFG_CHECK(EvaluateRankedQueueClick(/*isRanked2v2=*/false, fullDlcPol, notice) ==
+			          OnlineMenuClickOutcome::PassThrough);
+			BFG_CHECK(EvaluateRankedQueueClick(/*isRanked2v2=*/true, fullDlcPol, notice) ==
+			          OnlineMenuClickOutcome::PassThrough);
+		}
+
+		// 2. CoreBackendIpc join-room.json handoff rejects ALL Ranked queues (ranked, ranked_1v1,
+		//    ranked_2v2, ranked_twos) across Vanilla AND 4xM 1.8.2 when non-DLC, queues the native
+		//    Smash 4 PopupManager notice, and NEVER increments launcherDirectSeq, while accepting
+		//    Unranked and 2v2 (Unranked) cleanly!
+		const std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / "cemu_nondlc_ranked_ipc_test";
+		std::error_code ec;
+		std::filesystem::remove_all(tmpDir, ec);
+		std::filesystem::create_directories(tmpDir, ec);
+
+		CoreBackend::Init(tmpDir.string(), "127.0.0.1", 0u, "");
+		CoreBackend::SetLocalUnownedDlcStageMask(Smash4Online::kAllDlcStagesUnownedMask);
+
+		auto sendJoinRoom = [&](const std::string& id, const std::string& queueToken) {
+			const std::filesystem::path reqPath = tmpDir / "join-room.json";
+			std::ofstream f(reqPath, std::ios::binary | std::ios::trunc);
+			f << R"({"version":1,"id":")" << id << R"(","kind":"queue","queue":")" << queueToken << R"("})";
+			f.close();
+			CoreBackend::PollLauncherIpcNow();
+		};
+
+		const std::array<const char*, 4> rankedTokens = { "ranked", "ranked_1v1", "ranked_2v2", "ranked_twos" };
+		int reqCounter = 1;
+		for (const auto& manifest : rankedManifests)
+		{
+			CoreBackend::SetActiveManifestSha256(manifest);
+			for (const char* tok : rankedTokens)
+			{
+				const uint32_t seqBefore = CoreBackend::GetRoomSnapshot().launcherDirectSeq;
+				sendJoinRoom("nondlc-rk-" + std::to_string(reqCounter++), tok);
+				BFG_CHECK(CoreBackend::GetLastIpcStatus() == "refused");
+				std::string popupNotice;
+				BFG_CHECK(CoreBackend::ConsumePendingIpcPopupNotice(popupNotice));
+				BFG_CHECK(popupNotice == smash4_online::kRankedRequiresDlcPopup);
+				BFG_CHECK(CoreBackend::GetRoomSnapshot().launcherDirectSeq == seqBefore);
+			}
+
+			// Unranked & Unranked 2v2 MUST succeed even when non-DLC!
+			const uint32_t seqUnrankedBefore = CoreBackend::GetRoomSnapshot().launcherDirectSeq;
+			sendJoinRoom("nondlc-unr-" + std::to_string(reqCounter++), "unranked");
+			BFG_CHECK(CoreBackend::GetLastIpcStatus() == "accepted");
+			std::string dummyPopup;
+			BFG_CHECK(!CoreBackend::ConsumePendingIpcPopupNotice(dummyPopup));
+			BFG_CHECK(CoreBackend::GetRoomSnapshot().launcherDirectSeq == seqUnrankedBefore + 1u);
+
+			const uint32_t seqTwosBefore = CoreBackend::GetRoomSnapshot().launcherDirectSeq;
+			sendJoinRoom("nondlc-twos-" + std::to_string(reqCounter++), "twos");
+			BFG_CHECK(CoreBackend::GetLastIpcStatus() == "accepted");
+			BFG_CHECK(!CoreBackend::ConsumePendingIpcPopupNotice(dummyPopup));
+			BFG_CHECK(CoreBackend::GetRoomSnapshot().launcherDirectSeq == seqTwosBefore + 1u);
+		}
+
+		// With Full DLC restored (mask == 0), Ranked 1v1 IPC handoff is ACCEPTED on Vanilla & 4xM 1.8.2!
+		CoreBackend::SetLocalUnownedDlcStageMask(0u);
+		for (const auto& manifest : rankedManifests)
+		{
+			CoreBackend::SetActiveManifestSha256(manifest);
+			const uint32_t seqBefore = CoreBackend::GetRoomSnapshot().launcherDirectSeq;
+			sendJoinRoom("fulldlc-rk-" + std::to_string(reqCounter++), "ranked");
+			BFG_CHECK(CoreBackend::GetLastIpcStatus() == "accepted");
+			BFG_CHECK(CoreBackend::GetRoomSnapshot().launcherDirectSeq == seqBefore + 1u);
+		}
+
+		CoreBackend::Shutdown();
+		std::filesystem::remove_all(tmpDir, ec);
+
+		std::printf("  [PASS] Suite 95: 0.3.30 Option A Ranked DLC Gate (1v1/2v2, Vanilla/4xM, Menu + IPC Popup)\n");
 	}
 } // namespace
 
@@ -22918,10 +23048,13 @@ int main()
 		std::printf("[93/94] TestV0330OnlineSameSkinCssAndNativeSubColor...\n");
 		std::fflush(stdout);
 		TestV0330OnlineSameSkinCssAndNativeSubColor();
-		std::printf("[94/94] TestV0330NonDlcOnlineCrossplayParity...\n");
+		std::printf("[94/95] TestV0330NonDlcOnlineCrossplayParity...\n");
 		std::fflush(stdout);
 		TestV0330NonDlcOnlineCrossplayParity();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 94 SUITES PASSED\n");
+		std::printf("[95/95] TestV0330OptionARankedDlcGateAndIpcNativePopup...\n");
+		std::fflush(stdout);
+		TestV0330OptionARankedDlcGateAndIpcNativePopup();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 95 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

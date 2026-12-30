@@ -60,6 +60,7 @@ namespace Smash4Spectate
 		kBetweenGames = 5,
 		kEnded = 6,
 		kError = 7,
+		kDlcStageStandby = 8,
 	};
 
 	inline constexpr uint64_t kEndCountdownDurationMs = 5000u;
@@ -123,6 +124,8 @@ namespace Smash4Spectate
 		uint32_t catchupEtaSeconds = 0u;
 		bool catchupSlow = false;
 		bool userDroppedCatchUp = false;
+		bool dlcStageStandby = false;
+		uint16_t dlcStandbyStageId = 0u;
 		std::string banner;
 		std::string errorMessage;
 	};
@@ -159,6 +162,8 @@ namespace Smash4Spectate
 		bool forceCatchUp = false;
 		bool userDroppedCatchUp = false;
 		bool holdEndedFrame = false;
+		bool dlcStageStandby = false;
+		bool dlcStageColdBlocked = false;
 		smash4_online::SpectatePlaybackPhase clientPhase = smash4_online::SpectatePlaybackPhase::kIdle;
 		uint32_t bufferedAheadFrames = 0u;
 	};
@@ -332,6 +337,7 @@ namespace Smash4Spectate
 	};
 	PacingStateForTest GetLastPacingStateForTest() noexcept;
 	void SetTestClockMsForTest(std::optional<uint64_t> nowMs) noexcept;
+	void SetLocalUnownedDlcStageMaskForTest(std::optional<uint8_t> unownedMask) noexcept;
 	bool IsHostAudioMutedForTest() noexcept;
 	bool PollOnceForTest(bool launchReady, bool inMatch, bool* outRequestedLaunch = nullptr, Smash4Online::MatchSetup* outSetup = nullptr);
 	bool WaitWhileBufferingForTest(uint32_t maxWaitMs);
