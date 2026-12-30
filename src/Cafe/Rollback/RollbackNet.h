@@ -98,6 +98,7 @@ namespace Rollback
 		virtual bool OnMappedSubframeReport(const PadInput& /*sampled*/,
 		                                    GameCube::Clock::time_point /*timestamp*/) noexcept { return false; }
 		virtual bool IsPrepaidRollbackPending() const noexcept { return false; }
+		virtual bool HasPendingPrepaidLiveWait() const noexcept { return false; }
 		virtual void OnFrameChecksum(int32_t /*frame*/, uint64_t /*ramHash*/, uint32_t /*gameplayCrc*/) {}
 		virtual NetHudMetrics BuildNetHudMetrics() const = 0;
 		virtual NetStats Stats() const = 0;
@@ -131,6 +132,11 @@ namespace Rollback
 		{
 			ITransportAdapter* tr = m_transport.load(std::memory_order_acquire);
 			return tr ? tr->IsPrepaidRollbackPending() : false;
+		}
+		bool HasPendingPrepaidLiveWait() const noexcept
+		{
+			ITransportAdapter* tr = m_transport.load(std::memory_order_acquire);
+			return tr ? tr->HasPendingPrepaidLiveWait() : false;
 		}
 		bool TryFlushPrepaidRollback(
 			const std::function<bool(int32_t frame)>& onLoad,

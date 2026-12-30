@@ -2736,6 +2736,7 @@ namespace Rollback
 		g_simFrameAtomic.store(0, std::memory_order_release);
 		g_lastMatchRamHashAtomic.store(0, std::memory_order_release);
 		ResetNonGcPadMonotonicHistory();
+		SetCurrentFrameDueNs(0LL);
 		ResetDelayedLocalMappedVpadHold();
 		nsyshid::GameCubeAdapterDevice::StopAllHostRumble();
 		if (auto c = InputManager::instance().get_vpad_controller(0))
@@ -2847,6 +2848,7 @@ namespace Rollback
 			}
 			EnsureMappedSamplerWired();
 			ResetNonGcPadMonotonicHistory();
+			SetCurrentFrameDueNs(0LL);
 			if (!g_net.StartSession(ramHash0, thrHash0))
 			{
 				OnlinePlugin::OnRollbackMatchEnd();
@@ -3012,6 +3014,7 @@ namespace Rollback
 			g_net.LogSummary();
 		g_net.StopSession(preserveTransport);
 		ResetNonGcPadMonotonicHistory();
+		SetCurrentFrameDueNs(0LL);
 		ResetDelayedLocalMappedVpadHold();
 		nsyshid::GameCubeAdapterDevice::StopAllHostRumble();
 		if (auto c = InputManager::instance().get_vpad_controller(0))
@@ -3794,6 +3797,7 @@ namespace Rollback
 				const uint64_t thrHash0 = coreinit::Rollback_HashThreads();
 				EnsureMappedSamplerWired();
 				ResetNonGcPadMonotonicHistory();
+				SetCurrentFrameDueNs(0LL);
 				ResetDelayedLocalMappedVpadHold();
 				if (!g_net.StartSession(ramHash0, thrHash0))
 					return;
@@ -4598,6 +4602,12 @@ namespace Rollback
 					return SampleLocalNetInput(curLocalIdx, phase);
 				});
 			}
+			else
+			{
+				// Stalled resim-only burst skipped pacing: clear stale pre-stall due timestamp so
+				// SampleLocalNetInput() reads live host state instead of rewinding input_at() (#397).
+				SetCurrentFrameDueNs(0LL);
+			}
 
 			bool didLoad = false;
 			auto onLoad = [&](int32_t frame) -> bool {
@@ -4612,12 +4622,21 @@ namespace Rollback
 			// W1.3: Flush armed PacedSleepLead pre-paid rollback BEFORE sampling live input so
 			// premature reads never advance PadMonotonic or eat short taps (BrawlOnline #399).
 			// If no prepaid rollback ran (e.g. pending misprediction resolved before flush),
-			// fall through and sample the real live input (never submitting dummy PadInput{}).
+			// finish waiting the remaining sleep slack (if still before scheduled due) before
+			// sampling real live input so we never sample 1-12 ms prematurely (#397).
 			// If onLoad failed inside TryFlushPrepaidRollback, HasPeerDisconnected() is already
 			// true so we fail closed immediately without sampling or stepping.
 			bool stepped = false;
 			if (g_net.IsPrepaidRollbackPending())
+			{
 				stepped = g_net.TryFlushPrepaidRollback(onLoad, g_netOps);
+				if (!stepped && !g_net.HasPeerDisconnected() && g_net.HasPendingPrepaidLiveWait())
+				{
+					g_net.PaceAndSampleSubframe(nextLocalIdx, [&](double phase) {
+						return SampleLocalNetInput(curLocalIdx, phase);
+					});
+				}
+			}
 			if (!stepped && !g_net.HasPeerDisconnected())
 			{
 				const PadInput localIn = SampleLocalNetInput(nextLocalIdx, 0.0, /*useScheduledDue=*/true);

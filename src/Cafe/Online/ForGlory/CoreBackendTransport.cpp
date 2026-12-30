@@ -2163,6 +2163,11 @@ namespace ForGloryOnline::CoreBackend
 			return m_adapter.IsPrepaidRollbackPending();
 		}
 
+		bool WiiuNetCoreTransport::HasPendingPrepaidLiveWait() const noexcept
+		{
+			return m_adapter.HasPendingPrepaidLiveWait();
+		}
+
 		void WiiuNetCoreTransport::OnFrameChecksum(int32_t frame, uint64_t ramHash, uint32_t gameplayCrc)
 		{
 			if (!m_adapter.IsConnected())

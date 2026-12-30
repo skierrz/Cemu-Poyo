@@ -407,6 +407,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		bool OnMappedSubframeReport(const Rollback::PadInput& sampled,
 		                            GameCube::Clock::time_point timestamp) noexcept override;
 		bool IsPrepaidRollbackPending() const noexcept override;
+		bool HasPendingPrepaidLiveWait() const noexcept override;
 		void OnFrameChecksum(int32_t frame, uint64_t ramHash, uint32_t gameplayCrc) override;
 		Rollback::NetHudMetrics BuildNetHudMetrics() const override;
 		Rollback::NetStats Stats() const override;

@@ -1384,6 +1384,7 @@ namespace Rollback
 		{
 			nsyshid::GameCubeAdapterDevice::SetNetReportHook(nullptr);
 			nsyshid::GameCubeAdapterDevice::ResetPadMonotonicHistory();
+			Rollback::SetCurrentFrameDueNs(0LL);
 			RollbackNet* expected = this;
 			(void)g_activeNet.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
 			tr->StopSession(preserveTransport);
@@ -1398,6 +1399,7 @@ namespace Rollback
 		StopIoThread();
 		nsyshid::GameCubeAdapterDevice::SetNetReportHook(nullptr);
 		nsyshid::GameCubeAdapterDevice::ResetPadMonotonicHistory();
+		Rollback::SetCurrentFrameDueNs(0LL);
 		{
 			std::lock_guard lk(m_metaMtx);
 			if (m_gekko)

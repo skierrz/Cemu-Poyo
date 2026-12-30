@@ -1048,6 +1048,7 @@ namespace Rollback
 			m_earlyHookArmed.store(false, std::memory_order_release);
 			SyncCachedSessionFramesLocked();
 		}
+		Rollback::SetCurrentFrameDueNs(0LL);
 		m_pacingTimer.ResetCancel();
 		m_loopWatch.arm(nowUs);
 		m_loopWatch.set_phase("handshake_done");
@@ -1283,6 +1284,7 @@ namespace Rollback
 		ClearCachedBarrierAck();
 		m_loopWatch.disarm();
 		m_stallStartUs.store(0u, std::memory_order_release);
+		Rollback::SetCurrentFrameDueNs(0LL);
 		ResetLoopWatchLatch(0u, m_loopWatch.stall_report_count());
 		m_postMatchStallTimeoutUs.store(0u, std::memory_order_release);
 		m_sessionReady.store(false, std::memory_order_release);
@@ -2003,12 +2005,15 @@ namespace Rollback
 		const bool isDisconnected = m_disconnected.load(std::memory_order_acquire);
 
 		// Defense-in-depth: never add a pacing sleep while already stalled on a missing remote packet.
+		// Clear g_currentFrameDueNs so the next SampleLocalNetInput() samples live buttons instead of
+		// rewinding into historical input_at() using a stale pre-stall due timestamp (#397).
 		if (!isDisconnected && m_stallStartUs.load(std::memory_order_acquire) != 0u)
 		{
 			m_prevFrameRollbackOrStall = true;
 			m_prevFrameHadSchedule = false;
 			m_holdRxActive = false;
 			PollNetwork(NowUs(), /*holdRx=*/false);
+			Rollback::SetCurrentFrameDueNs(0LL);
 			return;
 		}
 
@@ -2057,6 +2062,7 @@ namespace Rollback
 
 			const PrepaidDeferredRecovery rec = ResolvePrepaidDeferredDueUs(
 				nowUs, m_pendingLiveDueUs, baseUs, m_pendingLivePaceDeltaUs, livePaceDeltaUs);
+			if (m_prepaidResimFrames > 0u)
 			{
 				std::lock_guard ioLk(m_ioMtx);
 				m_perf.NotePrepaidBurst(rec.overran, rec.severeClamp);
@@ -2298,6 +2304,15 @@ namespace Rollback
 			    m_stopRequested.load(std::memory_order_acquire))
 				return false;
 		}
+		// Once we proceed to submit a live frame, any unconsumed deferred live-wait latch is
+		// complete and must not carry over into the next frame's PaceAndSampleSubframe().
+		if (m_prepaidResimActive)
+		{
+			m_prepaidResimActive = false;
+			m_prepaidResimStartUs = 0u;
+			m_prepaidResimFrames = 0u;
+			m_pendingLiveDueUs = 0u;
+		}
 
 		const wiiunet::InputBlob localBlob = PackPadInputToWiiuNetBlob(localInput, m_cfg.mode, m_cfg.gcMode);
 		bool enterFrame0Barrier = false;
@@ -2428,6 +2443,7 @@ namespace Rollback
 				return false;
 			}
 			m_nextFrameWallUs = doneUs;
+			Rollback::SetCurrentFrameDueNs(static_cast<int64_t>(doneUs) * 1000LL);
 			m_prevFrameNominalPeriodUs = m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683ull;
 			m_prevFrameHadSchedule = false;
 			m_prevFrameRollbackOrStall = false;
@@ -2541,6 +2557,7 @@ namespace Rollback
 			ClearStallStart(lastCurUs);
 			// Reset pacing baseline after a network stall so the remote wait never counts as own_late.
 			m_nextFrameWallUs = lastCurUs;
+			Rollback::SetCurrentFrameDueNs(static_cast<int64_t>(lastCurUs) * 1000LL);
 			m_prevFrameHadSchedule = false;
 		}
 		if (plan.need_rollback || plan.stalled || stallingRecorded)
@@ -2620,6 +2637,9 @@ namespace Rollback
 		    m_stopRequested.load(std::memory_order_acquire) ||
 		    m_disconnected.load(std::memory_order_acquire))
 		{
+			m_prepaidResimActive = false;
+			m_prepaidResimStartUs = 0u;
+			m_prepaidResimFrames = 0u;
 			m_pendingLiveDueUs = 0u;
 			return false;
 		}
@@ -2630,6 +2650,23 @@ namespace Rollback
 			m_prepaidResimFrames = static_cast<uint32_t>(outOps.size());
 			return true;
 		}
+		if (ShouldFinishPendingPrepaidLiveWait(
+		        /*flushed=*/false,
+		        m_disconnected.load(std::memory_order_acquire),
+		        m_stopRequested.load(std::memory_order_acquire),
+		        m_pendingLiveDueUs,
+		        nowUs))
+		{
+			// Misprediction resolved before flush: keep m_pendingLiveDueUs armed so the caller
+			// finishes waiting the remaining sleep slack instead of sampling 1-12 ms early (#397).
+			m_prepaidResimActive = true;
+			m_prepaidResimStartUs = 0u;
+			m_prepaidResimFrames = 0u;
+			return false;
+		}
+		m_prepaidResimActive = false;
+		m_prepaidResimStartUs = 0u;
+		m_prepaidResimFrames = 0u;
 		m_pendingLiveDueUs = 0u;
 		return false;
 	}
@@ -2779,6 +2816,7 @@ namespace Rollback
 			m_cachedPeriodUs.store(m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683u, std::memory_order_release);
 			SyncCachedSessionFramesLocked();
 		}
+		Rollback::SetCurrentFrameDueNs(0LL);
 		m_pacingTimer.ResetCancel();
 		m_loopWatch.arm(nowUs);
 		m_loopWatch.set_phase("next_match");
@@ -3197,6 +3235,7 @@ namespace Rollback
 			m_lastLiveFrameBoundaryUs = 0u;
 			m_perf.Reset();
 		}
+		Rollback::SetCurrentFrameDueNs(0LL);
 		m_pacingTimer.ResetCancel();
 		m_loopWatch.arm(nowUs);
 		m_loopWatch.set_phase("frame0_prepare");

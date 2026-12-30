@@ -1032,6 +1032,18 @@ namespace Rollback
 		return out;
 	}
 
+	// #397: When PacedSleepLead wakes early and TryFlushPrepaidRollback() returns false
+	// (misprediction resolved before flush), finish waiting the remaining sleep slack to
+	// pendingLiveDueUs instead of sampling live input 1-12 ms early.
+	inline constexpr bool ShouldFinishPendingPrepaidLiveWait(bool flushed,
+	                                                         bool disconnected,
+	                                                         bool stopRequested,
+	                                                         uint64_t pendingLiveDueUs,
+	                                                         uint64_t nowUs) noexcept
+	{
+		return !flushed && !disconnected && !stopRequested && pendingLiveDueUs > nowUs;
+	}
+
 	// #324: Zero-allocation fixed-bucket rollback pacing & spike telemetry snapshot.
 	struct RollbackPerfSnapshot
 	{
@@ -1370,6 +1382,7 @@ namespace Rollback
 		bool SubmitAsyncEarlyInput(const PadInput& sampled, uint64_t nowUs) noexcept;
 		bool IsEarlyHookArmed() const noexcept { return m_earlyHookArmed.load(std::memory_order_acquire); }
 		bool IsPrepaidRollbackPending() const noexcept { return m_prepaidRollbackPending.load(std::memory_order_acquire); }
+		bool HasPendingPrepaidLiveWait() const noexcept { return m_prepaidResimActive && m_pendingLiveDueUs > 0u; }
 		uint64_t AsyncEarlyInputsSent() const noexcept { return m_asyncEarlyInputsSent.load(std::memory_order_acquire); }
 		void SetPacingTimerModeForTest(PacingTimerMode mode) noexcept { m_pacingTimer.Reconfigure(mode); }
 		bool IsPacingTimerHighResolution() const noexcept { return m_pacingTimer.IsHighResolution(); }

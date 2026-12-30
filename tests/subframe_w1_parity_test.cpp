@@ -985,6 +985,259 @@ namespace
 		std::printf("[OK] Test324_PrepaidAnchorSteady5994CadenceAndRollbackPerf (anchored=%.3ffps vs legacy=%.2ffps; %s)\n",
 			anchoredFps, legacyFps, line.c_str());
 	}
+
+	// =========================================================================
+	// #397 Regression 1: Stale g_currentFrameDueNs across stall-bypass & session reset
+	// =========================================================================
+	void Test397_StaleFrameDueClearedAcrossStallBypassAndSessionReset()
+	{
+		std::array<uint8_t, 32> manifest{};
+		manifest.fill(0x97u);
+
+		Rollback::WiiuNetConfig cfg0{};
+		cfg0.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+		cfg0.sessionId = 0x57397001u;
+		cfg0.localSlot = 0;
+		cfg0.numPlayers = 3;
+		cfg0.localDelay = 1;
+		cfg0.maxRollback = 4;
+		cfg0.enableEarlyInputs = false;
+		cfg0.gcMode = true;
+		cfg0.nominalFramePeriodUs = 16683u;
+		cfg0.handshakeTimeoutMs = 4000u;
+		cfg0.disconnectTimeoutUs = 4'000'000ull;
+		cfg0.contentManifestHash = manifest;
+		cfg0.bindHost = "127.0.0.1";
+		cfg0.listenPort = 0u;
+
+		Rollback::WiiuNetConfig cfg1 = cfg0;
+		cfg1.localSlot = 1;
+		Rollback::WiiuNetConfig cfg2 = cfg0;
+		cfg2.localSlot = 2;
+
+		const int startFail = g_failures;
+		Rollback::WiiuNetAdapter p0;
+		Rollback::WiiuNetAdapter p1;
+		Rollback::WiiuNetAdapter p2;
+		std::string err0;
+		std::string err1;
+		std::string err2;
+		W1_CHECK(p0.OpenSocket(cfg0, err0) && p1.OpenSocket(cfg1, err1) && p2.OpenSocket(cfg2, err2));
+		if (g_failures > startFail)
+			return;
+		W1_CHECK(p0.SetPeer({ 1, "127.0.0.1", p1.BoundPort() }, err0));
+		W1_CHECK(p0.SetPeer({ 2, "127.0.0.1", p2.BoundPort() }, err0));
+		W1_CHECK(p1.SetPeer({ 0, "127.0.0.1", p0.BoundPort() }, err1));
+		W1_CHECK(p1.SetPeer({ 2, "127.0.0.1", p2.BoundPort() }, err1));
+		W1_CHECK(p2.SetPeer({ 0, "127.0.0.1", p0.BoundPort() }, err2));
+		W1_CHECK(p2.SetPeer({ 1, "127.0.0.1", p1.BoundPort() }, err2));
+		bool ok0 = false;
+		bool ok1 = false;
+		bool ok2 = false;
+		std::thread t0([&]() { ok0 = p0.CompleteHandshake(err0, true); });
+		std::thread t1([&]() { ok1 = p1.CompleteHandshake(err1, true); });
+		std::thread t2([&]() { ok2 = p2.CompleteHandshake(err2, true); });
+		t0.join();
+		t1.join();
+		t2.join();
+		W1_CHECK(ok0 && ok1 && ok2);
+		if (g_failures > startFail)
+			return;
+
+		// Handshake reset must clear any stale frame due timestamp from prior matches.
+		W1_CHECK(Rollback::GetCurrentFrameDueNs() == 0LL);
+
+		auto okLoad = [](int32_t) -> bool { return true; };
+		std::vector<Rollback::WiiuNetAdvanceOp> ops0;
+		std::vector<Rollback::WiiuNetAdvanceOp> ops1;
+		std::vector<Rollback::WiiuNetAdvanceOp> ops2;
+		const Rollback::PadInput neutral = MakeGcPadInput(0u);
+		const uint64_t tStart = Rollback::WiiuNetAdapter::NowUs();
+
+		// Sync frame 0 on all 3 peers (confirmed up to frame 1 via localDelay=1),
+		// then push P0 to the maxRollback=4 wall (current_frame=6, 6 - 1 > 4) while P2 stops.
+		W1_CHECK(p0.StepSession(neutral, tStart, okLoad, ops0, false));
+		W1_CHECK(p1.StepSession(neutral, tStart, okLoad, ops1, false));
+		W1_CHECK(p2.StepSession(neutral, tStart, okLoad, ops2, false));
+		for (int f = 1; f <= 5; ++f)
+		{
+			const uint64_t now = Rollback::WiiuNetAdapter::NowUs();
+			p0.PollNetwork(now, false);
+			W1_CHECK(p0.StepSession(neutral, now, okLoad, ops0, false));
+		}
+
+		// P1 sends a confirmed misprediction (BTN_X) for frame 2 while P2 remains stalled at frame 1,
+		// so P0 hits a stalled resim-only plan (plan.step_count > 0 && plan.stalled == true) and
+		// latches m_stallStartUs != 0.
+		{
+			const uint64_t now = Rollback::WiiuNetAdapter::NowUs();
+			p1.PollNetwork(now, false);
+			W1_CHECK(p1.StepSession(MakeGcPadInput(GameCube::BTN_X), now, okLoad, ops1, false));
+		}
+		bool enteredStalledResim = false;
+		for (int attempt = 0; attempt < 20 && !enteredStalledResim; ++attempt)
+		{
+			const uint64_t now = Rollback::WiiuNetAdapter::NowUs();
+			p0.PollNetwork(now, false);
+			if (p0.StepSession(neutral, now, okLoad, ops0, false))
+			{
+				if (!ops0.empty() && ops0.back().rollingBack)
+					enteredStalledResim = true;
+			}
+			else
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+		}
+		W1_CHECK(enteredStalledResim);
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		W1_CHECK(p0.CurrentStallMs() >= 1u);
+
+		// Simulate g_currentFrameDueNs still pointing to a pre-stall frame 35 ms in the past.
+		// Without clearing it on the m_stallStartUs != 0 stall-bypass early return, the next
+		// SampleLocalNetInput() sees ShouldQueryHistoricalAt() == true and replays stale pre-stall
+		// controller state instead of live buttons!
+		const uint64_t nowBeforeBypass = Rollback::WiiuNetAdapter::NowUs();
+		const int64_t stalePreStallDueNs = static_cast<int64_t>(nowBeforeBypass - 35'000ull) * 1000LL;
+		Rollback::SetCurrentFrameDueNs(stalePreStallDueNs);
+
+		p0.PaceAndSampleSubframe(6, nullptr);
+		const int64_t afterBypassDueNs = Rollback::GetCurrentFrameDueNs();
+		W1_CHECK(afterBypassDueNs == 0LL);
+
+		// Verify PadMonotonicTracker::ResolveScheduledRead with cleared due=0 samples live
+		// released state (0) rather than rewinding to stale pre-stall BTN_X.
+		using Clock = GameCube::Clock;
+		const auto staleTp = Clock::time_point(std::chrono::nanoseconds(stalePreStallDueNs));
+		const auto clearedTp = Clock::time_point(std::chrono::nanoseconds(afterBypassDueNs));
+		const auto nowTp = Clock::now();
+		GameCube::TimedHistory<GameCube::PadStatus, 16> hist{};
+		GameCube::PadStatus preStallJump = GameCube::PadStatus::Neutral();
+		preStallJump.buttons = GameCube::BTN_X;
+		hist.Push(staleTp - std::chrono::milliseconds(2), preStallJump);
+		hist.Push(staleTp, preStallJump);
+		hist.Push(nowTp, GameCube::PadStatus::Neutral());
+
+		auto readAt = [&](Clock::time_point t) noexcept -> std::optional<GameCube::PadStatus> {
+			if (const GameCube::PadStatus* p = hist.At(t))
+				return *p;
+			return std::nullopt;
+		};
+		auto readLiveNeutral = []() noexcept -> std::optional<GameCube::PadStatus> {
+			return GameCube::PadStatus::Neutral();
+		};
+		Rollback::PadMonotonicTracker<GameCube::PadStatus, 8> tracker{};
+		auto liveRes = tracker.ResolveScheduledRead(0u, clearedTp, nowTp, true, readAt, readLiveNeutral);
+		W1_CHECK(liveRes.has_value());
+		W1_CHECK(!liveRes->fromHistory);
+		W1_CHECK(liveRes->status.buttons == 0u);
+
+		// Shutdown must also clear g_currentFrameDueNs so next match never inherits a stale anchor.
+		Rollback::SetCurrentFrameDueNs(stalePreStallDueNs);
+		p0.Shutdown(true);
+		p1.Shutdown(true);
+		p2.Shutdown(true);
+		W1_CHECK(Rollback::GetCurrentFrameDueNs() == 0LL);
+
+		std::printf("[OK] Test397_StaleFrameDueClearedAcrossStallBypassAndSessionReset\n");
+	}
+
+	// =========================================================================
+	// #397 Regression 2: PacedSleepLead false-alarm wake finishes remaining slack
+	// =========================================================================
+	void Test397_PrepaidFalseAlarmFinishesPendingLiveWait()
+	{
+		// Pure helper boundary checks.
+		W1_CHECK(Rollback::ShouldFinishPendingPrepaidLiveWait(false, false, false, 200'000ull, 195'000ull));
+		W1_CHECK(!Rollback::ShouldFinishPendingPrepaidLiveWait(true, false, false, 200'000ull, 195'000ull));
+		W1_CHECK(!Rollback::ShouldFinishPendingPrepaidLiveWait(false, true, false, 200'000ull, 195'000ull));
+		W1_CHECK(!Rollback::ShouldFinishPendingPrepaidLiveWait(false, false, true, 200'000ull, 195'000ull));
+		W1_CHECK(!Rollback::ShouldFinishPendingPrepaidLiveWait(false, false, false, 200'000ull, 200'000ull));
+		W1_CHECK(!Rollback::ShouldFinishPendingPrepaidLiveWait(false, false, false, 200'000ull, 205'000ull));
+		W1_CHECK(!Rollback::ShouldFinishPendingPrepaidLiveWait(false, false, false, 0ull, 195'000ull));
+
+		const int startFail = g_failures;
+		Rollback::WiiuNetAdapter p0;
+		Rollback::WiiuNetAdapter p1;
+		W1_CHECK(OpenAndHandshakePair(p0, p1, /*localDelay=*/1, /*enableEarlyInputs=*/false, /*periodUs=*/16683u));
+		if (g_failures > startFail)
+			return;
+
+		p0.SetDeferLateRxMsOverride(0.0);
+		auto okLoad = [](int32_t) -> bool { return true; };
+		std::vector<Rollback::WiiuNetAdvanceOp> ops0;
+		std::vector<Rollback::WiiuNetAdvanceOp> ops1;
+		const Rollback::PadInput neutral = MakeGcPadInput(0u);
+		const uint64_t tStart = Rollback::WiiuNetAdapter::NowUs();
+
+		for (int f = 0; f <= 1; ++f)
+		{
+			const uint64_t now = tStart + static_cast<uint64_t>(f) * 1000ull;
+			W1_CHECK(p0.StepSession(neutral, now, okLoad, ops0, false));
+			W1_CHECK(p1.StepSession(neutral, now, okLoad, ops1, false));
+		}
+		for (int f = 2; f <= 4; ++f)
+			W1_CHECK(p0.StepSession(neutral, Rollback::WiiuNetAdapter::NowUs(), okLoad, ops0, false));
+		for (int f = 2; f <= 3; ++f)
+		{
+			const uint64_t now = Rollback::WiiuNetAdapter::NowUs();
+			p1.PollNetwork(now, false);
+			W1_CHECK(p1.StepSession(MakeGcPadInput(GameCube::BTN_B), now, okLoad, ops1, false));
+		}
+
+		// Arm PacedSleepLead early wake (several ms before scheduled live frame due).
+		p0.PaceAndSampleSubframe(5, nullptr);
+		W1_CHECK(p0.IsPrepaidRollbackPending());
+		const uint64_t scheduledDueUs = static_cast<uint64_t>(Rollback::GetCurrentFrameDueNs() / 1000LL);
+		const uint64_t wokeEarlyUs = Rollback::WiiuNetAdapter::NowUs();
+		W1_CHECK(scheduledDueUs > wokeEarlyUs + 1000ull);
+
+		// Drain pending rollback before TryFlushPrepaidRollback (simulating misprediction
+		// resolved right as TryFlushPrepaidRollback polls the network).
+		W1_CHECK(p0.FlushPendingRollback(Rollback::WiiuNetAdapter::NowUs(), okLoad, ops0));
+		const bool flushed = p0.TryFlushPrepaidRollback(Rollback::WiiuNetAdapter::NowUs(), okLoad, ops0);
+		W1_CHECK(!flushed);
+		W1_CHECK(!p0.IsPrepaidRollbackPending());
+		W1_CHECK(!p0.IsDisconnected());
+		W1_CHECK(p0.HasPendingPrepaidLiveWait());
+
+		// Finishing the remaining sleep slack via PaceAndSampleSubframe must wake right at
+		// scheduledDueUs (NOT advance by another full 16.683 ms period!), clear
+		// HasPendingPrepaidLiveWait(), and NOT inflate prepaidBursts telemetry.
+		p0.PaceAndSampleSubframe(5, nullptr);
+		W1_CHECK(!p0.HasPendingPrepaidLiveWait());
+		const uint64_t afterWaitUs = Rollback::WiiuNetAdapter::NowUs();
+		const uint64_t afterDueUs = static_cast<uint64_t>(Rollback::GetCurrentFrameDueNs() / 1000LL);
+		W1_CHECK(afterWaitUs >= scheduledDueUs);
+		W1_CHECK(afterDueUs == scheduledDueUs);
+		W1_CHECK(afterWaitUs < scheduledDueUs + 10'000ull);
+		W1_CHECK(p0.PerfSnapshot().prepaidBursts == 0u);
+
+		// Live frame step submits cleanly on schedule.
+		W1_CHECK(p0.StepSession(MakeGcPadInput(GameCube::BTN_Y), afterWaitUs, okLoad, ops0, false));
+
+		// Direct-StepSession leak guard: if a direct caller skips PaceAndSampleSubframe after
+		// a false-alarm TryFlushPrepaidRollback, StepSession must clear HasPendingPrepaidLiveWait().
+		for (int f = 0; f < 3; ++f)
+			W1_CHECK(p0.StepSession(neutral, Rollback::WiiuNetAdapter::NowUs(), okLoad, ops0, false));
+		for (int f = 0; f < 2; ++f)
+		{
+			const uint64_t now = Rollback::WiiuNetAdapter::NowUs();
+			p1.PollNetwork(now, false);
+			W1_CHECK(p1.StepSession(MakeGcPadInput(GameCube::BTN_A), now, okLoad, ops1, false));
+		}
+		p0.PaceAndSampleSubframe(9, nullptr);
+		W1_CHECK(p0.IsPrepaidRollbackPending());
+		W1_CHECK(p0.FlushPendingRollback(Rollback::WiiuNetAdapter::NowUs(), okLoad, ops0));
+		W1_CHECK(!p0.TryFlushPrepaidRollback(Rollback::WiiuNetAdapter::NowUs(), okLoad, ops0));
+		W1_CHECK(p0.HasPendingPrepaidLiveWait());
+		W1_CHECK(p0.StepSession(MakeGcPadInput(GameCube::BTN_Z), Rollback::WiiuNetAdapter::NowUs(), okLoad, ops0, false));
+		W1_CHECK(!p0.HasPendingPrepaidLiveWait());
+
+		p0.Shutdown(true);
+		p1.Shutdown(true);
+		std::printf("[OK] Test397_PrepaidFalseAlarmFinishesPendingLiveWait\n");
+	}
 } // namespace
 
 int main()
@@ -995,6 +1248,8 @@ int main()
 	TestW1_3_PadMonotonicInputAtAndPrepaidRollbackGuard();
 	TestW1_4_MappedHistory512AndSamplerCadence();
 	Test324_PrepaidAnchorSteady5994CadenceAndRollbackPerf();
+	Test397_StaleFrameDueClearedAcrossStallBypassAndSessionReset();
+	Test397_PrepaidFalseAlarmFinishesPendingLiveWait();
 
 	if (g_failures > 0)
 	{
