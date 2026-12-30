@@ -4095,6 +4095,14 @@ namespace Smash4Online::Detail
 			}
 			return;
 		}
+		if (!charPick)
+		{
+			std::lock_guard lk(g_mtx);
+			g_hasRememberedPick = true;
+			g_rememberedFighterId = liveFid;
+			g_rememberedCostumeId = liveCid;
+			g_prePracticeCssPick.Reset();
+		}
 		// Snapshot live _pcrCol[localSlot] at lock-in BEFORE any BaseSnapshot restore so fast
 		// color cycling or resetting back to default 0xFF sends the exact live color.
 		const uint8_t lockedPortCol = SnapshotLiveLocalPortColor(localSlot, true);
@@ -4508,6 +4516,7 @@ namespace Smash4Online::Detail
 			{
 				transitionedOnCssLive = !g_onCssLive;
 				g_onCssLive = true;
+				g_prePracticeCssPick.Reset();
 				cssF = ++g_cssUpdateFrame;
 				if (!g_cssAutoJoinedThisEntry)
 				{

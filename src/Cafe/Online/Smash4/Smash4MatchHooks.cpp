@@ -764,6 +764,7 @@ namespace Smash4Online::Detail
 				uint8_t fid = 0xFFu;
 				uint8_t cid = 0u;
 				uint32_t remMiiSlot = kMiiSlotInvalid;
+				bool onCssLiveBeforePractice = false;
 				bool allowCustomMiiSize = false;
 				std::string tag;
 				bool hasKc = false;
@@ -771,10 +772,25 @@ namespace Smash4Online::Detail
 				{
 					std::lock_guard lk(g_mtx);
 					seqThis = g_seqSceneThis;
+					onCssLiveBeforePractice = g_onCssLive;
 					fid = g_rememberedFighterId;
 					cid = g_rememberedCostumeId;
 					remMiiSlot = g_rememberedMiiSlot;
 				}
+				// Capture the player's authentic pre-Practice CSS pick (including Random 0/200)
+				// BEFORE rolling a concrete Practice-only fighter for PracticeScene.
+				if (onCssLiveBeforePractice)
+				{
+					uint8_t liveFid = 0xFFu;
+					uint8_t liveCid = 0u;
+					if (ReadLocalCssPick(liveFid, liveCid) && liveFid != 0xFFu)
+					{
+						fid = liveFid;
+						cid = liveCid;
+					}
+				}
+				const uint8_t prePracticeFid = fid;
+				const uint8_t prePracticeCid = cid;
 				allowCustomMiiSize = GetActiveOnlineCustomMiiSize();
 				int practiceLocalCssSlot = 0;
 				{
@@ -857,6 +873,13 @@ namespace Smash4Online::Detail
 
 					{
 						std::lock_guard lk(g_mtx);
+						g_prePracticeCssPick.Capture(prePracticeFid, prePracticeCid);
+						if (prePracticeFid != 0xFFu)
+						{
+							g_hasRememberedPick = true;
+							g_rememberedFighterId = prePracticeFid;
+							g_rememberedCostumeId = prePracticeCid;
+						}
 						g_activeSetup = ps;
 						g_onCssLive = false;
 						g_onlineCssLock = true;
@@ -873,8 +896,10 @@ namespace Smash4Online::Detail
 					PoyoBridge::CallGuest(ctx, kVaStateMachineRequestState, seqThis + 0xA0u, 3u);
 					ctx.gpr[3] = savedR3;
 					ctx.gpr[4] = savedR4;
-					cemuLog_log(LogType::Force, "[Smash4Online] Popping CSS -> staging PracticeScene waiting room (fid={}, cid={}, padSlot={}, src={}, gcPort={}, seq=0x{:08x}, mgr=0x{:08x})",
-						static_cast<unsigned>(fid), static_cast<unsigned>(cid), static_cast<int>(practicePadSlot),
+					cemuLog_log(LogType::Force, "[Smash4Online] Popping CSS -> staging PracticeScene waiting room (fid={}, cid={}, prePracticeFid={}, prePracticeCid={}, padSlot={}, src={}, gcPort={}, seq=0x{:08x}, mgr=0x{:08x})",
+						static_cast<unsigned>(fid), static_cast<unsigned>(cid),
+						static_cast<unsigned>(prePracticeFid), static_cast<unsigned>(prePracticeCid),
+						static_cast<int>(practicePadSlot),
 						static_cast<unsigned>(activeSrc), activeGcPort, seqThis, seqMgr);
 					return;
 				}

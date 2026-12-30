@@ -21291,6 +21291,220 @@ namespace
 
 		std::printf("  [PASS] Suite 85: 0.3.28 Retail Random Room CharPick Deferral, Salty Runback & UiCharDb Determinism\n");
 	}
+
+	void TestV0328PracticeWaitingRoomRandomPreservation()
+	{
+		using namespace Smash4Online;
+
+		// 1. Live bug regression: player puts coin on Random (0u or 200u) in CSS, enters
+		//    PracticeScene waiting room (which rolls concrete fighter 26/c0 into guest
+		//    kVaCssSelectionBlock[0]), and MatchFound arrives while in PracticeScene.
+		//    BuildSetupFromHandover / S4MS MUST send true CSS pick (0/200 + 1-bit costume pref),
+		//    NEVER the Practice-only rolled fighter 26/c0!
+		{
+			PrePracticeCssPickState st{};
+			st.Capture(0u, 0u);
+			BFG_CHECK(st.active && st.fighterId == 0u && st.costumeId == 0u);
+
+			// In PracticeScene with FORGLORY_RANDOM_COSTUME_MODE=retail (1u):
+			const auto retailPick = ResolveLocalHandoverFighterPick(
+				/*inPracticeQueue=*/true,
+				/*awaitingPracticeLaunch=*/false,
+				/*onCssLive=*/false,
+				st,
+				/*hasLiveCssPick=*/true,
+				/*liveCssFighterId=*/26u,
+				/*liveCssCostumeId=*/0u,
+				/*rememberedFighterId=*/0u,
+				/*rememberedCostumeId=*/0u,
+				/*randomCostumePrefByte=*/1u);
+			BFG_CHECK(retailPick.fighterId == 0u);
+			BFG_CHECK(retailPick.costumeId == 1u);
+
+			// In PracticeScene with FORGLORY_RANDOM_COSTUME_MODE=equal (0u):
+			const auto equalPick = ResolveLocalHandoverFighterPick(
+				/*inPracticeQueue=*/true,
+				/*awaitingPracticeLaunch=*/false,
+				/*onCssLive=*/false,
+				st,
+				/*hasLiveCssPick=*/true,
+				/*liveCssFighterId=*/26u,
+				/*liveCssCostumeId=*/4u,
+				/*rememberedFighterId=*/0u,
+				/*rememberedCostumeId=*/0u,
+				/*randomCostumePrefByte=*/0u);
+			BFG_CHECK(equalPick.fighterId == 0u);
+			BFG_CHECK(equalPick.costumeId == 0u);
+
+			// Internal Random ID (200u) preserved identically across retail & equal:
+			PrePracticeCssPickState st200{};
+			st200.Capture(200u, 0u);
+			const auto r200Retail = ResolveLocalHandoverFighterPick(
+				true, false, false, st200, true, 31u, 2u, 200u, 0u, 1u);
+			BFG_CHECK(r200Retail.fighterId == 200u && r200Retail.costumeId == 1u);
+			const auto r200Equal = ResolveLocalHandoverFighterPick(
+				true, false, false, st200, true, 31u, 2u, 200u, 0u, 0u);
+			BFG_CHECK(r200Equal.fighterId == 200u && r200Equal.costumeId == 0u);
+
+			// Staging window (awaitingPracticeLaunch=true before HookLaunchMelee flips inPracticeQueue)
+			// AND HookLaunchMelee exchange handoff window (onCssLive=false, prePracticePick.active=true):
+			const auto stagingPick = ResolveLocalHandoverFighterPick(
+				/*inPracticeQueue=*/false,
+				/*awaitingPracticeLaunch=*/true,
+				/*onCssLive=*/false,
+				st,
+				/*hasLiveCssPick=*/true,
+				26u, 0u, 0u, 0u, 1u);
+			BFG_CHECK(stagingPick.fighterId == 0u && stagingPick.costumeId == 1u);
+
+			const auto handoffWindowPick = ResolveLocalHandoverFighterPick(
+				/*inPracticeQueue=*/false,
+				/*awaitingPracticeLaunch=*/false,
+				/*onCssLive=*/false,
+				st,
+				/*hasLiveCssPick=*/true,
+				26u, 0u, 0u, 0u, 1u);
+			BFG_CHECK(handoffWindowPick.fighterId == 0u && handoffWindowPick.costumeId == 1u);
+
+			// Defensive fallback: if inPracticeQueue=true even without stash armed,
+			// NEVER trust Practice-clobbered live CSS block (26/0); use remembered (0/0).
+			PrePracticeCssPickState emptySt{};
+			const auto fallbackPick = ResolveLocalHandoverFighterPick(
+				/*inPracticeQueue=*/true,
+				/*awaitingPracticeLaunch=*/false,
+				/*onCssLive=*/false,
+				emptySt,
+				/*hasLiveCssPick=*/true,
+				26u, 0u, 0u, 0u, 1u);
+			BFG_CHECK(fallbackPick.fighterId == 0u && fallbackPick.costumeId == 1u);
+		}
+
+		// 2. End-to-end 2P Unranked G1->G2->G3 Double-Random with P1 matching from PracticeScene
+		//    (retail=1) and P2 matching on CSS (equal=0): all 6 fighters distinct, 0 dittos,
+		//    identical S4SK across peers, and per-slot costume preference intact.
+		{
+			PrePracticeCssPickState p1PrePractice{};
+			p1PrePractice.Capture(0u, 0u);
+			const auto p1Wire = ResolveLocalHandoverFighterPick(
+				true, false, false, p1PrePractice, true, 26u, 0u, 0u, 0u, 1u);
+			const auto p2Wire = ResolveLocalHandoverFighterPick(
+				false, false, true, PrePracticeCssPickState{}, true, 0u, 0u, 0u, 0u, 0u);
+			BFG_CHECK(p1Wire.fighterId == 0u && p1Wire.costumeId == 1u);
+			BFG_CHECK(p2Wire.fighterId == 0u && p2Wire.costumeId == 0u);
+
+			const std::string matchId = "520092746";
+			std::array<bool, 256> seen{};
+			size_t totalRolled = 0u;
+			MatchSetup s1{};
+			s1.stageId = 1u;
+			s1.matchSeed = 0x1122334455667788ULL;
+			s1.players[0].active = true; s1.players[0].fighterId = p1Wire.fighterId; s1.players[0].costumeId = p1Wire.costumeId;
+			s1.players[1].active = true; s1.players[1].fighterId = p2Wire.fighterId; s1.players[1].costumeId = p2Wire.costumeId;
+			MatchSetup s2 = s1;
+
+			uint8_t rpMask1 = 0u, rcMask1 = 0u;
+			uint8_t rpMask2 = 0u, rcMask2 = 0u;
+			MarkRandomPicksBeforeResolve(s1, &rpMask1, &rcMask1);
+			MarkRandomPicksBeforeResolve(s2, &rpMask2, &rcMask2);
+			BFG_CHECK(rpMask1 == 0x03u && rcMask1 == 0x01u);
+			BFG_CHECK(rpMask2 == 0x03u && rcMask2 == 0x01u);
+
+			const std::array<uint8_t, 32> zeroManifest{};
+			const EffectiveHandicapPolicy noHc{};
+			const std::array<uint32_t, 3> noItems{ 0u, 0u, 0u };
+			for (uint32_t gameIdx = 0u; gameIdx < 3u; ++gameIdx)
+			{
+				if (gameIdx > 0u)
+				{
+					RestoreRandomPicksForRematch(s1, rpMask1, rcMask1);
+					RestoreRandomPicksForRematch(s2, rpMask2, rcMask2);
+					BFG_CHECK(s1.players[0].fighterId == 200u && s1.players[0].costumeId == 1u);
+					BFG_CHECK(s1.players[1].fighterId == 200u && s1.players[1].costumeId == 0u);
+				}
+				ResolveRandomFightersPure(s1, matchId, gameIdx, true, nullptr);
+				ResolveRandomFightersPure(s2, matchId, gameIdx, true, nullptr);
+				BFG_CHECK(s1.players[0].fighterId == s2.players[0].fighterId);
+				BFG_CHECK(s1.players[0].costumeId == s2.players[0].costumeId);
+				BFG_CHECK(s1.players[1].fighterId == s2.players[1].fighterId);
+				BFG_CHECK(s1.players[1].costumeId == s2.players[1].costumeId);
+				BFG_CHECK(s1.players[0].fighterId != s1.players[1].fighterId);
+				BFG_CHECK(!seen[s1.players[0].fighterId]);
+				BFG_CHECK(!seen[s1.players[1].fighterId]);
+				seen[s1.players[0].fighterId] = true;
+				seen[s1.players[1].fighterId] = true;
+				totalRolled += 2u;
+				const uint64_t sk1 = ComputeMatchSetupKeyPure(s1, 0x03u, zeroManifest, 1u, 10u, 0u, false, true, false, noHc, noItems);
+				const uint64_t sk2 = ComputeMatchSetupKeyPure(s2, 0x03u, zeroManifest, 1u, 10u, 0u, false, true, false, noHc, noItems);
+				BFG_CHECK(sk1 == sk2);
+			}
+			BFG_CHECK(totalRolled == 6u);
+		}
+
+		// 3. Explicit fighter & Mii Fighter preservation in PracticeScene (costume untouched).
+		{
+			PrePracticeCssPickState explicitSt{};
+			explicitSt.Capture(12u, 5u); // Pikachu alt 5
+			const auto pRes = ResolveLocalHandoverFighterPick(
+				true, false, false, explicitSt, true, 12u, 5u, 12u, 5u, 1u);
+			BFG_CHECK(pRes.fighterId == 12u && pRes.costumeId == 5u);
+
+			PrePracticeCssPickState miiSt{};
+			miiSt.Capture(1u, 0u); // Mii Brawler
+			const auto mRes = ResolveLocalHandoverFighterPick(
+				true, false, false, miiSt, true, 1u, 0u, 1u, 0u, 1u);
+			BFG_CHECK(mRes.fighterId == 1u && mRes.costumeId == 0u);
+		}
+
+		// 4. Remembered-pick live CSS polling guard: blocks polling during PracticeScene or transitions
+		//    so InjectPreBuildMatchSetup's Practice fighter can NEVER overwrite g_rememberedFighterId!
+		{
+			BFG_CHECK(CanPollLiveCssPickForRememberedState(true, State::LocalCssIdle, false, false, false));
+			BFG_CHECK(CanPollLiveCssPickForRememberedState(true, State::Searching, false, false, false));
+			BFG_CHECK(CanPollLiveCssPickForRememberedState(true, State::RankedCharPick, false, false, false));
+			// Blocked when off live CSS or in any Practice transition:
+			BFG_CHECK(!CanPollLiveCssPickForRememberedState(false, State::Searching, false, false, false));
+			BFG_CHECK(!CanPollLiveCssPickForRememberedState(true, State::Searching, true, false, false));
+			BFG_CHECK(!CanPollLiveCssPickForRememberedState(true, State::Searching, false, true, false));
+			BFG_CHECK(!CanPollLiveCssPickForRememberedState(true, State::LocalCssIdle, false, false, true));
+			BFG_CHECK(!CanPollLiveCssPickForRememberedState(true, State::LaunchingMatch, false, false, false));
+			BFG_CHECK(!CanPollLiveCssPickForRememberedState(true, State::InMatchRollback, false, false, false));
+			BFG_CHECK(!CanPollLiveCssPickForRememberedState(true, State::ReturningToCss, false, false, false));
+			BFG_CHECK(!CanPollLiveCssPickForRememberedState(true, State::StageStriking, false, false, false));
+		}
+
+		// 5. Clean reset on Practice cancel / exit / fresh match: zero stale Random leak into
+		//    later explicit picks on CSS or subsequent Practice entries.
+		{
+			PrePracticeCssPickState st{};
+			st.Capture(0u, 0u);
+			BFG_CHECK(st.active);
+
+			// Simulate CancelMatchmaking / exitPracticeToCss / clearPracticeStateForDirectLaunch:
+			st.Reset();
+			BFG_CHECK(!st.active && st.fighterId == 0xFFu && st.costumeId == 0u);
+
+			// Player returns to CSS and picks explicit Mario (4u, alt 3u), then matches immediately:
+			const auto explicitAfterCancel = ResolveLocalHandoverFighterPick(
+				/*inPracticeQueue=*/false,
+				/*awaitingPracticeLaunch=*/false,
+				/*onCssLive=*/true,
+				st,
+				/*hasLiveCssPick=*/true,
+				/*liveCssFighterId=*/4u,
+				/*liveCssCostumeId=*/3u,
+				/*rememberedFighterId=*/4u,
+				/*rememberedCostumeId=*/3u,
+				/*randomCostumePrefByte=*/1u);
+			BFG_CHECK(explicitAfterCancel.fighterId == 4u && explicitAfterCancel.costumeId == 3u);
+
+			// Even if Capture(0xFFu, ...) is called defensively, stash resets to inactive:
+			st.Capture(0u, 0u);
+			st.Capture(0xFFu, 7u);
+			BFG_CHECK(!st.active && st.fighterId == 0xFFu && st.costumeId == 0u);
+		}
+
+		std::printf("  [PASS] Suite 86: 0.3.28 PracticeScene Waiting Room Random Pick Preservation & Clean Reset\n");
+	}
 } // namespace
 
 int main()
@@ -21549,10 +21763,13 @@ int main()
 		std::printf("[84/85] TestV0328Bug363RandomFighterAndStageRng...\n");
 		std::fflush(stdout);
 		TestV0328Bug363RandomFighterAndStageRng();
-		std::printf("[85/85] TestV0328RetailRandomLifecycleAndRoomCharPickParity...\n");
+		std::printf("[85/86] TestV0328RetailRandomLifecycleAndRoomCharPickParity...\n");
 		std::fflush(stdout);
 		TestV0328RetailRandomLifecycleAndRoomCharPickParity();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 85 SUITES PASSED\n");
+		std::printf("[86/86] TestV0328PracticeWaitingRoomRandomPreservation...\n");
+		std::fflush(stdout);
+		TestV0328PracticeWaitingRoomRandomPreservation();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 86 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

@@ -1560,11 +1560,21 @@ namespace Smash4Online::Detail
 		const bool hasLiveCssPick = ReadLocalCssPick(liveCssFid, liveCssCid);
 		uint32_t rememberedMiiSlotSnap = kMiiSlotInvalid;
 		bool stayPairedSnap = false;
+		bool onCssLiveSnap = false;
+		PrePracticeCssPickState prePracticePickSnap{};
+		uint8_t rememberedFidSnap = 4u;
+		uint8_t rememberedCidSnap = 0u;
 		{
 			std::lock_guard lk(g_mtx);
 			rememberedMiiSlotSnap = g_rememberedMiiSlot;
 			stayPairedSnap = (g_pairedRematchState != PairedRematchState::Idle);
+			onCssLiveSnap = g_onCssLive;
+			prePracticePickSnap = g_prePracticeCssPick;
+			rememberedFidSnap = g_rememberedFighterId;
+			rememberedCidSnap = g_rememberedCostumeId;
 		}
+		const bool inPracticeQueueSnap = g_inPracticeQueue.load(std::memory_order_acquire);
+		const bool awaitingPracticeLaunchSnap = g_awaitingPracticeLaunch.load(std::memory_order_acquire);
 		uint8_t humanMask = 0u;
 		for (const auto& p : ho.players)
 		{
@@ -1601,10 +1611,19 @@ namespace Smash4Online::Detail
 			}
 			if (p.isLocal)
 			{
-				dst.fighterId = hasLiveCssPick ? liveCssFid : g_rememberedFighterId;
-				const uint8_t rawLocalCid = hasLiveCssPick ? liveCssCid : g_rememberedCostumeId;
-				dst.costumeId = CanonicalizeLocalWireCostumeId(
-					dst.fighterId, rawLocalCid, GetLocalRandomCostumePrefByte());
+				const ResolvedLocalHandoverPick resolvedLocal = ResolveLocalHandoverFighterPick(
+					inPracticeQueueSnap,
+					awaitingPracticeLaunchSnap,
+					onCssLiveSnap,
+					prePracticePickSnap,
+					hasLiveCssPick,
+					liveCssFid,
+					liveCssCid,
+					rememberedFidSnap,
+					rememberedCidSnap,
+					GetLocalRandomCostumePrefByte());
+				dst.fighterId = resolvedLocal.fighterId;
+				dst.costumeId = resolvedLocal.costumeId;
 			}
 			else
 			{

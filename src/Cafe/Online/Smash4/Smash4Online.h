@@ -7541,6 +7541,117 @@ namespace Smash4Online
 			: rawCostumeId;
 	}
 
+	// True pre-PracticeScene CSS fighter/costume stash.
+	// When entering PracticeScene waiting room while searching (Unranked/Ranked/Direct),
+	// MainLoopSeam rolls a concrete Practice-only fighter for Random (0/200) and
+	// HookLaunchMelee -> InjectPreBuildMatchSetup overwrites guest kVaCssSelectionBlock[0]
+	// with that Practice-only fighter. Stashing the true pre-Practice CSS pick here keeps
+	// BuildSetupFromHandover / S4MS on the player's authentic CSS selection (including
+	// Random 0/200 + 1-bit FORGLORY_RANDOM_COSTUME_MODE preference) when matching from
+	// PracticeScene, and resets cleanly on Practice exit, cancel, match launch, or mode switch.
+	struct PrePracticeCssPickState
+	{
+		bool active = false;
+		uint8_t fighterId = 0xFFu;
+		uint8_t costumeId = 0u;
+
+		constexpr void Capture(uint8_t fid, uint8_t cid) noexcept
+		{
+			if (fid == 0xFFu)
+			{
+				Reset();
+				return;
+			}
+			active = true;
+			fighterId = fid;
+			costumeId = cid;
+		}
+
+		constexpr void Reset() noexcept
+		{
+			active = false;
+			fighterId = 0xFFu;
+			costumeId = 0u;
+		}
+	};
+
+	struct ResolvedLocalHandoverPick
+	{
+		uint8_t fighterId = 4u;
+		uint8_t costumeId = 0u;
+	};
+
+	// Guard for polling guest kVaCssSelectionBlock into g_rememberedFighterId/CostumeId:
+	// NEVER poll guest CSS selection RAM while off live CSS or during any PracticeScene
+	// staging/active/teardown window (where InjectPreBuildMatchSetup may have written a
+	// Practice-only rolled fighter into kVaCssSelectionBlock[0]).
+	inline constexpr bool CanPollLiveCssPickForRememberedState(
+		bool onCssLive,
+		State curState,
+		bool inPracticeQueue,
+		bool awaitingPracticeLaunch,
+		bool pendingExitPracticeToCss) noexcept
+	{
+		return onCssLive &&
+		       IsInteractiveCssNameTagState(curState) &&
+		       !inPracticeQueue &&
+		       !awaitingPracticeLaunch &&
+		       !pendingExitPracticeToCss;
+	}
+
+	// Resolves the authoritative local fighter & wire costume for BuildSetupFromHandover / S4MS:
+	// 1. If a Practice waiting-room session is active or staged (or pre-Practice stash is armed
+	//    while off live CSS), prefer the stashed true pre-Practice CSS pick - NEVER the
+	//    Practice-only rolled fighter that HookLaunchMelee wrote into kVaCssSelectionBlock[0].
+	// 2. Otherwise, if on live CSS with a valid live CSS pick, use that live CSS pick.
+	// 3. Otherwise (off live CSS without an active Practice stash), use the remembered CSS pick
+	//    (or Mario 4u if unset).
+	// Always canonicalizes Random (0/200) wire costumeId to the 1-bit randomCostumePrefByte.
+	inline ResolvedLocalHandoverPick ResolveLocalHandoverFighterPick(
+		bool inPracticeQueue,
+		bool awaitingPracticeLaunch,
+		bool onCssLive,
+		const PrePracticeCssPickState& prePracticePick,
+		bool hasLiveCssPick,
+		uint8_t liveCssFighterId,
+		uint8_t liveCssCostumeId,
+		uint8_t rememberedFighterId,
+		uint8_t rememberedCostumeId,
+		uint8_t randomCostumePrefByte) noexcept
+	{
+		const bool practiceActiveOrStaged = NeedsPracticeExitToCss(inPracticeQueue, awaitingPracticeLaunch);
+		uint8_t fid = 0xFFu;
+		uint8_t rawCid = 0u;
+		if ((practiceActiveOrStaged || !onCssLive) &&
+		    prePracticePick.active &&
+		    prePracticePick.fighterId != 0xFFu)
+		{
+			fid = prePracticePick.fighterId;
+			rawCid = prePracticePick.costumeId;
+		}
+		else if (practiceActiveOrStaged)
+		{
+			// Defensive fallback: even if prePracticePick was not captured, NEVER trust
+			// Practice-clobbered kVaCssSelectionBlock[0]; use remembered CSS pick.
+			fid = (rememberedFighterId != 0xFFu) ? rememberedFighterId : 4u;
+			rawCid = rememberedCostumeId;
+		}
+		else if (hasLiveCssPick && liveCssFighterId != 0xFFu)
+		{
+			fid = liveCssFighterId;
+			rawCid = liveCssCostumeId;
+		}
+		else
+		{
+			fid = (rememberedFighterId != 0xFFu) ? rememberedFighterId : 4u;
+			rawCid = rememberedCostumeId;
+		}
+		ResolvedLocalHandoverPick out{};
+		out.fighterId = fid;
+		out.costumeId = CanonicalizeLocalWireCostumeId(fid, rawCid, randomCostumePrefByte);
+		return out;
+	}
+
 	// Record whether each active slot selected Random (0u or 200u) AND capture each Random
 	// slot's 1-bit costume policy preference BEFORE ResolveRandomFighters overwrites
 	// fighterId and costumeId so SSS Hero Preview cards keep showing "? / Random" and

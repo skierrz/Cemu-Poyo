@@ -448,6 +448,7 @@ namespace Smash4Online::Detail
 	extern uint8_t g_rememberedFighterId;
 	extern uint8_t g_rememberedCostumeId;
 	extern uint32_t g_rememberedMiiSlot;
+	extern PrePracticeCssPickState g_prePracticeCssPick;
 #if defined(ENABLE_4GLORY_PLUGIN)
 	struct PendingCssMiiSpecialsUiEvent
 	{

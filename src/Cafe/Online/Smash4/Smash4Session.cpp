@@ -1256,6 +1256,7 @@ namespace Smash4Online::Detail
 		g_practiceQueueAck.awaiting.store(tr.awaitingPracticeQueueAck, std::memory_order_release);
 		g_pendingEnterPractice.store(tr.pendingEnterPractice, std::memory_order_release);
 		g_awaitingPracticeLaunch.store(tr.awaitingPracticeLaunch, std::memory_order_release);
+		g_prePracticeCssPick.Reset();
 		g_onlineCssLock = tr.onlineCssLock;
 		g_searchStartedAt = {};
 		g_inRoomSessionMode = tr.inRoomSessionMode;
@@ -1595,6 +1596,7 @@ namespace Smash4Online
 		{
 			std::lock_guard lk(g_mtx);
 			modeCopy = g_activeSearchMode;
+			g_prePracticeCssPick.Reset();
 			g_deferredQueue.Clear();
 			g_searchStartedAt = {};
 			g_onlineCssLock = wasInPractice;
@@ -1723,6 +1725,7 @@ namespace Smash4Online
 			g_activeConnectCode.clear();
 			g_directRandomStagePoolKey.clear();
 			g_onlineCssLock = false;
+			g_prePracticeCssPick.Reset();
 			g_hasActiveHandover = false;
 			g_activeHandover = {};
 			g_hasPendingNetHandover = false;
@@ -4082,6 +4085,7 @@ namespace Smash4Online
 			g_practiceQueueAck.awaiting.store(false, std::memory_order_release);
 			g_pendingEnterPractice.store(false, std::memory_order_release);
 			g_awaitingPracticeLaunch.store(false, std::memory_order_release);
+			g_prePracticeCssPick.Reset();
 			g_pendingClearHandoverOnReturn = false;
 			g_roomLocalReady = false;
 			g_onlineCssLock = false;
@@ -4347,6 +4351,7 @@ namespace Smash4Online
 			Rollback::DisengageGameplayMatchRollback();
 			{
 				std::lock_guard lk(g_mtx);
+				g_prePracticeCssPick.Reset();
 				g_onlineCssLock = false;
 				ClearCssLumenWidgetCachesAndPickerLocked();
 				g_lastCommittedPanel.fill({});
@@ -4367,6 +4372,10 @@ namespace Smash4Online
 			g_practiceFighterActivated.store(false, std::memory_order_release);
 			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
+			{
+				std::lock_guard lk(g_mtx);
+				g_prePracticeCssPick.Reset();
+			}
 			if (!RestoreBaseSnapshotPreservingSaveData(ci))
 			{
 				g_inPracticeQueue.store(false, std::memory_order_release);
@@ -4505,12 +4514,33 @@ namespace Smash4Online
 #endif
 		if (!inPractice && IsInteractiveCssNameTagState(curState))
 		{
-			uint8_t fid = 0xFF, cid = 0;
-			if (ReadLocalCssPick(fid, cid))
+			const bool awaitingPracticeNow = g_awaitingPracticeLaunch.load(std::memory_order_acquire);
+			const bool pendingExitPracticeNow = g_pendingExitPracticeToCss.load(std::memory_order_acquire);
+			bool onCssLiveNow = false;
+			bool prePracticeActiveNow = false;
 			{
-				g_hasRememberedPick = true;
-				g_rememberedFighterId = fid;
-				g_rememberedCostumeId = cid;
+				std::lock_guard lk(g_mtx);
+				onCssLiveNow = g_onCssLive;
+				prePracticeActiveNow = g_prePracticeCssPick.active;
+			}
+			if (!prePracticeActiveNow &&
+			    CanPollLiveCssPickForRememberedState(
+			        onCssLiveNow, curState, inPractice, awaitingPracticeNow, pendingExitPracticeNow))
+			{
+				uint8_t fid = 0xFF, cid = 0;
+				if (ReadLocalCssPick(fid, cid))
+				{
+					std::lock_guard lk(g_mtx);
+					if (g_onCssLive && !g_prePracticeCssPick.active &&
+					    !g_inPracticeQueue.load(std::memory_order_acquire) &&
+					    !g_awaitingPracticeLaunch.load(std::memory_order_acquire) &&
+					    !g_pendingExitPracticeToCss.load(std::memory_order_acquire))
+					{
+						g_hasRememberedPick = true;
+						g_rememberedFighterId = fid;
+						g_rememberedCostumeId = cid;
+					}
+				}
 			}
 			bool canPollTag = false;
 			bool inRoomNow = false;
@@ -7515,6 +7545,7 @@ namespace Smash4Online
 		}
 		{
 			std::lock_guard lk(g_mtx);
+			g_prePracticeCssPick.Reset();
 			g_deferredQueue.Clear();
 			g_searchStartedAt = {};
 			g_cssExitingToMenu = false;
