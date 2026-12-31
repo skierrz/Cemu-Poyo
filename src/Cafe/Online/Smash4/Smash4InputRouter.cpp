@@ -677,8 +677,7 @@ namespace Smash4Online
 				g_lastRoomLocalSlot = -1;
 				g_roomSlotTransitionFrame = 0;
 				g_panelP1McForced = false;
-				g_rulesSigInitialized = false;
-				g_lastSyncedRulesSig.clear();
+				ResetRoomRulesOverridesLocked();
 				g_lastCommittedPanel.fill({});
 				g_cssBoundLumenTexts.clear();
 				g_cssReadyBannerShown = false;
@@ -819,8 +818,7 @@ namespace Smash4Online
 				g_inRoomSessionMode = true;
 				g_returningFromRoomMatch = false;
 				g_onlineCssSession = true;
-				g_rulesSigInitialized = false;
-				g_lastSyncedRulesSig.clear();
+				ResetRoomRulesOverridesLocked();
 				g_filterSnapEpoch.fetch_add(1u, std::memory_order_release);
 				if (needRebuild)
 				{

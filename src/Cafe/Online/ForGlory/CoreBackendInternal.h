@@ -83,6 +83,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	inline constexpr uint16_t kMmFlagRoomRoster = static_cast<uint16_t>(1u << 15u); // 0x8000
 	inline constexpr uint8_t kMmMsgRoomRoster = 0x26u;
 	inline constexpr uint8_t kMmMsgRoomMemberState = 0x27u;
+	inline constexpr uint8_t kMmMsgRoomRules = smash4_online::kMmMsgRoomRules; // 0x28u
 	inline constexpr uint8_t kMmFighterNone = 0xFFu;
 	inline constexpr size_t kMmConnectCodeWireMax = 12u;
 	inline constexpr size_t kMmRoomRosterFixedBodyBytes = smash4_online::kMmRoomCodeMax + 1u + 1u + 4u; // 14B

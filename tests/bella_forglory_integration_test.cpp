@@ -23779,6 +23779,332 @@ namespace
 		fs::remove_all(tmpDir, ec);
 		std::printf("  [PASS] Suite 101: 0.3.31 4xM Dev Private Rooms (300%% Handicap, Separator-less Mod Key, patch_4XM.asm, 4XMFREE)\n");
 	}
+
+	// Suite 102 (Bug #419): 6-code Private Room lobby rules sync via SM4M RoomRules (0x28) + S4RL v1
+	// and live Guest CSS rule refresh BEFORE Game 1 (Custom Fighters, Handicap ON/OFF, stocks, items, stages).
+	void TestV0332Bug419RoomJoinRulesLobbySyncAndLiveCss()
+	{
+		namespace fs = std::filesystem;
+		wiiunet::udp::ensure_wsa();
+
+		// 1) Initial server-join sync must suppress bogus "Host changed the rules" toast,
+		//    while subsequent live Host edits on CSS MUST fire the toast.
+		BFG_CHECK(!Smash4Online::ShouldFireGuestRulesChangedToastForServerSync(
+			/*isHost=*/false, /*onCssLive=*/true, /*cssUpdateFrame=*/40u,
+			/*rulesSigInitialized=*/true, /*allowToast=*/true,
+			/*prevReceivedServerRules=*/false, /*roomRulesServerSeq=*/1u,
+			"default_sig", "host_custom_sig"));
+		BFG_CHECK(Smash4Online::ShouldFireGuestRulesChangedToastForServerSync(
+			/*isHost=*/false, /*onCssLive=*/true, /*cssUpdateFrame=*/80u,
+			/*rulesSigInitialized=*/true, /*allowToast=*/true,
+			/*prevReceivedServerRules=*/true, /*roomRulesServerSeq=*/2u,
+			"host_custom_sig", "host_edited_sig"));
+		BFG_CHECK(!Smash4Online::ShouldFireGuestRulesChangedToastForServerSync(
+			/*isHost=*/true, /*onCssLive=*/true, /*cssUpdateFrame=*/80u,
+			/*rulesSigInitialized=*/true, /*allowToast=*/true,
+			/*prevReceivedServerRules=*/true, /*roomRulesServerSeq=*/2u,
+			"a", "b"));
+
+		// 2) Authoritative Guest handicap sync applies BOTH ON and OFF transitions cleanly.
+		{
+			bool hasOvr = false;
+			bool hcOn = false;
+			uint16_t hcMax = 0u;
+			Smash4Online::ResolveGuestRoomHandicapSync(false, true, true, 300u, hasOvr, hcOn, hcMax);
+			BFG_CHECK(hasOvr && hcOn && hcMax == 300u);
+			// Host later disables Handicap -> explicit false MUST turn Guest handicap OFF!
+			Smash4Online::ResolveGuestRoomHandicapSync(false, true, false, 0u, hasOvr, hcOn, hcMax);
+			BFG_CHECK(hasOvr && !hcOn && hcMax == 0u);
+			// Legacy non-explicit snapshot still preserves sticky override when turning off.
+			hasOvr = true;
+			hcOn = true;
+			hcMax = 150u;
+			Smash4Online::ResolveGuestRoomHandicapSync(false, false, false, 0u, hasOvr, hcOn, hcMax);
+			BFG_CHECK(hcOn && hcMax == 150u);
+		}
+
+		// 3) Live CSS native-rules sync signature must distinguish Custom Fighters, Handicap, Items, Score, Damage Gauge.
+		{
+			const uint64_t base = Smash4Online::ComputeCssNativeRulesSyncSig(
+				false, 1u, 2u, 6u, 10u, false, true, false, false, true, 0u, 0u, 0u, 0u);
+			BFG_CHECK(base != Smash4Online::ComputeCssNativeRulesSyncSig(
+				false, 1u, 2u, 6u, 10u, true, true, false, false, true, 0u, 0u, 0u, 0u)); // customFighters
+			BFG_CHECK(base != Smash4Online::ComputeCssNativeRulesSyncSig(
+				false, 1u, 2u, 6u, 10u, false, true, false, false, true, 0u, 2u, 300u, 0u)); // handicapMode/cap
+			BFG_CHECK(base != Smash4Online::ComputeCssNativeRulesSyncSig(
+				false, 1u, 2u, 6u, 10u, false, true, false, false, true, 2u, 0u, 0u, 0u)); // itemFrequency
+			BFG_CHECK(base != Smash4Online::ComputeCssNativeRulesSyncSig(
+				false, 1u, 2u, 6u, 10u, false, true, false, true, true, 0u, 0u, 0u, 0u)); // scoreDisplay
+			BFG_CHECK(base != Smash4Online::ComputeCssNativeRulesSyncSig(
+				false, 1u, 2u, 6u, 10u, false, true, false, false, false, 0u, 0u, 0u, 0u)); // damageGauge
+		}
+
+		// 4) End-to-end loopback UDP Host publish (0x28) -> Guest 6-code join -> Guest subscribe (0x28)
+		//    -> Server broadcast (0x28) -> Guest RoomSnapshot has ALL Host custom settings BEFORE Game 1!
+		const fs::path tmpDir = fs::temp_directory_path() / "cemu_bella_forglory_bug419_room_rules_test";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+		{
+			std::ofstream u(tmpDir / "user.json", std::ios::out | std::ios::binary | std::ios::trunc);
+			u << R"({"uid":"41904190-2222-3333-4444-555555555555","displayName":"Host419","connectCode":"HOST#419"})";
+		}
+
+		wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		BFG_CHECK(mockMm != wiiunet::udp::kBadSock);
+		wiiunet::udp::set_nonblocking(mockMm);
+		sockaddr_in bindAddr{};
+		bindAddr.sin_family = AF_INET;
+		bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		bindAddr.sin_port = 0;
+		BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
+		sockaddr_in bound{};
+		wiiunet::udp::SockLen blen = sizeof(bound);
+		BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&bound), &blen) == 0);
+		const uint16_t mmPort = ntohs(bound.sin_port);
+		BFG_CHECK(mmPort != 0u);
+
+		auto recvRaw = [&](std::vector<uint8_t>& outBytes, sockaddr_in& fromAddr, int maxTries = 60) -> bool {
+			std::array<uint8_t, 2048> buf{};
+			for (int tries = 0; tries < maxTries; ++tries)
+			{
+				wiiunet::udp::SockLen flen = sizeof(fromAddr);
+				const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()),
+					static_cast<int>(buf.size()), 0, reinterpret_cast<sockaddr*>(&fromAddr), &flen);
+				if (n > 0)
+				{
+					outBytes.assign(buf.data(), buf.data() + n);
+					return true;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			return false;
+		};
+		auto recvRoomRules = [&](smash4_online::MmRoomRulesPacket& outRr, sockaddr_in& fromAddr) -> bool {
+			for (int i = 0; i < 12; ++i)
+			{
+				std::vector<uint8_t> raw;
+				if (!recvRaw(raw, fromAddr, 25))
+					return false;
+				if (raw.size() >= smash4_online::kMmHeaderBytes && raw[5] == smash4_online::kMmMsgRoomRules &&
+				    smash4_online::decode_mm_room_rules_packet(raw.data(), raw.size(), outRr))
+				{
+					return true;
+				}
+			}
+			return false;
+		};
+		auto sendBytes = [&](const std::vector<uint8_t>& wire, const sockaddr_in& toAddr) {
+			::sendto(mockMm, reinterpret_cast<const char*>(wire.data()),
+				static_cast<int>(wire.size()), 0, reinterpret_cast<const sockaddr*>(&toAddr), sizeof(toAddr));
+		};
+		auto sendMmPkt = [&](const smash4_online::MmPacket& pkt, const sockaddr_in& toAddr) {
+			std::vector<uint8_t> wire;
+			BFG_CHECK(smash4_online::encode_mm_packet(pkt, wire));
+			sendBytes(wire, toAddr);
+		};
+
+		const std::array<uint8_t, 32> manifest{ 0x41u, 0x90u, 0x11u, 0x22u };
+		ForGloryOnline::CoreBackend::SetActive(true);
+		ForGloryOnline::CoreBackend::SetActiveManifestSha256(manifest);
+		BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, "https://4glory.gg", {});
+
+		// 4a. Host creates Private Room, confirms RoomReply, edits rules (Custom Fighters ON, 3s/7m, Handicap 300%, Items Medium)
+		//     -> MUST emit SM4M RoomRules (0x28, PUBLISH) with exact S4RL v1 payload BEFORE any match!
+		BFG_CHECK(BrawlOnlineCore::RoomCreate(/*isPublic=*/false, /*teams=*/false));
+		sockaddr_in hostAddr{};
+		smash4_online::MmPacket rxCreate{};
+		{
+			std::vector<uint8_t> raw;
+			bool gotCreate = false;
+			for (int i = 0; i < 10 && recvRaw(raw, hostAddr, 30); ++i)
+			{
+				if (smash4_online::decode_mm_packet(raw.data(), raw.size(), rxCreate) &&
+				    rxCreate.type == smash4_online::MmMsgType::kRoomCreate)
+				{
+					gotCreate = true;
+					break;
+				}
+			}
+			BFG_CHECK(gotCreate);
+		}
+		{
+			smash4_online::MmPacket rep{};
+			rep.type = smash4_online::MmMsgType::kRoomReply;
+			rep.status = smash4_online::MatchmakingError::kOk;
+			rep.client_id = rxCreate.client_id;
+			rep.room_code = "Z62BSD";
+			rep.local_slot = 0u;
+			rep.current_players = 1u;
+			rep.max_players = 4u;
+			sendMmPkt(rep, hostAddr);
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			BrawlOnlineCore::GameAliveBeat();
+		}
+		// Drain initial default publish on RoomCreate confirmation.
+		smash4_online::MmRoomRulesPacket hostPub0{};
+		BFG_CHECK(recvRoomRules(hostPub0, hostAddr));
+		BFG_CHECK((hostPub0.flags & smash4_online::kMmRoomRulesFlagPublish) != 0u);
+		BFG_CHECK(hostPub0.room_code == "Z62BSD");
+		BFG_CHECK(hostPub0.rules_seq == 1u);
+
+		// Host configures Custom Fighters ON + 3 stocks + 7 mins + Handicap ON (300%) + Items Medium + custom mask + stage extras.
+		BrawlOnlineCore::RoomRulesSnapshot hostRules{};
+		hostRules.valid = true;
+		hostRules.style = 1u;
+		hostRules.stocks = 3u;
+		hostRules.timeMinutes = 7u;
+		hostRules.damageRatio = 12u;
+		hostRules.teamAttack = false;
+		hostRules.pauseNormal = true;
+		hostRules.itemFrequency = 2u;
+		hostRules.itemSwitchMask = { 0xCAFEBABEu, 0x11223344u, 0x00FF00FFu };
+		hostRules.scoreDisplay = true;
+		hostRules.damageGauge = true;
+		hostRules.customFighters = true;
+		hostRules.handicap = true;
+		hostRules.handicapMaxPercent = 300u;
+		hostRules.hasExplicitHandicap = true;
+		hostRules.hasCustomMiiSizeOverride = true;
+		hostRules.customMiiSize = true;
+		BFG_CHECK(BrawlOnlineCore::RoomSetStages({ 1u, 2u, 30u }, { 48u, 43u }, "strike"));
+		BFG_CHECK(BrawlOnlineCore::RoomSetStageExtras({ 43u }, { { 1u, 48u } }, true));
+		BFG_CHECK(BrawlOnlineCore::RoomSetFormat("strike", { 1u, 1u }, 2u, true, true));
+		BFG_CHECK(BrawlOnlineCore::RoomSetBestOf(3u));
+		BFG_CHECK(BrawlOnlineCore::RoomSetRules(hostRules));
+
+		smash4_online::MmRoomRulesPacket hostPub1{};
+		BFG_CHECK(recvRoomRules(hostPub1, hostAddr));
+		BFG_CHECK((hostPub1.flags & smash4_online::kMmRoomRulesFlagPublish) != 0u);
+		BFG_CHECK(hostPub1.rules_seq >= 2u);
+		const std::vector<uint8_t> capturedHostS4rl = hostPub1.payload;
+		smash4_online::RoomLobbyRulesWire decodedPub{};
+		BFG_CHECK(smash4_online::decode_room_lobby_rules_wire(capturedHostS4rl.data(), capturedHostS4rl.size(), decodedPub));
+		BFG_CHECK(decodedPub.custom_fighters);
+		BFG_CHECK(decodedPub.stocks == 3u && decodedPub.time_minutes == 7u && decodedPub.damage_ratio == 12u);
+		BFG_CHECK(decodedPub.handicap && decodedPub.handicap_max_percent == 300u && decodedPub.has_explicit_handicap);
+		BFG_CHECK(decodedPub.item_frequency == 2u && decodedPub.item_switch_mask == hostRules.itemSwitchMask);
+		BFG_CHECK(decodedPub.has_custom_mii_size_override && decodedPub.custom_mii_size);
+		BFG_CHECK(decodedPub.has_explicit_stage_extras && decodedPub.omega_stages == std::vector<uint16_t>{ 43u });
+
+		BFG_CHECK(BrawlOnlineCore::RoomLeave());
+		// Drain RoomLeave packet.
+		{
+			std::vector<uint8_t> dummy;
+			sockaddr_in dummyAddr{};
+			while (recvRaw(dummy, dummyAddr, 2)) {}
+		}
+
+		// 4b. Guest joins 6-code Private Room 'Z62BSD' BEFORE Game 1 -> receives RoomReply(slot=1)
+		//     -> MUST immediately transmit SM4M RoomRules (0x28, GuestSubscribe) -> mock mm replies with
+		//     Host's captured S4RL blob -> Guest GetRoomSnapshot() immediately reflects ALL Host rules!
+		std::string joinErr;
+		BFG_CHECK(BrawlOnlineCore::RoomJoin("Z62BSD", &joinErr));
+		sockaddr_in guestAddr{};
+		smash4_online::MmPacket rxJoin{};
+		{
+			std::vector<uint8_t> raw;
+			bool gotJoin = false;
+			for (int i = 0; i < 10 && recvRaw(raw, guestAddr, 30); ++i)
+			{
+				if (smash4_online::decode_mm_packet(raw.data(), raw.size(), rxJoin) &&
+				    rxJoin.type == smash4_online::MmMsgType::kRoomJoin)
+				{
+					gotJoin = true;
+					break;
+				}
+			}
+			BFG_CHECK(gotJoin);
+		}
+		{
+			smash4_online::MmPacket rep{};
+			rep.type = smash4_online::MmMsgType::kRoomReply;
+			rep.status = smash4_online::MatchmakingError::kOk;
+			rep.client_id = rxJoin.client_id;
+			rep.room_code = "Z62BSD";
+			rep.local_slot = 1u;
+			rep.current_players = 2u;
+			rep.max_players = 4u;
+			sendMmPkt(rep, guestAddr);
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			BrawlOnlineCore::GameAliveBeat();
+		}
+		smash4_online::MmRoomRulesPacket guestSub{};
+		BFG_CHECK(recvRoomRules(guestSub, guestAddr));
+		BFG_CHECK((guestSub.flags & smash4_online::kMmRoomRulesFlagPublish) == 0u);
+		BFG_CHECK((guestSub.flags & smash4_online::kMmRoomRulesFlagServerBroadcast) == 0u);
+		BFG_CHECK(guestSub.payload.empty());
+		BFG_CHECK(guestSub.room_code == "Z62BSD");
+
+		// Mock mm pushes Host's authoritative S4RL rules immediately on join (seq=2).
+		{
+			smash4_online::MmRoomRulesPacket bcast{};
+			bcast.client_id = 0ull;
+			bcast.room_code = "Z62BSD";
+			bcast.flags = smash4_online::kMmRoomRulesFlagServerBroadcast;
+			bcast.rules_seq = 2u;
+			bcast.payload = capturedHostS4rl;
+			std::vector<uint8_t> wire;
+			BFG_CHECK(smash4_online::encode_mm_room_rules_packet(bcast, wire));
+			sendBytes(wire, guestAddr);
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			BrawlOnlineCore::GameAliveBeat();
+		}
+		{
+			const auto gSnap = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(gSnap.inRoom && !gSnap.isHost && gSnap.localSlot == 1);
+			BFG_CHECK(gSnap.rulesServerSeq == 2u);
+			BFG_CHECK(gSnap.rules.valid);
+			BFG_CHECK(gSnap.rules.customFighters);
+			BFG_CHECK(gSnap.rules.stocks == 3u && gSnap.rules.timeMinutes == 7u && gSnap.rules.damageRatio == 12u);
+			BFG_CHECK(!gSnap.rules.teamAttack && gSnap.rules.pauseNormal && gSnap.rules.scoreDisplay && gSnap.rules.damageGauge);
+			BFG_CHECK(gSnap.rules.itemFrequency == 2u && gSnap.rules.itemSwitchMask == hostRules.itemSwitchMask);
+			BFG_CHECK(gSnap.rules.handicap && gSnap.rules.handicapMaxPercent == 300u && gSnap.rules.hasExplicitHandicap);
+			BFG_CHECK(gSnap.rules.hasCustomMiiSizeOverride && gSnap.rules.customMiiSize);
+			BFG_CHECK(gSnap.ruleset.bestOf == 3u && gSnap.ruleset.stageChoice == "strike" && gSnap.ruleset.bans == 2u && gSnap.ruleset.dsr);
+			BFG_CHECK((gSnap.ruleset.starters == std::vector<uint16_t>{ 1u, 2u, 30u }));
+			BFG_CHECK((gSnap.ruleset.counterpicks == std::vector<uint16_t>{ 48u, 43u }));
+			BFG_CHECK((gSnap.ruleset.omegaStages == std::vector<uint16_t>{ 43u }));
+		}
+
+		// 4c. Host edits rules live in lobby (Custom Fighters OFF, Handicap OFF, 4 stocks) -> Guest updates live (seq=3)!
+		{
+			smash4_online::RoomLobbyRulesWire liveEdit = decodedPub;
+			liveEdit.custom_fighters = false;
+			liveEdit.handicap = false;
+			liveEdit.handicap_max_percent = 0u;
+			liveEdit.has_explicit_handicap = true;
+			liveEdit.stocks = 4u;
+			liveEdit.item_frequency = 0u;
+			std::vector<uint8_t> s4rlEdit;
+			BFG_CHECK(smash4_online::encode_room_lobby_rules_wire(liveEdit, s4rlEdit));
+			smash4_online::MmRoomRulesPacket bcast2{};
+			bcast2.client_id = 0ull;
+			bcast2.room_code = "Z62BSD";
+			bcast2.flags = smash4_online::kMmRoomRulesFlagServerBroadcast;
+			bcast2.rules_seq = 3u;
+			bcast2.payload = std::move(s4rlEdit);
+			std::vector<uint8_t> wire;
+			BFG_CHECK(smash4_online::encode_mm_room_rules_packet(bcast2, wire));
+			sendBytes(wire, guestAddr);
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			BrawlOnlineCore::GameAliveBeat();
+		}
+		{
+			const auto gSnap2 = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(gSnap2.rulesServerSeq == 3u);
+			BFG_CHECK(!gSnap2.rules.customFighters);
+			BFG_CHECK(!gSnap2.rules.handicap && gSnap2.rules.handicapMaxPercent == 0u && gSnap2.rules.hasExplicitHandicap);
+			BFG_CHECK(gSnap2.rules.stocks == 4u && gSnap2.rules.itemFrequency == 0u);
+		}
+
+		BFG_CHECK(BrawlOnlineCore::RoomLeave());
+		BrawlOnlineCore::Shutdown();
+		ForGloryOnline::CoreBackend::SetActive(false);
+		wiiunet::udp::close_sock(mockMm);
+		fs::remove_all(tmpDir, ec);
+		std::printf("  [PASS] Suite 102: Bug #419 6-Code Room Join Lobby Rules Sync (SM4M 0x28 + S4RL) & Live CSS Refresh\n");
+	}
 } // namespace
 
 int main()
@@ -24079,16 +24405,19 @@ int main()
 		std::printf("[98/99] TestV0330SingleStarterRoomStageStrikeAndRoomBarFocus...\n");
 		std::fflush(stdout);
 		TestV0330SingleStarterRoomStageStrikeAndRoomBarFocus();
-		std::printf("[99/101] TestV0331Bug375Game2StartersPool...\n");
+		std::printf("[99/102] TestV0331Bug375Game2StartersPool...\n");
 		std::fflush(stdout);
 		TestV0331Bug375Game2StartersPool();
-		std::printf("[100/101] TestV0331PracticeExitLrasSyncRouteAndBarrierFixes...\n");
+		std::printf("[100/102] TestV0331PracticeExitLrasSyncRouteAndBarrierFixes...\n");
 		std::fflush(stdout);
 		TestV0331PracticeExitLrasSyncRouteAndBarrierFixes();
-		std::printf("[101/101] TestV0331FourXmDevRoomHandicapModKeyAndFreePlay...\n");
+		std::printf("[101/102] TestV0331FourXmDevRoomHandicapModKeyAndFreePlay...\n");
 		std::fflush(stdout);
 		TestV0331FourXmDevRoomHandicapModKeyAndFreePlay();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 101 SUITES PASSED\n");
+		std::printf("[102/102] TestV0332Bug419RoomJoinRulesLobbySyncAndLiveCss...\n");
+		std::fflush(stdout);
+		TestV0332Bug419RoomJoinRulesLobbySyncAndLiveCss();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 102 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

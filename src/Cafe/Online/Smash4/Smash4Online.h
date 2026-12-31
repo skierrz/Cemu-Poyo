@@ -11418,6 +11418,97 @@ namespace Smash4Online
 		       prevSig != nextSig;
 	}
 
+	// Suppresses a false "Host changed the rules" toast on the initial authoritative SM4M RoomRules (0x28)
+	// snapshot arriving right after a Guest joins a 6-code room, while still firing on genuine live Host edits.
+	inline constexpr bool ShouldFireGuestRulesChangedToastForServerSync(
+		bool isHost,
+		bool onCssLive,
+		uint32_t cssUpdateFrame,
+		bool rulesSigInitialized,
+		bool allowToast,
+		bool prevReceivedServerRules,
+		uint32_t roomRulesServerSeq,
+		std::string_view prevSig,
+		std::string_view nextSig) noexcept
+	{
+		if (!isHost && !prevReceivedServerRules && roomRulesServerSeq > 0u)
+			return false;
+		return ShouldFireGuestRulesChangedToast(
+			isHost, onCssLive, cssUpdateFrame, rulesSigInitialized, allowToast, prevSig, nextSig);
+	}
+
+	// Authoritative Guest/Host handicap sync from RoomSnapshot:
+	// - Host always takes snapshot rules without sticky override.
+	// - Guest with explicit Host handicap policy (S4RL / S4RM) applies BOTH ON and OFF cleanly.
+	// - Guest with legacy non-explicit snapshot preserves prior override unless snapshot turns handicap ON.
+	inline constexpr void ResolveGuestRoomHandicapSync(
+		bool isHost,
+		bool hasExplicitHandicap,
+		bool snapHandicap,
+		uint16_t snapMaxPct,
+		bool& ioHasOverride,
+		bool& ioHandicap,
+		uint16_t& ioMaxPct) noexcept
+	{
+		if (isHost)
+		{
+			ioHasOverride = false;
+			ioHandicap = snapHandicap;
+			ioMaxPct = snapMaxPct;
+		}
+		else if (hasExplicitHandicap)
+		{
+			ioHasOverride = true;
+			ioHandicap = snapHandicap;
+			ioMaxPct = snapHandicap ? snapMaxPct : 0u;
+		}
+		else if (!ioHasOverride || snapHandicap)
+		{
+			ioHandicap = snapHandicap;
+			ioMaxPct = snapMaxPct;
+		}
+	}
+
+	// Full live CSS native-rule repaint signature covering every CSS-visible rule field
+	// (including Custom Fighters, Handicap mode/cap, Items, Score Display, and Damage Gauge).
+	inline constexpr uint64_t ComputeCssNativeRulesSyncSig(
+		bool wantTeams,
+		uint8_t style,
+		uint8_t stocks,
+		uint8_t timeMinutes,
+		uint8_t damageRatio,
+		bool customFighters,
+		bool teamAttack,
+		bool pauseNormal,
+		bool scoreDisplay,
+		bool damageGauge,
+		uint8_t itemFrequency,
+		uint8_t handicapMode,
+		uint16_t handicapMaxPct,
+		uint32_t mockVer) noexcept
+	{
+		uint64_t h = 14695981039346656037ull;
+		auto mix = [&](uint64_t v) noexcept {
+			h ^= v;
+			h *= 1099511628211ull;
+		};
+		mix(wantTeams ? 1ull : 0ull);
+		mix(style);
+		mix(stocks);
+		mix(timeMinutes);
+		mix(damageRatio);
+		mix(customFighters ? 1ull : 0ull);
+		mix(teamAttack ? 1ull : 0ull);
+		mix(pauseNormal ? 1ull : 0ull);
+		mix(scoreDisplay ? 1ull : 0ull);
+		mix(damageGauge ? 1ull : 0ull);
+		mix(itemFrequency);
+		mix(handicapMode);
+		mix(handicapMaxPct);
+		mix(mockVer);
+		return (h == 0ull) ? 1ull : h;
+	}
+
 	// Retail Smash 4 item frequency scale (RuleViewItemSwitchScene::change_freq 0x021F2878:
 	// cmplwi r30, 4 -> strictly 0=Off, 1=Low, 2=Medium, 3=High).
 	inline constexpr uint8_t kRetailMaxItemFrequency = 3u;

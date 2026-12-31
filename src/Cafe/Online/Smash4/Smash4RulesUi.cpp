@@ -82,6 +82,8 @@ namespace Smash4Online::Detail
 		     std::to_string(room.rules.handicap ? 1 : 0) + ":" +
 		     std::to_string(room.rules.handicapMaxPercent) + ":" +
 		     std::to_string(room.rules.hasExplicitHandicap ? 1 : 0) + ":" +
+		     std::to_string(room.rules.hasCustomMiiSizeOverride ? 1 : 0) + ":" +
+		     std::to_string(room.rules.customMiiSize ? 1 : 0) + ":" +
 		     std::to_string(room.rules.itemSwitchMask[0]) + "," +
 		     std::to_string(room.rules.itemSwitchMask[1]) + "," +
 		     std::to_string(room.rules.itemSwitchMask[2]) + "|";
@@ -114,6 +116,24 @@ namespace Smash4Online::Detail
 		std::lock_guard lk(g_mtx);
 		g_lastSyncedRulesSig = syncedSig;
 		g_rulesSigInitialized = true;
+	}
+
+	void ResetRoomRulesOverridesLocked() noexcept
+	{
+		g_rulesSigInitialized = false;
+		g_lastSyncedRulesSig.clear();
+		g_receivedServerRoomRules = false;
+		g_roomRules.hasHandicapPolicyOverride = false;
+		g_roomRules.hasRulesetHandicapPolicy = false;
+		g_roomRules.handicap = false;
+		g_roomRules.handicapMaxPercent = 0u;
+		g_roomRules.customFighters = false;
+		g_roomRules.itemSwitchMask = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+		g_roomRules.hasCustomMiiSizeOverride = false;
+		g_roomRules.customMiiSize = false;
+		g_roomRules.hasExplicitStageExtras = false;
+		g_roomRules.omegaStages.clear();
+		g_roomRules.linkedStages.clear();
 	}
 
 	void SyncGuestRulesFromRoomSnapshot(const BrawlOnlineCore::RoomSnapshot& room, bool allowToast)
@@ -176,18 +196,17 @@ namespace Smash4Online::Detail
 				g_roomRules.damageGauge = room.rules.damageGauge;
 				g_roomRules.stockControl = room.rules.stockControl;
 				g_roomRules.customFighters = room.rules.customFighters;
+				g_roomRules.hasCustomMiiSizeOverride = room.rules.hasCustomMiiSizeOverride;
+				g_roomRules.customMiiSize = room.rules.customMiiSize;
 				g_roomRules.hasRulesetHandicapPolicy = room.rules.hasExplicitHandicap;
-				if (room.isHost)
-				{
-					g_roomRules.hasHandicapPolicyOverride = false;
-					g_roomRules.handicap = room.rules.handicap;
-					g_roomRules.handicapMaxPercent = room.rules.handicapMaxPercent;
-				}
-				else if (!g_roomRules.hasHandicapPolicyOverride || room.rules.handicap)
-				{
-					g_roomRules.handicap = room.rules.handicap;
-					g_roomRules.handicapMaxPercent = room.rules.handicapMaxPercent;
-				}
+				ResolveGuestRoomHandicapSync(
+					room.isHost,
+					room.rules.hasExplicitHandicap,
+					room.rules.handicap,
+					room.rules.handicapMaxPercent,
+					g_roomRules.hasHandicapPolicyOverride,
+					g_roomRules.handicap,
+					g_roomRules.handicapMaxPercent);
 			}
 			if (hasAnyRuleset)
 			{
@@ -216,9 +235,13 @@ namespace Smash4Online::Detail
 			}
 			if (!g_rulesSigInitialized || sig != g_lastSyncedRulesSig)
 				rulesChanged = true;
-			if (ShouldFireGuestRulesChangedToast(
+			const bool prevReceivedServer = g_receivedServerRoomRules;
+			if (room.rulesServerSeq > 0u)
+				g_receivedServerRoomRules = true;
+			if (ShouldFireGuestRulesChangedToastForServerSync(
 			        room.isHost, g_onCssLive, g_cssUpdateFrame,
-			        g_rulesSigInitialized, allowToast, g_lastSyncedRulesSig, sig))
+			        g_rulesSigInitialized, allowToast, prevReceivedServer, room.rulesServerSeq,
+			        g_lastSyncedRulesSig, sig))
 			{
 				g_roomRulesToast = "Host changed the rules";
 				g_roomRulesToastUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -230,6 +253,7 @@ namespace Smash4Online::Detail
 		if (rulesChanged)
 		{
 			ApplyOnlineCssRulesAndAutoJoin(false);
+			UpdateOnlineCssMsbtOverrides();
 			g_cssNativeRulesDirty.store(true, std::memory_order_release);
 		}
 		if (fireToast)
@@ -297,8 +321,10 @@ namespace Smash4Online::Detail
 		wr.handicap = cfg.handicap;
 		wr.handicapMaxPercent = cfg.handicapMaxPercent;
 		wr.hasExplicitHandicap = cfg.hasHandicapPolicyOverride || cfg.hasRulesetHandicapPolicy || cfg.handicap;
-		// Update stage list and format BEFORE rules/bestOf so the first S4RR broadcast and any
-		// concurrent RoomSnapshot poll already see the authoritative stageChoice and stage pool.
+		wr.hasCustomMiiSizeOverride = cfg.hasCustomMiiSizeOverride;
+		wr.customMiiSize = cfg.customMiiSize;
+		// Update stage list, format, and bestOf BEFORE RoomSetRules so the atomic SM4M RoomRules (0x28)
+		// publish, S4RR broadcast, and any concurrent RoomSnapshot poll see ALL updated fields together.
 		if (pushStages)
 		{
 			BrawlOnlineCore::RoomSetStages(cfg.starters, cfg.counterpicks, StageChoiceToWire(cfg.stageChoice));
@@ -312,8 +338,8 @@ namespace Smash4Online::Detail
 			BrawlOnlineCore::RoomSetFormat(StageChoiceToWire(fixed.stageChoice), fixed.strikes,
 				fixed.bans, fixed.dsr, fixed.alternateStages);
 		}
-		BrawlOnlineCore::RoomSetRules(wr);
 		BrawlOnlineCore::RoomSetBestOf(cfg.bestOf == 1u ? 0u : cfg.bestOf);
+		BrawlOnlineCore::RoomSetRules(wr);
 		const auto updatedRoom = BrawlOnlineCore::GetRoomSnapshot();
 		if (updatedRoom.inRoom && updatedRoom.isHost)
 		{

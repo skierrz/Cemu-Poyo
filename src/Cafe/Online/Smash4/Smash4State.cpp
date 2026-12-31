@@ -434,6 +434,7 @@ namespace Smash4Online::Detail
 	std::chrono::steady_clock::time_point g_roomRulesToastUntil{};
 	std::string g_lastSyncedRulesSig;
 	bool g_rulesSigInitialized = false;
+	bool g_receivedServerRoomRules = false;
 	std::vector<BrawlOnlineCore::RoomRulesetEntry> g_availableRulesets;
 	int g_selectedRulesetIdx = 0;
 	int g_lastRoomLocalSlot = -1;

@@ -606,6 +606,7 @@ namespace Smash4Online::Detail
 	extern std::chrono::steady_clock::time_point g_roomRulesToastUntil;
 	extern std::string g_lastSyncedRulesSig;
 	extern bool g_rulesSigInitialized;
+	extern bool g_receivedServerRoomRules;
 	extern std::vector<BrawlOnlineCore::RoomRulesetEntry> g_availableRulesets;
 	extern int g_selectedRulesetIdx;
 	extern int g_lastRoomLocalSlot;
@@ -1309,6 +1310,7 @@ namespace Smash4Online::Detail
 	void EnsureValidStrikesForStarters(RoomRulesConfig& cfg);
 	std::string ComputeRoomRulesSignature(const BrawlOnlineCore::RoomSnapshot& room);
 	void SyncGuestRulesFromRoomSnapshot(const BrawlOnlineCore::RoomSnapshot& room, bool allowToast);
+	void ResetRoomRulesOverridesLocked() noexcept;
 	void RefreshAvailableRulesets();
 	void PushRoomRulesToWire(const RoomRulesConfig& cfg, bool pushStages, bool pushFormat);
 	void WriteStageMask16(uint32_t baseVa, const std::vector<uint16_t>& ids) noexcept;

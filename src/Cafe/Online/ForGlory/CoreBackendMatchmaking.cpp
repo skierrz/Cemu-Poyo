@@ -324,6 +324,39 @@ namespace ForGloryOnline::CoreBackend
 		bool g_roomMatchStartRequested = false;
 		uint64_t g_roomMatchStartRequestedAtMs = 0u;
 		RoomLobbySyncState g_roomLobbySync{};
+
+		struct RoomRulesLobbySyncState
+		{
+			uint32_t localPublishedSeq = 0u;
+			uint32_t ackedServerSeq = 0u;
+			uint32_t lastAppliedServerSeq = 0u;
+			uint64_t lastPublishedHash = 0ull;
+			uint64_t lastTxMs = 0ull;
+			uint8_t retries = 0u;
+			bool dirty = false;
+			bool subscribedOnServer = false;
+
+			void OnLobbyReset() noexcept
+			{
+				lastTxMs = 0ull;
+				retries = 0u;
+				subscribedOnServer = false;
+				ackedServerSeq = 0u;
+			}
+
+			void ResetAll() noexcept
+			{
+				localPublishedSeq = 0u;
+				ackedServerSeq = 0u;
+				lastAppliedServerSeq = 0u;
+				lastPublishedHash = 0ull;
+				lastTxMs = 0ull;
+				retries = 0u;
+				dirty = false;
+				subscribedOnServer = false;
+			}
+		};
+		RoomRulesLobbySyncState g_roomRulesSync{};
 		bool g_chatConfigDirty = false;
 		uint8_t g_lastRoomPlayerCount = 0u;
 		uint16_t g_sharedMmGameplayPort = 0u;
@@ -442,6 +475,7 @@ namespace ForGloryOnline::CoreBackend
 			g_hostDesiredRoomMaxRetries = 0u;
 			g_lastNotEnoughPlayersLogMs = 0u;
 			g_roomLobbySync.Reset();
+			g_roomRulesSync.OnLobbyReset();
 			g_lastSentRoomMemberStateValid = false;
 			g_lastSentRoomMemberCode.clear();
 			g_lastSentRoomMemberFlags = 0u;
@@ -916,8 +950,10 @@ namespace ForGloryOnline::CoreBackend
 			}
 
 			g_room.hostSlot = static_cast<int>(roster.hostSlot);
+			const bool wasRoomHost = g_room.isHost;
 			if (g_room.localSlot >= 0)
 				g_room.isHost = (g_room.localSlot == g_room.hostSlot);
+			const bool newlyPromotedToHost = (!wasRoomHost && g_room.isHost && g_room.localSlot == 0);
 			const bool hasConfirmedMmMax = (g_mmClient.room_max_players() > 0u);
 			const uint8_t mmMaxP = hasConfirmedMmMax
 				? std::clamp<uint8_t>(g_mmClient.room_max_players(), 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers))
@@ -1015,6 +1051,13 @@ namespace ForGloryOnline::CoreBackend
 			     g_room.visibility != prevVisibility) && g_initialized)
 			{
 				WriteGameStatusLocked(true);
+			}
+			if (newlyPromotedToHost)
+			{
+				g_roomRulesSync.dirty = true;
+				g_roomRulesSync.lastPublishedHash = 0ull;
+				g_roomRulesSync.ackedServerSeq = 0u;
+				g_roomRulesSync.retries = 0u;
 			}
 			return true;
 		}
@@ -1906,6 +1949,7 @@ namespace ForGloryOnline::CoreBackend
 		void InitRoomSlotsLocked(uint8_t maxPlayers, bool isHost, const std::string& code)
 		{
 			ResetRoomRosterStateLocked();
+			g_roomRulesSync.ResetAll();
 			g_room.inRoom = true;
 			g_room.joining = !isHost;
 			g_room.isHost = isHost;
@@ -1914,6 +1958,7 @@ namespace ForGloryOnline::CoreBackend
 			g_room.hostSlot = 0;
 			g_room.code = code;
 			g_room.gameNumber = 1u;
+			g_room.rulesServerSeq = 0u;
 			g_room.roomStatus = 0u;
 			g_room.set = BrawlOnlineCore::RoomSetSnapshot{};
 			g_lastReportedSetGame = 0u;
@@ -1929,6 +1974,13 @@ namespace ForGloryOnline::CoreBackend
 				// Deterministic default balanced team assignment: even Red (0), odd Blue (1) for 2v2/3v3/4v4.
 				g_room.slots[i].team = static_cast<uint8_t>(i & 1u);
 			}
+			if (!isHost)
+			{
+				// Joining a room as Guest: clear stale rules/ruleset from any prior room so
+				// baseline rules are clean until authoritative Host SM4M RoomRules (0x28) arrives.
+				g_room.rules = BrawlOnlineCore::RoomRulesSnapshot{};
+				g_room.ruleset = BrawlOnlineCore::RoomRulesetSnapshot{};
+			}
 			if (!g_room.rules.valid)
 			{
 				g_room.rules.valid = true;
@@ -1942,6 +1994,7 @@ namespace ForGloryOnline::CoreBackend
 			}
 			if (isHost)
 			{
+				g_roomRulesSync.dirty = true;
 				g_room.slots[0].occupied = true;
 				g_room.slots[0].name = g_userIdentity.effective_player_tag();
 				g_room.slots[0].code = g_userIdentity.connect_code;
@@ -2194,6 +2247,272 @@ namespace ForGloryOnline::CoreBackend
 			return true;
 		}
 
+		uint8_t StageChoiceWireToU8(std::string_view s) noexcept
+		{
+			if (s == "loser-picks-list" || s == "list") return 1u;
+			if (s == "strike" || s == "stage-strike") return 2u;
+			if (s == "random" || s == "random-legal") return 3u;
+			if (s == "anyone-picks" || s == "anyone") return 4u;
+			return 0u;
+		}
+
+		const char* StageChoiceU8ToWire(uint8_t sc) noexcept
+		{
+			switch (sc % 5u)
+			{
+			case 0: return "loser-picks";
+			case 1: return "loser-picks-list";
+			case 2: return "strike";
+			case 3: return "random";
+			case 4: return "anyone-picks";
+			default: return "loser-picks";
+			}
+		}
+
+		uint64_t Fnv1a64Bytes(const uint8_t* data, size_t len) noexcept
+		{
+			uint64_t h = 14695981039346656037ull;
+			for (size_t i = 0u; i < len; ++i)
+			{
+				h ^= static_cast<uint64_t>(data[i]);
+				h *= 1099511628211ull;
+			}
+			return h;
+		}
+
+		smash4_online::RoomLobbyRulesWire BuildRoomLobbyRulesWireLocked()
+		{
+			smash4_online::RoomLobbyRulesWire w{};
+			w.style = g_room.rules.style;
+			w.stocks = g_room.rules.stocks;
+			w.time_minutes = g_room.rules.timeMinutes;
+			w.damage_ratio = g_room.rules.damageRatio;
+			w.item_frequency = g_room.rules.itemFrequency;
+			w.team_attack = g_room.rules.teamAttack;
+			w.pause_normal = g_room.rules.pauseNormal;
+			w.score_display = g_room.rules.scoreDisplay;
+			w.damage_gauge = g_room.rules.damageGauge;
+			w.hazards = g_room.rules.hazards;
+			w.stock_control = g_room.rules.stockControl;
+			w.custom_fighters = g_room.rules.customFighters;
+			w.handicap = g_room.rules.handicap;
+			w.handicap_max_percent = g_room.rules.handicapMaxPercent;
+			w.has_explicit_handicap = g_room.rules.hasExplicitHandicap;
+			w.has_custom_mii_size_override = g_room.rules.hasCustomMiiSizeOverride;
+			w.custom_mii_size = g_room.rules.customMiiSize;
+			w.item_switch_mask = g_room.rules.itemSwitchMask;
+			w.stage_choice = StageChoiceWireToU8(g_room.ruleset.stageChoice);
+			w.best_of = g_room.ruleset.bestOf;
+			w.bans = g_room.ruleset.bans;
+			w.dsr = g_room.ruleset.dsr;
+			w.alternate_stages = g_room.ruleset.alternateStages;
+			w.has_explicit_stage_extras = g_room.ruleset.hasExplicitStageExtras;
+			w.starters = g_room.ruleset.starters;
+			w.counterpicks = g_room.ruleset.counterpicks;
+			w.strikes = g_room.ruleset.strikes;
+			w.omega_stages = g_room.ruleset.omegaStages;
+			w.linked_stages = g_room.ruleset.linkedStages;
+			w.ruleset_code = g_room.ruleset.code;
+			w.ruleset_name = g_room.ruleset.name;
+			return w;
+		}
+
+		void PublishHostRoomRulesLocked(bool force)
+		{
+			if (!g_initialized || g_clientId == 0ull || !g_room.inRoom || !g_room.isHost ||
+			    g_room.localSlot != 0 || g_room.code.empty())
+			{
+				return;
+			}
+			if (g_searchMode == BrawlOnlineCore::SearchMode::Direct && !g_activeDirectCode.empty())
+				return;
+			if (g_handoverConsumed ||
+			    g_mmClient.state() != smash4_online::MatchmakingState::kInRoom ||
+			    g_mmClient.room_current_players() == 0u ||
+			    !g_mmSock.IsOpen())
+			{
+				return;
+			}
+			const std::string normCode = ToUpperAscii(g_room.code);
+			if (normCode.empty() || normCode.size() > smash4_online::kMmRoomCodeMax)
+				return;
+
+			const smash4_online::RoomLobbyRulesWire wireRules = BuildRoomLobbyRulesWireLocked();
+			std::vector<uint8_t> s4rl;
+			if (!smash4_online::encode_room_lobby_rules_wire(wireRules, s4rl) || s4rl.empty())
+				return;
+			const uint64_t hash = Fnv1a64Bytes(s4rl.data(), s4rl.size());
+			if (!force && !g_roomRulesSync.dirty &&
+			    g_roomRulesSync.localPublishedSeq > 0u &&
+			    hash == g_roomRulesSync.lastPublishedHash &&
+			    g_roomRulesSync.ackedServerSeq >= g_roomRulesSync.localPublishedSeq)
+			{
+				return;
+			}
+			if (hash != g_roomRulesSync.lastPublishedHash || g_roomRulesSync.localPublishedSeq == 0u)
+			{
+				g_roomRulesSync.localPublishedSeq =
+					std::max(g_roomRulesSync.localPublishedSeq, g_roomRulesSync.ackedServerSeq) + 1u;
+				g_roomRulesSync.lastPublishedHash = hash;
+				g_roomRulesSync.retries = 0u;
+			}
+
+			const bool hasAccount =
+				g_userIdentity.present &&
+				g_userIdentity.uuid_valid &&
+				!g_userIdentity.play_key.empty() &&
+				g_userIdentity.play_key.size() <= smash4_online::kPlayKeyWireMax;
+			smash4_online::MmRoomRulesPacket pkt{};
+			pkt.client_id = g_clientId;
+			pkt.room_code = normCode;
+			pkt.flags = static_cast<uint8_t>(
+				smash4_online::kMmRoomRulesFlagPublish |
+				(hasAccount ? smash4_online::kMmRoomRulesFlagHasAccount : 0u));
+			pkt.rules_seq = g_roomRulesSync.localPublishedSeq;
+			pkt.has_account = hasAccount;
+			if (hasAccount)
+			{
+				pkt.uid = g_userIdentity.uuid;
+				pkt.play_key = g_userIdentity.play_key;
+			}
+			pkt.payload = std::move(s4rl);
+
+			std::vector<uint8_t> dgram;
+			if (!smash4_online::encode_mm_room_rules_packet(pkt, dgram))
+				return;
+			if (g_mmSock.SendDatagram(dgram.data(), dgram.size()))
+			{
+				g_roomRulesSync.dirty = false;
+				g_roomRulesSync.lastTxMs = MonotonicNowMs();
+			}
+		}
+
+		void SendGuestRoomRulesSubscribeLocked()
+		{
+			if (!g_initialized || g_clientId == 0ull || !g_room.inRoom || g_room.isHost ||
+			    g_room.localSlot < 0 || g_room.code.empty())
+			{
+				return;
+			}
+			if (g_searchMode == BrawlOnlineCore::SearchMode::Direct && !g_activeDirectCode.empty())
+				return;
+			if (g_handoverConsumed ||
+			    g_mmClient.state() != smash4_online::MatchmakingState::kInRoom ||
+			    g_mmClient.room_current_players() == 0u ||
+			    !g_mmSock.IsOpen())
+			{
+				return;
+			}
+			const std::string normCode = ToUpperAscii(g_room.code);
+			if (normCode.empty() || normCode.size() > smash4_online::kMmRoomCodeMax)
+				return;
+
+			const bool hasAccount =
+				g_userIdentity.present &&
+				g_userIdentity.uuid_valid &&
+				!g_userIdentity.play_key.empty() &&
+				g_userIdentity.play_key.size() <= smash4_online::kPlayKeyWireMax;
+			smash4_online::MmRoomRulesPacket pkt{};
+			pkt.client_id = g_clientId;
+			pkt.room_code = normCode;
+			pkt.flags = hasAccount ? smash4_online::kMmRoomRulesFlagHasAccount : 0u;
+			pkt.rules_seq = g_roomRulesSync.lastAppliedServerSeq;
+			pkt.has_account = hasAccount;
+			if (hasAccount)
+			{
+				pkt.uid = g_userIdentity.uuid;
+				pkt.play_key = g_userIdentity.play_key;
+			}
+
+			std::vector<uint8_t> dgram;
+			if (!smash4_online::encode_mm_room_rules_packet(pkt, dgram))
+				return;
+			if (g_mmSock.SendDatagram(dgram.data(), dgram.size()))
+			{
+				g_roomRulesSync.lastTxMs = MonotonicNowMs();
+				if (g_roomRulesSync.retries < 255u)
+					++g_roomRulesSync.retries;
+			}
+		}
+
+		bool ApplyRoomRulesBroadcastLocked(const smash4_online::MmRoomRulesPacket& pkt)
+		{
+			if (!g_room.inRoom || (pkt.flags & smash4_online::kMmRoomRulesFlagServerBroadcast) == 0u)
+				return false;
+			if (g_searchMode == BrawlOnlineCore::SearchMode::Direct && !g_activeDirectCode.empty())
+				return false;
+			const std::string normCode = ToUpperAscii(pkt.room_code);
+			if (normCode.empty())
+				return false;
+			if (!g_room.code.empty() && ToUpperAscii(g_room.code) != normCode)
+				return false;
+
+			if (g_room.isHost)
+			{
+				if (pkt.rules_seq > g_roomRulesSync.ackedServerSeq)
+					g_roomRulesSync.ackedServerSeq = pkt.rules_seq;
+				return false;
+			}
+
+			g_roomRulesSync.subscribedOnServer = true;
+			if (pkt.payload.empty())
+				return false;
+			if (pkt.rules_seq == 0u || pkt.rules_seq <= g_roomRulesSync.lastAppliedServerSeq)
+				return false;
+
+			smash4_online::RoomLobbyRulesWire decoded{};
+			if (!smash4_online::decode_room_lobby_rules_wire(pkt.payload.data(), pkt.payload.size(), decoded))
+				return false;
+
+			g_room.rules.valid = true;
+			g_room.rules.style = decoded.style;
+			g_room.rules.stocks = decoded.stocks;
+			g_room.rules.timeMinutes = decoded.time_minutes;
+			g_room.rules.damageRatio = decoded.damage_ratio;
+			g_room.rules.teamAttack = decoded.team_attack;
+			g_room.rules.pauseNormal = decoded.pause_normal;
+			g_room.rules.itemFrequency = decoded.item_frequency;
+			g_room.rules.itemSwitchMask = decoded.item_switch_mask;
+			g_room.rules.hazards = decoded.hazards;
+			g_room.rules.scoreDisplay = decoded.score_display;
+			g_room.rules.damageGauge = decoded.damage_gauge;
+			g_room.rules.stockControl = decoded.stock_control;
+			g_room.rules.customFighters = decoded.custom_fighters;
+			g_room.rules.handicap = decoded.handicap;
+			g_room.rules.handicapMaxPercent = decoded.handicap_max_percent;
+			g_room.rules.hasExplicitHandicap = decoded.has_explicit_handicap;
+			g_room.rules.hasCustomMiiSizeOverride = decoded.has_custom_mii_size_override;
+			g_room.rules.customMiiSize = decoded.custom_mii_size;
+
+			g_room.ruleset.stageChoice = StageChoiceU8ToWire(decoded.stage_choice);
+			g_room.ruleset.bestOf = (decoded.best_of == 3u || decoded.best_of == 5u || decoded.best_of == 7u)
+				? decoded.best_of
+				: 0u;
+			g_room.ruleset.bans = decoded.bans;
+			g_room.ruleset.dsr = decoded.dsr;
+			g_room.ruleset.alternateStages = decoded.alternate_stages;
+			if (!decoded.starters.empty())
+				g_room.ruleset.starters = decoded.starters;
+			if (!decoded.counterpicks.empty() || !decoded.starters.empty())
+				g_room.ruleset.counterpicks = decoded.counterpicks;
+			if (!decoded.strikes.empty())
+				g_room.ruleset.strikes = decoded.strikes;
+			if (decoded.has_explicit_stage_extras || !decoded.omega_stages.empty() || !decoded.linked_stages.empty())
+			{
+				g_room.ruleset.omegaStages = decoded.omega_stages;
+				g_room.ruleset.linkedStages = decoded.linked_stages;
+				g_room.ruleset.hasExplicitStageExtras = true;
+			}
+			if (!decoded.ruleset_code.empty())
+				g_room.ruleset.code = decoded.ruleset_code;
+			if (!decoded.ruleset_name.empty())
+				g_room.ruleset.name = decoded.ruleset_name;
+
+			g_room.rulesServerSeq = pkt.rules_seq;
+			g_roomRulesSync.lastAppliedServerSeq = pkt.rules_seq;
+			return true;
+		}
+
 		void BroadcastRoomRulesS4rrLocked()
 		{
 			if (!g_room.inRoom || !g_room.isHost || !g_transport.IsConnected())
@@ -2286,6 +2605,24 @@ namespace ForGloryOnline::CoreBackend
 								", seq=" + std::to_string(roster.rosterSeq) +
 								", hostSlot=" + std::to_string(roster.hostSlot) +
 								", members=" + std::to_string(roster.members.size()) + ")");
+						}
+					}
+					continue;
+				}
+				if (len >= smash4_online::kMmHeaderBytes && rxBuf[5] == kMmMsgRoomRules)
+				{
+					smash4_online::MmRoomRulesPacket rulesPkt{};
+					if (smash4_online::decode_mm_room_rules_packet(rxBuf.data(), len, rulesPkt))
+					{
+						if (ApplyRoomRulesBroadcastLocked(rulesPkt))
+						{
+							EmitLog("SM4M RoomRules(code=" + rulesPkt.room_code +
+								", seq=" + std::to_string(rulesPkt.rules_seq) +
+								", stocks=" + std::to_string(g_room.rules.stocks) +
+								", mins=" + std::to_string(g_room.rules.timeMinutes) +
+								", customFighters=" + std::to_string(g_room.rules.customFighters ? 1 : 0) +
+								", hc=" + std::to_string(g_room.rules.handicap ? 1 : 0) + ":" + std::to_string(g_room.rules.handicapMaxPercent) +
+								", items=" + std::to_string(g_room.rules.itemFrequency) + ")");
 						}
 					}
 					continue;
@@ -2846,6 +3183,42 @@ namespace ForGloryOnline::CoreBackend
 						}
 					}
 					g_room.statusText = "Room " + g_room.code + " (" + std::to_string(curP) + "/" + std::to_string(g_room.maxPlayers) + ")";
+					}
+
+					// Lobby RoomRules (0x28) sync: Host publishes authoritative S4RL rules on join/edits/promotion;
+					// Guests subscribe immediately on join/rejoin so ALL custom settings apply on first CSS entry!
+					if (g_room.inRoom && !isDirectRoom && !g_handoverConsumed && g_mmSock.IsOpen())
+					{
+						const uint64_t nowRulesMs = MonotonicNowMs();
+						if (g_room.isHost && g_room.localSlot == 0)
+						{
+							if (g_roomRulesSync.dirty || g_roomRulesSync.localPublishedSeq == 0u)
+							{
+								PublishHostRoomRulesLocked(/*force=*/false);
+							}
+							else if (g_roomRulesSync.localPublishedSeq > g_roomRulesSync.ackedServerSeq &&
+							         g_roomRulesSync.retries < 4u &&
+							         (g_roomRulesSync.lastTxMs == 0u || (nowRulesMs - g_roomRulesSync.lastTxMs) >= 500u))
+							{
+								++g_roomRulesSync.retries;
+								PublishHostRoomRulesLocked(/*force=*/true);
+							}
+						}
+						else if (!g_room.isHost && g_room.localSlot >= 0)
+						{
+							const bool initialRetryDue =
+								!g_roomRulesSync.subscribedOnServer &&
+								(g_roomRulesSync.retries == 0u ||
+								 (g_roomRulesSync.retries < 4u &&
+								  (g_roomRulesSync.lastTxMs == 0u || (nowRulesMs - g_roomRulesSync.lastTxMs) >= 400u)));
+							const bool periodicCatchupDue =
+								g_roomRulesSync.subscribedOnServer &&
+								(g_roomRulesSync.lastTxMs == 0u || (nowRulesMs - g_roomRulesSync.lastTxMs) >= 3000u);
+							if (initialRetryDue || periodicCatchupDue)
+							{
+								SendGuestRoomRulesSubscribeLocked();
+							}
+						}
 					}
 				}
 
@@ -4162,6 +4535,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_ipcExpectedMinPlayers = 2u;
 		Detail::g_lastRoomPlayerCount = 0u;
 		Detail::ResetRoomRosterStateLocked();
+		Detail::g_roomRulesSync.ResetAll();
 		Detail::g_directAutoCreatePending = false;
 		Detail::g_activeDirectCode.clear();
 		Detail::g_mmTimingState.ClearLastRouterOpenerUsLocked();
@@ -4464,6 +4838,11 @@ namespace ForGloryOnline::CoreBackend
 		std::lock_guard lk(Detail::g_mtx);
 		Detail::g_room.rules = rules;
 		Detail::g_room.rules.valid = true;
+		if (Detail::g_room.inRoom && Detail::g_room.isHost)
+		{
+			Detail::g_roomRulesSync.dirty = true;
+			Detail::PublishHostRoomRulesLocked(/*force=*/false);
+		}
 		Detail::BroadcastRoomRulesS4rrLocked();
 		return true;
 	}
@@ -4481,6 +4860,8 @@ namespace ForGloryOnline::CoreBackend
 			Detail::g_room.set = BrawlOnlineCore::RoomSetSnapshot{};
 			Detail::g_lastReportedSetGame = 0u;
 		}
+		if (Detail::g_room.inRoom && Detail::g_room.isHost)
+			Detail::g_roomRulesSync.dirty = true;
 		Detail::BroadcastRoomRulesS4rrLocked();
 		return true;
 	}
@@ -4494,6 +4875,8 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_room.ruleset.bans = bans;
 		Detail::g_room.ruleset.dsr = dsr;
 		Detail::g_room.ruleset.alternateStages = alternateStages;
+		if (Detail::g_room.inRoom && Detail::g_room.isHost)
+			Detail::g_roomRulesSync.dirty = true;
 		Detail::BroadcastRoomRulesS4rrLocked();
 		return true;
 	}
@@ -4506,6 +4889,8 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_room.ruleset.counterpicks = counterpicks;
 		if (!stageChoice.empty())
 			Detail::g_room.ruleset.stageChoice = stageChoice;
+		if (Detail::g_room.inRoom && Detail::g_room.isHost)
+			Detail::g_roomRulesSync.dirty = true;
 		return true;
 	}
 
@@ -4517,6 +4902,8 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_room.ruleset.omegaStages = omegaStages;
 		Detail::g_room.ruleset.linkedStages = linkedStages;
 		Detail::g_room.ruleset.hasExplicitStageExtras = hasExplicitStageExtras;
+		if (Detail::g_room.inRoom && Detail::g_room.isHost)
+			Detail::g_roomRulesSync.dirty = true;
 		return true;
 	}
 
@@ -4537,9 +4924,19 @@ namespace ForGloryOnline::CoreBackend
 					Detail::g_room.set.bestOf = def.ruleset.bestOf;
 				else
 					Detail::g_room.set = BrawlOnlineCore::RoomSetSnapshot{};
+				if (Detail::g_room.inRoom && Detail::g_room.isHost)
+				{
+					Detail::g_roomRulesSync.dirty = true;
+					Detail::PublishHostRoomRulesLocked(/*force=*/false);
+				}
 				Detail::BroadcastRoomRulesS4rrLocked();
 				return true;
 			}
+		}
+		if (Detail::g_room.inRoom && Detail::g_room.isHost)
+		{
+			Detail::g_roomRulesSync.dirty = true;
+			Detail::PublishHostRoomRulesLocked(/*force=*/false);
 		}
 		Detail::BroadcastRoomRulesS4rrLocked();
 		return true;
@@ -4885,6 +5282,7 @@ namespace ForGloryOnline::CoreBackend
 
 		bool localWasInGame = false;
 		Detail::g_roomLobbySync.Reset();
+		Detail::g_roomRulesSync.OnLobbyReset();
 		Detail::g_roomMatchStartRequested = false;
 		Detail::g_roomMatchStartRequestedAtMs = 0u;
 		Detail::g_lastSentRoomMemberStateValid = false;

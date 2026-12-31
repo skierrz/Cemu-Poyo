@@ -185,6 +185,8 @@ namespace BrawlOnlineCore
 		bool handicap = false;
 		uint16_t handicapMaxPercent = 0u;
 		bool hasExplicitHandicap = false;
+		bool hasCustomMiiSizeOverride = false;
+		bool customMiiSize = false;
 		std::array<uint32_t, 3> itemSwitchMask{ 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
 	};
 
@@ -251,6 +253,7 @@ namespace BrawlOnlineCore
 		int hostSlot = -1;  // 0-based (0..3)
 		uint8_t maxPlayers = 4; // Active room capacity / open slot cap (2..8)
 		uint32_t gameNumber = 1;
+		uint32_t rulesServerSeq = 0u; // 0 = pre-sync local baseline; >= 1 = authoritative Host rules via SM4M RoomRules (0x28)
 		uint8_t stagePickersMask = 0;
 		uint8_t roomStatus = 0; // 0=Waiting, 1=Starting, 2=InGame, 3=Searching
 		uint8_t launcherJoinSeq = 0;

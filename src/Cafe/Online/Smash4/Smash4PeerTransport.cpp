@@ -4131,6 +4131,8 @@ namespace Smash4Online::Detail
 						wr.handicapMaxPercent = syncedGuestRules.handicapMaxPercent;
 						wr.hasExplicitHandicap = syncedGuestRules.hasHandicapPolicyOverride ||
 						                         syncedGuestRules.hasRulesetHandicapPolicy;
+						wr.hasCustomMiiSizeOverride = syncedGuestRules.hasCustomMiiSizeOverride;
+						wr.customMiiSize = syncedGuestRules.customMiiSize;
 						wr.itemSwitchMask = syncedGuestRules.itemSwitchMask;
 						BrawlOnlineCore::RoomSetRules(wr);
 						BrawlOnlineCore::RoomSetStages(syncedGuestRules.starters, syncedGuestRules.counterpicks,

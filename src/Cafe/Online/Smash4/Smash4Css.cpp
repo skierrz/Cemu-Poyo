@@ -1511,6 +1511,25 @@ namespace Smash4Online::Detail
 				WriteBE16(kVaCssSelectionBlock + 0x448u + slot * 2u, 0u);
 			}
 		}
+		if (!customFighters)
+		{
+			// When Custom Fighters is OFF (or Host toggles Custom Fighters OFF mid-CSS),
+			// scrub non-Mii custom move fields & special indices across all 8 CSS slots.
+			for (uint32_t slot = 0u; slot < 8u; ++slot)
+			{
+				const uint32_t sb = kVaCssSelectionBlock + slot * kCssSlotStride;
+				if (!memory_isAddressRangeAccessible(sb + 0x18u, 0x50u))
+					continue;
+				const uint8_t sKind = ReadU8(sb + 0x18u + 0x06u);
+				const uint8_t sFid = ReadU8(sb + 0x18u + 0x02u);
+				if (ShouldClearNonMiiCssSlotCustomMoves(sKind, sFid, false))
+				{
+					ClearNonMiiCssSlotCustomMoveFields(sb, sKind, sFid, false);
+					if (IsGuestWritable(sb + 0x18u + 0x0Cu, 4u))
+						WriteBE32(sb + 0x18u + 0x0Cu, 0u);
+				}
+			}
+		}
 
 		if (clearRemoteSlots)
 		{
@@ -3388,10 +3407,12 @@ namespace Smash4Online::Detail
 		}
 		if (appSt >= 0x10000000u && memory_isAddressRangeAccessible(appSt + 0x458u, 24))
 		{
+			const EffectiveHandicapPolicy hcPol = GetActiveOnlineHandicapPolicy();
 			const uint8_t* src = memory_getPointerFromVirtualOffset(appSt + 0x458u);
 			uint8_t* dst = memory_getPointerFromVirtualOffset(teamRulesVa);
 			std::memcpy(dst, src, 24);
 			dst[0x00u] = wantTeamBattle ? 1u : 0u;
+			dst[0x01u] = hcPol.handicapMode; // appState + 0x459: Handicap mode (0=Off, 2=On/Custom)
 			dst[0x02u] = rules.customFighters ? 1u : 0u; // appState + 0x45A: Custom Fighters (#393)
 			dst[0x03u] = rules.style; // 0=Time, 1=Stock
 			dst[0x04u] = rules.damageRatio;
@@ -6080,19 +6101,35 @@ namespace Smash4Online::Detail
 				lastRulesSig = g_cssLastRulesSyncSig;
 				lastHeaderCanEdit = g_cssLastHeaderCanEdit;
 			}
-			const uint64_t curRulesSig =
-				(static_cast<uint64_t>(wantTeams ? 1u : 0u) << 48u) ^
-				(static_cast<uint64_t>(curRoomRules.style) << 40u) ^
-				(static_cast<uint64_t>(curRoomRules.stocks) << 32u) ^
-				(static_cast<uint64_t>(curRoomRules.timeMinutes) << 24u) ^
-				(static_cast<uint64_t>(curRoomRules.damageRatio) << 16u) ^
-				(static_cast<uint64_t>(curRoomRules.customFighters ? 1u : 0u) << 10u) ^
-				(static_cast<uint64_t>(curRoomRules.teamAttack ? 1u : 0u) << 9u) ^
-				(static_cast<uint64_t>(curRoomRules.pauseNormal ? 1u : 0u) << 8u) ^
-				static_cast<uint64_t>(mockVer & 0xFFu);
+			const EffectiveHandicapPolicy hcSigPol = GetActiveOnlineHandicapPolicy();
+			const uint64_t curRulesSig = ComputeCssNativeRulesSyncSig(
+				wantTeams,
+				curRoomRules.style,
+				curRoomRules.stocks,
+				curRoomRules.timeMinutes,
+				curRoomRules.damageRatio,
+				curRoomRules.customFighters,
+				curRoomRules.teamAttack,
+				curRoomRules.pauseNormal,
+				curRoomRules.scoreDisplay,
+				curRoomRules.damageGauge,
+				ClampRetailItemFrequency(curRoomRules.itemFrequency),
+				hcSigPol.handicapMode,
+				hcSigPol.maxHandicapPct,
+				mockVer);
 			const bool rulesDirty = g_cssNativeRulesDirty.exchange(false, std::memory_order_acq_rel);
+			const bool wantNativeRulesSync =
+				cssF >= 1u &&
+				(rulesDirty || curRulesSig != lastRulesSig || (wantTeams ? 1 : 0) != lastTeamApplied || mockVer != lastMockVer);
 			bool syncedRulesThisFrame = false;
-			if (cssF >= 1u && (rulesDirty || curRulesSig != lastRulesSig || (wantTeams ? 1 : 0) != lastTeamApplied || mockVer != lastMockVer))
+			if (wantNativeRulesSync && HasActiveLocalCssSubWidget())
+			{
+				// Defer kVaSetTeamRules while MiiSelectWindow/CustomSelectWindow is open so
+				// active sub-dialog cursor/coin state is never disturbed; re-arm dirty flag.
+				if (rulesDirty)
+					g_cssNativeRulesDirty.store(true, std::memory_order_release);
+			}
+			else if (wantNativeRulesSync)
 			{
 				SyncNativeRules(ctx, wantTeams, curRoomRules);
 				RefreshBtn02EmblemNative(ctx, cssThis);
