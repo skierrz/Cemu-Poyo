@@ -3002,11 +3002,13 @@ namespace
 		//    A reader doing a single acquire load must NEVER observe an odd confirmed frame paired
 		//    with pendingRb == -1 (the torn read possible with 2 separate atomics).
 		std::atomic<uint64_t> packedCell{ Rollback::PackSessionFramePair(-1, -1) };
+		std::atomic<bool> readerReady{ false };
 		std::atomic<bool> stopReader{ false };
 		std::atomic<uint64_t> tornReads{ 0u };
 		std::atomic<uint64_t> samplesChecked{ 0u };
 
 		std::thread reader([&]() {
+			readerReady.store(true, std::memory_order_release);
 			while (!stopReader.load(std::memory_order_acquire))
 			{
 				const Rollback::CachedSessionFrames snap =
@@ -3027,6 +3029,9 @@ namespace
 				}
 			}
 		});
+
+		while (!readerReady.load(std::memory_order_acquire))
+			std::this_thread::yield();
 
 		for (int32_t step = 0; step < 200000; ++step)
 		{
