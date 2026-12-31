@@ -2294,6 +2294,108 @@ namespace
 			p1.Shutdown(true);
 		}
 
+		// 5. Regression (#447): Uncommitted/stalled StepSession audit guard & prepaid-overrun dueNs skew.
+		{
+			// 5a. ShouldAuditCommittedSubframeStep MUST reject uncommitted / empty / resim-only bursts.
+			W1_CHECK(!Rollback::ShouldAuditCommittedSubframeStep(/*stepped=*/false, /*hasOps=*/true, /*lastOpRollingBack=*/false));
+			W1_CHECK(!Rollback::ShouldAuditCommittedSubframeStep(/*stepped=*/true, /*hasOps=*/false, /*lastOpRollingBack=*/false));
+			W1_CHECK(!Rollback::ShouldAuditCommittedSubframeStep(/*stepped=*/true, /*hasOps=*/true, /*lastOpRollingBack=*/true));
+			W1_CHECK(Rollback::ShouldAuditCommittedSubframeStep(/*stepped=*/true, /*hasOps=*/true, /*lastOpRollingBack=*/false));
+
+			// 5b. DeferredLocalInputState::TakeCaptured preserves exact original dueUs even after
+			//     ResolvePrepaidDeferredDueUs shifts GetCurrentFrameDueNs() forward on prepaid overrun.
+			Rollback::SubframeSelfTestCore coreBad{};
+			Rollback::SubframeSelfTestCore coreGood{};
+			Rollback::SubframeSelfTestConfig cfg{};
+			cfg.mode = Rollback::SubframeSelfTestMode::Gc1000Hz;
+			cfg.seed = 1u;
+			coreBad.Reset(cfg);
+			coreGood.Reset(cfg);
+
+			// Seed 1..20 frames cleanly, stopping right on slot 1 where BTN_A tap starts at +4 ms
+			// after due(F) (i.e. T_press = T_due + 4 ms, T_release = T_due + 20.683 ms).
+			// Suppose frame F ran a prepaid overrun that captured localIn mid-rerun at T_due
+			// (BEFORE the +4 ms tap started, so BTN_A == 0), while ResolvePrepaidDeferredDueUs
+			// shifted GetCurrentFrameDueNs() forward to T_overrun = T_due + 8 ms (INSIDE the tap!).
+			constexpr int64_t kPeriodNs = 16'683'000LL;
+			int64_t dueNs = 1'000'000'000LL;
+			bool exercisedOverrunTap = false;
+			for (int frame = 0; frame < 30; ++frame)
+			{
+				const int64_t nextDueNs = dueNs + kPeriodNs;
+				for (int ms = 0; ms < 17; ++ms)
+				{
+					const auto tp = GameCube::Clock::time_point(std::chrono::nanoseconds(dueNs + ms * 1'000'000LL));
+					(void)coreBad.Step1000Hz(tp, dueNs, true);
+					(void)coreGood.Step1000Hz(tp, dueNs, true);
+				}
+
+				// At frame 0, m_frameSeq starts at 1; stepping with nextDueNs advances m_frameSeq to (frame + 2).
+				const uint64_t targetSlot = (static_cast<uint64_t>(frame) + 2ull + 7ull) % 24ull;
+				if (!exercisedOverrunTap && targetSlot == 1ull)
+				{
+					// Advance +9 ms past nextDueNs so slot 1's +4 ms BTN_A tap is active at T_overrun = nextDueNs + 8 ms!
+					GameCube::PadStatus padAt8ms{};
+					for (int extraMs = 1; extraMs <= 9; ++extraMs)
+					{
+						const auto tp = GameCube::Clock::time_point(std::chrono::nanoseconds(nextDueNs + extraMs * 1'000'000LL));
+						const auto sb = coreBad.Step1000Hz(tp, nextDueNs, true);
+						(void)coreGood.Step1000Hz(tp, nextDueNs, true);
+						if (extraMs == 8)
+							padAt8ms = sb.gcPad;
+					}
+					// Deferred mid-rerun capture occurred at exact `nextDueNs` (before the +4 ms BTN_A tap!).
+					GameCube::PadStatus capturedAtDue{};
+					const auto nextDueTp = GameCube::Clock::time_point(std::chrono::nanoseconds(nextDueNs));
+					W1_CHECK(coreGood.TrySampleGcAt(nextDueTp, capturedAtDue));
+					W1_CHECK(coreBad.TrySampleGcAt(nextDueTp, capturedAtDue));
+					W1_CHECK((capturedAtDue.buttons & GameCube::BTN_A) == 0u);
+					W1_CHECK((padAt8ms.buttons & GameCube::BTN_A) != 0u);
+
+					Rollback::PadInput deferredPad{};
+					deferredPad.hasRawGC = true;
+					deferredPad.rawGC = capturedAtDue;
+
+					Rollback::DeferredLocalInputState defState{};
+					const uint64_t origDueUs = static_cast<uint64_t>(nextDueNs / 1000LL);
+					defState.Arm(static_cast<uint64_t>(frame), origDueUs);
+					W1_CHECK(defState.Capture(deferredPad, origDueUs + 500ull));
+
+					Rollback::PadInput takenPad{};
+					uint64_t preservedDueUs = 0ull;
+					W1_CHECK(defState.TakeCaptured(static_cast<uint64_t>(frame), takenPad, &preservedDueUs));
+					W1_CHECK(preservedDueUs == origDueUs);
+
+					// Shifted dueNs after prepaid overrun: T_overrun = nextDueNs + 8 ms (inside the +4 ms tap window!).
+					// In production, ResolvePrepaidDeferredDueUs also shifts subsequent frame due anchors
+					// forward to `shiftedOverrunDueNs + kPeriodNs`, so frame F+1 lands after tap release.
+					const int64_t shiftedOverrunDueNs = nextDueNs + 8'000'000LL;
+					// Buggy path (auditing T_due capture against shifted T_overrun): FALSELY drops the tap!
+					coreBad.ObserveCommittedLocalInput(shiftedOverrunDueNs, takenPad.rawGC);
+					// Fixed path (auditing T_due capture against preservedDueUs * 1000LL): ZERO false drop!
+					coreGood.ObserveCommittedLocalInput(static_cast<int64_t>(preservedDueUs) * 1000LL, takenPad.rawGC);
+					exercisedOverrunTap = true;
+					dueNs = shiftedOverrunDueNs;
+					continue;
+				}
+				else
+				{
+					GameCube::PadStatus padGood{}, padBad{};
+					const auto nextDueTp = GameCube::Clock::time_point(std::chrono::nanoseconds(nextDueNs));
+					if (coreGood.TrySampleGcAt(nextDueTp, padGood))
+						coreGood.ObserveCommittedLocalInput(nextDueNs, padGood);
+					if (coreBad.TrySampleGcAt(nextDueTp, padBad))
+						coreBad.ObserveCommittedLocalInput(nextDueNs, padBad);
+				}
+				dueNs = nextDueNs;
+			}
+			W1_CHECK(exercisedOverrunTap);
+			const auto badOverrunSnap = coreBad.FinalizeAndSnapshot();
+			const auto goodOverrunSnap = coreGood.FinalizeAndSnapshot();
+			W1_CHECK(badOverrunSnap.tapsDropped > 0u);
+			W1_CHECK(goodOverrunSnap.tapsDropped == 0u);
+		}
+
 		std::printf("[OK] TestSubframeGcAndMappedSelfTestInjectorAndTapAuditor\n");
 	}
 } // namespace

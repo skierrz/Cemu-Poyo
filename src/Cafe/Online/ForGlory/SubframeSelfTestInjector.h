@@ -179,6 +179,14 @@ namespace Rollback
 		return static_cast<uint8_t>(std::min<uint32_t>(d, kSubframeTriggerMax));
 	}
 
+	// Audits a local input sample ONLY after StepSession() commits a new live frame
+	// (never on stalled/uncommitted steps or resim-only bursts where localIn was not consumed).
+	inline constexpr bool ShouldAuditCommittedSubframeStep(
+		bool stepped, bool hasOps, bool lastOpRollingBack) noexcept
+	{
+		return stepped && hasOps && !lastOpRollingBack;
+	}
+
 	// Retail stick zone classification matching Smash4HpadClassifier (neutral / tilt / dash-smash).
 	inline constexpr int8_t ClassifySubframeStickZone(uint8_t rawAxis) noexcept
 	{

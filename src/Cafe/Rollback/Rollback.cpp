@@ -4757,14 +4757,28 @@ namespace Rollback
 			if (!stepped && !g_net.HasPeerDisconnected())
 			{
 				PadInput localIn{};
-				if (!g_net.TakeDeferredLocalInput(nextLocalIdx, localIn))
-					localIn = SampleLocalNetInput(nextLocalIdx, 0.0, /*useScheduledDue=*/true);
-				if (auto& sfRt = GetSubframeSelfTestRuntime();
-				    sfRt.armed.load(std::memory_order_acquire) && localIn.hasRawGC) [[unlikely]]
+				uint64_t deferredDueUs = 0ull;
+				int64_t sampledDueNs = 0LL;
+				if (g_net.TakeDeferredLocalInput(nextLocalIdx, localIn, &deferredDueUs))
 				{
-					sfRt.core.ObserveCommittedLocalInput(GetCurrentFrameDueNs(), localIn.rawGC);
+					sampledDueNs = (deferredDueUs > 0ull)
+						? static_cast<int64_t>(deferredDueUs) * 1000LL
+						: GetCurrentFrameDueNs();
+				}
+				else
+				{
+					sampledDueNs = GetCurrentFrameDueNs();
+					localIn = SampleLocalNetInput(nextLocalIdx, 0.0, /*useScheduledDue=*/true);
 				}
 				stepped = g_net.StepSession(localIn, saveFrameSlot, onLoad, g_netOps);
+				if (auto& sfRt = GetSubframeSelfTestRuntime();
+				    sfRt.armed.load(std::memory_order_acquire) &&
+				    localIn.hasRawGC &&
+				    ShouldAuditCommittedSubframeStep(
+				        stepped, !g_netOps.empty(), !g_netOps.empty() && g_netOps.back().rollingBack)) [[unlikely]]
+				{
+					sfRt.core.ObserveCommittedLocalInput(sampledDueNs, localIn.rawGC);
+				}
 			}
 			if (stepped)
 			{

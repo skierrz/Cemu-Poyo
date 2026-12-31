@@ -2234,9 +2234,9 @@ namespace ForGloryOnline::CoreBackend
 			return m_adapter.CaptureDeferredLocalInput(input, Rollback::WiiuNetAdapter::NowUs());
 		}
 
-		bool WiiuNetCoreTransport::TakeDeferredLocalInput(uint64_t expectedFrame, Rollback::PadInput& outInput) noexcept
+		bool WiiuNetCoreTransport::TakeDeferredLocalInput(uint64_t expectedFrame, Rollback::PadInput& outInput, uint64_t* outCapturedDueUs) noexcept
 		{
-			return m_adapter.TakeDeferredLocalInput(expectedFrame, outInput);
+			return m_adapter.TakeDeferredLocalInput(expectedFrame, outInput, outCapturedDueUs);
 		}
 
 		void WiiuNetCoreTransport::OnFrameChecksum(int32_t frame, uint64_t ramHash, uint32_t gameplayCrc)

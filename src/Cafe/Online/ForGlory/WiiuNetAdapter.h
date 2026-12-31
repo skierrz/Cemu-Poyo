@@ -1219,8 +1219,10 @@ namespace Rollback
 			return true;
 		}
 
-		bool TakeCaptured(uint64_t expectedFrame, PadInput& outInput) noexcept
+		bool TakeCaptured(uint64_t expectedFrame, PadInput& outInput, uint64_t* outCapturedDueUs = nullptr) noexcept
 		{
+			if (outCapturedDueUs)
+				*outCapturedDueUs = 0ull;
 			if (!armed || !captured)
 			{
 				Clear();
@@ -1228,7 +1230,11 @@ namespace Rollback
 			}
 			const bool match = (targetFrame == expectedFrame);
 			if (match)
+			{
 				outInput = capturedInput;
+				if (outCapturedDueUs)
+					*outCapturedDueUs = dueUs;
+			}
 			Clear();
 			return match;
 		}
@@ -1624,7 +1630,7 @@ namespace Rollback
 		bool HasCapturedDeferredLocalInput() const noexcept { return m_deferredLocal.armed && m_deferredLocal.captured; }
 		bool ShouldCaptureDeferredLocalInputNow(uint64_t nowUs, uint64_t* outTargetFrame = nullptr) const noexcept;
 		bool CaptureDeferredLocalInput(const PadInput& input, uint64_t nowUs) noexcept;
-		bool TakeDeferredLocalInput(uint64_t expectedFrame, PadInput& outInput) noexcept;
+		bool TakeDeferredLocalInput(uint64_t expectedFrame, PadInput& outInput, uint64_t* outCapturedDueUs = nullptr) noexcept;
 		void ClearDeferredLocalInput() noexcept { m_deferredLocal.Clear(); }
 		uint64_t AsyncEarlyInputsSent() const noexcept { return m_asyncEarlyInputsSent.load(std::memory_order_acquire); }
 		void SetPacingTimerModeForTest(PacingTimerMode mode) noexcept { m_pacingTimer.Reconfigure(mode); }

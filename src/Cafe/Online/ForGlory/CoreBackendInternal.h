@@ -411,7 +411,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		bool HasPendingPrepaidLiveWait() const noexcept override;
 		bool ShouldCaptureDeferredLocalInputNow(uint64_t* outTargetFrame = nullptr) const noexcept override;
 		bool CaptureDeferredLocalInput(const Rollback::PadInput& input) noexcept override;
-		bool TakeDeferredLocalInput(uint64_t expectedFrame, Rollback::PadInput& outInput) noexcept override;
+		bool TakeDeferredLocalInput(uint64_t expectedFrame, Rollback::PadInput& outInput, uint64_t* outCapturedDueUs = nullptr) noexcept override;
 		void OnFrameChecksum(int32_t frame, uint64_t ramHash, uint32_t gameplayCrc) override;
 		Rollback::NetHudMetrics BuildNetHudMetrics() const override;
 		Rollback::NetStats Stats() const override;

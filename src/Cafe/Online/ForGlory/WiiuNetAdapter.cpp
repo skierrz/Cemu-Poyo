@@ -2118,8 +2118,10 @@ namespace Rollback
 		return true;
 	}
 
-	bool WiiuNetAdapter::TakeDeferredLocalInput(uint64_t expectedFrame, PadInput& outInput) noexcept
+	bool WiiuNetAdapter::TakeDeferredLocalInput(uint64_t expectedFrame, PadInput& outInput, uint64_t* outCapturedDueUs) noexcept
 	{
+		if (outCapturedDueUs)
+			*outCapturedDueUs = 0ull;
 		if (m_stopRequested.load(std::memory_order_acquire) ||
 		    m_disconnected.load(std::memory_order_acquire) ||
 		    !m_connected.load(std::memory_order_acquire))
@@ -2127,7 +2129,7 @@ namespace Rollback
 			m_deferredLocal.Clear();
 			return false;
 		}
-		return m_deferredLocal.TakeCaptured(expectedFrame, outInput);
+		return m_deferredLocal.TakeCaptured(expectedFrame, outInput, outCapturedDueUs);
 	}
 
 	void WiiuNetAdapter::PaceAndSampleSubframe(int32_t nextInputFrame, const std::function<PadInput(double phase)>& sampleLocal)
