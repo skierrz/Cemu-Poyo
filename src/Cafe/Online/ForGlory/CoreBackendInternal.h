@@ -204,6 +204,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 
 		bool ConfigureEndpoint(const std::string& host, uint16_t port);
 		bool EnsureOpen();
+		bool EnsureOpenWithLocalPort(uint16_t preferredLocalPort);
 		void Close() noexcept;
 		bool SendDatagram(const uint8_t* data, size_t len) noexcept;
 		// Fire-and-forget UDP send to the configured MM endpoint that reuses m_sock when open
@@ -383,6 +384,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		// Precondition: caller already holds Detail::g_mtx (never re-acquires Detail::g_mtx).
 		size_t DrainSetupActionsLocked(std::vector<smash4_online::ReceivedSetupAction>& out);
 		uint16_t BoundPort() const noexcept;
+		bool LastMatchSucceededOnDirect() const noexcept;
 		Rollback::WiiuNetConfig LastConfiguredConfigForTest() const noexcept;
 		int32_t PendingRollbackTargetFrame() const noexcept { return m_adapter.PendingRollbackTargetFrame(); }
 		int32_t LastSubmittedChecksumFrameForTest() const noexcept { return m_lastSubmittedChecksumFrame; }
@@ -1077,6 +1079,9 @@ namespace ForGloryOnline::CoreBackend::Detail
 	// Pure helper building ordered backup relays excluding the active primary relay.
 	// Prioritizes MatchFound warm-standby endpoints, then same-region standby entries,
 	// then same-region alternates, then other-region fallbacks.
+	bool ParseRelaysJsonString(
+		std::string_view jsonText,
+		std::vector<wiiunet::RelayRegionEndpoint>& out);
 	std::vector<wiiunet::RelayRegionEndpoint> BuildBackupRelaysList(
 		const std::vector<wiiunet::RelayRegionEndpoint>& known,
 		std::string_view primaryHost,

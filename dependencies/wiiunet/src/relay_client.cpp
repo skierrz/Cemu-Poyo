@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <limits>
 #include <map>
@@ -1255,10 +1256,13 @@ struct RelayClient::Impl {
 
     struct RelayEndpointState {
         std::string region_id;
-        sockaddr_in addr{};
+        sockaddr_storage addr{};
+        int family = AF_INET;
         uint16_t port = 0;
         bool registered = false;
         bool dead = false;
+        bool token_expired = false;
+        uint32_t reg_backoff_ms = 100u;
         uint64_t last_reg_tx_us = 0;
         uint64_t last_ka_tx_us = 0;
         uint64_t last_rx_us = 0;
@@ -1273,6 +1277,14 @@ struct RelayClient::Impl {
         uint64_t measured_rtt_us = 0;
         uint16_t measured_rtt_ms = 0xFFFFu;
         uint64_t register_challenge = 0;
+
+        bool is_ipv6() const noexcept { return family == AF_INET6; }
+        const sockaddr_in& addr_v4() const noexcept {
+            return *reinterpret_cast<const sockaddr_in*>(&addr);
+        }
+        const sockaddr_in6& addr_v6() const noexcept {
+            return *reinterpret_cast<const sockaddr_in6*>(&addr);
+        }
     };
     std::vector<RelayEndpointState> relays;
     size_t active_relay_idx = 0;
@@ -1280,6 +1292,8 @@ struct RelayClient::Impl {
 
     bool has_relay = false;
     bool relay_registered = false;
+    bool menu_load_grace = false;
+    uint32_t wall_epoch_s_override = 0u;
     uint32_t observed_ipv4_be = 0;
     uint16_t observed_port = 0;
 
@@ -1315,6 +1329,7 @@ struct RelayClient::Impl {
         bool seen_peer_punch_ack = false;
         uint32_t direct_rx_consec = 0;
         uint64_t last_direct_rx_us = 0;
+        uint64_t last_direct_data_rx_us = 0;
         uint64_t last_recip_punch_us = 0;
 
         bool direct6_ready = false;
@@ -1323,10 +1338,12 @@ struct RelayClient::Impl {
         bool seen_peer_punch6_ack = false;
         uint32_t direct6_rx_consec = 0;
         uint64_t last_direct6_rx_us = 0;
+        uint64_t last_direct6_data_rx_us = 0;
         uint64_t last_recip_punch6_us = 0;
 
         uint64_t last_direct_ka_tx_us = 0;
         uint64_t last_unicast_relay_data_rx_us = 0;
+        uint64_t last_relay_data_rx_us = 0;
         uint64_t local_pair_nonce = 0;
         uint64_t remote_pair_nonce = 0;
         uint64_t pairwise_direct_token = 0;
@@ -1366,6 +1383,11 @@ struct RelayClient::Impl {
         uint32_t total_punch_attempts = 0u;
         uint32_t bg_punch_count = 0u;
         bool bg_ttl2_reopen_pending = false;
+        bool bg_port_block_pending = false;
+        bool peer_port_changed = false;
+        bool early_port_block = false;
+        PortBlockOpener port_block{};
+        uint64_t last_port_block_part_us = 0u;
         bool dslite_hold_active = false;
         bool hold_peer_first_v4 = false;
         bool allow_vpn_lan = false;
@@ -1724,8 +1746,10 @@ struct RelayClient::Impl {
     }
 
     void send_relayed_e2e_probe_locked(int dst_slot, uint8_t kind, uint64_t token_ts, uint64_t now_us) {
-        const sockaddr_in* raddr = active_relay_addr_locked();
-        if (!raddr || !relay_registered || cfg.policy == RelayPolicy::kDirectOnly) return;
+        if (!has_relay || active_relay_idx >= relays.size() || !relay_registered ||
+            cfg.policy == RelayPolicy::kDirectOnly) {
+            return;
+        }
         std::array<uint8_t, kS4rpWireBytes> probe_payload{};
         encode_s4rp_probe(kind, token_ts, probe_payload);
         std::array<uint8_t, kRelayMaxDatagramBytes> wire{};
@@ -1733,7 +1757,7 @@ struct RelayClient::Impl {
         if (encode_relay_data_stack(RelayMsgType::kRelayData, cfg.match_id, cfg.relay_token,
                                     static_cast<uint8_t>(cfg.local_slot), static_cast<uint8_t>(dst_slot),
                                     probe_payload.data(), probe_payload.size(), wire.data(), wire_len)) {
-            send_ext_raw(*raddr, wire.data(), wire_len);
+            send_to_relay_raw_locked(active_relay_idx, wire.data(), wire_len, true, now_us);
             relays[active_relay_idx].last_peer_data_tx_us = now_us;
         }
     }
@@ -1749,18 +1773,71 @@ struct RelayClient::Impl {
         return false;
     }
 
+    bool has_v6_relay_locked() const {
+        for (const auto& rs : relays) {
+            if (rs.is_ipv6()) return true;
+        }
+        return false;
+    }
+
     int find_relay_index_locked(const sockaddr_in& from) const {
         for (size_t i = 0u; i < relays.size(); ++i) {
-            if (udp::sockaddr_ipv4_equal(from, relays[i].addr)) {
+            if (!relays[i].is_ipv6() && udp::sockaddr_ipv4_equal(from, relays[i].addr_v4())) {
                 return static_cast<int>(i);
             }
         }
         return -1;
     }
 
-    const sockaddr_in* active_relay_addr_locked() const {
-        if (!has_relay || relays.empty() || active_relay_idx >= relays.size()) return nullptr;
-        return &relays[active_relay_idx].addr;
+    int find_relay_index_v6_locked(const sockaddr_in6& from6) const {
+        for (size_t i = 0u; i < relays.size(); ++i) {
+            if (relays[i].is_ipv6() && sockaddr_ipv6_equal(from6, relays[i].addr_v6())) {
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
+    }
+
+    uint32_t wall_epoch_s_now_locked() const noexcept {
+        if (wall_epoch_s_override != 0u) return wall_epoch_s_override;
+        const std::time_t t = std::time(nullptr);
+        return (t > 0) ? static_cast<uint32_t>(t) : 0u;
+    }
+
+    bool is_relay_token_expired_locked() const noexcept {
+        if (cfg.relay_expiry_s == 0u) return false;
+        const uint32_t now_s = wall_epoch_s_now_locked();
+        return now_s != 0u && uint64_t(now_s) > (uint64_t(cfg.relay_expiry_s) + 30ull);
+    }
+
+    static uint32_t next_reg_backoff_ms(uint32_t cur_ms) noexcept {
+        if (cur_ms < 200u) return 200u;
+        if (cur_ms < 400u) return 400u;
+        if (cur_ms < 800u) return 800u;
+        if (cur_ms < 2000u) return 2000u;
+        return 5000u;
+    }
+
+    void track_relay_qos_locked(const RelayEndpointState& rs) {
+        if (rs.is_ipv6()) {
+            qos.track_dest_v6(rs.addr_v6());
+        } else {
+            qos.track_dest_v4(rs.addr_v4());
+        }
+    }
+
+    void send_to_relay_raw_locked(size_t idx,
+                                  const uint8_t* data,
+                                  size_t len,
+                                  bool is_peer_tx = true,
+                                  uint64_t tx_now_us = 0u) {
+        if (idx >= relays.size() || !data || len == 0u) return;
+        const RelayEndpointState& rs = relays[idx];
+        if (rs.is_ipv6()) {
+            send_ext6_raw(rs.addr_v6(), data, len, is_peer_tx, tx_now_us);
+        } else {
+            send_ext_raw(rs.addr_v4(), data, len, is_peer_tx, tx_now_us);
+        }
     }
 
     bool relay_token_valid_locked(uint64_t tok, uint64_t now_us) const {
@@ -1800,6 +1877,11 @@ struct RelayClient::Impl {
 
     void send_register_to_relay_locked(size_t idx, uint64_t now_us) {
         if (idx >= relays.size()) return;
+        if (is_relay_token_expired_locked()) {
+            relays[idx].token_expired = true;
+            return;
+        }
+        relays[idx].token_expired = false;
         RelayPacket reg{};
         reg.type = RelayMsgType::kRelayRegister;
         reg.match_id = cfg.match_id;
@@ -1811,7 +1893,8 @@ struct RelayClient::Impl {
         std::array<uint8_t, kRelayMaxDatagramBytes> tx_wire{};
         size_t tx_len = 0u;
         if (encode_relay_packet_stack(reg, tx_wire.data(), tx_len)) {
-            send_ext_raw(relays[idx].addr, tx_wire.data(), tx_len, /*is_peer_tx=*/false, now_us);
+            send_to_relay_raw_locked(idx, tx_wire.data(), tx_len, /*is_peer_tx=*/false, now_us);
+            ++stats.relay_register_tx_packets;
         }
         relays[idx].last_reg_tx_us = now_us;
     }
@@ -1827,7 +1910,7 @@ struct RelayClient::Impl {
         std::array<uint8_t, kRelayMaxDatagramBytes> tx_wire{};
         size_t tx_len = 0u;
         if (encode_relay_packet_stack(ka, tx_wire.data(), tx_len)) {
-            send_ext_raw(relays[idx].addr, tx_wire.data(), tx_len, /*is_peer_tx=*/false, now_us);
+            send_to_relay_raw_locked(idx, tx_wire.data(), tx_len, /*is_peer_tx=*/false, now_us);
         }
         relays[idx].last_ka_tx_us = now_us;
     }
@@ -1843,7 +1926,7 @@ struct RelayClient::Impl {
         if (encode_relay_packet_stack(ping, tx_wire.data(), tx_len)) {
             relays[idx].probe_id = ping.probe_id;
             relays[idx].probe_send_us = now_us;
-            send_ext_raw(relays[idx].addr, tx_wire.data(), tx_len, /*is_peer_tx=*/false, now_us);
+            send_to_relay_raw_locked(idx, tx_wire.data(), tx_len, /*is_peer_tx=*/false, now_us);
         }
     }
 
@@ -1851,6 +1934,7 @@ struct RelayClient::Impl {
         if (new_idx >= relays.size() || new_idx == active_relay_idx) return;
         active_relay_idx = new_idx;
         relays[new_idx].active_since_us = now_us;
+        relays[new_idx].reg_backoff_ms = 100u;
         if (relays[new_idx].last_rx_us == 0u || now_us > relays[new_idx].last_rx_us) {
             // Give the promoted relay a fresh liveness grace window while traffic transitions.
             relays[new_idx].last_rx_us = now_us;
@@ -1863,7 +1947,7 @@ struct RelayClient::Impl {
         stats.relay_registered = relay_registered;
         stats.active_relay_index = static_cast<uint32_t>(active_relay_idx);
         ++stats.relay_failovers;
-        qos.track_dest_v4(relays[new_idx].addr);
+        track_relay_qos_locked(relays[new_idx]);
         if (!relays[new_idx].registered) {
             send_register_to_relay_locked(new_idx, now_us);
         }
@@ -1980,6 +2064,13 @@ struct RelayClient::Impl {
             (now_us - pb.last_failover_to_relay_us) < uint64_t(cfg.direct_reupgrade_cooldown_ms) * 1000ull) {
             return false;
         }
+        // Symmetric split-route convergence: if the peer is actively delivering kDirectData on this
+        // address family within the last 250ms, upgrade immediately to match the peer's direct route
+        // instead of lingering in an asymmetric direct-vs-relay split-route!
+        const uint64_t dir_data_rx_us = is_v6 ? pb.last_direct6_data_rx_us : pb.last_direct_data_rx_us;
+        if (dir_data_rx_us != 0u && now_us >= dir_data_rx_us && (now_us - dir_data_rx_us) <= 250'000ull) {
+            return true;
+        }
         if (!has_relay || active_relay_idx >= relays.size()) return true;
         const uint64_t dir_rtt_us = is_v6 ? pb.direct6_rtt_us : pb.direct_rtt_us;
         // Compare true 2-leg end-to-end relayed RTT (A <-> Relay <-> B) against 2-leg
@@ -2021,8 +2112,11 @@ struct RelayClient::Impl {
     }
 
     void update_routes_locked(uint64_t now_us) {
+        const uint32_t eff_failover_quiet_ms =
+            menu_load_grace ? std::max<uint32_t>(cfg.direct_failover_quiet_ms, 4000u)
+                            : cfg.direct_failover_quiet_ms;
         const uint64_t direct_quiet_failover_us =
-            uint64_t(std::max<uint32_t>(200u, cfg.direct_failover_quiet_ms)) * 1000ull;
+            uint64_t(std::max<uint32_t>(200u, eff_failover_quiet_ms)) * 1000ull;
         const uint64_t direct_ka_interval_us =
             std::min<uint64_t>(100'000ull, direct_quiet_failover_us / 3u);
         // Peer-driven unicast-relay failover alignment (#420):
@@ -2101,6 +2195,9 @@ struct RelayClient::Impl {
                         pb.last_failover_to_relay_us = now_us;
                         pb.bg_punch_interval_ms = std::max<uint32_t>(50u, cfg.upgrade_punch_initial_ms);
                         pb.next_bg_punch_us = now_us + uint64_t(post_failover_punch_delay_ms) * 1000ull;
+                        // Re-register active relay slot immediately before forwarding begins so an
+                        // idle standby session evicted on the relay server recovers cleanly.
+                        send_register_to_relay_locked(active_relay_idx, now_us);
                     }
                 }
                 if (v6_blackout_quiet) {
@@ -2115,6 +2212,7 @@ struct RelayClient::Impl {
                         pb.last_failover_to_relay_us = now_us;
                         pb.bg_punch_interval_ms = std::max<uint32_t>(50u, cfg.upgrade_punch_initial_ms);
                         pb.next_bg_punch_us = now_us + uint64_t(post_failover_punch_delay_ms) * 1000ull;
+                        send_register_to_relay_locked(active_relay_idx, now_us);
                     }
                 }
             }
@@ -2165,6 +2263,14 @@ struct RelayClient::Impl {
 
             if (pb.route == RelayRouteKind::kRegionalRelay) {
                 pb.ever_routed_relay = true;
+                if (prev_route == RelayRouteKind::kUnconnected) {
+                    // Arm one clean TTL=2 + PortBlock reopen on the first mid-match upgrade attempt
+                    // when initial direct punching fell back to regional relay.
+                    pb.bg_ttl2_reopen_pending = true;
+                    if (pb.peer_port_changed) {
+                        pb.bg_port_block_pending = true;
+                    }
+                }
             }
             if (prev_route == RelayRouteKind::kRegionalRelay &&
                 (pb.route == RelayRouteKind::kDirectP2P || pb.route == RelayRouteKind::kDirectIPv6)) {
@@ -2206,14 +2312,16 @@ struct RelayClient::Impl {
     }
 
     void send_relay_broadcast_payload_locked(const uint8_t* data, size_t len, uint64_t now_us) {
-        const sockaddr_in* raddr = active_relay_addr_locked();
-        if (!raddr || cfg.policy == RelayPolicy::kDirectOnly || len > kRelayMaxPayloadBytes) return;
+        if (!has_relay || active_relay_idx >= relays.size() ||
+            cfg.policy == RelayPolicy::kDirectOnly || len > kRelayMaxPayloadBytes) {
+            return;
+        }
         std::array<uint8_t, kRelayMaxDatagramBytes> wire{};
         size_t wire_len = 0u;
         if (encode_relay_data_stack(RelayMsgType::kRelayData, cfg.match_id, cfg.relay_token,
                                     static_cast<uint8_t>(cfg.local_slot), kRelayBroadcastSlot,
                                     data, len, wire.data(), wire_len)) {
-            send_ext_raw(*raddr, wire.data(), wire_len);
+            send_to_relay_raw_locked(active_relay_idx, wire.data(), wire_len, true, now_us);
             relays[active_relay_idx].last_peer_data_tx_us = now_us;
             ++stats.relay_tx_packets;
             ++stats.relay_broadcast_tx_packets;
@@ -2247,8 +2355,7 @@ struct RelayClient::Impl {
             }
             return;
         }
-        const sockaddr_in* raddr = active_relay_addr_locked();
-        if (raddr && cfg.policy != RelayPolicy::kDirectOnly) {
+        if (has_relay && active_relay_idx < relays.size() && cfg.policy != RelayPolicy::kDirectOnly) {
             uint64_t s4nt_ping_ts = 0u;
             if (extract_s4nt_ping_pong_ts(data, len, 5u, s4nt_ping_ts)) {
                 const size_t pos = static_cast<size_t>(pb.relayed_s4nt_ping_pos++ & 7u);
@@ -2258,7 +2365,7 @@ struct RelayClient::Impl {
             if (encode_relay_data_stack(RelayMsgType::kRelayData, cfg.match_id, cfg.relay_token,
                                         static_cast<uint8_t>(cfg.local_slot), static_cast<uint8_t>(dst_slot),
                                         data, len, wire.data(), wire_len)) {
-                send_ext_raw(*raddr, wire.data(), wire_len, true, now_us);
+                send_to_relay_raw_locked(active_relay_idx, wire.data(), wire_len, true, now_us);
                 relays[active_relay_idx].last_peer_data_tx_us = now_us;
                 ++stats.relay_tx_packets;
             }
@@ -2355,6 +2462,38 @@ struct RelayClient::Impl {
         if (is_loopback_ipv4_addr(ext_ip) || is_rfc1918_lan_ipv4_addr(ext_ip)) return false;
         const uint64_t lead_us = uint64_t(cfg.open_router_lead_ms) * 1000ull;
         return (now_us < pb.ttl2_opener_sent_us) || ((now_us - pb.ttl2_opener_sent_us) < lead_us);
+    }
+
+    bool waiting_early_port_block_locked(const PeerBridge& pb, uint64_t now_us) const {
+        if (!pb.early_port_block || !pb.port_block.active() || pb.port_block.done()) return false;
+        if (pb.direct_ready || pb.direct6_ready) return false;
+        const uint64_t lead_us =
+            uint64_t(std::max<uint32_t>(100u, cfg.open_router_lead_ms)) * 1000ull;
+        return (now_us < open_us) || ((now_us - open_us) < lead_us);
+    }
+
+    bool pump_port_block_locked(PeerBridge& pb, uint64_t now_us, uint64_t part_spacing_us) {
+        if (ext_sock == kBadSock || pb.direct_ready || pb.direct6_ready) return false;
+        if (!pb.port_block.active() || pb.port_block.done()) return false;
+        if (pb.last_port_block_part_us != 0u && now_us >= pb.last_port_block_part_us &&
+            (now_us - pb.last_port_block_part_us) < part_spacing_us) {
+            return false;
+        }
+        bool done = false;
+        std::function<void(uint32_t, uint16_t)> obs;
+        if (v4_tx_hook) {
+            obs = [this](uint32_t dst_ip_be, uint16_t dst_port) {
+                const uint8_t zero = 0u;
+                v4_tx_hook(dst_ip_be, dst_port, &zero, 1u);
+            };
+        }
+        const uint32_t sent_now = pb.port_block.send_part(static_cast<uintptr_t>(ext_sock), done, obs);
+        pb.last_port_block_part_us = now_us;
+        stats.port_block_packets += sent_now;
+        if (done) {
+            ++stats.port_block_runs;
+        }
+        return sent_now > 0u;
     }
 
     bool send_punch_to_peer_locked(int s, PeerBridge& pb, bool need_v4, bool need_v6,
@@ -2459,10 +2598,12 @@ struct RelayClient::Impl {
                 sent_any = true;
             }
 
-            // BrawlOnline #739: after sending the IP_TTL=2 router-opener on a WAN IPv4 peer,
-            // hold the first real kPunch and low-port probes for open_router_lead_ms (100 ms)
-            // so hop-2 ICMP Time Exceeded cannot tear down an active conntrack entry.
-            const bool wait_open_lead = is_wan_v4 && waiting_ttl2_open_lead_locked(pb, now_us);
+            // BrawlOnline #739 / #1095: after sending the IP_TTL=2 router-opener on a WAN IPv4 peer
+            // (or while an early retry PortBlockOpener is draining during open_router_lead_ms),
+            // hold the first real kPunch and low-port probes so our router opens first.
+            const bool wait_open_lead =
+                (is_wan_v4 && waiting_ttl2_open_lead_locked(pb, now_us)) ||
+                waiting_early_port_block_locked(pb, now_us);
             if (!wait_open_lead) {
                 if (plan.send_low_ports && !plan.low_ports.empty()) {
                     pb.low_ports_remaining = plan.low_ports.size();
@@ -2589,6 +2730,219 @@ struct RelayClient::Impl {
                      static_cast<unsigned>(ntohs(from.sin_port)), ext_str.c_str());
     }
 
+    void handle_relay_probe_pong_locked(int ridx, const RelayPacketView& pkt, uint64_t now_us) {
+        if (ridx < 0 || static_cast<size_t>(ridx) >= relays.size()) return;
+        RelayEndpointState& rs = relays[static_cast<size_t>(ridx)];
+        if (pkt.probe_id == rs.probe_id && rs.probe_send_us != 0u &&
+            pkt.client_send_us == rs.probe_send_us) {
+            rs.last_rx_us = now_us;
+            rs.dead = false;
+            const uint64_t rtt_us = (now_us >= rs.probe_send_us) ? (now_us - rs.probe_send_us) : 0ull;
+            rs.measured_rtt_us = (rs.measured_rtt_us == 0u)
+                                     ? std::max<uint64_t>(1ull, rtt_us)
+                                     : ((3ull * rs.measured_rtt_us + rtt_us + 2ull) / 4ull);
+            rs.measured_rtt_ms =
+                static_cast<uint16_t>(std::min<uint64_t>(65534ull, (rs.measured_rtt_us + 500ull) / 1000ull));
+        }
+    }
+
+    void handle_relay_register_ack_locked(int ridx, const RelayPacketView& pkt, uint64_t now_us) {
+        if (ridx >= 0 && pkt.slot == cfg.local_slot && pkt.status == 0u) {
+            RelayEndpointState& rs = relays[static_cast<size_t>(ridx)];
+            const bool first_reg = !rs.registered;
+            const bool has_challenge = (pkt.challenge != 0u);
+            const bool challenge_updated = (has_challenge && pkt.challenge != rs.register_challenge);
+            const bool repeat_challenge_due =
+                (!first_reg && has_challenge &&
+                 (rs.last_ka_tx_us == 0u ||
+                  (now_us >= rs.last_ka_tx_us && (now_us - rs.last_ka_tx_us) >= 50'000ull)));
+            rs.registered = true;
+            rs.dead = false;
+            rs.token_expired = false;
+            rs.reg_backoff_ms = 100u;
+            rs.last_rx_us = now_us;
+            rs.last_auth_rx_us = now_us;
+            if (has_challenge) {
+                rs.register_challenge = pkt.challenge;
+            }
+            // Emit an immediate authenticated kKeepalive (echoing any return-routability challenge)
+            // both on initial registration AND whenever an unsolicited mid-match kRelayRegisterAck
+            // rotates the challenge (e.g. after a same-/24 or /64 IP rebind).
+            if (first_reg || challenge_updated || repeat_challenge_due || rs.last_ka_tx_us == 0u) {
+                send_keepalive_to_relay_locked(static_cast<size_t>(ridx), now_us);
+            }
+            if (static_cast<size_t>(ridx) == active_relay_idx) {
+                relay_registered = true;
+                stats.relay_registered = true;
+                if (!rs.is_ipv6()) {
+                    observed_ipv4_be = pkt.observed_ipv4_be;
+                    observed_port = pkt.observed_port;
+                    // Record our own router's local port stride strictly for local telemetry;
+                    // never feed local router stride into remote peer build_nat_punch_plan().
+                    if (cfg.observed_port_stride == 0 && cfg.mm_observed_port != 0u && observed_port != 0u &&
+                        observed_port != cfg.mm_observed_port) {
+                        const int32_t delta =
+                            static_cast<int32_t>(observed_port) - static_cast<int32_t>(cfg.mm_observed_port);
+                        if (delta >= -64 && delta <= 64) {
+                            cfg.observed_port_stride = delta;
+                        }
+                    }
+                }
+                if (rs.last_rtt_probe_tx_us == 0u) {
+                    send_probe_to_relay_locked(static_cast<size_t>(ridx), now_us);
+                    rs.last_rtt_probe_tx_us = now_us;
+                }
+            }
+        } else if (ridx >= 0 && pkt.slot == cfg.local_slot && pkt.status != 0u) {
+            // Explicit rejection from a configured relay (e.g. capacity full / auth mismatch).
+            // kRelayRegisterAck carries no secret relay_token on the wire, so ONLY honor a
+            // rejection while registration is actually pending for this endpoint and a
+            // kRelayRegister was sent within the last 5s (preventing off-path spoofed/stale
+            // mid-match teardown of an already-registered relay).
+            RelayEndpointState& rs = relays[static_cast<size_t>(ridx)];
+            ++stats.dropped_invalid;
+            const bool reg_pending_recently =
+                !rs.registered &&
+                rs.last_reg_tx_us != 0u &&
+                now_us >= rs.last_reg_tx_us &&
+                (now_us - rs.last_reg_tx_us) <= 5'000'000ull;
+            if (reg_pending_recently) {
+                rs.dead = true;
+                if (static_cast<size_t>(ridx) == active_relay_idx && relays.size() >= 2u) {
+                    bool has_non_dead_backup = false;
+                    for (size_t i = 0u; i < relays.size(); ++i) {
+                        if (i != active_relay_idx && !relays[i].dead) {
+                            has_non_dead_backup = true;
+                            break;
+                        }
+                    }
+                    if (has_non_dead_backup) {
+                        failover_to_backup_relay_locked(now_us);
+                    }
+                }
+            }
+        } else {
+            ++stats.dropped_invalid;
+        }
+    }
+
+    void handle_relay_data_locked(int ridx, const RelayPacketView& pkt, uint64_t now_us) {
+        if (ridx >= 0 && relay_token_valid_locked(pkt.token, now_us) &&
+            (pkt.dst_slot == cfg.local_slot || pkt.dst_slot == kRelayBroadcastSlot) &&
+            pkt.slot < cfg.num_players && pkt.slot != cfg.local_slot &&
+            peers[static_cast<size_t>(pkt.slot)].active &&
+            s4nt_sender_slot_matches(pkt.payload_ptr, pkt.payload_len, pkt.slot)) {
+            RelayEndpointState& rs = relays[static_cast<size_t>(ridx)];
+            PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
+            qos.note_rx(now_us);
+            rs.last_rx_us = now_us;
+            rs.last_auth_rx_us = now_us;
+            rs.last_peer_data_rx_us = now_us;
+            rs.dead = false;
+            pb.last_relay_data_rx_us = now_us;
+
+            // Intercept internal 16-byte S4RP end-to-end relayed RTT probes (not forwarded to bridge).
+            uint8_t s4rp_kind = 0u;
+            uint64_t s4rp_tok = 0u;
+            if (decode_s4rp_probe(pkt.payload_ptr, pkt.payload_len, s4rp_kind, s4rp_tok)) {
+                if (s4rp_kind == kS4rpKindPing) {
+                    send_relayed_e2e_probe_locked(static_cast<int>(pkt.slot), kS4rpKindPong, s4rp_tok, now_us);
+                } else if (s4rp_kind == kS4rpKindPong && pb.last_relayed_probe_token != 0u &&
+                           s4rp_tok == pb.last_relayed_probe_token && now_us >= pb.last_relayed_probe_tx_us) {
+                    record_relayed_e2e_rtt(pb, now_us - pb.last_relayed_probe_tx_us);
+                } else if ((s4rp_kind == kS4rpKindKeyOffer || s4rp_kind == kS4rpKindKeyAck) &&
+                           cfg.num_players >= 3 && s4rp_tok != 0u) {
+                    if (pb.local_pair_nonce == 0u) {
+                        pb.local_pair_nonce = draw_csprng_nonzero_u64(
+                            cfg.connect_token ^ static_cast<uint64_t>(cfg.match_id),
+                            (static_cast<uint64_t>(cfg.local_slot) << 8) | static_cast<uint64_t>(pkt.slot));
+                    }
+                    if (pb.remote_pair_nonce == 0u || pb.remote_pair_nonce == s4rp_tok) {
+                        pb.remote_pair_nonce = s4rp_tok;
+                        pb.pairwise_direct_token = derive_pairwise_token_locked(
+                            static_cast<int>(pkt.slot), pb.local_pair_nonce, pb.remote_pair_nonce);
+                    }
+                    if (s4rp_kind == kS4rpKindKeyOffer) {
+                        send_relayed_e2e_probe_locked(static_cast<int>(pkt.slot), kS4rpKindKeyAck,
+                                                      pb.local_pair_nonce, now_us);
+                    }
+                }
+                return;
+            }
+
+            // Passive S4NT kPong snooping on relayed data refines end-to-end relayed RTT with zero overhead.
+            uint64_t s4nt_pong_ts = 0u;
+            if (extract_s4nt_ping_pong_ts(pkt.payload_ptr, pkt.payload_len, 6u, s4nt_pong_ts)) {
+                for (size_t k = 0u; k < pb.relayed_s4nt_ping_wire_ts.size(); ++k) {
+                    if (pb.relayed_s4nt_ping_tx_us[k] != 0u &&
+                        pb.relayed_s4nt_ping_wire_ts[k] == s4nt_pong_ts &&
+                        now_us >= pb.relayed_s4nt_ping_tx_us[k]) {
+                        record_relayed_e2e_rtt(pb, now_us - pb.relayed_s4nt_ping_tx_us[k]);
+                        pb.relayed_s4nt_ping_tx_us[k] = 0u;
+                        break;
+                    }
+                }
+            }
+
+            ++stats.relay_rx_packets;
+            if (pkt.dst_slot == cfg.local_slot) {
+                pb.last_unicast_relay_data_rx_us = now_us;
+            }
+            if (LoopWatch* lw = loop_watch.load(std::memory_order_acquire)) {
+                lw->record_net_rx(now_us);
+            }
+            {
+                int disc_slot = -1;
+                if (extract_s4nt_disconnect_slot(pkt.payload_ptr, pkt.payload_len, pkt.slot, disc_slot)) {
+                    if (disc_slot >= 0 && disc_slot < cfg.num_players && disc_slot != cfg.local_slot) {
+                        peers[static_cast<size_t>(disc_slot)].disconnected = true;
+                    }
+                    if (disc_slot != static_cast<int>(pkt.slot)) {
+                        pb.disconnected = false;
+                    }
+                } else {
+                    pb.disconnected = false;
+                }
+            }
+
+            // In mixed-route 3P-8P matches where a peer already has a healthy fresh direct path,
+            // suppress redundant 0xFF broadcast echoes from that peer while keeping instant fallback.
+            bool skip_redundant_bcast = false;
+            if (pkt.dst_slot == kRelayBroadcastSlot) {
+                const bool fresh_v4 = (pb.route == RelayRouteKind::kDirectP2P) && pb.direct_ready &&
+                                      pb.last_direct_rx_us != 0u && now_us >= pb.last_direct_rx_us &&
+                                      (now_us - pb.last_direct_rx_us) < 250'000ull;
+                const bool fresh_v6 = (pb.route == RelayRouteKind::kDirectIPv6) && pb.direct6_ready &&
+                                      pb.last_direct6_rx_us != 0u && now_us >= pb.last_direct6_rx_us &&
+                                      (now_us - pb.last_direct6_rx_us) < 250'000ull;
+                skip_redundant_bcast = fresh_v4 || fresh_v6;
+            }
+            if (!skip_redundant_bcast) {
+                deliver_to_bridge_locked(static_cast<int>(pkt.slot), pkt.payload_ptr, pkt.payload_len);
+            }
+
+            // Peer-driven fast failover alignment: track peer data RX separately from
+            // relay control acks (kProbePong / kRelayRegisterAck) so an asymmetric
+            // partition where Relay 0 still answers our pings cannot block failover!
+            if (static_cast<size_t>(ridx) != active_relay_idx && relays.size() >= 2u) {
+                const RelayEndpointState& cur = relays[active_relay_idx];
+                const uint64_t half_quiet_us =
+                    uint64_t(std::max<uint32_t>(250u, cfg.relay_failover_quiet_ms)) * 500ull;
+                const uint64_t cur_data_ref_us =
+                    (cur.last_peer_data_rx_us != 0u) ? cur.last_peer_data_rx_us : cur.active_since_us;
+                const bool cur_data_silent =
+                    !cur.registered ||
+                    (cur_data_ref_us != 0u && now_us >= cur_data_ref_us &&
+                     (now_us - cur_data_ref_us) >= half_quiet_us);
+                if (cur_data_silent && rs.registered) {
+                    promote_relay_locked(static_cast<size_t>(ridx), now_us, /*keep_peer_data_rx=*/true);
+                }
+            }
+        } else {
+            ++stats.dropped_invalid;
+        }
+    }
+
     void process_inbound_v4_datagram_locked(const uint8_t* data,
                                             size_t len,
                                             const sockaddr_in& from,
@@ -2607,21 +2961,7 @@ struct RelayClient::Impl {
         }
 
         if (pkt.type == RelayMsgType::kProbePong) {
-            const int ridx = find_relay_index_locked(from);
-            if (ridx >= 0) {
-                RelayEndpointState& rs = relays[static_cast<size_t>(ridx)];
-                if (pkt.probe_id == rs.probe_id && rs.probe_send_us != 0u &&
-                    pkt.client_send_us == rs.probe_send_us) {
-                    rs.last_rx_us = now_us;
-                    rs.dead = false;
-                    const uint64_t rtt_us = (now_us >= rs.probe_send_us) ? (now_us - rs.probe_send_us) : 0ull;
-                    rs.measured_rtt_us = (rs.measured_rtt_us == 0u)
-                                             ? std::max<uint64_t>(1ull, rtt_us)
-                                             : ((3ull * rs.measured_rtt_us + rtt_us + 2ull) / 4ull);
-                    rs.measured_rtt_ms =
-                        static_cast<uint16_t>(std::min<uint64_t>(65534ull, (rs.measured_rtt_us + 500ull) / 1000ull));
-                }
-            }
+            handle_relay_probe_pong_locked(find_relay_index_locked(from), pkt, now_us);
             return;
         }
 
@@ -2632,83 +2972,7 @@ struct RelayClient::Impl {
 
         switch (pkt.type) {
         case RelayMsgType::kRelayRegisterAck: {
-            const int ridx = find_relay_index_locked(from);
-            if (ridx >= 0 && pkt.slot == cfg.local_slot && pkt.status == 0u) {
-                RelayEndpointState& rs = relays[static_cast<size_t>(ridx)];
-                const bool first_reg = !rs.registered;
-                const bool has_challenge = (pkt.challenge != 0u);
-                const bool challenge_updated = (has_challenge && pkt.challenge != rs.register_challenge);
-                const bool repeat_challenge_due =
-                    (!first_reg && has_challenge &&
-                     (rs.last_ka_tx_us == 0u ||
-                      (now_us >= rs.last_ka_tx_us && (now_us - rs.last_ka_tx_us) >= 50'000ull)));
-                rs.registered = true;
-                rs.dead = false;
-                rs.last_rx_us = now_us;
-                rs.last_auth_rx_us = now_us;
-                if (has_challenge) {
-                    rs.register_challenge = pkt.challenge;
-                }
-                // Emit an immediate authenticated kKeepalive (echoing any return-routability challenge)
-                // both on initial registration AND whenever an unsolicited mid-match kRelayRegisterAck
-                // rotates the challenge (e.g. after a same-/24 or /64 IP rebind).
-                if (first_reg || challenge_updated || repeat_challenge_due || rs.last_ka_tx_us == 0u) {
-                    send_keepalive_to_relay_locked(static_cast<size_t>(ridx), now_us);
-                }
-                if (static_cast<size_t>(ridx) == active_relay_idx) {
-                    relay_registered = true;
-                    stats.relay_registered = true;
-                    observed_ipv4_be = pkt.observed_ipv4_be;
-                    observed_port = pkt.observed_port;
-                    // Record our own router's local port stride strictly for local telemetry;
-                    // never feed local router stride into remote peer build_nat_punch_plan().
-                    if (cfg.observed_port_stride == 0 && cfg.mm_observed_port != 0u && observed_port != 0u &&
-                        observed_port != cfg.mm_observed_port) {
-                        const int32_t delta =
-                            static_cast<int32_t>(observed_port) - static_cast<int32_t>(cfg.mm_observed_port);
-                        if (delta >= -64 && delta <= 64) {
-                            cfg.observed_port_stride = delta;
-                        }
-                    }
-                    if (rs.last_rtt_probe_tx_us == 0u) {
-                        send_probe_to_relay_locked(static_cast<size_t>(ridx), now_us);
-                        rs.last_rtt_probe_tx_us = now_us;
-                    }
-                }
-            } else if (ridx >= 0 && pkt.slot == cfg.local_slot && pkt.status != 0u) {
-                // Explicit rejection from a configured relay (e.g. capacity full / auth mismatch).
-                // kRelayRegisterAck carries no secret relay_token on the wire, so ONLY honor a
-                // rejection while registration is actually pending for this endpoint and a
-                // kRelayRegister was sent within the last 5s (preventing off-path spoofed/stale
-                // mid-match teardown of an already-registered relay).
-                RelayEndpointState& rs = relays[static_cast<size_t>(ridx)];
-                ++stats.dropped_invalid;
-                const bool reg_pending_recently =
-                    !rs.registered &&
-                    rs.last_reg_tx_us != 0u &&
-                    now_us >= rs.last_reg_tx_us &&
-                    (now_us - rs.last_reg_tx_us) <= 5'000'000ull;
-                if (reg_pending_recently) {
-                    rs.dead = true;
-                    if (static_cast<size_t>(ridx) == active_relay_idx && relays.size() >= 2u) {
-                        // Only trigger immediate failover when another non-dead backup relay exists;
-                        // if all relays rejected, leave dead=true so the periodic retry timer
-                        // handles recovery with bounded backoff (zero UDP register/reject ping-pong).
-                        bool has_non_dead_backup = false;
-                        for (size_t i = 0u; i < relays.size(); ++i) {
-                            if (i != active_relay_idx && !relays[i].dead) {
-                                has_non_dead_backup = true;
-                                break;
-                            }
-                        }
-                        if (has_non_dead_backup) {
-                            failover_to_backup_relay_locked(now_us);
-                        }
-                    }
-                }
-            } else {
-                ++stats.dropped_invalid;
-            }
+            handle_relay_register_ack_locked(find_relay_index_locked(from), pkt, now_us);
             break;
         }
 
@@ -2881,6 +3145,7 @@ struct RelayClient::Impl {
                         pb.last_direct_rx_us = now_us;
                         qos.track_dest_v4(from);
                     }
+                    pb.last_direct_data_rx_us = now_us;
                     ++pb.direct_rx_consec;
                     if (pb.seen_peer_punch_ack || pb.direct_rx_consec >= 2u) {
                         pb.direct_ready = true;
@@ -2936,120 +3201,7 @@ struct RelayClient::Impl {
         }
 
         case RelayMsgType::kRelayData: {
-            const int ridx = find_relay_index_locked(from);
-            if (ridx >= 0 && relay_token_valid_locked(pkt.token, now_us) &&
-                (pkt.dst_slot == cfg.local_slot || pkt.dst_slot == kRelayBroadcastSlot) &&
-                pkt.slot < cfg.num_players && pkt.slot != cfg.local_slot &&
-                peers[static_cast<size_t>(pkt.slot)].active &&
-                s4nt_sender_slot_matches(pkt.payload_ptr, pkt.payload_len, pkt.slot)) {
-                RelayEndpointState& rs = relays[static_cast<size_t>(ridx)];
-                PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
-                qos.note_rx(now_us);
-                rs.last_rx_us = now_us;
-                rs.last_auth_rx_us = now_us;
-                rs.last_peer_data_rx_us = now_us;
-                rs.dead = false;
-
-                // Intercept internal 16-byte S4RP end-to-end relayed RTT probes (not forwarded to bridge).
-                uint8_t s4rp_kind = 0u;
-                uint64_t s4rp_tok = 0u;
-                if (decode_s4rp_probe(pkt.payload_ptr, pkt.payload_len, s4rp_kind, s4rp_tok)) {
-                    if (s4rp_kind == kS4rpKindPing) {
-                        send_relayed_e2e_probe_locked(static_cast<int>(pkt.slot), kS4rpKindPong, s4rp_tok, now_us);
-                    } else if (s4rp_kind == kS4rpKindPong && pb.last_relayed_probe_token != 0u &&
-                               s4rp_tok == pb.last_relayed_probe_token && now_us >= pb.last_relayed_probe_tx_us) {
-                        record_relayed_e2e_rtt(pb, now_us - pb.last_relayed_probe_tx_us);
-                    } else if ((s4rp_kind == kS4rpKindKeyOffer || s4rp_kind == kS4rpKindKeyAck) &&
-                               cfg.num_players >= 3 && s4rp_tok != 0u) {
-                        if (pb.local_pair_nonce == 0u) {
-                            pb.local_pair_nonce = draw_csprng_nonzero_u64(
-                                cfg.connect_token ^ static_cast<uint64_t>(cfg.match_id),
-                                (static_cast<uint64_t>(cfg.local_slot) << 8) | static_cast<uint64_t>(pkt.slot));
-                        }
-                        if (pb.remote_pair_nonce == 0u || pb.remote_pair_nonce == s4rp_tok) {
-                            pb.remote_pair_nonce = s4rp_tok;
-                            pb.pairwise_direct_token = derive_pairwise_token_locked(
-                                static_cast<int>(pkt.slot), pb.local_pair_nonce, pb.remote_pair_nonce);
-                        }
-                        if (s4rp_kind == kS4rpKindKeyOffer) {
-                            send_relayed_e2e_probe_locked(static_cast<int>(pkt.slot), kS4rpKindKeyAck,
-                                                          pb.local_pair_nonce, now_us);
-                        }
-                    }
-                    break;
-                }
-
-                // Passive S4NT kPong snooping on relayed data refines end-to-end relayed RTT with zero overhead.
-                uint64_t s4nt_pong_ts = 0u;
-                if (extract_s4nt_ping_pong_ts(pkt.payload_ptr, pkt.payload_len, 6u, s4nt_pong_ts)) {
-                    for (size_t k = 0u; k < pb.relayed_s4nt_ping_wire_ts.size(); ++k) {
-                        if (pb.relayed_s4nt_ping_tx_us[k] != 0u &&
-                            pb.relayed_s4nt_ping_wire_ts[k] == s4nt_pong_ts &&
-                            now_us >= pb.relayed_s4nt_ping_tx_us[k]) {
-                            record_relayed_e2e_rtt(pb, now_us - pb.relayed_s4nt_ping_tx_us[k]);
-                            pb.relayed_s4nt_ping_tx_us[k] = 0u;
-                            break;
-                        }
-                    }
-                }
-
-                ++stats.relay_rx_packets;
-                if (pkt.dst_slot == cfg.local_slot) {
-                    pb.last_unicast_relay_data_rx_us = now_us;
-                }
-                if (LoopWatch* lw = loop_watch.load(std::memory_order_acquire)) {
-                    lw->record_net_rx(now_us);
-                }
-                {
-                    int disc_slot = -1;
-                    if (extract_s4nt_disconnect_slot(pkt.payload_ptr, pkt.payload_len, pkt.slot, disc_slot)) {
-                        if (disc_slot >= 0 && disc_slot < cfg.num_players && disc_slot != cfg.local_slot) {
-                            peers[static_cast<size_t>(disc_slot)].disconnected = true;
-                        }
-                        if (disc_slot != static_cast<int>(pkt.slot)) {
-                            pb.disconnected = false;
-                        }
-                    } else {
-                        pb.disconnected = false;
-                    }
-                }
-
-                // In mixed-route 3P-8P matches where a peer already has a healthy fresh direct path,
-                // suppress redundant 0xFF broadcast echoes from that peer while keeping instant fallback.
-                bool skip_redundant_bcast = false;
-                if (pkt.dst_slot == kRelayBroadcastSlot) {
-                    const bool fresh_v4 = (pb.route == RelayRouteKind::kDirectP2P) && pb.direct_ready &&
-                                          pb.last_direct_rx_us != 0u && now_us >= pb.last_direct_rx_us &&
-                                          (now_us - pb.last_direct_rx_us) < 250'000ull;
-                    const bool fresh_v6 = (pb.route == RelayRouteKind::kDirectIPv6) && pb.direct6_ready &&
-                                          pb.last_direct6_rx_us != 0u && now_us >= pb.last_direct6_rx_us &&
-                                          (now_us - pb.last_direct6_rx_us) < 250'000ull;
-                    skip_redundant_bcast = fresh_v4 || fresh_v6;
-                }
-                if (!skip_redundant_bcast) {
-                    deliver_to_bridge_locked(static_cast<int>(pkt.slot), pkt.payload_ptr, pkt.payload_len);
-                }
-
-                // Peer-driven fast failover alignment: track peer data RX separately from
-                // relay control acks (kProbePong / kRelayRegisterAck) so an asymmetric
-                // partition where Relay 0 still answers our pings cannot block failover!
-                if (static_cast<size_t>(ridx) != active_relay_idx && relays.size() >= 2u) {
-                    const RelayEndpointState& cur = relays[active_relay_idx];
-                    const uint64_t half_quiet_us =
-                        uint64_t(std::max<uint32_t>(250u, cfg.relay_failover_quiet_ms)) * 500ull;
-                    const uint64_t cur_data_ref_us =
-                        (cur.last_peer_data_rx_us != 0u) ? cur.last_peer_data_rx_us : cur.active_since_us;
-                    const bool cur_data_silent =
-                        !cur.registered ||
-                        (cur_data_ref_us != 0u && now_us >= cur_data_ref_us &&
-                         (now_us - cur_data_ref_us) >= half_quiet_us);
-                    if (cur_data_silent && rs.registered) {
-                        promote_relay_locked(static_cast<size_t>(ridx), now_us, /*keep_peer_data_rx=*/true);
-                    }
-                }
-            } else {
-                ++stats.dropped_invalid;
-            }
+            handle_relay_data_locked(find_relay_index_locked(from), pkt, now_us);
             break;
         }
 
@@ -3068,7 +3220,27 @@ struct RelayClient::Impl {
         if (len == 1u && data[0] == 0u) return;
 
         RelayPacketView pkt{};
-        if (!decode_relay_packet_view(data, len, pkt) || pkt.match_id != cfg.match_id) {
+        if (!decode_relay_packet_view(data, len, pkt)) {
+            ++stats.dropped_invalid;
+            return;
+        }
+        if (pkt.type == RelayMsgType::kProbePong) {
+            handle_relay_probe_pong_locked(find_relay_index_v6_locked(from6), pkt, now_us);
+            return;
+        }
+        if (pkt.match_id != cfg.match_id) {
+            ++stats.dropped_invalid;
+            return;
+        }
+        if (pkt.type == RelayMsgType::kRelayRegisterAck) {
+            handle_relay_register_ack_locked(find_relay_index_v6_locked(from6), pkt, now_us);
+            return;
+        }
+        if (pkt.type == RelayMsgType::kRelayData) {
+            handle_relay_data_locked(find_relay_index_v6_locked(from6), pkt, now_us);
+            return;
+        }
+        if (cfg.policy == RelayPolicy::kRelayOnly) {
             ++stats.dropped_invalid;
             return;
         }
@@ -3184,6 +3356,7 @@ struct RelayClient::Impl {
             qos.note_rx(now_us);
             pb.direct6_addr = from6;
             pb.last_direct6_rx_us = now_us;
+            pb.last_direct6_data_rx_us = now_us;
             qos.track_dest_v6(from6);
             ++pb.direct6_rx_consec;
             if (pb.seen_peer_punch6_ack || pb.direct6_rx_consec >= 2u) {
@@ -3246,26 +3419,46 @@ struct RelayClient::Impl {
             // 1a. Active relay registration or liveness check + backup failover.
             {
                 RelayEndpointState& active = relays[active_relay_idx];
+                const bool token_expired = is_relay_token_expired_locked();
+                if (token_expired) {
+                    active.token_expired = true;
+                }
                 if (!active.registered) {
-                    if (active.last_reg_tx_us == 0u ||
-                        (now_us >= active.last_reg_tx_us && (now_us - active.last_reg_tx_us) >= 100'000ull)) {
-                        send_register_to_relay_locked(active_relay_idx, now_us);
+                    if (!token_expired) {
+                        const uint64_t retry_us = uint64_t(std::clamp<uint32_t>(active.reg_backoff_ms, 100u, 5000u)) * 1000ull;
+                        if (active.last_reg_tx_us == 0u ||
+                            (now_us >= active.last_reg_tx_us && (now_us - active.last_reg_tx_us) >= retry_us)) {
+                            const bool is_retry = (active.last_reg_tx_us != 0u);
+                            send_register_to_relay_locked(active_relay_idx, now_us);
+                            if (is_retry) {
+                                active.reg_backoff_ms = next_reg_backoff_ms(active.reg_backoff_ms);
+                            }
+                        }
                     }
-                    if (relays.size() >= 2u && active.active_since_us != 0u && now_us >= active.active_since_us &&
+                    if (!token_expired && relays.size() >= 2u && active.active_since_us != 0u &&
+                        now_us >= active.active_since_us &&
                         (now_us - active.active_since_us) >= reg_timeout_us) {
                         active.dead = true;
                         failover_to_backup_relay_locked(now_us);
                     }
                 } else {
+                    const bool any_relayed_peer = has_active_relayed_peer_locked();
+                    // Standby (healthy direct P2P) vs active-relay liveness cadence:
+                    // Standby sends lightweight kKeepalive every 15s and kProbePing every 10s,
+                    // gating silence rereg at 15s instead of 400ms (eliminates >95% control storm).
+                    // Active relay sends kKeepalive every 1s and kProbePing at <= (2/5)*quiet_us
+                    // so healthy relays refresh last_rx_us cleanly before silence rereg at (2/3)*quiet_us.
+                    const uint64_t ka_iv_us = any_relayed_peer ? 1'000'000ull : 15'000'000ull;
+                    const uint64_t probe_iv_us = any_relayed_peer
+                                                     ? std::min<uint64_t>(1'000'000ull, std::max<uint64_t>(100'000ull, (quiet_us * 2u) / 5u))
+                                                     : 10'000'000ull;
                     if (active.last_ka_tx_us == 0u ||
-                        (now_us >= active.last_ka_tx_us && (now_us - active.last_ka_tx_us) >= 1'000'000ull)) {
+                        (now_us >= active.last_ka_tx_us && (now_us - active.last_ka_tx_us) >= ka_iv_us)) {
                         send_keepalive_to_relay_locked(active_relay_idx, now_us);
                     }
-                    // Periodically measure active relay RTT and per-peer end-to-end relayed RTT
-                    // so Relay -> Direct P2P upgrade compares true 2-leg end-to-end latencies.
                     if (active.last_rtt_probe_tx_us == 0u ||
                         (now_us >= active.last_rtt_probe_tx_us &&
-                         (now_us - active.last_rtt_probe_tx_us) >= 2'000'000ull)) {
+                         (now_us - active.last_rtt_probe_tx_us) >= probe_iv_us)) {
                         send_probe_to_relay_locked(active_relay_idx, now_us);
                         active.last_rtt_probe_tx_us = now_us;
                     }
@@ -3286,10 +3479,10 @@ struct RelayClient::Impl {
                             }
                         }
                         if (pb.route != RelayRouteKind::kRegionalRelay) continue;
-                        const uint64_t probe_iv_us = (pb.relayed_e2e_rtt_samples < 2u) ? 250'000ull : 1'500'000ull;
+                        const uint64_t e2e_probe_iv_us = (pb.relayed_e2e_rtt_samples < 2u) ? 250'000ull : 1'500'000ull;
                         if (pb.last_relayed_probe_tx_us == 0u ||
                             (now_us >= pb.last_relayed_probe_tx_us &&
-                             (now_us - pb.last_relayed_probe_tx_us) >= probe_iv_us)) {
+                             (now_us - pb.last_relayed_probe_tx_us) >= e2e_probe_iv_us)) {
                             const uint64_t tok = (now_us != 0u) ? now_us : 1ull;
                             pb.last_relayed_probe_tx_us = now_us;
                             pb.last_relayed_probe_token = tok;
@@ -3297,12 +3490,18 @@ struct RelayClient::Impl {
                         }
                     }
                     bool failed_over = false;
-                    const uint64_t probe_spacing_us = std::max<uint64_t>(80'000ull, quiet_us / 4u);
+                    const uint64_t liveness_silence_us = any_relayed_peer ? ((quiet_us * 2u) / 3u) : 15'000'000ull;
+                    const uint64_t liveness_failover_us = any_relayed_peer ? quiet_us : std::max<uint64_t>(quiet_us, 25'000'000ull);
+                    const uint64_t probe_spacing_us = any_relayed_peer
+                                                          ? std::max<uint64_t>(80'000ull, quiet_us / 4u)
+                                                          : 10'000'000ull;
                     const auto send_liveness_rereg = [&]() {
                         if (active.last_liveness_tx_us == 0u ||
                             (now_us >= active.last_liveness_tx_us &&
                              (now_us - active.last_liveness_tx_us) >= probe_spacing_us)) {
-                            send_register_to_relay_locked(active_relay_idx, now_us);
+                            if (!token_expired) {
+                                send_register_to_relay_locked(active_relay_idx, now_us);
+                            }
                             send_probe_to_relay_locked(active_relay_idx, now_us);
                             active.last_liveness_tx_us = now_us;
                         }
@@ -3312,12 +3511,12 @@ struct RelayClient::Impl {
                     // silence instead of deadlocking) and multi-relay (proactively probes then fails over).
                     if (active.last_rx_us != 0u && now_us > active.last_rx_us) {
                         const uint64_t silence_us = now_us - active.last_rx_us;
-                        if (relays.size() >= 2u && silence_us >= quiet_us) {
+                        if (relays.size() >= 2u && silence_us >= liveness_failover_us) {
                             active.dead = true;
                             active.registered = false;
                             failover_to_backup_relay_locked(now_us);
                             failed_over = true;
-                        } else if (silence_us >= quiet_us / 3u) {
+                        } else if (silence_us >= liveness_silence_us) {
                             send_liveness_rereg();
                         }
                     }
@@ -3326,7 +3525,7 @@ struct RelayClient::Impl {
                     // peer data (e.g. after same-/24 IP rebind cleared server confirmation), and
                     // stale peer_data timestamps MUST NOT falsely mark a healthy relay dead when
                     // no active peer is routed via relay.
-                    if (!failed_over && has_active_relayed_peer_locked()) {
+                    if (!failed_over && any_relayed_peer) {
                         const uint64_t data_ref_us =
                             (active.last_peer_data_rx_us != 0u) ? active.last_peer_data_rx_us : active.active_since_us;
                         const bool data_tx_active =
@@ -3351,17 +3550,29 @@ struct RelayClient::Impl {
             }
 
             // 1b. Pre-warm backup relays so mid-match failover completes in 0 RTT.
+            const bool backup_token_expired = is_relay_token_expired_locked();
             for (size_t i = 0u; i < relays.size(); ++i) {
                 if (i == active_relay_idx) continue;
                 RelayEndpointState& bk = relays[i];
+                if (backup_token_expired) {
+                    bk.token_expired = true;
+                }
                 if (!bk.registered) {
-                    const uint64_t retry_us = bk.dead ? 2'000'000ull : 250'000ull;
-                    if (bk.last_reg_tx_us == 0u ||
-                        (now_us >= bk.last_reg_tx_us && (now_us - bk.last_reg_tx_us) >= retry_us)) {
-                        send_register_to_relay_locked(i, now_us);
+                    if (!backup_token_expired) {
+                        const uint64_t retry_us =
+                            bk.dead ? 5'000'000ull
+                                    : (uint64_t(std::clamp<uint32_t>(bk.reg_backoff_ms, 250u, 5000u)) * 1000ull);
+                        if (bk.last_reg_tx_us == 0u ||
+                            (now_us >= bk.last_reg_tx_us && (now_us - bk.last_reg_tx_us) >= retry_us)) {
+                            const bool is_retry = (bk.last_reg_tx_us != 0u);
+                            send_register_to_relay_locked(i, now_us);
+                            if (is_retry) {
+                                bk.reg_backoff_ms = next_reg_backoff_ms(bk.reg_backoff_ms);
+                            }
+                        }
                     }
                 } else if (bk.last_ka_tx_us == 0u ||
-                           (now_us >= bk.last_ka_tx_us && (now_us - bk.last_ka_tx_us) >= 3'000'000ull)) {
+                           (now_us >= bk.last_ka_tx_us && (now_us - bk.last_ka_tx_us) >= 15'000'000ull)) {
                     send_keepalive_to_relay_locked(i, now_us);
                 }
             }
@@ -3386,9 +3597,19 @@ struct RelayClient::Impl {
                         dslite_just_released = true;
                     }
                     pb.dslite_hold_active = holding_dslite;
+                    if (!pb.direct_ready && !pb.direct6_ready && pb.port_block.active() && !pb.port_block.done()) {
+                        if (pb.early_port_block) {
+                            (void)pump_port_block_locked(pb, now_us, 10'000ull);
+                            if (!pb.port_block.done()) have_paced_queue = true;
+                        } else if (now_us >= open_us + uint64_t(kPortBlockAfterMs) * 1000ull) {
+                            (void)pump_port_block_locked(pb, now_us, 25'000ull);
+                            if (!pb.port_block.done()) have_paced_queue = true;
+                        }
+                    }
                     if (!pb.direct_ready && pb.has_ext_candidate &&
                         (pb.low_ports_remaining > 0u ||
                          waiting_ttl2_open_lead_locked(pb, now_us) ||
+                         waiting_early_port_block_locked(pb, now_us) ||
                          (pb.v4_punch_attempts >= 2u && cfg.enable_port_stride_prediction &&
                           !is_loopback_ipv4_addr(pb.ext_candidate.sin_addr.s_addr) &&
                           !is_rfc1918_lan_ipv4_addr(pb.ext_candidate.sin_addr.s_addr)))) {
@@ -3447,24 +3668,38 @@ struct RelayClient::Impl {
                         continue;
                     }
                     if (now_us >= pb.next_bg_punch_us) {
-                        const bool draining_low_ports = (pb.low_ports_remaining > 0u);
+                        const bool draining_port_block = (!pb.direct_ready && !pb.direct6_ready &&
+                                                          pb.port_block.active() && !pb.port_block.done());
+                        if (draining_port_block) {
+                            (void)pump_port_block_locked(pb, now_us, 25'000ull);
+                        }
+                        const bool cooldown_passed =
+                            (pb.last_failover_to_relay_us == 0u) ||
+                            (now_us >= pb.last_failover_to_relay_us &&
+                             (now_us - pb.last_failover_to_relay_us) >=
+                                 uint64_t(cfg.direct_reupgrade_cooldown_ms) * 1000ull);
                         bool bg_low_ports_due = false;
                         bool bg_allow_ttl2 = false;
-                        if (!draining_low_ports) {
+                        if (pb.bg_ttl2_reopen_pending && cooldown_passed && !draining_port_block) {
+                            // Prioritize fresh TTL=2 + PortBlock reopen on the first mid-match
+                            // upgrade attempt instead of deferring behind stale initial low-port queues.
+                            pb.low_ports_remaining = 0u;
+                            pb.ttl2_opener_sent = false;
+                            pb.ttl2_opener_sent_us = 0u;
+                            bg_allow_ttl2 = true;
+                            if (pb.bg_port_block_pending && pb.has_ext_candidate && !cfg.carrier_changed_port_dslite) {
+                                pb.bg_port_block_pending = false;
+                                pb.port_block.reset(pb.ext_candidate.sin_addr.s_addr,
+                                                    ntohs(pb.ext_candidate.sin_port),
+                                                    cfg.allow_loopback_port_block_for_test);
+                                pb.last_port_block_part_us = 0u;
+                                (void)pump_port_block_locked(pb, now_us, 25'000ull);
+                            }
+                        } else if (pb.low_ports_remaining == 0u && !draining_port_block) {
                             ++pb.bg_punch_count;
                             // Re-trigger PunchLowPorts (1024..1031) every 3rd mid-match upgrade probe
                             // (BrawlOnline #115) so CGNAT/low-port peers can hot-upgrade off SM4R.
                             bg_low_ports_due = ((pb.bg_punch_count % 3u) == 0u);
-                            const bool cooldown_passed =
-                                (pb.last_failover_to_relay_us == 0u) ||
-                                (now_us >= pb.last_failover_to_relay_us &&
-                                 (now_us - pb.last_failover_to_relay_us) >=
-                                     uint64_t(cfg.direct_reupgrade_cooldown_ms) * 1000ull);
-                            if (pb.bg_ttl2_reopen_pending && cooldown_passed) {
-                                pb.ttl2_opener_sent = false;
-                                pb.ttl2_opener_sent_us = 0u;
-                                bg_allow_ttl2 = true;
-                            }
                         }
                         const bool sent = send_punch_to_peer_locked(
                             s, pb, need_v4, need_v6, bg_low_ports_due, bg_allow_ttl2, now_us, sent_any_low_ports);
@@ -3472,6 +3707,8 @@ struct RelayClient::Impl {
                         if (waiting_ttl2_open_lead_locked(pb, now_us)) {
                             // Fire the follow-up real kPunch right after open_router_lead_ms (100 ms).
                             pb.next_bg_punch_us = pb.ttl2_opener_sent_us + uint64_t(cfg.open_router_lead_ms) * 1000ull;
+                        } else if (!pb.direct_ready && !pb.direct6_ready && pb.port_block.active() && !pb.port_block.done()) {
+                            pb.next_bg_punch_us = now_us + 25'000ull;
                         } else if (pb.low_ports_remaining > 0u) {
                             // Pace the remaining 1024..1031 low-port probes at 20 ms without accelerating backoff.
                             pb.next_bg_punch_us = now_us + 20'000ull;
@@ -3598,8 +3835,8 @@ struct RelayClient::Impl {
             process_inbound_v4_datagram_locked(buf.data(), static_cast<size_t>(n), from, now_us, tx_wire, tx_len);
         }
 
-        // 4b. Drain external IPv6 UDP socket (direct P2P IPv6 punch, path probe, keepalive, and direct data).
-        if (ext_sock6 != kBadSock && cfg.policy != RelayPolicy::kRelayOnly) {
+        // 4b. Drain external IPv6 UDP socket (direct P2P IPv6 AND/OR IPv6 regional relay backup).
+        if (ext_sock6 != kBadSock && (cfg.policy != RelayPolicy::kRelayOnly || has_v6_relay_locked())) {
             for (int iter = 0; iter < 128; ++iter) {
                 sockaddr_in6 from6{};
                 SockLen flen = sizeof(from6);
@@ -3788,6 +4025,7 @@ bool RelayClient::open(const RelayConfig& cfg, std::string& err) {
     impl_->bridge_batch_deadline_us = 0u;
     impl_->active_relay_idx = 0u;
     impl_->relay_registered = false;
+    impl_->menu_load_grace = false;
     impl_->observed_ipv4_be = 0u;
     impl_->observed_port = 0u;
     impl_->prev_relay_token = 0u;
@@ -3809,8 +4047,32 @@ bool RelayClient::open(const RelayConfig& cfg, std::string& err) {
     auto add_relay_candidate = [&](const std::string& host, uint16_t port, const std::string& region,
                                    bool required) -> bool {
         if (host.empty() || port == 0u) return !required;
-        sockaddr_in addr{};
+        const std::string clean_host = udp::strip_ipv6_brackets(host);
+        const bool is_v6_literal = (clean_host.find(':') != std::string::npos);
         std::string rerr;
+        if (is_v6_literal) {
+            sockaddr_in6 addr6{};
+            if (!resolve_ipv6(clean_host, port, addr6, rerr)) {
+                if (required) {
+                    err = rerr;
+                    return false;
+                }
+                return true;
+            }
+            for (const auto& existing : impl_->relays) {
+                if (existing.is_ipv6() && sockaddr_ipv6_equal(existing.addr_v6(), addr6)) return true;
+            }
+            Impl::RelayEndpointState st{};
+            st.region_id = region;
+            st.family = AF_INET6;
+            std::memcpy(&st.addr, &addr6, sizeof(addr6));
+            st.port = port;
+            impl_->relays.push_back(std::move(st));
+            ++ipv6_target_count;
+            if (!is_loopback_sockaddr6(addr6)) all_ipv6_loopback = false;
+            return true;
+        }
+        sockaddr_in addr{};
         if (!resolve_ipv4(host, port, addr, rerr)) {
             if (required) {
                 err = rerr;
@@ -3819,11 +4081,12 @@ bool RelayClient::open(const RelayConfig& cfg, std::string& err) {
             return true;
         }
         for (const auto& existing : impl_->relays) {
-            if (udp::sockaddr_ipv4_equal(existing.addr, addr)) return true;
+            if (!existing.is_ipv6() && udp::sockaddr_ipv4_equal(existing.addr_v4(), addr)) return true;
         }
         Impl::RelayEndpointState st{};
         st.region_id = region;
-        st.addr = addr;
+        st.family = AF_INET;
+        std::memcpy(&st.addr, &addr, sizeof(addr));
         st.port = port;
         impl_->relays.push_back(std::move(st));
         ++target_count;
@@ -3859,6 +4122,8 @@ bool RelayClient::open(const RelayConfig& cfg, std::string& err) {
             pb.peer_port_stride = std::clamp<int32_t>(target.peer_port_stride, -64, 64);
             pb.hold_peer_first_v4 = cfg.carrier_changed_port_dslite || target.hold_peer_first_v4;
             pb.allow_vpn_lan = target.allow_vpn_lan;
+            pb.peer_port_changed = target.peer_port_changed;
+            pb.early_port_block = target.peer_port_changed && target.early_port_block;
             std::string perr;
             if (!target.external_host.empty() && target.external_port != 0u) {
                 pb.has_ext_candidate = resolve_ipv4(target.external_host, target.external_port, pb.ext_candidate, perr);
@@ -3867,6 +4132,21 @@ bool RelayClient::open(const RelayConfig& cfg, std::string& err) {
                     if (!is_loopback_ipv4_be(pb.ext_candidate.sin_addr.s_addr)) {
                         all_loopback = false;
                         if (first_wan_target_be == 0u) first_wan_target_be = pb.ext_candidate.sin_addr.s_addr;
+                    }
+                    // BrawlOnline #1095: arm aligned 1024-port block opener for WAN peers whose
+                    // NAT changes ports (strictly skipped on loopback/LAN/same-NAT/DS-Lite/kRelayOnly).
+                    const uint32_t ext_ip = pb.ext_candidate.sin_addr.s_addr;
+                    const bool same_nat =
+                        (cfg.mm_observed_ipv4_be != 0u && ext_ip == cfg.mm_observed_ipv4_be);
+                    const bool wan_eligible =
+                        cfg.allow_loopback_port_block_for_test ||
+                        (!is_loopback_ipv4_addr(ext_ip) && !is_rfc1918_lan_ipv4_addr(ext_ip) && !same_nat);
+                    if (pb.peer_port_changed && !cfg.carrier_changed_port_dslite && wan_eligible) {
+                        pb.port_block.reset(ext_ip, target.external_port, cfg.allow_loopback_port_block_for_test);
+                    } else {
+                        pb.peer_port_changed = false;
+                        pb.early_port_block = false;
+                        pb.port_block.clear();
                     }
                 }
             }
@@ -3903,9 +4183,14 @@ bool RelayClient::open(const RelayConfig& cfg, std::string& err) {
         for (auto& pb : impl_->peers) pb = Impl::PeerBridge{};
         return false;
     }
+    if (cfg.chosen_adapter.has_value() && !all_loopback) {
+        (void)apply_chosen_adapter(static_cast<uintptr_t>(impl_->ext_sock), *cfg.chosen_adapter, false);
+    }
 
-    // Open optional dual-stack IPv6 direct socket when IPv6 candidates or explicit bind_host6 are present.
-    if (cfg.policy != RelayPolicy::kRelayOnly && (ipv6_target_count > 0u || !cfg.bind_host6.empty())) {
+    // Open optional dual-stack IPv6 socket when IPv6 peer candidates, IPv6 relays, or explicit bind_host6 exist.
+    const bool has_v6_relay = impl_->has_v6_relay_locked();
+    if ((cfg.policy != RelayPolicy::kRelayOnly && (ipv6_target_count > 0u || !cfg.bind_host6.empty())) ||
+        has_v6_relay) {
         std::string bind6 = cfg.bind_host6;
         if (is_wildcard_bind_host6(bind6) && ipv6_target_count > 0u && all_ipv6_loopback) {
             bind6 = "::1";
@@ -3913,7 +4198,7 @@ bool RelayClient::open(const RelayConfig& cfg, std::string& err) {
         std::string err6;
         if (!create_bound_udp6(bind6, cfg.external_port6, impl_->ext_sock6, impl_->ext_port6, err6,
                                cfg.enable_qos && !all_ipv6_loopback)) {
-            // IPv6 is best-effort alongside IPv4 unless IPv6 is the only configured direct transport.
+            // IPv6 is best-effort alongside IPv4 unless IPv6 is the only configured transport.
             if (target_count == 0u && ipv6_target_count > 0u) {
                 close_udp_sock(impl_->ext_sock);
                 impl_->ext_sock = kBadSock;
@@ -3922,10 +4207,13 @@ bool RelayClient::open(const RelayConfig& cfg, std::string& err) {
                 err = err6;
                 return false;
             }
+        } else if (cfg.chosen_adapter.has_value() && !all_ipv6_loopback) {
+            (void)apply_chosen_adapter(static_cast<uintptr_t>(impl_->ext_sock6), *cfg.chosen_adapter, true);
         }
     }
 
     // Non-blocking 3-way parallel UPnP IGD / PCP / NAT-PMP mapping (strictly disabled on loopback & kRelayOnly).
+    impl_->nat_mapper.set_chosen_adapter(cfg.chosen_adapter);
     if (cfg.enable_upnp_natpmp && !all_loopback && first_wan_target_be != 0u &&
         cfg.policy != RelayPolicy::kRelayOnly) {
         impl_->nat_mapper.map_udp_port_async(impl_->ext_port, first_wan_target_be, false);
@@ -3995,7 +4283,7 @@ bool RelayClient::open(const RelayConfig& cfg, std::string& err) {
     if (cfg.enable_qos && (wan_v4_sock != kBadSock || wan_v6_sock != kBadSock)) {
         impl_->qos.enable_for_wan(wan_v4_sock, wan_v6_sock, impl_->open_us);
         for (const auto& rs : impl_->relays) {
-            impl_->qos.track_dest_v4(rs.addr);
+            impl_->track_relay_qos_locked(rs);
         }
         if (cfg.policy != RelayPolicy::kRelayOnly) {
             for (int s = 0; s < cfg.num_players; ++s) {
@@ -4282,16 +4570,44 @@ bool RelayClient::switch_relay(const std::string& host,
         err = "invalid relay endpoint for switch_relay";
         return false;
     }
-    sockaddr_in addr{};
-    if (!resolve_ipv4(host, port, addr, err)) return false;
+    const std::string clean_host = udp::strip_ipv6_brackets(host);
+    const bool is_v6 = (clean_host.find(':') != std::string::npos);
+    sockaddr_storage ss{};
+    int family = AF_INET;
+    if (is_v6) {
+        sockaddr_in6 addr6{};
+        if (!resolve_ipv6(clean_host, port, addr6, err)) return false;
+        std::memcpy(&ss, &addr6, sizeof(addr6));
+        family = AF_INET6;
+    } else {
+        sockaddr_in addr4{};
+        if (!resolve_ipv4(host, port, addr4, err)) return false;
+        std::memcpy(&ss, &addr4, sizeof(addr4));
+        family = AF_INET;
+    }
 
     std::lock_guard lock(impl_->mutex);
     if (!impl_->opened) {
         err = "RelayClient::switch_relay called before open()";
         return false;
     }
+    if (is_v6 && impl_->ext_sock6 == kBadSock) {
+        const auto& addr6 = *reinterpret_cast<const sockaddr_in6*>(&ss);
+        const bool lb6 = is_loopback_sockaddr6(addr6);
+        std::string bind6 = lb6 ? "::1" : "::";
+        if (!create_bound_udp6(bind6, impl_->cfg.external_port6, impl_->ext_sock6, impl_->ext_port6, err,
+                               impl_->cfg.enable_qos && !lb6)) {
+            return false;
+        }
+        impl_->ext_port6_atomic.store(impl_->ext_port6, std::memory_order_release);
+        if (impl_->cfg.chosen_adapter.has_value() && !lb6) {
+            (void)apply_chosen_adapter(static_cast<uintptr_t>(impl_->ext_sock6), *impl_->cfg.chosen_adapter, true);
+        }
+    }
     const uint64_t now_us = steady_now_us();
-    const int existing = impl_->find_relay_index_locked(addr);
+    const int existing = is_v6
+                             ? impl_->find_relay_index_v6_locked(*reinterpret_cast<const sockaddr_in6*>(&ss))
+                             : impl_->find_relay_index_locked(*reinterpret_cast<const sockaddr_in*>(&ss));
     size_t target_idx = 0u;
     if (existing >= 0) {
         target_idx = static_cast<size_t>(existing);
@@ -4300,13 +4616,14 @@ bool RelayClient::switch_relay(const std::string& host,
     } else {
         Impl::RelayEndpointState st{};
         st.region_id = region_id;
-        st.addr = addr;
+        st.addr = ss;
+        st.family = family;
         st.port = port;
         impl_->relays.push_back(std::move(st));
         target_idx = impl_->relays.size() - 1u;
     }
     impl_->has_relay = true;
-    impl_->qos.track_dest_v4(impl_->relays[target_idx].addr);
+    impl_->track_relay_qos_locked(impl_->relays[target_idx]);
     if (target_idx == impl_->active_relay_idx) {
         if (!impl_->relays[target_idx].registered) {
             impl_->send_register_to_relay_locked(target_idx, now_us);
@@ -4356,9 +4673,59 @@ bool RelayClient::refresh_relay_token(uint64_t new_token, uint32_t new_expiry_s)
     impl_->cfg.relay_expiry_s = new_expiry_s;
     ++impl_->stats.relay_token_refreshes;
     for (size_t i = 0u; i < impl_->relays.size(); ++i) {
+        impl_->relays[i].token_expired = false;
+        impl_->relays[i].dead = false;
+        impl_->relays[i].reg_backoff_ms = 100u;
         impl_->send_register_to_relay_locked(i, now_us);
     }
     return true;
+}
+
+bool RelayClient::update_relay_token(uint64_t new_token, uint32_t new_expiry_s) {
+    return refresh_relay_token(new_token, new_expiry_s);
+}
+
+void RelayClient::set_menu_load_grace(bool active) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->menu_load_grace = active;
+}
+
+bool RelayClient::menu_load_grace() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->menu_load_grace;
+}
+
+void RelayClient::refresh_direct_liveness_for_next_match(uint64_t now_us) {
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->opened) return;
+    const uint64_t t = (now_us != 0u) ? now_us : steady_now_us();
+    for (int s = 0; s < impl_->cfg.num_players && s < kMaxPlayers; ++s) {
+        if (s == impl_->cfg.local_slot) continue;
+        auto& pb = impl_->peers[static_cast<size_t>(s)];
+        if (!pb.active) continue;
+        if (pb.direct_ready && t > pb.last_direct_rx_us) {
+            pb.last_direct_rx_us = t;
+            pb.path_state.on_rx4(t);
+        }
+        if (pb.direct6_ready && t > pb.last_direct6_rx_us) {
+            pb.last_direct6_rx_us = t;
+            pb.path_state.on_rx6(t);
+        }
+    }
+}
+
+uint64_t RelayClient::peer_last_liveness_rx_us(int remote_slot) const {
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->opened || remote_slot < 0 || remote_slot >= kMaxPlayers) return 0u;
+    const auto& pb = impl_->peers[static_cast<size_t>(remote_slot)];
+    if (!pb.active) return 0u;
+    return std::max({pb.last_direct_rx_us, pb.last_direct6_rx_us,
+                     pb.last_unicast_relay_data_rx_us, pb.last_relay_data_rx_us});
+}
+
+void RelayClient::set_wall_epoch_s_override_for_test(uint32_t epoch_s) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->wall_epoch_s_override = epoch_s;
 }
 
 RelayRouteKind RelayClient::peer_route(int remote_slot) const {

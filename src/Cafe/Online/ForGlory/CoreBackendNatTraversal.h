@@ -16,8 +16,10 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -69,6 +71,55 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 	inline constexpr uint32_t kConnectFailedAfterMs = 4000u;
 	inline constexpr uint32_t kPreMmNatHeadstartMs = 2000u;
 	inline constexpr uint32_t kPreMmProbe6WaitCapMs = 400u;
+	inline constexpr uint32_t kChosenAdapterProbeTimeoutMs = 3000u;
+	inline constexpr uint64_t kChosenAdapterRetryIntervalMs = 60'000ull;
+
+	// ---- PortBlock (#1095) & Pre-Close TTL=2 / Room Port Preservation Helpers ----
+
+	struct ConnectOrderEndpoint;
+
+	// Returns true when CGNAT 1024-port block opening should run for this remote peer:
+	// peer's server-observed port differs from its local port, peer is on a non-loopback
+	// non-LAN public IPv4 distinct from self's external IPv4, and DS-Lite / relayOnly /
+	// NAT-disable env are all inactive.
+	bool ShouldEnablePortBlockForPeer(const ConnectOrderEndpoint& peer,
+	                                  uint32_t peerExtIpv4Be,
+	                                  uint32_t selfExtIpv4Be,
+	                                  bool dslite,
+	                                  bool relayOnly,
+	                                  bool envDisabled) noexcept;
+
+	// Returns true when TakeCompletedMatch() may fire the pre-close IP_TTL=2 router pinhole
+	// opener toward this peer (skipped on DS-Lite, ConnectOrder peer-first holdback, same-NAT,
+	// loopback/LAN, relayOnly, or disabled NAT traversal).
+	bool ShouldSendPreCloseTtl2Opener(uint32_t peerExtIpv4Be,
+	                                  uint32_t selfExtIpv4Be,
+	                                  bool dslite,
+	                                  bool holdPeerFirstV4,
+	                                  bool relayOnly,
+	                                  bool envDisabled) noexcept;
+
+	// Returns true when NotifyMatchSessionEnded() should preserve the shared UDP gameplay port
+	// and UPnP lease across Private Room runbacks (only when staying in room and the finished
+	// match connected over Direct IPv4/IPv6).
+	bool ShouldPreserveRoomUdpPortOnMatchEnd(bool keepRoom,
+	                                         uint16_t prevSharedPort,
+	                                         bool lastMatchSucceededOnDirect) noexcept;
+
+	// ---- ChosenAdapter (#1096) Reachability Probe Helpers ----
+
+	// Returns true when the OS default route toward dstIpv4Be already originates from adapterIpv4Be.
+	bool IsDefaultRouteUsingAdapterIpv4(uint32_t dstIpv4Be, uint32_t adapterIpv4Be) noexcept;
+
+	// Probes whether sending SM4R kProbePing from `adapter` reaches `host:port` (receives matching
+	// kProbePong) within `timeoutMs`. Aborts promptly if `cancelFlag` becomes true.
+	// Production callers pass allowLoopbackForTest=false so localhost tests never route via NIC.
+	bool ProbeAdapterReachesServer(const wiiunet::NetworkAdapterInfo& adapter,
+	                               std::string_view host,
+	                               uint16_t port,
+	                               uint32_t timeoutMs,
+	                               const std::atomic<bool>& cancelFlag,
+	                               bool allowLoopbackForTest = false) noexcept;
 
 	// Formats canonical client-bound SM46 token matching server/crates/common/src/probe6.rs
 	// ("cid_<16 lowercase hex>"), or returns empty string when clientId == 0.
@@ -324,6 +375,24 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		                                      const ConnectOrderEndpoint& self,
 		                                      const std::vector<ConnectOrderEndpoint>& remotes) const;
 
+		// Populates RelayPeerTarget::peer_port_changed and early_port_block (#1095) per peer.
+		void ApplyPortBlockPolicyToRelayTargets(std::vector<wiiunet::RelayPeerTarget>& targets,
+		                                        const std::vector<ConnectOrderEndpoint>& remotes,
+		                                        uint32_t selfExtIpv4Be,
+		                                        bool dslite,
+		                                        bool relayOnly) const;
+
+		// Configures the user-selected "Network for online games" CIDR (#1096), launching
+		// a non-blocking 3s SM4R reachability probe against mmHost:mmPort when applicable.
+		void SetChosenNetworkCidr(std::string_view rawCidr);
+
+		// Returns the verified non-default adapter when it is confirmed to reach the server;
+		// returns std::nullopt for Automatic, home-default, loopback, or unreachable VPNs.
+		std::optional<wiiunet::NetworkAdapterInfo> ActiveChosenAdapter() const;
+
+		// Test helper: checks whether a background ChosenAdapter probe is currently active.
+		bool ChosenAdapterProbeInFlightForTest() const noexcept;
+
 		// Enriches WiiuNetConfig with peer WAN/LAN/IPv6 targets, MM-observed reflexive
 		// IPv4/port, IPv6 bindHost6/externalPort6, DS-Lite + ConnectOrder peer-first holdback,
 		// and UPnP deduplication flag.
@@ -344,6 +413,8 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 	private:
 		void StartDiscoveryLocked();
 		void TryOpenProbe6Locked(uint64_t nowUs);
+		void StopChosenAdapterProbeUnlocked() noexcept;
+		void MaybeStartChosenAdapterProbeUnlocked(bool forceRestart = false);
 
 		mutable std::mutex m_mtx;
 		bool m_initialized = false;
@@ -374,6 +445,19 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		bool m_ipv6PortReleasedForMatch = false;
 		uint64_t m_lastProbe6TxUs = 0u;
 		ConnectFailureTracker m_connectFailures;
+
+		// ChosenAdapter (#1096) background reachability probe state.
+		std::string m_chosenNetworkCidr;
+		std::string m_chosenAdapterIpv4;
+		std::optional<wiiunet::NetworkAdapterInfo> m_activeChosenAdapter;
+		std::optional<bool> m_chosenAdapterReaches;
+		std::string m_chosenAdapterProbedHost;
+		uint16_t m_chosenAdapterProbedPort = 0u;
+		uint64_t m_chosenAdapterAskedMs = 0u;
+		uint64_t m_chosenAdapterProbeGen = 0u;
+		bool m_chosenAdapterProbing = false;
+		std::atomic<bool> m_chosenAdapterCancel{ false };
+		std::thread m_chosenAdapterThread;
 	};
 
 	NatTraversalManager& GlobalNatTraversal() noexcept;

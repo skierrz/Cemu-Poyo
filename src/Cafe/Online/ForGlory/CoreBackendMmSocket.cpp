@@ -1,4 +1,5 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/CoreBackendNatTraversal.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "wiiunet/wire_io.h"
@@ -1044,8 +1045,17 @@ namespace ForGloryOnline::CoreBackend
 
 		bool MmUdpSocket::EnsureOpen()
 		{
+			return EnsureOpenWithLocalPort(0u);
+		}
+
+		bool MmUdpSocket::EnsureOpenWithLocalPort(uint16_t preferredLocalPort)
+		{
 			if (m_sock != wiiunet::udp::kBadSock && m_peerResolved)
-				return true;
+			{
+				if (preferredLocalPort == 0u || LocalPort() == preferredLocalPort)
+					return true;
+				Close();
+			}
 			if (m_host.empty() || m_port == 0u)
 				return false;
 
@@ -1118,22 +1128,39 @@ namespace ForGloryOnline::CoreBackend
 			const bool peerIsLoopback = IsLoopbackHost(m_host) || IsLoopbackSockAddr(m_peerAddr, m_family);
 			g_activeMmHostIsLoopback.store(peerIsLoopback, std::memory_order_relaxed);
 			const bool useLoopbackBind = IsLoopbackBindRequested() || peerIsLoopback;
+			const auto chosenAdapter = (!peerIsLoopback && !useLoopbackBind)
+				? NatTraversal::GlobalNatTraversal().ActiveChosenAdapter()
+				: std::nullopt;
 
 			if (m_family == AF_INET)
 			{
+				if (chosenAdapter.has_value())
+					(void)wiiunet::apply_chosen_adapter(m_sock, *chosenAdapter, /*ipv6=*/false);
 				sockaddr_in bindAddr{};
 				bindAddr.sin_family = AF_INET;
 				bindAddr.sin_addr.s_addr = htonl(useLoopbackBind ? INADDR_LOOPBACK : INADDR_ANY);
-				bindAddr.sin_port = 0;
-				(void)::bind(m_sock, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr));
+				bindAddr.sin_port = htons(preferredLocalPort);
+				if (::bind(m_sock, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0 &&
+				    preferredLocalPort != 0u)
+				{
+					bindAddr.sin_port = 0;
+					(void)::bind(m_sock, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr));
+				}
 			}
 			else if (m_family == AF_INET6)
 			{
+				if (chosenAdapter.has_value())
+					(void)wiiunet::apply_chosen_adapter(m_sock, *chosenAdapter, /*ipv6=*/true);
 				sockaddr_in6 bindAddr6{};
 				bindAddr6.sin6_family = AF_INET6;
 				bindAddr6.sin6_addr = useLoopbackBind ? in6addr_loopback : in6addr_any;
-				bindAddr6.sin6_port = 0;
-				(void)::bind(m_sock, reinterpret_cast<const sockaddr*>(&bindAddr6), sizeof(bindAddr6));
+				bindAddr6.sin6_port = htons(preferredLocalPort);
+				if (::bind(m_sock, reinterpret_cast<const sockaddr*>(&bindAddr6), sizeof(bindAddr6)) != 0 &&
+				    preferredLocalPort != 0u)
+				{
+					bindAddr6.sin6_port = 0;
+					(void)::bind(m_sock, reinterpret_cast<const sockaddr*>(&bindAddr6), sizeof(bindAddr6));
+				}
 			}
 
 			m_localIpv4Be = DetectLocalIpv4ForTarget();
@@ -1188,8 +1215,13 @@ namespace ForGloryOnline::CoreBackend
 
 			const bool peerIsLoopback = IsLoopbackHost(m_host) || IsLoopbackSockAddr(m_lastPeerAddr, m_lastPeerFamily);
 			const bool useLoopbackBind = IsLoopbackBindRequested() || peerIsLoopback;
+			const auto chosenAdapter = (!peerIsLoopback && !useLoopbackBind)
+				? NatTraversal::GlobalNatTraversal().ActiveChosenAdapter()
+				: std::nullopt;
 			if (m_lastPeerFamily == AF_INET)
 			{
+				if (chosenAdapter.has_value())
+					(void)wiiunet::apply_chosen_adapter(tmpSock, *chosenAdapter, /*ipv6=*/false);
 				sockaddr_in bindAddr{};
 				bindAddr.sin_family = AF_INET;
 				bindAddr.sin_addr.s_addr = htonl(useLoopbackBind ? INADDR_LOOPBACK : INADDR_ANY);
@@ -1198,6 +1230,8 @@ namespace ForGloryOnline::CoreBackend
 			}
 			else if (m_lastPeerFamily == AF_INET6)
 			{
+				if (chosenAdapter.has_value())
+					(void)wiiunet::apply_chosen_adapter(tmpSock, *chosenAdapter, /*ipv6=*/true);
 				sockaddr_in6 bindAddr6{};
 				bindAddr6.sin6_family = AF_INET6;
 				bindAddr6.sin6_addr = useLoopbackBind ? in6addr_loopback : in6addr_any;
@@ -1271,6 +1305,16 @@ namespace ForGloryOnline::CoreBackend
 			const uint32_t peerNet = peer4->sin_addr.s_addr;
 			if ((peerNet & 0xFFu) == 127u)
 				return peerNet;
+			if (const auto chosen = NatTraversal::GlobalNatTraversal().ActiveChosenAdapter();
+			    chosen.has_value() && !chosen->address.empty())
+			{
+				in_addr chosenAddr{};
+				if (::inet_pton(AF_INET, chosen->address.c_str(), &chosenAddr) == 1 &&
+				    chosenAddr.s_addr != 0u)
+				{
+					return chosenAddr.s_addr;
+				}
+			}
 			wiiunet::udp::UdpSock probe = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 			if (probe == wiiunet::udp::kBadSock)
 				return 0u;
