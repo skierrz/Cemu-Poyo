@@ -44,14 +44,17 @@ namespace
 		CHECK(bench1080.visible);
 		const RoomCodeRect benchRect{ bench1080.barX0, bench1080.barY0, bench1080.barX1, bench1080.barY1 };
 
-		for (auto mode : {
-			     CssChromePlacementMode::NativeBtn08,
-			     CssChromePlacementMode::TopRightSafeZone,
-			     CssChromePlacementMode::BottomTickerFallback })
+		// Vanilla CSS (`NativeBtn08`): 45.0 deg slash, flush top dock, >= 10 px sky gap above y=36.
 		{
 			const auto cssLay = ComputeCssRoomCodeChipLayout(
-				true, false, 6u, mode, 0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f);
+				true, false, 6u, CssChromePlacementMode::NativeBtn08,
+				0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f);
 			CHECK(cssLay.visible);
+			CHECK(cssLay.dockTopEdge);
+			CHECK(cssLay.leftSlashRatio == 1.0f);
+			CHECK(cssLay.chipRect.y0 == 0.0f);
+			CHECK((kNativeBtn03Rules.y0 - cssLay.chipRect.y1) >= 10.0f);
+			CHECK(cssLay.chipRect.x1 <= 1368.0f);
 			CHECK(!cssLay.chipRect.Overlaps(kNativeBackButton));
 			CHECK(!cssLay.chipRect.Overlaps(kNativeBtn02Mode));
 			CHECK(!cssLay.chipRect.Overlaps(kNativeBtn03Rules));
@@ -69,12 +72,47 @@ namespace
 			CHECK(cssLay.chipRect.ContainsRect(cssLay.hideBtnRect));
 			CHECK(!cssLay.codeHitRect.Overlaps(cssLay.copyBtnRect));
 			CHECK(!cssLay.copyBtnRect.Overlaps(cssLay.hideBtnRect));
+
+			// Vanilla Invite-only suppresses redundant top chip (native btn_08 shows Room (Invite)).
+			const auto invVanilla = ComputeCssRoomCodeChipLayout(
+				true, true, 0u, CssChromePlacementMode::NativeBtn08,
+				0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f);
+			CHECK(!invVanilla.visible);
 		}
 
-		// Room Rules screen chip non-overlap at 1080p
+		// 4xM / Modded CSS (`TopRightSafeZone` & `BottomTickerFallback`): zero top strip!
+		for (auto modMode : {
+			     CssChromePlacementMode::TopRightSafeZone,
+			     CssChromePlacementMode::BottomTickerFallback })
+		{
+			const auto modTop = ComputeCssRoomCodeChipLayout(
+				true, false, 6u, modMode, 0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f);
+			CHECK(!modTop.visible);
+			CHECK(modTop.integratedInHeaderPlate);
+		}
+
+		// Integrated TopRightSafeZone Line-1 [Copy]/[Hide] rects at 1080p stay strictly clear of [L].
+		{
+			const RoomCodeRect plate1080{ 1478.0f, 33.0f, 1891.0f, 112.0f };
+			const auto szLay = ComputeTopRightSafeZoneRoomCodeLayout(
+				true, false, 122.0f, plate1080, 1522.0f, 1837.0f, 45.0f, 67.0f, 1.5f);
+			CHECK(szLay.visible);
+			CHECK(plate1080.ContainsRect(szLay.codeHitRect));
+			CHECK(plate1080.ContainsRect(szLay.copyBtnRect));
+			CHECK(plate1080.ContainsRect(szLay.hideBtnRect));
+			CHECK(szLay.hideBtnRect.x1 <= 1837.0f);
+			CHECK(!szLay.codeHitRect.Overlaps(szLay.copyBtnRect));
+			CHECK(!szLay.copyBtnRect.Overlaps(szLay.hideBtnRect));
+		}
+
+		// Room Rules screen bar: 36.9 deg (0.75) left slant + flush right edge bleed.
 		const auto rulesLay = ComputeRoomRulesCodeChipLayout(
 			true, false, 6u, 0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f);
 		CHECK(rulesLay.visible);
+		CHECK(rulesLay.bleedRightEdge);
+		CHECK(rulesLay.leftSlashRatio == 0.75f);
+		CHECK(rulesLay.rightSlashDx == 0.0f);
+		CHECK(rulesLay.chipRect.x1 > 1920.0f);
 		CHECK(!rulesLay.chipRect.Overlaps(kRulesBackButton));
 		CHECK(!rulesLay.chipRect.Overlaps(kRulesTitleBar));
 		CHECK(!rulesLay.chipRect.Overlaps(kRulesTableRows));
