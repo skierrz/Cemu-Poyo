@@ -764,6 +764,20 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 	add_test(NAME CemuWmCloseShutdownRegression COMMAND CemuWmCloseShutdownRegressionTest)
 	set_tests_properties(CemuWmCloseShutdownRegression PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
 
+	add_executable(CemuEarlyShutdownAndSettingsRegressionTest
+		tests/early_shutdown_and_settings_regression_test.cpp
+	)
+	target_compile_definitions(CemuEarlyShutdownAndSettingsRegressionTest PRIVATE
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
+	target_include_directories(CemuEarlyShutdownAndSettingsRegressionTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	if(MSVC)
+		set_property(TARGET CemuEarlyShutdownAndSettingsRegressionTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuEarlyShutdownAndSettingsRegression COMMAND CemuEarlyShutdownAndSettingsRegressionTest)
+
 	add_executable(CemuSpectateProtocolAndClientTest
 		tests/spectate_protocol_and_client_test.cpp
 		src/Cafe/Online/Smash4/Smash4Spectate.cpp

@@ -1,5 +1,6 @@
 #include "Cafe/OS/common/OSCommon.h"
 #include "coreinit_Scheduler.h"
+#include "coreinit_SchedulerLock.h"
 
 namespace coreinit
 {
@@ -65,33 +66,21 @@ namespace coreinit
 #endif
 }
 
-#if BOOST_OS_WINDOWS
-#include <synchapi.h>
-CRITICAL_SECTION s_csSchedulerLock;
-#else
-#include <pthread.h>
-pthread_mutex_t s_ptmSchedulerLock;
-#endif
+namespace
+{
+	coreinit::SchedulerLock s_schedulerLock;
+}
 
 void __OSLockSchedulerSlow(void* obj)
 {
-#if BOOST_OS_WINDOWS
-	EnterCriticalSection(&s_csSchedulerLock);
-#else
-	pthread_mutex_lock(&s_ptmSchedulerLock);
-#endif
+	s_schedulerLock.Lock();
 	coreinit::AdjustSchedulerLockCount(1);
 	cemu_assert_debug(coreinit::GetSchedulerLockCount() <= 1); // >= 2 should not happen. Scheduler lock does not allow recursion
 }
 
 bool __OSTryLockSchedulerSlow(void* obj)
 {
-	bool r;
-#if BOOST_OS_WINDOWS
-	r = TryEnterCriticalSection(&s_csSchedulerLock);
-#else
-	r = pthread_mutex_trylock(&s_ptmSchedulerLock) == 0;
-#endif
+	const bool r = s_schedulerLock.TryLock();
 	if (r)
 	{
 		coreinit::AdjustSchedulerLockCount(1);
@@ -102,13 +91,11 @@ bool __OSTryLockSchedulerSlow(void* obj)
 
 void __OSUnlockSchedulerSlow(void* obj)
 {
+	if (!s_schedulerLock.IsInitialized())
+		return;
 	coreinit::AdjustSchedulerLockCount(-1);
 	cemu_assert_debug(coreinit::GetSchedulerLockCount() >= 0);
-#if BOOST_OS_WINDOWS
-	LeaveCriticalSection(&s_csSchedulerLock);
-#else
-	pthread_mutex_unlock(&s_ptmSchedulerLock);
-#endif
+	s_schedulerLock.Unlock();
 }
 
 static void __OSLockSchedulerExport(void* obj)
@@ -172,16 +159,14 @@ namespace coreinit
 		return prevInterruptMask;
 	}
 
+	bool IsSchedulerLockInitialized() noexcept
+	{
+		return s_schedulerLock.IsInitialized();
+	}
+
 	void InitializeSchedulerLock()
 	{
-#if BOOST_OS_WINDOWS
-		InitializeCriticalSection(&s_csSchedulerLock);
-#else
-		pthread_mutexattr_t ma;
-		pthread_mutexattr_init(&ma);
-		pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_RECURSIVE);
-		pthread_mutex_init(&s_ptmSchedulerLock, &ma);
-#endif
+		s_schedulerLock.Initialize();
 		cafeExportRegisterFunc(__OSLockSchedulerExport, "coreinit", "__OSLockScheduler", LogType::Placeholder);
 		cafeExportRegisterFunc(__OSUnlockSchedulerExport, "coreinit", "__OSUnlockScheduler", LogType::Placeholder);
 

@@ -1333,6 +1333,8 @@ namespace coreinit
 
     void __OSDeleteAllActivePPCThreads()
     {
+        if (!coreinit::IsSchedulerLockInitialized())
+            return;
         __OSLockScheduler();
 		while(!s_activeThreads.empty())
         {

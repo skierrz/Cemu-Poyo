@@ -537,6 +537,8 @@ namespace coreinit
 
 	void OSAlarm_Shutdown()
 	{
+		if (!coreinit::IsSchedulerLockInitialized())
+			return;
         __OSLockScheduler();
         if(g_activeAlarms.empty())
         {

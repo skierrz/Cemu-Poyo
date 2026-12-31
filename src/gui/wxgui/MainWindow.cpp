@@ -921,7 +921,15 @@ void MainWindow::OpenSettings()
 	const bool mlc_modified = frame.MLCModified();
 
 	if (paths_modified)
-		m_game_list->ReloadGameEntries();
+	{
+		if (m_game_list)
+			m_game_list->ReloadGameEntries();
+		else
+		{
+			CafeTitleList::Refresh();
+			SaveSettings();
+		}
+	}
 	else
 		SaveSettings();
 
@@ -1522,13 +1530,14 @@ void MainWindow::OnMouseRight(wxMouseEvent& event)
 
 void MainWindow::OnGameListBeginUpdate(wxCommandEvent& event)
 {
-	if (m_game_list->IsShown())
+	if (m_game_list && m_game_list->IsShown() && m_info_bar)
 		m_info_bar->ShowMessage(_("Updating game list..."));
 }
 
 void MainWindow::OnGameListEndUpdate(wxCommandEvent& event)
 {
-	m_info_bar->Dismiss();
+	if (m_info_bar)
+		m_info_bar->Dismiss();
 }
 
 void MainWindow::OnAccountListRefresh(wxCommandEvent& event)
@@ -1538,7 +1547,8 @@ void MainWindow::OnAccountListRefresh(wxCommandEvent& event)
 
 void MainWindow::OnRequestGameListRefresh(wxCommandEvent& event)
 {
-	m_game_list->ReloadGameEntries();
+	if (m_game_list)
+		m_game_list->ReloadGameEntries();
 }
 
 void MainWindow::OnSetWindowTitle(wxCommandEvent& event)

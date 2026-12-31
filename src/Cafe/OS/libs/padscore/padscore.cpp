@@ -376,6 +376,33 @@ void padscoreExport_WPADRead(PPCInterpreter_t* hCPU)
 
 	if (channel < InputManager::kMaxWPADControllers)
 	{
+		const bool netMatchLaunchOrActive =
+			Rollback::IsPreFrameZeroRollbackIsolationActive() ||
+			OnlinePlugin::IsMatchActiveForSlot(0xFFu);
+		const bool suppressOrNeutralize =
+			Rollback::ShouldSuppressLiveKpadInRollback(
+				Rollback::IsSessionRunning(),
+				Rollback::IsNetConnected(),
+				OnlinePlugin::IsGameplayRollbackEligible(),
+				Rollback::IsGCMode() || Rollback::HasAnyActiveNativeKpadSlot(),
+				/*isVirtualRollbackPro=*/false,
+				/*hasRollbackInput=*/false,
+				netMatchLaunchOrActive) ||
+			Rollback::ShouldNeutralizeLiveKpadPreFrameZero(
+				Rollback::IsSessionRunning(),
+				Rollback::IsNetConnected(),
+				OnlinePlugin::IsGameplayRollbackEligible(),
+				Rollback::IsGCMode(),
+				/*isVirtualRollbackPro=*/false,
+				/*hasRollbackInput=*/false,
+				netMatchLaunchOrActive);
+		if (suppressOrNeutralize)
+		{
+			if (wpadStatus)
+				memset(wpadStatus, 0x00, sizeof(WPADStatus_t));
+			osLib_returnFromFunction(hCPU, WPAD_ERR_NO_CONTROLLER);
+			return;
+		}
 		if(const auto controller = InputManager::instance().get_wpad_controller(channel) )
 		{
 			controller->WPADRead(wpadStatus);
@@ -590,6 +617,34 @@ void padscoreExport_KPADGetUnifiedWpadStatus(PPCInterpreter_t* hCPU)
 	if (channel < InputManager::kMaxWPADControllers)
 	{
 		memset(status, 0x00, sizeof(KPADUnifiedWpadStatus_t) * count);
+
+		const bool netMatchLaunchOrActive =
+			Rollback::IsPreFrameZeroRollbackIsolationActive() ||
+			OnlinePlugin::IsMatchActiveForSlot(0xFFu);
+		const bool suppressOrNeutralize =
+			Rollback::ShouldSuppressLiveKpadInRollback(
+				Rollback::IsSessionRunning(),
+				Rollback::IsNetConnected(),
+				OnlinePlugin::IsGameplayRollbackEligible(),
+				Rollback::IsGCMode() || Rollback::HasAnyActiveNativeKpadSlot(),
+				/*isVirtualRollbackPro=*/false,
+				/*hasRollbackInput=*/false,
+				netMatchLaunchOrActive) ||
+			Rollback::ShouldNeutralizeLiveKpadPreFrameZero(
+				Rollback::IsSessionRunning(),
+				Rollback::IsNetConnected(),
+				OnlinePlugin::IsGameplayRollbackEligible(),
+				Rollback::IsGCMode(),
+				/*isVirtualRollbackPro=*/false,
+				/*hasRollbackInput=*/false,
+				netMatchLaunchOrActive);
+		if (suppressOrNeutralize)
+		{
+			if (count > 0)
+				status->u.core.err = WPAD_ERR_NO_CONTROLLER;
+			osLib_returnFromFunction(hCPU, 0);
+			return;
+		}
 
 		if (const auto controller = InputManager::instance().get_wpad_controller(channel))
 		{
