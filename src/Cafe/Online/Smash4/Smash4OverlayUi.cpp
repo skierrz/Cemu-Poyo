@@ -1996,6 +1996,24 @@ namespace
 		const auto& plan = s4.cssChromePlan;
 		const ImU32 frameBlack = IM_COL32(10, 11, 14, 255);
 
+		const bool inMatchOrWatch = (s4.state == Smash4Online::State::InMatchRollback) || s4.roomWatchActive;
+		const bool modalOrChatOpen = (s4.codePrompt != Smash4Online::CodePromptKind::None) ||
+			s4.quickChatOpen || ForGloryOnline::OnlineChatUi::IsTyping();
+		const auto roomDisp = Smash4Online::ResolveRoomCodeDisplayState(
+			Smash4Online::RoomCodeSurface::CssHeader,
+			s4.inRoomMode,
+			s4.roomSnapshot.inRoom,
+			s4.onOnlineCss,
+			inMatchOrWatch,
+			/*modalOrChatBlocking=*/false,
+			s4.roomSnapshot.code,
+			ToRoomCodeVisibility(s4.roomSnapshot.visibility),
+			s4.roomSnapshot.inviteOnly,
+			s4.hideRoomCode,
+			IsRoomCodeCopiedFlashActive());
+		const bool showIntegratedRoomActions = roomDisp.visible && !roomDisp.isInviteOnly && roomDisp.canCopy;
+		const bool allowMouse = !modalOrChatOpen;
+
 		if (plan.mode == Smash4Online::CssChromePlacementMode::TopRightSafeZone)
 		{
 			const float bx0 = std::round(v.px(plan.safeZoneX0));
@@ -2023,17 +2041,14 @@ namespace
 				? (CalcButtonBadgeWidth(badgeFont, v.icons, badgeSz, "L", v.isGc) + 6.0f * v.sc)
 				: 0.0f;
 			const float contentX0 = bx0 + padL;
-			const float contentW = std::max(40.0f, (bx1 - padR - badgeW) - contentX0);
+			const float contentX1 = bx1 - padR - badgeW;
+			const float contentW = std::max(40.0f, contentX1 - contentX0);
 
 			v.dl->PushClipRect(ImVec2(contentX0, by0), ImVec2(bx1 - padR, by0 + bh), true);
 			float l1Sz = std::clamp(bh * 0.28f, 12.0f, v.smallSz * 0.90f);
 			ImFont* l1Font = v.pickGothic(l1Sz);
 			const ImVec2 l1Raw = l1Font->CalcTextSizeA(l1Sz, FLT_MAX, 0.0f, s4.cssHeaderLine1.c_str());
-			if (l1Raw.x > contentW && l1Raw.x > 1.0f)
-			{
-				l1Sz = std::max(10.0f, l1Sz * (contentW / l1Raw.x));
-				l1Font = v.pickGothic(l1Sz);
-			}
+
 			float l2Sz = std::clamp(bh * 0.42f, 14.0f, v.medSz);
 			ImFont* l2Font = v.pickFolk(l2Sz);
 			const ImVec2 l2Raw = l2Font->CalcTextSizeA(l2Sz, FLT_MAX, 0.0f, s4.cssHeaderLine2.c_str());
@@ -2042,21 +2057,136 @@ namespace
 				l2Sz = std::max(11.0f, l2Sz * (contentW / l2Raw.x));
 				l2Font = v.pickFolk(l2Sz);
 			}
-
-			const ImVec2 l1SzPx = l1Font->CalcTextSizeA(l1Sz, FLT_MAX, 0.0f, s4.cssHeaderLine1.c_str());
 			const ImVec2 l2SzPx = l2Font->CalcTextSizeA(l2Sz, FLT_MAX, 0.0f, s4.cssHeaderLine2.c_str());
-			const float totalH = l1SzPx.y + l2SzPx.y + 1.0f * v.sc;
-			const float yStart = std::round(by0 + (bh - totalH) * 0.5f);
 
-			if (!s4.cssHeaderLine1.empty())
+			if (showIntegratedRoomActions && !s4.cssHeaderLine1.empty())
 			{
-				const float x1 = std::round(contentX0 + std::max(0.0f, (contentW - l1SzPx.x) * 0.5f));
-				AddShadowText(v.dl, l1Font, l1Sz, ImVec2(x1, yStart), IM_COL32(230, 236, 246, 255), s4.cssHeaderLine1.c_str());
+				const float estLine1H = std::max(l1Raw.y, std::round(15.0f * v.sc));
+				const float rowGap = 2.0f * v.sc;
+				const float totalH = estLine1H + l2SzPx.y + rowGap;
+				const float yStart = std::round(by0 + (bh - totalH) * 0.5f);
+
+				const Smash4Online::RoomCodeRect plateRect{ bx0, by0, bx1, by0 + bh };
+				const auto btnLay = Smash4Online::ComputeTopRightSafeZoneRoomCodeLayout(
+					true,
+					roomDisp.isInviteOnly,
+					l1Raw.x,
+					plateRect,
+					contentX0,
+					contentX1,
+					yStart,
+					yStart + estLine1H,
+					v.sc);
+
+				if (btnLay.visible)
+				{
+					const float codeAvailW = std::max(28.0f, btnLay.codeHitRect.Width());
+					if (l1Raw.x > codeAvailW && l1Raw.x > 1.0f)
+					{
+						l1Sz = std::max(10.0f, l1Sz * (codeAvailW / l1Raw.x));
+						l1Font = v.pickGothic(l1Sz);
+					}
+					const ImVec2 l1SzPx = l1Font->CalcTextSizeA(l1Sz, FLT_MAX, 0.0f, s4.cssHeaderLine1.c_str());
+
+					const ImVec2 mp = ImGui::GetMousePos();
+					const bool codeHov = allowMouse && btnLay.codeHitRect.Contains(mp.x, mp.y, 1.5f * v.sc);
+					const bool copyHov = allowMouse && btnLay.copyBtnRect.Contains(mp.x, mp.y, 1.5f * v.sc);
+					const bool hideHov = allowMouse && btnLay.hideBtnRect.Contains(mp.x, mp.y, 1.5f * v.sc);
+					const bool copyTriggerHov = codeHov || copyHov;
+
+					const ImU32 l1Col = copyTriggerHov ? pal.accentGold : IM_COL32(236, 241, 250, 255);
+					const float textY = std::round(btnLay.codeHitRect.y0 + (btnLay.codeHitRect.Height() - l1SzPx.y) * 0.5f);
+					AddShadowText(v.dl, l1Font, l1Sz, ImVec2(std::round(btnLay.codeHitRect.x0), textY),
+						l1Col, s4.cssHeaderLine1.c_str(), nullptr, 225);
+
+					// Compact semicircular stadium [Copy]/[Copied!] and [Hide]/[Show] pills inside the plate.
+					const float btnSz = std::clamp(btnLay.copyBtnRect.Height() * 0.60f, 10.0f, v.tinySz * 0.84f);
+					ImFont* const btnFont = v.pickGothic(btnSz);
+					{
+						const auto& r = btnLay.copyBtnRect;
+						const float rad = r.Height() * 0.5f;
+						const ImU32 fill = roomDisp.copiedFlashActive
+							? MixColor(pal.accentUnranked, pal.cardRowSel, 0.45f)
+							: (copyTriggerHov ? pal.cardRowSel : pal.cardRowIdle);
+						const ImU32 rim = roomDisp.copiedFlashActive
+							? pal.accentUnranked
+							: (copyTriggerHov ? pal.accentGold : IM_COL32(212, 218, 230, 118));
+						v.dl->AddRectFilled(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), fill, rad);
+						v.dl->AddRect(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), rim, rad, 0, 1.0f);
+						const ImVec2 tsz = btnFont->CalcTextSizeA(btnSz, FLT_MAX, 0.0f, roomDisp.copyButtonLabel.c_str());
+						AddShadowText(v.dl, btnFont, btnSz,
+							ImVec2(std::round(r.x0 + (r.Width() - tsz.x) * 0.5f), std::round(r.y0 + (r.Height() - tsz.y) * 0.5f)),
+							IM_COL32(250, 252, 255, 255), roomDisp.copyButtonLabel.c_str(), nullptr, 210);
+					}
+					{
+						const auto& r = btnLay.hideBtnRect;
+						const float rad = r.Height() * 0.5f;
+						const ImU32 fill = hideHov ? pal.cardRowSel : pal.cardRowIdle;
+						const ImU32 rim = hideHov
+							? pal.accentGold
+							: (roomDisp.hidden ? FadeColor(pal.accentGold, 0.72f) : IM_COL32(212, 218, 230, 118));
+						v.dl->AddRectFilled(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), fill, rad);
+						v.dl->AddRect(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), rim, rad, 0, 1.0f);
+						const ImVec2 tsz = btnFont->CalcTextSizeA(btnSz, FLT_MAX, 0.0f, roomDisp.hideButtonLabel.c_str());
+						AddShadowText(v.dl, btnFont, btnSz,
+							ImVec2(std::round(r.x0 + (r.Width() - tsz.x) * 0.5f), std::round(r.y0 + (r.Height() - tsz.y) * 0.5f)),
+							IM_COL32(240, 244, 252, 255), roomDisp.hideButtonLabel.c_str(), nullptr, 210);
+					}
+
+					if (!s4.cssHeaderLine2.empty())
+					{
+						const float x2 = std::round(contentX0 + std::max(0.0f, (contentW - l2SzPx.x) * 0.5f));
+						const float y2 = std::round(btnLay.codeHitRect.y1 + rowGap);
+						AddShadowText(v.dl, l2Font, l2Sz, ImVec2(x2, y2), IM_COL32(255, 255, 255, 255), s4.cssHeaderLine2.c_str());
+					}
+
+					if (allowMouse && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+					{
+						if (hideHov)
+							TriggerToggleHideRoomCode();
+						else if (copyTriggerHov)
+							TriggerCopyRoomCode(roomDisp);
+					}
+				}
+				else
+				{
+					// Fallback centered 2-line layout if plate is unexpectedly narrow.
+					if (l1Raw.x > contentW && l1Raw.x > 1.0f)
+					{
+						l1Sz = std::max(10.0f, l1Sz * (contentW / l1Raw.x));
+						l1Font = v.pickGothic(l1Sz);
+					}
+					const ImVec2 l1SzPx = l1Font->CalcTextSizeA(l1Sz, FLT_MAX, 0.0f, s4.cssHeaderLine1.c_str());
+					const float x1 = std::round(contentX0 + std::max(0.0f, (contentW - l1SzPx.x) * 0.5f));
+					AddShadowText(v.dl, l1Font, l1Sz, ImVec2(x1, yStart), IM_COL32(230, 236, 246, 255), s4.cssHeaderLine1.c_str());
+					if (!s4.cssHeaderLine2.empty())
+					{
+						const float x2 = std::round(contentX0 + std::max(0.0f, (contentW - l2SzPx.x) * 0.5f));
+						AddShadowText(v.dl, l2Font, l2Sz, ImVec2(x2, yStart + l1SzPx.y + 1.0f * v.sc), IM_COL32(255, 255, 255, 255), s4.cssHeaderLine2.c_str());
+					}
+				}
 			}
-			if (!s4.cssHeaderLine2.empty())
+			else
 			{
-				const float x2 = std::round(contentX0 + std::max(0.0f, (contentW - l2SzPx.x) * 0.5f));
-				AddShadowText(v.dl, l2Font, l2Sz, ImVec2(x2, yStart + l1SzPx.y + 1.0f * v.sc), IM_COL32(255, 255, 255, 255), s4.cssHeaderLine2.c_str());
+				if (l1Raw.x > contentW && l1Raw.x > 1.0f)
+				{
+					l1Sz = std::max(10.0f, l1Sz * (contentW / l1Raw.x));
+					l1Font = v.pickGothic(l1Sz);
+				}
+				const ImVec2 l1SzPx = l1Font->CalcTextSizeA(l1Sz, FLT_MAX, 0.0f, s4.cssHeaderLine1.c_str());
+				const float totalH = l1SzPx.y + l2SzPx.y + 1.0f * v.sc;
+				const float yStart = std::round(by0 + (bh - totalH) * 0.5f);
+
+				if (!s4.cssHeaderLine1.empty())
+				{
+					const float x1 = std::round(contentX0 + std::max(0.0f, (contentW - l1SzPx.x) * 0.5f));
+					AddShadowText(v.dl, l1Font, l1Sz, ImVec2(x1, yStart), IM_COL32(230, 236, 246, 255), s4.cssHeaderLine1.c_str());
+				}
+				if (!s4.cssHeaderLine2.empty())
+				{
+					const float x2 = std::round(contentX0 + std::max(0.0f, (contentW - l2SzPx.x) * 0.5f));
+					AddShadowText(v.dl, l2Font, l2Sz, ImVec2(x2, yStart + l1SzPx.y + 1.0f * v.sc), IM_COL32(255, 255, 255, 255), s4.cssHeaderLine2.c_str());
+				}
 			}
 			v.dl->PopClipRect();
 
@@ -2090,12 +2220,68 @@ namespace
 		const float ty = std::round(ty0 + (th - tPx.y) * 0.5f);
 		AddShadowText(v.dl, tFont, tSz, ImVec2(tx, ty), pal.textPrimary, line.c_str());
 
+		float cursorX = tx + tPx.x + 12.0f * v.sc;
+		if (showIntegratedRoomActions)
+		{
+			const float actH = std::max(15.0f, std::round(th - 8.0f * v.sc));
+			const float actY0 = std::round(ty0 + (th - actH) * 0.5f);
+			const float copyW = std::round(48.0f * v.sc);
+			const float hideW = std::round(38.0f * v.sc);
+			const float actGap = std::round(5.0f * v.sc);
+			const float btnSz = std::clamp(actH * 0.62f, 10.0f, v.tinySz * 0.86f);
+			ImFont* const btnFont = v.pickGothic(btnSz);
+			const ImVec2 mp = ImGui::GetMousePos();
+
+			const Smash4Online::RoomCodeRect copyR{ cursorX, actY0, cursorX + copyW, actY0 + actH };
+			const Smash4Online::RoomCodeRect hideR{ copyR.x1 + actGap, actY0, copyR.x1 + actGap + hideW, actY0 + actH };
+			const bool copyHov = allowMouse && copyR.Contains(mp.x, mp.y, 1.5f * v.sc);
+			const bool hideHov = allowMouse && hideR.Contains(mp.x, mp.y, 1.5f * v.sc);
+
+			{
+				const float rad = copyR.Height() * 0.5f;
+				const ImU32 fill = roomDisp.copiedFlashActive
+					? MixColor(pal.accentUnranked, pal.cardRowSel, 0.45f)
+					: (copyHov ? pal.cardRowSel : pal.cardRowIdle);
+				const ImU32 rim = roomDisp.copiedFlashActive
+					? pal.accentUnranked
+					: (copyHov ? pal.accentGold : IM_COL32(212, 218, 230, 118));
+				v.dl->AddRectFilled(ImVec2(copyR.x0, copyR.y0), ImVec2(copyR.x1, copyR.y1), fill, rad);
+				v.dl->AddRect(ImVec2(copyR.x0, copyR.y0), ImVec2(copyR.x1, copyR.y1), rim, rad, 0, 1.0f);
+				const ImVec2 bsz = btnFont->CalcTextSizeA(btnSz, FLT_MAX, 0.0f, roomDisp.copyButtonLabel.c_str());
+				AddShadowText(v.dl, btnFont, btnSz,
+					ImVec2(std::round(copyR.x0 + (copyR.Width() - bsz.x) * 0.5f), std::round(copyR.y0 + (copyR.Height() - bsz.y) * 0.5f)),
+					IM_COL32(250, 252, 255, 255), roomDisp.copyButtonLabel.c_str(), nullptr, 210);
+			}
+			{
+				const float rad = hideR.Height() * 0.5f;
+				const ImU32 fill = hideHov ? pal.cardRowSel : pal.cardRowIdle;
+				const ImU32 rim = hideHov
+					? pal.accentGold
+					: (roomDisp.hidden ? FadeColor(pal.accentGold, 0.72f) : IM_COL32(212, 218, 230, 118));
+				v.dl->AddRectFilled(ImVec2(hideR.x0, hideR.y0), ImVec2(hideR.x1, hideR.y1), fill, rad);
+				v.dl->AddRect(ImVec2(hideR.x0, hideR.y0), ImVec2(hideR.x1, hideR.y1), rim, rad, 0, 1.0f);
+				const ImVec2 bsz = btnFont->CalcTextSizeA(btnSz, FLT_MAX, 0.0f, roomDisp.hideButtonLabel.c_str());
+				AddShadowText(v.dl, btnFont, btnSz,
+					ImVec2(std::round(hideR.x0 + (hideR.Width() - bsz.x) * 0.5f), std::round(hideR.y0 + (hideR.Height() - bsz.y) * 0.5f)),
+					IM_COL32(240, 244, 252, 255), roomDisp.hideButtonLabel.c_str(), nullptr, 210);
+			}
+
+			if (allowMouse && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+			{
+				if (hideHov)
+					TriggerToggleHideRoomCode();
+				else if (copyHov)
+					TriggerCopyRoomCode(roomDisp);
+			}
+			cursorX = hideR.x1 + 14.0f * v.sc;
+		}
+
 		if (s4.cssHeaderCanCycleVis)
 		{
 			const float badgeSz = tSz * 0.85f;
 			ImFont* const badgeFont = v.pickGothic(badgeSz);
 			const float badgeH = std::ceil(badgeSz * 1.32f);
-			const float cx = tx + tPx.x + 14.0f * v.sc;
+			const float cx = cursorX;
 			const float cy = std::round(ty0 + (th - badgeH) * 0.5f);
 			const float bw = DrawButtonBadge(v.dl, badgeFont, v.icons, badgeSz, ImVec2(cx, cy), "L", pal.cardRowSel, pal.textPrimary, v.isGc);
 			AddShadowText(v.dl, badgeFont, badgeSz, ImVec2(cx + bw + 5.0f * v.sc, std::round(ty0 + (th - badgeSz) * 0.5f)),
@@ -2103,8 +2289,10 @@ namespace
 		}
 	}
 
-	// Shared Smash 4 +20 deg charcoal Room Code sub-chip renderer (Option B).
-	// Used on Room CSS (beside native btn_08 / 4xM header) and native Room Rules (top-right).
+	// Screen-specific Smash 4 Wii U Room Code bar renderer:
+	//   - Vanilla Room CSS: 45.0 deg parallel `/` ribbon docked flush to the top viewport edge.
+	//   - Room Rules: 36.9 deg (3:4) `/` left slant extending flush past the right viewport edge
+	//     with bold #0A0B0E Rules frame weight matching the native `Default` bar directly below.
 	void RenderRoomCodeChip(const ViewportCtx& v,
 	                        const Smash4Online::RoomCodeDisplayState& disp,
 	                        const Smash4Online::RoomCodeChipLayout& lay,
@@ -2116,34 +2304,58 @@ namespace
 
 		const auto& pal = Pal();
 		const ImU32 frameBlack = IM_COL32(10, 11, 14, 255);
-		const ImU32 chipFill = IM_COL32(18, 21, 30, 244);
+		const ImU32 chipFill = lay.bleedRightEdge
+			? IM_COL32(14, 16, 22, 248)
+			: IM_COL32(18, 21, 30, 244);
 		const float x0 = lay.chipRect.x0;
 		const float y0 = lay.chipRect.y0;
 		const float x1 = lay.chipRect.x1;
 		const float y1 = lay.chipRect.y1;
 		const float bh = lay.chipRect.Height();
 		const float slashDx = lay.slashDx;
+		const float rightSlashDx = lay.rightSlashDx;
 
-		// Single master +20 deg parallel slash on both left and right edges (Smash 4 Wii U grammar).
+		const bool clipToViewport = lay.bleedRightEdge || lay.dockTopEdge;
+		if (clipToViewport)
+			v.dl->PushClipRect(ImVec2(v.gx, v.gy), ImVec2(v.gx + v.gw, v.gy + v.gh), true);
+
+		// When docking flush to the top viewport edge, lift the top segment just past v.gy
+		// along the exact slant ratio so the clipped top stroke never floats below y=0.
+		const float topLift = lay.dockTopEdge ? std::round(2.5f * v.sc) : 0.0f;
+		const float topShiftL = topLift * lay.leftSlashRatio;
+		const float topShiftR = (rightSlashDx > 0.0f) ? (topLift * lay.leftSlashRatio) : 0.0f;
+
 		ImVec2 poly[4] = {
-			ImVec2(x0 + slashDx, y0),
-			ImVec2(x1,           y0),
-			ImVec2(x1 - slashDx, y1),
-			ImVec2(x0,           y1),
+			ImVec2(x0 + slashDx + topShiftL, y0 - topLift),
+			ImVec2(x1 + topShiftR,           y0 - topLift),
+			ImVec2(x1 - rightSlashDx,        y1),
+			ImVec2(x0,                       y1),
 		};
 		v.dl->AddConvexPolyFilled(poly, 4, chipFill);
-		v.dl->AddLine(ImVec2(poly[0].x + 1.0f, poly[0].y + 1.0f),
-			ImVec2(poly[1].x - 1.0f, poly[1].y + 1.0f), pal.cardBorder, 1.0f);
-		v.dl->AddPolyline(poly, 4, frameBlack, ImDrawFlags_Closed, std::max(1.5f, 2.0f * v.sc));
+		if (!lay.dockTopEdge)
+		{
+			v.dl->AddLine(ImVec2(poly[0].x + 1.0f, poly[0].y + 1.0f),
+				ImVec2(poly[1].x - 1.0f, poly[1].y + 1.0f), pal.cardBorder, 1.0f);
+		}
+		const float borderThick = lay.bleedRightEdge
+			? std::max(2.0f, 2.8f * v.sc)
+			: std::max(1.5f, 2.0f * v.sc);
+		v.dl->AddPolyline(poly, 4, frameBlack, ImDrawFlags_Closed, borderThick);
 
 		if (disp.isInviteOnly)
 		{
-			const float invSz = std::clamp(bh * 0.54f, 11.0f, v.smallSz * 0.88f);
+			const float invSz = std::clamp(bh * 0.52f, 11.0f, v.smallSz * 0.88f);
 			ImFont* const invFont = v.pickGothic(invSz);
 			const ImVec2 isz = invFont->CalcTextSizeA(invSz, FLT_MAX, 0.0f, disp.displayCode.c_str());
-			const float ix = std::round(x0 + (lay.chipRect.Width() - isz.x) * 0.5f);
+			const float visX0 = x0 + slashDx;
+			const float visX1 = lay.bleedRightEdge
+				? (std::min(x1, v.gx + v.gw) - 18.0f * v.sc)
+				: (x1 - rightSlashDx);
+			const float ix = std::round(visX0 + std::max(0.0f, (visX1 - visX0 - isz.x) * 0.5f));
 			const float iy = std::round(y0 + (bh - isz.y) * 0.5f);
 			AddShadowText(v.dl, invFont, invSz, ImVec2(ix, iy), pal.textSecondary, disp.displayCode.c_str(), nullptr, 220);
+			if (clipToViewport)
+				v.dl->PopClipRect();
 			return;
 		}
 
@@ -2153,17 +2365,24 @@ namespace
 		const bool hideHov = allowMouse && lay.hideBtnRect.Contains(mp.x, mp.y, 1.5f * v.sc);
 		const bool copyTriggerHov = codeHov || copyHov;
 
+		const bool compactTop = lay.dockTopEdge || (bh <= 28.0f * std::max(0.75f, v.sc / 1.5f));
+		const float textCenterBiasY = lay.dockTopEdge ? -0.5f : 0.0f;
+
 		// Left side: muted "CODE" label + bold room code ("KFQB7X" or "******").
-		const float lblSz = std::clamp(bh * 0.44f, 10.0f, v.tinySz * 0.92f);
-		const float codeSz = std::clamp(bh * 0.58f, 12.0f, v.smallSz * 0.98f);
+		const float lblSz = compactTop
+			? std::clamp(bh * 0.48f, 9.5f, v.tinySz * 0.84f)
+			: std::clamp(bh * 0.44f, 10.0f, v.tinySz * 0.92f);
+		const float codeSz = compactTop
+			? std::clamp(bh * 0.64f, 11.0f, v.smallSz * 0.88f)
+			: std::clamp(bh * 0.58f, 12.0f, v.smallSz * 0.98f);
 		ImFont* const lblFont = v.pickGothic(lblSz);
 		ImFont* const codeFont = v.pickFolk(codeSz);
 		const ImVec2 lsz = lblFont->CalcTextSizeA(lblSz, FLT_MAX, 0.0f, "CODE");
 		const float codeTextX = std::round(lay.codeHitRect.x0 + 2.0f * v.sc);
-		const float lblY = std::round(y0 + (bh - lsz.y) * 0.5f + 0.5f);
+		const float lblY = std::round(y0 + (bh - lsz.y) * 0.5f + 0.5f + textCenterBiasY);
 		AddShadowText(v.dl, lblFont, lblSz, ImVec2(codeTextX, lblY), pal.textSecondary, "CODE", nullptr, 210);
 
-		const float valX = std::round(codeTextX + lsz.x + 7.0f * v.sc);
+		const float valX = std::round(codeTextX + lsz.x + (compactTop ? 6.0f : 7.0f) * v.sc);
 		const float valAvailW = std::max(24.0f, lay.codeHitRect.x1 - valX);
 		float fittedCodeSz = codeSz;
 		ImFont* fittedCodeFont = codeFont;
@@ -2174,12 +2393,14 @@ namespace
 			fittedCodeFont = v.pickFolk(fittedCodeSz);
 			csz = fittedCodeFont->CalcTextSizeA(fittedCodeSz, FLT_MAX, 0.0f, disp.displayCode.c_str());
 		}
-		const float valY = std::round(y0 + (bh - csz.y) * 0.5f);
+		const float valY = std::round(y0 + (bh - csz.y) * 0.5f + textCenterBiasY);
 		const ImU32 valCol = copyTriggerHov ? pal.accentGold : IM_COL32(255, 255, 255, 255);
 		AddShadowText(v.dl, fittedCodeFont, fittedCodeSz, ImVec2(valX, valY), valCol, disp.displayCode.c_str(), nullptr, 230);
 
 		// Semicircular stadium [Copy] / [Copied!] button.
-		const float btnSz = std::clamp(lay.copyBtnRect.Height() * 0.62f, 10.0f, v.tinySz * 0.92f);
+		const float btnSz = compactTop
+			? std::clamp(lay.copyBtnRect.Height() * 0.66f, 9.5f, v.tinySz * 0.84f)
+			: std::clamp(lay.copyBtnRect.Height() * 0.62f, 10.0f, v.tinySz * 0.92f);
 		ImFont* const btnFont = v.pickGothic(btnSz);
 		{
 			const auto& r = lay.copyBtnRect;
@@ -2214,14 +2435,18 @@ namespace
 				IM_COL32(240, 244, 252, 255), disp.hideButtonLabel.c_str(), nullptr, 210);
 		}
 
+		if (clipToViewport)
+			v.dl->PopClipRect();
+
 		if (showHoverShortcutHintBelow && copyTriggerHov && !disp.copiedFlashActive)
 		{
 			const char* hintTxt = "Click or Ctrl+C to copy";
 			const float hSz = std::max(10.0f, v.tinySz * 0.80f);
 			ImFont* const hFont = v.pickGothic(hSz);
 			const ImVec2 hsz = hFont->CalcTextSizeA(hSz, FLT_MAX, 0.0f, hintTxt);
+			const float hintRightX = lay.bleedRightEdge ? lay.hideBtnRect.x1 : (x1 - rightSlashDx);
 			AddShadowText(v.dl, hFont, hSz,
-				ImVec2(std::round(x1 - slashDx - hsz.x), std::round(y1 + 4.0f * v.sc)),
+				ImVec2(std::round(hintRightX - hsz.x), std::round(y1 + 4.0f * v.sc)),
 				pal.textSecondary, hintTxt, nullptr, 220);
 		}
 

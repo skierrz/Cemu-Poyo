@@ -9,6 +9,7 @@ namespace Smash4Online
 {
 	using smash4_online::ComputeCssRoomCodeChipLayout;
 	using smash4_online::ComputeRoomRulesCodeChipLayout;
+	using smash4_online::ComputeTopRightSafeZoneRoomCodeLayout;
 	using smash4_online::ResolveRoomCodeDisplayState;
 	using smash4_online::RoomCodeChipLayout;
 	using smash4_online::RoomCodeDisplayState;
