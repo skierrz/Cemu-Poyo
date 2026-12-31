@@ -7106,6 +7106,10 @@ namespace Smash4Online
 			}
 
 			const bool allowManualLras = IsManualLrasAllowedForMatch(rankedMode);
+			if (rankedMode && startNet && !Rollback::IsResimulating() && BrawlOnlineCore::IsAvailable() && g_coreInited)
+			{
+				BrawlOnlineCore::RankedOnLiveSimFrame(Rollback::GetSimFrame());
+			}
 			bool fireAbort = g_pendingLrasAbort.exchange(false, std::memory_order_acq_rel);
 			bool isRemoteLrasAbort = false;
 			int32_t remoteLrasAbortFrame = -1;

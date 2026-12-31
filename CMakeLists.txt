@@ -783,6 +783,34 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 	add_test(NAME CemuWmCloseShutdownRegression COMMAND CemuWmCloseShutdownRegressionTest)
 	set_tests_properties(CemuWmCloseShutdownRegression PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
 
+	add_executable(CemuRankedActiveSidecarTest
+		tests/ranked_active_sidecar_test.cpp
+		$<TARGET_OBJECTS:CemuTestCoreBackendObj>
+	)
+	target_compile_definitions(CemuRankedActiveSidecarTest PRIVATE
+		ENABLE_4GLORY_PLUGIN=1
+	)
+	target_include_directories(CemuRankedActiveSidecarTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuRankedActiveSidecarTest PRIVATE
+		smash4_online::all
+		wiiunet::rollback_core
+		wiiunet::transport
+		wiiunet::smash4_compat
+		brawlonline::picojson
+		brawlonline::monocypher
+		ws2_32
+		winhttp
+		bcrypt
+		advapi32
+	)
+	if(MSVC)
+		set_property(TARGET CemuRankedActiveSidecarTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuRankedActiveSidecar COMMAND CemuRankedActiveSidecarTest)
+	set_tests_properties(CemuRankedActiveSidecar PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
+
 	add_executable(CemuEarlyShutdownAndSettingsRegressionTest
 		tests/early_shutdown_and_settings_regression_test.cpp
 	)

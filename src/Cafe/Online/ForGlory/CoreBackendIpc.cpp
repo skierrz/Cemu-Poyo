@@ -93,6 +93,48 @@ namespace ForGloryOnline::CoreBackend
 			lastOnlineOut = g_lastOnlineDelayFrames;
 		}
 
+		void UnlinkActiveRankedSidecarLocked()
+		{
+			if (g_onlineDir.empty())
+				return;
+			std::error_code ec;
+			std::filesystem::remove(g_onlineDir / "active-ranked.json", ec);
+		}
+
+		void WriteActiveRankedSidecarLocked()
+		{
+			if (g_onlineDir.empty())
+				return;
+			if (!HasActiveUnfinishedRankedSetLocked())
+			{
+				UnlinkActiveRankedSidecarLocked();
+				return;
+			}
+			const int pid =
+#if defined(_WIN32)
+				::_getpid();
+#else
+				static_cast<int>(::getpid());
+#endif
+			const uint64_t nowMs = UnixNowMs();
+			if (g_rankedStartedAtMs == 0u)
+				g_rankedStartedAtMs = nowMs;
+
+			picojson::object root;
+			root["version"] = picojson::value(1.0);
+			root["pid"] = picojson::value(static_cast<double>(pid));
+			root["matchId"] = picojson::value(g_rankedMatchId);
+			root["uid"] = picojson::value(g_userIdentity.uid_str);
+			root["beforeStageSelect"] = picojson::value(!g_rankedEnteredStageSelect);
+			root["game1Live"] = picojson::value(g_rankedGame1Live);
+			root["gamesCompleted"] = picojson::value(static_cast<double>(g_rankedGamesCompleted));
+			root["startedAtMs"] = picojson::value(static_cast<double>(g_rankedStartedAtMs));
+			root["updatedAtMs"] = picojson::value(static_cast<double>(nowMs));
+
+			const std::filesystem::path finalPath = g_onlineDir / "active-ranked.json";
+			(void)AtomicWriteFileBytes(finalPath, picojson::value(root).serialize());
+		}
+
 		void WriteGameStatusLocked(bool force)
 		{
 			if (g_onlineDir.empty())
@@ -250,6 +292,14 @@ namespace ForGloryOnline::CoreBackend
 			}
 			if (isDirectActive && !g_activeDirectCode.empty())
 				root["directCode"] = picojson::value(g_activeDirectCode);
+
+			if (inUnfinishedRankedSet)
+			{
+				root["rankedMatchId"] = picojson::value(g_rankedMatchId);
+				root["rankedBeforeStageSelect"] = picojson::value(!g_rankedEnteredStageSelect);
+				root["rankedGame1Live"] = picojson::value(g_rankedGame1Live);
+				root["rankedGamesCompleted"] = picojson::value(static_cast<double>(g_rankedGamesCompleted));
+			}
 
 			if (g_room.set.active)
 			{
