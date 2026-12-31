@@ -1421,6 +1421,131 @@ namespace
 		fs::remove_all(rootTmp, ec);
 		std::printf("[PASS] TestEightMemberRoomChatForRoomWatch (8/8 room members E2EE verified)\n");
 	}
+
+	void TestStaffBadgeWireValidationAndMessagePropagation()
+	{
+		namespace fs = std::filesystem;
+		using ForGloryOnline::ChatClient;
+		std::error_code ec;
+		const fs::path rootTmp = fs::temp_directory_path() / "forglory_chat_staff_badge_test";
+		fs::remove_all(rootTmp, ec);
+
+		ChatClient ownerClient;
+		ChatClient peerClient;
+		const std::string ownerUid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+		const std::string peerUid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+		ownerClient.ResetForTesting(rootTmp / "owner", ownerUid);
+		peerClient.ResetForTesting(rootTmp / "peer", peerUid);
+		auto sendHelloOk = [](ChatClient& c, const std::string& uid) {
+			picojson::object h;
+			h["type"] = picojson::value("chat-hello-ok");
+			h["connId"] = picojson::value(1.0);
+			h["connToken"] = picojson::value(std::string(64u, 'a'));
+			h["uid"] = picojson::value(uid);
+			h["chatEnabled"] = picojson::value(true);
+			CRYPTO_CHECK(c.OnServerMessage(picojson::value(std::move(h)).serialize()));
+		};
+		sendHelloOk(ownerClient, ownerUid);
+		sendHelloOk(peerClient, peerUid);
+
+		const std::string ownerIdKey = ownerClient.IdentityPublicKeyHex();
+		const std::string peerIdKey = peerClient.IdentityPublicKeyHex();
+		CRYPTO_CHECK(ownerIdKey.size() == 64u && peerIdKey.size() == 64u);
+
+		// Build a chat-group where Owner has opted in (`staffBadge: "owner"`), while a spoofed/invalid
+		// badge string on peer is sanitized to empty!
+		auto buildGroup = [&](const std::string& you,
+		                      const std::string& ownerKx, const std::string& ownerSig,
+		                      const std::string& peerKx, const std::string& peerSig) {
+			picojson::object m1;
+			m1["uid"] = picojson::value(ownerUid);
+			m1["displayName"] = picojson::value("Clark");
+			m1["connectCode"] = picojson::value("CLRK#1");
+			m1["idKey"] = picojson::value(ownerIdKey);
+			m1["staffBadge"] = picojson::value("owner");
+			if (!ownerKx.empty()) { m1["kx"] = picojson::value(ownerKx); m1["kxSig"] = picojson::value(ownerSig); }
+
+			picojson::object m2;
+			m2["uid"] = picojson::value(peerUid);
+			m2["displayName"] = picojson::value("Rival");
+			m2["connectCode"] = picojson::value("RIVL#2");
+			m2["idKey"] = picojson::value(peerIdKey);
+			m2["staffBadge"] = picojson::value("superadmin-spoof");
+			if (!peerKx.empty()) { m2["kx"] = picojson::value(peerKx); m2["kxSig"] = picojson::value(peerSig); }
+
+			picojson::array members;
+			members.emplace_back(std::move(m1));
+			members.emplace_back(std::move(m2));
+			picojson::object g;
+			g["type"] = picojson::value("chat-group");
+			g["group"] = picojson::value("match-staff-badge-1");
+			g["kind"] = picojson::value("match");
+			g["you"] = picojson::value(you);
+			g["members"] = picojson::value(std::move(members));
+			return picojson::value(std::move(g)).serialize();
+		};
+
+		CRYPTO_CHECK(ownerClient.OnServerMessage(buildGroup(ownerUid, "", "", "", "")));
+		CRYPTO_CHECK(peerClient.OnServerMessage(buildGroup(peerUid, "", "", "", "")));
+
+		auto extractKx = [](ChatClient& c) -> std::pair<std::string, std::string> {
+			for (const auto& raw : c.TakeOutbox())
+			{
+				picojson::value v;
+				if (picojson::parse(v, raw).empty() && v.is<picojson::object>())
+				{
+					const auto& o = v.get<picojson::object>();
+					if (o.count("type") && o.at("type").get<std::string>() == "chat-key")
+						return { o.at("kx").get<std::string>(), o.at("sig").get<std::string>() };
+				}
+			}
+			return {};
+		};
+		const auto [oKx, oSig] = extractKx(ownerClient);
+		const auto [pKx, pSig] = extractKx(peerClient);
+		CRYPTO_CHECK(oKx.size() == 64u && pKx.size() == 64u);
+
+		CRYPTO_CHECK(ownerClient.OnServerMessage(buildGroup(ownerUid, oKx, oSig, pKx, pSig)));
+		CRYPTO_CHECK(peerClient.OnServerMessage(buildGroup(peerUid, oKx, oSig, pKx, pSig)));
+
+		CRYPTO_CHECK(ownerClient.Send("ggs!") == ChatClient::SendResult::Sent);
+		std::string boxForPeer;
+		for (const auto& raw : ownerClient.TakeOutbox())
+		{
+			picojson::value v;
+			if (picojson::parse(v, raw).empty() && v.is<picojson::object>())
+			{
+				const auto& o = v.get<picojson::object>();
+				if (o.count("type") && o.at("type").get<std::string>() == "chat-send")
+					boxForPeer = o.at("boxes").get<picojson::object>().at(peerUid).get<std::string>();
+			}
+		}
+		CRYPTO_CHECK(!boxForPeer.empty());
+
+		picojson::object relay;
+		relay["type"] = picojson::value("chat-msg");
+		relay["group"] = picojson::value("match-staff-badge-1");
+		relay["from"] = picojson::value(ownerUid);
+		relay["box"] = picojson::value(boxForPeer);
+		CRYPTO_CHECK(peerClient.OnServerMessage(picojson::value(std::move(relay)).serialize()));
+
+		bool changed = false;
+		const auto peerView = peerClient.GetView(0u, changed);
+		CRYPTO_CHECK(peerView.members.size() == 2u);
+		CRYPTO_CHECK(peerView.members[0].staffBadge == "owner");
+		CRYPTO_CHECK(peerView.members[1].staffBadge.empty());
+		CRYPTO_CHECK(!peerView.recentLines.empty());
+		CRYPTO_CHECK(peerView.recentLines.back().staffBadge == "owner");
+
+		const auto ownerView = ownerClient.GetView(0u, changed);
+		CRYPTO_CHECK(!ownerView.recentLines.empty());
+		CRYPTO_CHECK(ownerView.recentLines.back().staffBadge == "owner");
+
+		ownerClient.Shutdown();
+		peerClient.Shutdown();
+		fs::remove_all(rootTmp, ec);
+		std::printf("[PASS] TestStaffBadgeWireValidationAndMessagePropagation\n");
+	}
 } // namespace
 
 int main()
@@ -1432,13 +1557,14 @@ int main()
 	TestSecurityHardeningRegressions();
 	TestV0315ChatDeliveryResilienceAndDiagnostics();
 	TestEightMemberRoomChatForRoomWatch();
+	TestStaffBadgeWireValidationAndMessagePropagation();
 #ifdef _WIN32
 	TestWinHttpChunkedStreamLoopback();
 	TestPostSetRankedChatGraceAndZeroCrossOpponentLeak();
-	std::printf("ALL ForGloryChatCrypto TESTS PASSED (9/9)\n");
+	std::printf("ALL ForGloryChatCrypto TESTS PASSED (10/10)\n");
 #else
 	TestPostSetRankedChatGraceAndZeroCrossOpponentLeak();
-	std::printf("ALL ForGloryChatCrypto TESTS PASSED (8/8)\n");
+	std::printf("ALL ForGloryChatCrypto TESTS PASSED (9/9)\n");
 #endif
 	return 0;
 }

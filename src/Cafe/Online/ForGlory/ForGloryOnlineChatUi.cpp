@@ -1019,6 +1019,72 @@ namespace
 		}
 	}
 
+	void DrawStaffBadgeTag(std::string_view tier, float scale, float yOffset = 0.0f)
+	{
+		const char* label = nullptr;
+		ImU32 fg = 0;
+		ImU32 bg = 0;
+		ImU32 border = 0;
+		if (tier == "owner")
+		{
+			label = "Owner";
+			fg = IM_COL32(250, 206, 98, 255);
+			bg = IM_COL32(246, 192, 64, 42);
+			border = IM_COL32(246, 192, 64, 150);
+		}
+		else if (tier == "dev")
+		{
+			label = "Dev";
+			fg = IM_COL32(126, 214, 255, 255);
+			bg = IM_COL32(72, 168, 255, 42);
+			border = IM_COL32(104, 196, 255, 150);
+		}
+		else if (tier == "gm")
+		{
+			label = "GM";
+			fg = IM_COL32(118, 226, 170, 255);
+			bg = IM_COL32(64, 196, 132, 42);
+			border = IM_COL32(96, 216, 158, 150);
+		}
+		else
+		{
+			return;
+		}
+		const float fontPx = ImGui::GetFontSize();
+		const float badgeFontPx = std::max(10.0f, fontPx * 0.78f);
+		ImFont* const font = ImGui::GetFont();
+		const ImVec2 txtSize = font->CalcTextSizeA(badgeFontPx, FLT_MAX, 0.0f, label);
+		const float padX = std::round(4.0f * scale);
+		const float padY = std::round(1.0f * scale);
+		const float pillW = std::ceil(txtSize.x + padX * 2.0f);
+		const float pillH = std::ceil(txtSize.y + padY * 2.0f);
+		const ImVec2 pos = ImGui::GetCursorScreenPos();
+		const float pillY = pos.y + yOffset + std::floor(std::max(0.0f, (fontPx - pillH) * 0.5f));
+		const float alpha = ImGui::GetStyle().Alpha;
+		ImGui::Dummy(ImVec2(pillW, fontPx + yOffset));
+		ImDrawList* const dl = ImGui::GetWindowDrawList();
+		const float rounding = std::round(3.0f * scale);
+		dl->AddRectFilled(
+			ImVec2(pos.x, pillY),
+			ImVec2(pos.x + pillW, pillY + pillH),
+			FadeColor(bg, alpha),
+			rounding);
+		dl->AddRect(
+			ImVec2(pos.x, pillY),
+			ImVec2(pos.x + pillW, pillY + pillH),
+			FadeColor(border, alpha),
+			rounding,
+			0,
+			std::max(1.0f, scale));
+		dl->AddText(
+			font,
+			badgeFontPx,
+			ImVec2(pos.x + padX, pillY + padY),
+			FadeColor(fg, alpha),
+			label);
+		ImGui::SameLine(0.0f, std::round(4.0f * scale));
+	}
+
 	void DrawLine(const FrameInput& f, const LineInfo& line, size_t index)
 	{
 		if (line.kind == 2u)
@@ -1028,6 +1094,8 @@ namespace
 		}
 		ImGui::PushID(static_cast<int>(line.id));
 		const bool own = (line.kind == 1u);
+		if (!line.staffBadge.empty())
+			DrawStaffBadgeTag(line.staffBadge, f.scale, 0.0f);
 		const std::string prefix = line.name.empty() ? (own ? "You:" : "Peer:") : (line.name + ":");
 		NameButton(prefix, ColorOf(line.color), line.uid, !own && !line.uid.empty(), 0.0f, index);
 		ImGui::SameLine(0.0f, ImGui::CalcTextSize(" ").x);
@@ -1383,6 +1451,8 @@ namespace
 			anyone = true;
 			ImGui::PushID(m.uid.c_str());
 			const bool hidden = IsUidHidden(f, m.uid);
+			if (!m.staffBadge.empty())
+				DrawStaffBadgeTag(m.staffBadge, f.scale, ImGui::GetStyle().FramePadding.y);
 			NameButton(m.name, ColorOf(m.color), m.uid, !m.uid.empty(), ImGui::GetStyle().FramePadding.y);
 			if (hidden)
 			{

@@ -1167,6 +1167,7 @@ namespace
 			mixStr(m.uid);
 			mixStr(m.name);
 			mixStr(m.code);
+			mixStr(m.staffBadge);
 			mixU64((m.isMe ? 1u : 0u) | (m.hasKey ? 2u : 0u) | (m.hidden ? 4u : 0u) |
 			       (static_cast<uint64_t>(static_cast<uint32_t>(m.color)) << 8));
 		}
@@ -1184,6 +1185,7 @@ namespace
 				dst.hasKey = m.hasKey;
 				dst.hidden = m.hidden;
 				dst.color = m.color;
+				dst.staffBadge = m.staffBadge;
 				s_fi.members.push_back(std::move(dst));
 			}
 			s_cachedMembersCount = s4.chatMembers.size();
@@ -1207,6 +1209,7 @@ namespace
 				dst.name = ln.sender;
 				dst.text = ln.text;
 				dst.color = ln.color;
+				dst.staffBadge = ln.staffBadge;
 				s_fi.lines.push_back(std::move(dst));
 			}
 			s_cachedSerial = s4.chatSerial;

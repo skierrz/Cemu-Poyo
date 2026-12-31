@@ -38,6 +38,7 @@ namespace ForGloryOnline::OnlineChatUi
 		bool hasKey = true;
 		bool hidden = false;
 		int color = 0; // 0=P1 red, 1=P2 blue, 2=P3 yellow, 3=P4 green
+		std::string staffBadge; // "", "owner", "dev", or "gm" (server-authoritative, opt-in)
 	};
 
 	struct LineInfo
@@ -48,6 +49,7 @@ namespace ForGloryOnline::OnlineChatUi
 		std::string name;
 		std::string text;
 		int color = 0;
+		std::string staffBadge; // "", "owner", "dev", or "gm"
 	};
 
 	struct QuickChatFrame
