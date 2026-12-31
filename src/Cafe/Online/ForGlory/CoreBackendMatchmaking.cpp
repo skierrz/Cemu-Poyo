@@ -344,23 +344,33 @@ namespace ForGloryOnline::CoreBackend
 		struct RoomRotationClientState
 		{
 			bool capProbeSent = false;
+			bool serverConfirmedCapable = false;
+			uint32_t capProbeRosterSeq = 0u;
 			bool hasPendingConfig = false;
 			uint8_t pendingPolicy = 0u;
 			uint8_t pendingActiveSeatCap = 0u;
 			uint8_t pendingMaxWinStreak = 0u;
 			uint64_t lastMatchSessionSeed = 0ull;
 			bool hasPendingOutcome = false;
+			uint8_t outcomeRetryCount = 0u;
+			uint64_t lastOutcomeRetryMs = 0u;
+			uint32_t outcomeRosterSeqBaseline = 0u;
 			smash4_online::RoomMatchOutcomeWire pendingOutcome{};
 
 			void Reset() noexcept
 			{
 				capProbeSent = false;
+				serverConfirmedCapable = false;
+				capProbeRosterSeq = 0u;
 				hasPendingConfig = false;
 				pendingPolicy = 0u;
 				pendingActiveSeatCap = 0u;
 				pendingMaxWinStreak = 0u;
 				lastMatchSessionSeed = 0ull;
 				hasPendingOutcome = false;
+				outcomeRetryCount = 0u;
+				lastOutcomeRetryMs = 0u;
+				outcomeRosterSeqBaseline = 0u;
 				pendingOutcome = smash4_online::RoomMatchOutcomeWire{};
 			}
 		};
@@ -541,31 +551,37 @@ namespace ForGloryOnline::CoreBackend
 				return;
 			if (g_mmSock.SendDatagram(wire.data(), wire.size()))
 			{
+				if (!g_roomRotation.capProbeSent)
+					g_roomRotation.capProbeRosterSeq = g_lastRoomRosterSeq;
 				g_roomRotation.capProbeSent = true;
 				if (applyConfig)
+				{
+					g_roomRotation.capProbeRosterSeq = g_lastRoomRosterSeq;
 					g_roomRotation.hasPendingConfig = false;
+				}
 			}
 		}
 
-		void SendPendingRoomMatchOutcomeLocked(bool allowFireAndForget)
+		bool SendPendingRoomMatchOutcomeLocked(bool allowFireAndForget)
 		{
 			if (!g_initialized || !g_roomRotation.hasPendingOutcome)
-				return;
+				return false;
 			std::vector<uint8_t> wire;
 			if (!smash4_online::encode_room_match_outcome_wire(g_roomRotation.pendingOutcome, wire))
 			{
 				g_roomRotation.hasPendingOutcome = false;
-				return;
+				return false;
 			}
 			const bool canUsePrimary = !g_handoverConsumed && g_mmSock.IsOpen();
 			if (canUsePrimary)
 			{
-				(void)g_mmSock.SendDatagram(wire.data(), wire.size());
+				return g_mmSock.SendDatagram(wire.data(), wire.size());
 			}
 			else if (allowFireAndForget)
 			{
-				(void)g_mmSock.SendFireAndForgetToConfiguredPeer(wire.data(), wire.size());
+				return g_mmSock.SendFireAndForgetToConfiguredPeer(wire.data(), wire.size());
 			}
+			return false;
 		}
 
 		bool SendIdempotentRoomIpv6RefreshLocked()
@@ -1037,6 +1053,7 @@ namespace ForGloryOnline::CoreBackend
 				g_room.isHost = (g_room.localSlot == g_room.hostSlot);
 			if (roster.hasRotationExt)
 			{
+				g_roomRotation.serverConfirmedCapable = true;
 				g_room.rotationPolicy = static_cast<uint8_t>(roster.rotationExt.rotation_policy);
 				g_room.activeSeatCap = roster.rotationExt.active_seat_cap;
 				g_room.maxWinStreak = roster.rotationExt.max_win_streak;
@@ -1053,6 +1070,16 @@ namespace ForGloryOnline::CoreBackend
 			}
 			else
 			{
+				// If a post-probe RoomRoster arrives from a legacy 0.3.30/0.3.31 mm server without
+				// RoomRosterRotationExt, downgrade local rotation UI cleanly to Manual (0) so the
+				// client never advertises WINNER STAYS while the server runs Manual.
+				if (g_roomRotation.capProbeSent && !g_roomRotation.serverConfirmedCapable &&
+				    roster.rosterSeq > g_roomRotation.capProbeRosterSeq)
+				{
+					g_room.rotationPolicy = 0u;
+					g_room.maxWinStreak = 0u;
+					g_roomRotation.hasPendingConfig = false;
+				}
 				g_room.activeSeatCap = smash4_online::resolve_effective_active_seat_cap(
 					smash4_online::normalize_room_rotation_mode(g_room.rotationPolicy),
 					0u,
@@ -2667,7 +2694,15 @@ namespace ForGloryOnline::CoreBackend
 				const bool roomConfirmed = (rawCurP > 0u);
 				const uint8_t maxP = std::clamp<uint8_t>(g_mmClient.room_max_players(), 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
 				const uint8_t curP = roomConfirmed ? std::clamp<uint8_t>(rawCurP, 1u, maxP) : 0u;
-				const bool isRoomHost = roomConfirmed ? (g_mmClient.room_local_slot() == 0u) : g_room.isHost;
+				const bool hasAuthoritativeRosterEarly =
+					g_hasRoomRosterSnapshot &&
+					!g_room.code.empty() &&
+					g_lastRoomRosterCode == ToUpperAscii(g_room.code);
+				const bool isRoomHost = hasAuthoritativeRosterEarly
+					? g_room.isHost
+					: (g_room.hostSlot > 0
+						? g_room.isHost
+						: (roomConfirmed ? (g_mmClient.room_local_slot() == 0u) : g_room.isHost));
 				if (roomConfirmed && g_roomLobbySync.ipv6RefreshQueued && !g_relayOnly && !g_handoverConsumed && g_mmSock.IsOpen())
 				{
 					g_roomLobbySync.ipv6RefreshQueued = false;
@@ -2730,8 +2765,22 @@ namespace ForGloryOnline::CoreBackend
 					}
 					if (g_roomRotation.hasPendingOutcome)
 					{
-						SendPendingRoomMatchOutcomeLocked(/*allowFireAndForget=*/false);
-						g_roomRotation.hasPendingOutcome = false;
+						constexpr uint8_t kMaxOutcomePrimaryRetries = 5u;
+						constexpr uint64_t kOutcomeRetryIntervalMs = 500u;
+						const uint64_t nowOutcomeMs = MonotonicNowMs();
+						if (g_room.rotationPolicy == 0u || g_roomRotation.outcomeRetryCount >= kMaxOutcomePrimaryRetries)
+						{
+							g_roomRotation.hasPendingOutcome = false;
+						}
+						else if (g_roomRotation.lastOutcomeRetryMs == 0u ||
+						         (nowOutcomeMs - g_roomRotation.lastOutcomeRetryMs) >= kOutcomeRetryIntervalMs)
+						{
+							if (SendPendingRoomMatchOutcomeLocked(/*allowFireAndForget=*/false))
+							{
+								++g_roomRotation.outcomeRetryCount;
+								g_roomRotation.lastOutcomeRetryMs = nowOutcomeMs;
+							}
+						}
 					}
 					const bool hasAuthoritativeRoster =
 						g_hasRoomRosterSnapshot &&
@@ -2854,8 +2903,8 @@ namespace ForGloryOnline::CoreBackend
 						// room never launches before the Guest has picked a fighter on Room CSS.
 						g_roomMatchStartRequested = false;
 						g_roomLobbySync.localIntendedReady = false;
-						if (!g_room.slots.empty())
-							g_room.slots[0].ready = false;
+						if (g_room.localSlot >= 0 && g_room.localSlot < static_cast<int>(g_room.slots.size()))
+							g_room.slots[static_cast<size_t>(g_room.localSlot)].ready = false;
 					}
 					g_lastRoomPlayerCount = curP;
 					g_room.inRoom = true;
@@ -2865,8 +2914,11 @@ namespace ForGloryOnline::CoreBackend
 						g_room.code = g_mmClient.room_code();
 					const int newLocalSlot = static_cast<int>(g_mmClient.room_local_slot());
 					g_room.localSlot = newLocalSlot;
-					g_room.isHost = isRoomHost;
-					g_room.hostSlot = 0;
+					if (g_room.hostSlot <= 0)
+					{
+						g_room.isHost = isRoomHost;
+						g_room.hostSlot = 0;
+					}
 					const size_t slotCount = std::max<size_t>(4u, static_cast<size_t>(maxP));
 					if (g_room.slots.size() != slotCount)
 					{
@@ -2895,7 +2947,7 @@ namespace ForGloryOnline::CoreBackend
 							g_room.slots[i].open = (i < static_cast<size_t>(maxP));
 						else if (i < static_cast<size_t>(curP))
 							g_room.slots[i].open = true;
-						g_room.slots[i].host = (i == 0u);
+						g_room.slots[i].host = (static_cast<int>(i) == g_room.hostSlot);
 						if (static_cast<int>(i) == g_room.localSlot)
 						{
 							g_room.slots[i].occupied = true;
@@ -3140,7 +3192,15 @@ namespace ForGloryOnline::CoreBackend
 					{
 						const uint64_t mSeed = g_storedAssignment.effective_session_seed();
 						if (mSeed != 0ull)
+						{
+							if (g_roomRotation.lastMatchSessionSeed != mSeed)
+							{
+								g_roomRotation.hasPendingOutcome = false;
+								g_roomRotation.outcomeRetryCount = 0u;
+								g_roomRotation.lastOutcomeRetryMs = 0u;
+							}
 							g_roomRotation.lastMatchSessionSeed = mSeed;
+						}
 					}
 					if (g_storedAssignment.official_ruleset_rev != 0u)
 						MaybeRefreshOfficialRulesetsForRevLocked(g_storedAssignment.official_ruleset_rev);
@@ -4595,7 +4655,10 @@ namespace ForGloryOnline::CoreBackend
 		}
 		Detail::g_roomRotation.pendingOutcome = pkt;
 		Detail::g_roomRotation.hasPendingOutcome = true;
-		Detail::SendPendingRoomMatchOutcomeLocked(/*allowFireAndForget=*/true);
+		Detail::g_roomRotation.outcomeRetryCount = 0u;
+		Detail::g_roomRotation.lastOutcomeRetryMs = 0u;
+		Detail::g_roomRotation.outcomeRosterSeqBaseline = Detail::g_lastRoomRosterSeq;
+		(void)Detail::SendPendingRoomMatchOutcomeLocked(/*allowFireAndForget=*/true);
 	}
 
 	bool RoomKick(int slot0to7)

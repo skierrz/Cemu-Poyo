@@ -3827,12 +3827,12 @@ namespace Smash4Online::Detail
 			return PoyoBridge::GuestHookAction::Return;
 		const int panelIdx = static_cast<int8_t>(ReadU8(widgetThis + 0x18u));
 		const auto rm = GetEffectiveRoomSnapshot();
-		const int localSlot = (rm.localSlot >= 0 && rm.localSlot < 4) ? rm.localSlot : 0;
+		const int localSlot = ResolveRoomPanelClickLocalSlot(rm);
 		const int rslot = PanelIdxToRoomSlot(rm, panelIdx);
 		if (rslot >= 0 && rslot < static_cast<int>(rm.slots.size()))
 		{
 			const auto& sl = rm.slots[rslot];
-			if (rslot == localSlot)
+			if (localSlot >= 0 && rslot == localSlot)
 			{
 				RoomSetSitOut(rslot, !sl.sittingOut);
 				{
@@ -3888,8 +3888,8 @@ namespace Smash4Online::Detail
 			return PoyoBridge::GuestHookAction::Return;
 		const int panelIdx = static_cast<int8_t>(ReadU8(widgetThis + 0x18u));
 		const auto rm = GetEffectiveRoomSnapshot();
-		const int localSlot = (rm.localSlot >= 0 && rm.localSlot < 4) ? rm.localSlot : 0;
-		if (panelIdx == localSlot && rm.teamsMode != BrawlOnlineCore::RoomTeamsMode::Ffa)
+		const int localSlot = ResolveRoomPanelClickLocalSlot(rm);
+		if (localSlot >= 0 && localSlot < 4 && panelIdx == localSlot && rm.teamsMode != BrawlOnlineCore::RoomTeamsMode::Ffa)
 		{
 			const int rslot = PanelIdxToRoomSlot(rm, localSlot);
 			if (rslot >= 0 && rslot < static_cast<int>(rm.slots.size()))
@@ -3931,12 +3931,12 @@ namespace Smash4Online::Detail
 			return PoyoBridge::GuestHookAction::Return;
 		const int panelIdx = static_cast<int8_t>(ReadU8(widgetThis + 0x18u));
 		const auto rm = GetEffectiveRoomSnapshot();
-		const int localSlot = (rm.localSlot >= 0 && rm.localSlot < 4) ? rm.localSlot : 0;
+		const int localSlot = ResolveRoomPanelClickLocalSlot(rm);
 		const int rslot = PanelIdxToRoomSlot(rm, panelIdx);
 		if (rslot >= 0 && rslot < static_cast<int>(rm.slots.size()))
 		{
 			const auto& sl = rm.slots[rslot];
-			if (rslot == localSlot)
+			if (localSlot >= 0 && rslot == localSlot)
 			{
 				if (rm.teamsMode != BrawlOnlineCore::RoomTeamsMode::Ffa && !sl.sittingOut)
 				{

@@ -1036,9 +1036,14 @@ namespace Smash4Online
 				g_pendingCssSfx.store(1u, std::memory_order_release);
 				return;
 			}
-			else if (row == 7) // Active Fighter Seats: 2P / 3P / 4P
+			else if (row == 7) // Active Fighter Seats: 2P / 3P / 4P (locked to 4 in Teams/2v2)
 			{
-				const uint8_t curCap = std::clamp<uint8_t>(cfg.activeSeatCap >= 2u ? cfg.activeSeatCap : (rm.teams ? 4u : 2u), 2u, 4u);
+				if (rm.teams)
+				{
+					g_pendingCssSfx.store(3u, std::memory_order_release);
+					return;
+				}
+				const uint8_t curCap = std::clamp<uint8_t>(cfg.activeSeatCap >= 2u ? cfg.activeSeatCap : 2u, 2u, 4u);
 				const uint8_t nextCap = static_cast<uint8_t>(2 + ((static_cast<int>(curCap) - 2 + delta + 3) % 3));
 				cfg.activeSeatCap = nextCap;
 				(void)RoomSetRotation(cfg.rotationPolicy, cfg.activeSeatCap, cfg.maxWinStreak);

@@ -4142,6 +4142,14 @@ namespace Smash4Online
 		return 0u;
 	}
 
+	// Resolves localSlot across all 0..7 room slots for CSS panel click hooks without aliasing
+	// benched members (slots 4..7) onto Panel 0.
+	inline int ResolveRoomPanelClickLocalSlot(const BrawlOnlineCore::RoomSnapshot& rm) noexcept
+	{
+		return (rm.localSlot >= 0 && rm.localSlot < static_cast<int>(rm.slots.size()))
+			? rm.localSlot : -1;
+	}
+
 	// Builds deterministic ordered bench entries for the 8P Room CSS Bench Strip.
 	// Queued fighters appear first in authoritative server rotation order (index 0 = Up Next),
 	// followed by any remaining occupied sitting-out/watching bench members sorted by slot.
