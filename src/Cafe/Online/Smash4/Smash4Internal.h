@@ -329,6 +329,8 @@ namespace Smash4Online::Detail
 	extern std::atomic<bool> g_activeMatchPauseEnabled;
 	extern std::atomic<bool> g_inMeleeScene;
 	extern std::atomic<bool> g_coreInited;
+	void UpdateCharaMakeEditorSyncScene(std::string_view targetScene) noexcept;
+	void ResetCharaMakeEditorSyncScene() noexcept;
 	extern std::atomic<State> g_state;
 	extern std::atomic<MatchLifecyclePhase> g_lifecyclePhase;
 	extern ExitDisposition g_exitDisposition;

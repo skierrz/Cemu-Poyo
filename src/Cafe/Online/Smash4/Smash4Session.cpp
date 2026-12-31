@@ -8720,6 +8720,7 @@ namespace Smash4Online
 		g_visitedOffline3dBeforeBaseSnapshot.store(false, std::memory_order_release);
 		ResetActiveReplaySimVersion();
 		g_inMeleeScene.store(false, std::memory_order_release);
+		ResetCharaMakeEditorSyncScene();
 		g_activeMatchPauseEnabled.store(false, std::memory_order_release);
 		ResetLocalOnlinePadBinding();
 		g_enabled.store(false, std::memory_order_release);

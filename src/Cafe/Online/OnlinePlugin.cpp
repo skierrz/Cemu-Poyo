@@ -346,6 +346,12 @@ namespace OnlinePlugin
 		return p ? p->ShouldForceSyncPipelineCompile() : false;
 	}
 
+	bool ShouldForceFullFrameMiiCaptureSync()
+	{
+		auto* p = g_active.load(std::memory_order_acquire);
+		return p ? p->ShouldForceFullFrameMiiCaptureSync() : false;
+	}
+
 	bool IsOnlineSessionActive()
 	{
 		auto* p = g_active.load(std::memory_order_acquire);

@@ -7,6 +7,7 @@
 #include "Cafe/HW/Espresso/PoyoGx2DrawDonePolicy.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteSmash4SyncPipelinePolicy.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
+#include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #include "Cafe/Online/ForGlory/WindowsPowerThrottling.h"
 #define FORGLORY_WAVE03_WITH_HOST_ADAPTER 1
 #include "ForGloryWave03Tests.h"
@@ -1383,6 +1384,21 @@ int main()
 		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1920u, 513u, true, true,  2832u, true,  false));
 		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 4097u, 244u, true, true,  2832u, true,  false));
 
+		// 12h. Bug #454 regression: Smash 4 in-game Mii Fighter Editor (CharaMake) one-shot
+		// 1920x1080 LRT CaptureFBO portrait bake (mtex_%02d_00.tex) and FFL face-mask RTTs
+		// MUST compile synchronously when forceFullFrameMiiCaptureSync == true (including
+		// scaled 720p/1440p/4K packs), while non-Smash4, depth-only passes, and normal
+		// MeleeScene/TrainingScene gameplay (forceFullFrameMiiCaptureSync == false) stay async.
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true,  1u, 1920u, 1080u, true,  true,  3000u, false, false, true));
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true,  1u, 1280u, 720u,  true,  true,  3000u, false, false, true));
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true,  1u, 2560u, 1440u, true,  true,  3000u, false, false, true));
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true,  1u, 3840u, 2160u, true,  true,  3000u, false, false, true));
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true,  1u, 320u,  320u,  true,  true,  900u,  false, false, true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true,  0u, 1920u, 1080u, true, true,  3000u, false, false, true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, false, 1u, 1920u, 1080u, true, true,  3000u, false, false, true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true,  1u, 0u,    1080u, true, true,  3000u, false, false, true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true,  1u, 1920u, 1080u, true, true,  3000u, true,  false, false));
+
 		// 12f. Exhaustive property check across representative matrix:
 		//   - StreamOut != 0 ALWAYS forces sync.
 		//   - Any 3D gameplay main viewport pass (TV 1080p/720p/1440p/4K, DRC 854x480 with Z_ENABLE==true
@@ -1478,6 +1494,83 @@ int main()
 			});
 		FG_CHECK(callbackCalled && applied);
 		FG_CHECK(ForGloryOnline::DisableWindowsEcoQos());
+	}
+
+	// 15. Bug #454 Part A regression: ScanCustomMiisFromDirectory must read miis-manifest.json
+	//     and apply explicit Swordfighter / Gunner / Brawler class & overrideDefault assignments
+	//     into seed_miis_in_system_data (not silently fall back to Brawler).
+	{
+		namespace fs = std::filesystem;
+		const fs::path tmpDir = fs::temp_directory_path() / "forglory_bug454_mii_manifest_test";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+		FG_CHECK(!ec);
+
+		std::array<uint8_t, smash4_online::kFflStoreDataSize> heroFfl{};
+		FG_CHECK(smash4_online::build_default_guest_mii_store_data(smash4_online::kMiiClassBrawler, heroFfl));
+		heroFfl[0x0Du] = 0x42u;
+		smash4_online::stamp_ffl_store_data_crc16(heroFfl.data(), heroFfl.size());
+
+		std::array<uint8_t, smash4_online::kFflStoreDataSize> pewFfl{};
+		FG_CHECK(smash4_online::build_default_guest_mii_store_data(smash4_online::kMiiClassBrawler, pewFfl));
+		pewFfl[0x0Du] = 0x43u;
+		smash4_online::stamp_ffl_store_data_crc16(pewFfl.data(), pewFfl.size());
+
+		{
+			std::ofstream f1(tmpDir / "hero.ffsd", std::ios::binary);
+			f1.write(reinterpret_cast<const char*>(heroFfl.data()), static_cast<std::streamsize>(heroFfl.size()));
+			std::ofstream f2(tmpDir / "pew.cfsd", std::ios::binary);
+			f2.write(reinterpret_cast<const char*>(pewFfl.data()), static_cast<std::streamsize>(pewFfl.size()));
+			std::ofstream mf(tmpDir / "miis-manifest.json", std::ios::binary);
+			mf << R"({"schemaVersion":1,"entries":{"hero.ffsd":{"miiClass":"swordfighter"},"pew.cfsd":{"miiClass":"gunner","overrideDefault":true}}})";
+		}
+
+		std::string warn;
+		const auto scanned = ForGloryOnline::Extensions::ScanCustomMiisFromDirectory(tmpDir, &warn);
+		FG_CHECK(warn.empty());
+		FG_CHECK(scanned.size() == 2u);
+		// Sorted alphabetically: hero.ffsd then pew.cfsd
+		FG_CHECK(scanned[0].preferred_class == static_cast<int8_t>(smash4_online::kMiiClassSwordfighter));
+		FG_CHECK(!scanned[0].class_override);
+		FG_CHECK(scanned[1].preferred_class == static_cast<int8_t>(smash4_online::kMiiClassGunner));
+		FG_CHECK(scanned[1].class_override);
+
+		// End-to-end seed into system_data.bin: hero.ffsd MUST become Swordfighter (class=1, outfit=2/3),
+		// NOT Brawler (class=0), and pew.cfsd with overrideDefault=true MUST replace default Gunner slot 2.
+		namespace sl = smash4_online::plugins::save_layout;
+		std::vector<uint8_t> sysBuf(sl::kSystemDataSize, 0u);
+		sysBuf[0x00u] = 0x00u; sysBuf[0x01u] = 0x28u; sysBuf[0x02u] = 0x40u; sysBuf[0x03u] = 0x30u;
+		sysBuf[0x04u] = 0x00u; sysBuf[0x05u] = 0x01u; sysBuf[0x06u] = 0x00u; sysBuf[0x07u] = 0x15u;
+		uint32_t seededCount = 0u;
+		FG_CHECK(smash4_online::seed_miis_in_system_data(sysBuf.data(), sysBuf.size(), scanned, &seededCount));
+		FG_CHECK(seededCount == 4u);
+
+		smash4_online::CustomMiiSyncRecord heroRec{};
+		std::array<uint8_t, 4> heroSpecials{};
+		FG_CHECK(smash4_online::extract_mii_from_system_data_slot(sysBuf.data(), sysBuf.size(), 3u, heroRec, heroSpecials));
+		FG_CHECK(heroRec.mii_class == smash4_online::kMiiClassSwordfighter);
+		FG_CHECK(heroRec.outfit_id == smash4_online::default_mii_outfit_id(
+			smash4_online::kMiiClassSwordfighter, smash4_online::extract_ffl_gender(heroFfl.data())));
+		FG_CHECK(heroRec.ffl_store_data[0x0Du] == 0x42u);
+
+		smash4_online::CustomMiiSyncRecord gunnerRec{};
+		std::array<uint8_t, 4> gunnerSpecials{};
+		FG_CHECK(smash4_online::extract_mii_from_system_data_slot(sysBuf.data(), sysBuf.size(), 2u, gunnerRec, gunnerSpecials));
+		FG_CHECK(gunnerRec.mii_class == smash4_online::kMiiClassGunner);
+		FG_CHECK(gunnerRec.ffl_store_data[0x0Du] == 0x43u);
+
+		// Malformed manifest fails closed to filename fallback without dropping valid .ffsd files.
+		{
+			std::ofstream mf(tmpDir / "miis-manifest.json", std::ios::binary | std::ios::trunc);
+			mf << "{not-valid-json";
+		}
+		const auto fallbackScanned = ForGloryOnline::Extensions::ScanCustomMiisFromDirectory(tmpDir, &warn);
+		FG_CHECK(!warn.empty());
+		FG_CHECK(fallbackScanned.size() == 2u);
+		FG_CHECK(fallbackScanned[0].preferred_class == -1);
+
+		fs::remove_all(tmpDir, ec);
 	}
 
 	std::printf("CemuForGloryPluginTest: ALL PASSED (%u hooks, Gems 1-4, SaveSanitizer, Persistence, Replay, 8B crossplay wire, IPC, MenuGuard, Auto/Fixed/Offline Delay, 2v2 StageBan, HostAdapter, CodeCaveArena, ModalQueue, StatusSnapshot, MiiSync, DeferredQueueGate, Smash4SyncPipelinePolicy, Gx2DrawDonePolicy)\n",

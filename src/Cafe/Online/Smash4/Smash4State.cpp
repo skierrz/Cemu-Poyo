@@ -1048,6 +1048,7 @@ namespace Smash4Online::Detail
 	{
 		static constexpr uint64_t kDurationMs = 2500u;
 		std::atomic<uint64_t> untilMs{ 0u };
+		std::atomic<bool> inCharaMakeEditor{ false };
 
 		static uint64_t NowMs() noexcept
 		{
@@ -1082,9 +1083,36 @@ namespace Smash4Online::Detail
 				return false;
 			return NowMs() < deadlineMs;
 		}
+
+		void OnSceneChange(std::string_view targetScene) noexcept
+		{
+			const bool next = ResolveInCharaMakeEditorSceneOnSceneChange(
+				targetScene, inCharaMakeEditor.load(std::memory_order_acquire));
+			inCharaMakeEditor.store(next, std::memory_order_release);
+		}
+
+		void ResetCharaMakeEditor() noexcept
+		{
+			inCharaMakeEditor.store(false, std::memory_order_release);
+		}
+
+		bool IsInCharaMakeEditor() const noexcept
+		{
+			return inCharaMakeEditor.load(std::memory_order_acquire);
+		}
 	};
 
 	SceneLoadBakeWindow g_sceneLoadBakeWindow{};
+
+	void UpdateCharaMakeEditorSyncScene(std::string_view targetScene) noexcept
+	{
+		g_sceneLoadBakeWindow.OnSceneChange(targetScene);
+	}
+
+	void ResetCharaMakeEditorSyncScene() noexcept
+	{
+		g_sceneLoadBakeWindow.ResetCharaMakeEditor();
+	}
 
 	void ArmSceneLoadSyncCompileWindow(const char* sceneName, size_t len) noexcept
 	{
@@ -1242,13 +1270,20 @@ namespace Smash4Online
 		// Keep upstream Cemu-Poyo async Vulkan/Metal pipeline compilation enabled everywhere for TV/DRC,
 		// TrainingScene, PracticeScene, and 3D gameplay, while synchronously compiling tiny one-shot
 		// offscreen color RTT bakes (<=1024x1024) during the bounded 2.5s Mii or MeleeScene bake window
-		// so cold caches never drop fighter/Mii RTT bakes (offline or online).
+		// or inside the in-game Mii Fighter Editor (CharaMake) so cold caches never drop fighter/Mii RTT bakes.
+		if (g_sceneLoadBakeWindow.IsInCharaMakeEditor())
+			return true;
 		bool miiBakeActive = false;
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 			miiBakeActive = ForGloryOnline::Extensions::IsMiiOffscreenBakeWindowActive();
 #endif
 		return miiBakeActive || IsSceneLoadSyncCompileWindowActive();
+	}
+
+	bool ShouldForceFullFrameMiiCaptureSync() noexcept
+	{
+		return g_sceneLoadBakeWindow.IsInCharaMakeEditor();
 	}
 
 	const std::vector<StageCatalogEntry>& GetStageCatalog()

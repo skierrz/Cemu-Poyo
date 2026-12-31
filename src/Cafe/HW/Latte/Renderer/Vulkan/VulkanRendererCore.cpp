@@ -216,10 +216,11 @@ bool VulkanRenderer::IsAsyncPipelineAllowed(uint32 numIndices)
 	const bool hasFloatColorBuffer = currentFBO->HasFloatColorAttachment();
 	const bool isSmash4 = LatteSmash4TangentFallback::IsSmash4TitleId(CafeSystem::GetForegroundTitleId());
 	const bool forceSyncWindow = isSmash4 && OnlinePlugin::ShouldForceSyncPipelineCompile();
+	const bool forceFullFrameMiiCaptureSync = isSmash4 && OnlinePlugin::ShouldForceFullFrameMiiCaptureSync();
 
 	// Unconditionally forbid async skip on GPU StreamOut (checked above game-specific guards)
-	// and compile Smash 4 persistent one-shot offscreen color RTT bakes and non-depth float HDR
-	// passes synchronously while keeping depth-attached 3D gameplay passes async.
+	// and compile Smash 4 persistent one-shot offscreen color RTT bakes, non-depth float HDR
+	// passes, and CharaMake Mii portrait captures synchronously while keeping 3D gameplay async.
 	if (LatteSmash4SyncPipelinePolicy::IsSmash4SyncPipelineRequired(
 		    vgtStrmoutEn,
 		    isSmash4,
@@ -230,7 +231,8 @@ bool VulkanRenderer::IsAsyncPipelineAllowed(uint32 numIndices)
 		    zEnable,
 		    numIndices,
 		    forceSyncWindow,
-		    hasFloatColorBuffer))
+		    hasFloatColorBuffer,
+		    forceFullFrameMiiCaptureSync))
 		return false;
 
 	if (CafeSystem::GetForegroundTitleCompatibility() == CafeSystem::TitleCompatibility::TekkenTagTournament2)

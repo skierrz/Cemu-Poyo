@@ -136,6 +136,7 @@ namespace OnlinePlugin
 		virtual bool IsRumbleDisabled() const { return false; }
 		virtual bool ShouldSuppressEmptySdDuringBoot() const { return false; }
 		virtual bool ShouldForceSyncPipelineCompile() const { return false; }
+		virtual bool ShouldForceFullFrameMiiCaptureSync() const { return false; }
 		// True while remote peers are in an active online session (pause/speed/step hotkeys disabled).
 		virtual bool IsOnlineSessionActive() const { return false; }
 
@@ -232,6 +233,7 @@ namespace OnlinePlugin
 	bool IsRumbleDisabled();
 	bool ShouldSuppressEmptySdDuringBoot();
 	bool ShouldForceSyncPipelineCompile();
+	bool ShouldForceFullFrameMiiCaptureSync();
 	bool IsOnlineSessionActive();
 	bool HasActiveChat();
 	void ActivateChat();
