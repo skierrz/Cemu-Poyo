@@ -129,10 +129,15 @@ namespace ForGloryOnline::CoreBackend
 			                    g_currentScene == "CharacterSelectNormalScene" ||
 			                    g_currentScene == "MeleeLocalSequenceScene");
 
+			const bool playInSwitching =
+				(mmSt == smash4_online::MatchmakingState::kPlayInSwitching) ||
+				(g_activePlayInSwitch.has_value() && g_activePlayInSwitch->pending);
 			const bool inUnfinishedRankedSet = HasActiveUnfinishedRankedSetLocked();
-			const char* stateStr = (inMatch || searching || inUnfinishedRankedSet) ? "busy" : "idle";
+			const char* stateStr = (inMatch || searching || playInSwitching || inUnfinishedRankedSet) ? "busy" : "idle";
 			const char* screenStr = "menus";
-			if (inMatch)
+			if (playInSwitching)
+				screenStr = "switching";
+			else if (inMatch)
 				screenStr = "match";
 			else if (searching)
 				screenStr = "searching";
@@ -319,6 +324,29 @@ namespace ForGloryOnline::CoreBackend
 				root["requestUpdate"] = picojson::value(true);
 				if (!g_requestUpdateVersion.empty())
 					root["updateRequestedVersion"] = picojson::value(g_requestUpdateVersion);
+			}
+			if (g_activePlayInSwitch.has_value() && g_activePlayInSwitch->pending)
+			{
+				const auto& sw = *g_activePlayInSwitch;
+				picojson::object swObj;
+				if (!sw.id.empty())
+					swObj["id"] = picojson::value(sw.id);
+				swObj["targetManifestSha256"] = picojson::value(sw.target_manifest_hex);
+				if (!sw.profile_id.empty())
+					swObj["modId"] = picojson::value(sw.profile_id);
+				if (!sw.mod_key.empty())
+					swObj["modKey"] = picojson::value(sw.mod_key);
+				if (!sw.profile_name.empty())
+					swObj["modName"] = picojson::value(sw.profile_name);
+				swObj["mode"] = picojson::value(sw.mode_name.empty() ? std::string("unranked") : sw.mode_name);
+				if (!sw.opponent_tag.empty())
+					swObj["opponentTag"] = picojson::value(sw.opponent_tag);
+				if (!sw.opponent_code.empty())
+					swObj["opponentCode"] = picojson::value(sw.opponent_code);
+				swObj["holdSecs"] = picojson::value(static_cast<double>(sw.hold_secs > 0u ? sw.hold_secs : 120u));
+				if (!sw.requested_at.empty())
+					swObj["at"] = picojson::value(sw.requested_at);
+				root["switchTo"] = picojson::value(swObj);
 			}
 			if (g_gcAdapterPollStatsProvider)
 			{
@@ -579,6 +607,7 @@ namespace ForGloryOnline::CoreBackend
 			g_lastIpcPollMs = now;
 			PollInputDelayIpcLocked(force);
 			PollMusicOffIpcLocked(force);
+			(void)g_searchGames.reload_if_due(now);
 
 			std::error_code ec;
 			std::filesystem::path ipcPath = g_onlineDir / "join-room.json";
@@ -817,6 +846,11 @@ namespace ForGloryOnline::CoreBackend
 
 			if (plan.dispatch == JoinRoomIpcDispatchKind::CreateRoom)
 			{
+				g_pairedRequeueActive = false;
+				g_pairedOpponentTag.clear();
+				g_room.launcherDirectPaired = false;
+				g_room.launcherDirectOpponentTag.clear();
+				ClearPlayInSwitchLocked();
 				std::string roomCode = plan.code;
 				if (roomCode.empty())
 					roomCode = smash4_online::generate_room_code(MonotonicNowMs() ^ g_clientId);
@@ -923,6 +957,11 @@ namespace ForGloryOnline::CoreBackend
 			}
 			else if (plan.dispatch == JoinRoomIpcDispatchKind::JoinRoom)
 			{
+				g_pairedRequeueActive = false;
+				g_pairedOpponentTag.clear();
+				g_room.launcherDirectPaired = false;
+				g_room.launcherDirectOpponentTag.clear();
+				ClearPlayInSwitchLocked();
 				std::string norm;
 				if (!smash4_online::normalize_room_code(plan.code, norm))
 					norm = plan.code;
@@ -966,6 +1005,11 @@ namespace ForGloryOnline::CoreBackend
 			}
 			else if (plan.dispatch == JoinRoomIpcDispatchKind::Direct)
 			{
+				g_pairedRequeueActive = false;
+				g_pairedOpponentTag.clear();
+				g_room.launcherDirectPaired = false;
+				g_room.launcherDirectOpponentTag.clear();
+				ClearPlayInSwitchLocked();
 				const std::string normCode = smash4_online::persistence::normalize_connect_code(plan.code);
 				const uint8_t rawDirectMaxP = getU8("maxPlayers", getU8("max_players", teamsRequested ? 4u : 2u));
 				const bool directTeams = teamsRequested || (rawDirectMaxP >= 4u);
@@ -1027,7 +1071,9 @@ namespace ForGloryOnline::CoreBackend
 						EmitLog("[ForGlory:IPC] Refused queue '" + plan.queueToken + "': " + gateNotice);
 						return;
 					}
-					bool autoQueueOptIn = getBool("autoQueue", false);
+					const bool isPairedSwitch = pairedFlag || plan.paired;
+					const std::string oppTag = isPairedSwitch ? getStr("opponentTag") : std::string{};
+					bool autoQueueOptIn = isPairedSwitch || getBool("autoQueue", false);
 					if (!autoQueueOptIn)
 					{
 #if defined(_WIN32)
@@ -1043,6 +1089,11 @@ namespace ForGloryOnline::CoreBackend
 							autoQueueOptIn = (envAutoQueue[0] == '1' && envAutoQueue[1] == '\0');
 #endif
 					}
+					ClearPlayInSwitchLocked();
+					g_pairedRequeueActive = isPairedSwitch;
+					g_pairedOpponentTag = oppTag;
+					g_room.launcherDirectPaired = isPairedSwitch;
+					g_room.launcherDirectOpponentTag = oppTag;
 					g_room.launcherDirectCode.clear();
 					uint8_t queueCode = 1u;
 					if (qmode == smash4_online::MatchQueueMode::kRanked1v1)
@@ -1056,6 +1107,7 @@ namespace ForGloryOnline::CoreBackend
 					ok = true;
 					EmitLog("[ForGlory:IPC] queue(mode=" + std::string(smash4_online::queue_mode_name(qmode)) +
 						", autoQueue=" + std::string(autoQueueOptIn ? "1" : "0") +
+						", paired=" + std::string(isPairedSwitch ? "1" : "0") +
 						", mm=" + g_mmHost + ":" + std::to_string(g_mmPort) + ")");
 				}
 				else

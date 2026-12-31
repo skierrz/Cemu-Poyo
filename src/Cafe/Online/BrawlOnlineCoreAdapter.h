@@ -32,6 +32,7 @@ namespace BrawlOnlineCore
 		OpponentConnecting = 3,
 		ConnectionSuccess = 4,
 		ErrorEncountered = 5,
+		PlayInSwitching = 6,
 	};
 
 	struct AccountInfo
@@ -100,6 +101,30 @@ namespace BrawlOnlineCore
 		uint32_t officialRulesetRev = 0u;
 	};
 
+	struct PlayInSwitchInfo
+	{
+		std::string id;
+		std::string targetManifestSha256;
+		std::string modId;
+		std::string modKey;
+		std::string modName;
+		std::string themeColor;
+		std::string mode; // "ranked" | "unranked"
+		std::string opponentTag;
+		uint16_t holdSecs = 120u;
+		std::string at;
+	};
+
+	struct MultiModSearchSummary
+	{
+		bool hasAltProfiles = false;
+		bool onlyThis = false;
+		bool pairedRequeue = false;
+		uint32_t activeAltCount = 0u;
+		std::string summaryLabel;
+		std::string pairedOpponentTag;
+	};
+
 	struct SearchStatus
 	{
 		SearchState state = SearchState::Idle;
@@ -109,6 +134,7 @@ namespace BrawlOnlineCore
 		int connectAttempts = 0;
 		uint16_t localPort = 0;
 		std::optional<MatchHandover> match;
+		std::optional<PlayInSwitchInfo> playIn;
 	};
 
 	struct HostCallbacks
@@ -139,6 +165,11 @@ namespace BrawlOnlineCore
 	// Consume the completed match handover (releasing the ENet punch socket so GekkoNet can bind
 	// the exact same punched UDP port). Returns false if no completed match is waiting.
 	bool TakeCompletedMatch(MatchHandover& out);
+
+	// ---- Multi-Mod Queueing (search-games.json + PlayIn 0x23) ----
+	MultiModSearchSummary GetMultiModSearchSummary(SearchMode mode);
+	bool SetMultiModSearchOnlyThis(bool onlyThis);
+	void ClearPairedRequeueState();
 
 	// ---- Milestone 3: 2-4P Rooms (Online::Rooms - matches docs/design/rooms.md) ----
 	enum class RoomVisibility : uint8_t
@@ -277,6 +308,8 @@ namespace BrawlOnlineCore
 		uint8_t launcherDirectMaxPlayers = 2;
 		bool launcherDirectTeams = false;
 		uint8_t launcherDirectTeamId = 0xFF;
+		bool launcherDirectPaired = false;
+		std::string launcherDirectOpponentTag;
 		std::string launcherDirectCode;
 		std::string code;
 		std::string statusText;

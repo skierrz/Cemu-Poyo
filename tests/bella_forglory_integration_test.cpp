@@ -25849,7 +25849,202 @@ int main()
 			}
 			std::printf("  [PASS] Suite 110: #449/#450 300%% Sudden Death 0-Stock Post-Match Transition Desync Fence\n");
 		}
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 110 SUITES PASSED\n");
+
+		// Suite 111 (Multi-Mod Queueing Track B):
+		//   1) search-games.json parsing & hot-reload in CoreBackend
+		//   2) StartSearch(Unranked) attaches alt_manifests (kMmFlagHasAltManifests) on wire
+		//   3) Inbound SM4M PlayIn (0x23) transitions SearchState::PlayInSwitching + writes atomic switchTo in game-status.json
+		//   4) SetMultiModSearchOnlyThis(true) atomically persists onlyThis:true & suppresses alt_manifests
+		//   5) join-room.json paired:true sets launcherDirectPaired & suppresses alt_manifests on paired requeue
+		//   6) Non-DLC Ranked fail-closed rejection while Non-DLC Unranked multi-mod succeeds
+		std::printf("[111/111] TestMultiModQueuePlayInAndPairedSuppression...\n");
+		std::fflush(stdout);
+		{
+			const fs::path tmpDir = fs::temp_directory_path() / "cemu_bella_forglory_mmq_111";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+
+			const auto vanillaSha = smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256;
+			const auto mod4xmSha = smash4_online::kCanonicalListedModManifests[0];
+			const std::string vanillaHex = smash4_online::sha256_to_lower_hex(vanillaSha);
+			const std::string mod4xmHex = smash4_online::sha256_to_lower_hex(mod4xmSha);
+
+			{
+				std::ofstream u(tmpDir / "user.json", std::ios::binary);
+				u << R"({"uid":"11111111-2222-3333-4444-555555555555","playKey":"pk_test_111","displayName":"SmasherOne","connectCode":"SM4S#111"})";
+			}
+			{
+				std::ofstream sg(tmpDir / "search-games.json", std::ios::binary);
+				sg << "{\"version\":1,\"onlyThis\":false,\"profiles\":["
+				   << "{\"id\":\"vanilla\",\"modKey\":\"smash4\",\"name\":\"Super Smash Bros.\",\"manifestSha256\":\"" << vanillaHex << "\",\"themeColor\":\"#e63946\",\"rankedEligible\":true},"
+				   << "{\"id\":\"4xm-1.8.2\",\"modKey\":\"4xm\",\"name\":\"4xM 1.8.2\",\"manifestSha256\":\"" << mod4xmHex << "\",\"themeColor\":\"#2a9d8f\",\"rankedEligible\":true}"
+				   << "]}\n";
+			}
+
+			// Bind an in-process mock SM4M loopback UDP socket.
+			wiiunet::udp::ensure_wsa();
+			wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(mockMm != wiiunet::udp::kBadSock);
+			(void)wiiunet::udp::set_nonblocking(mockMm);
+			sockaddr_in bindAddr{};
+			bindAddr.sin_family = AF_INET;
+			bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			bindAddr.sin_port = 0u;
+			BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
+			sockaddr_in mmAddr{};
+			wiiunet::udp::SockLen mmAddrLen = sizeof(mmAddr);
+			BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&mmAddr), &mmAddrLen) == 0);
+			const uint16_t mockMmPort = ntohs(mmAddr.sin_port);
+			BFG_CHECK(mockMmPort != 0u);
+
+			auto drainForQueueJoin = [&](smash4_online::MmPacket& outPkt, sockaddr_in& outFrom) -> bool {
+				uint8_t buf[1500]{};
+				for (int tries = 0; tries < 80; ++tries)
+				{
+					sockaddr_in from{};
+					wiiunet::udp::SockLen flen = sizeof(from);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+						reinterpret_cast<sockaddr*>(&from), &flen);
+					if (n > 0)
+					{
+						smash4_online::MmPacket dec{};
+						if (smash4_online::decode_mm_packet(buf, static_cast<size_t>(n), dec) &&
+						    dec.type == smash4_online::MmMsgType::kQueueJoin)
+						{
+							outPkt = std::move(dec);
+							outFrom = from;
+							return true;
+						}
+					}
+					ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				return false;
+			};
+
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(vanillaSha);
+			ForGloryOnline::CoreBackend::SetLocalUnownedDlcStageMask(0u);
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", mockMmPort, "https://4glory.gg");
+
+			// 1. Multi-mod summary reflects search-games.json.
+			const auto sum1 = ForGloryOnline::CoreBackend::GetMultiModSearchSummary(BrawlOnlineCore::SearchMode::Unranked);
+			BFG_CHECK(sum1.hasAltProfiles);
+			BFG_CHECK(!sum1.onlyThis);
+			BFG_CHECK(!sum1.pairedRequeue);
+			BFG_CHECK(sum1.activeAltCount == 1u);
+			BFG_CHECK(sum1.summaryLabel == "Vanilla + 4xM 1.8.2");
+
+			// 2. StartSearch(Unranked) attaches 4xM in alt_manifests.
+			BFG_CHECK(ForGloryOnline::CoreBackend::StartSearch(BrawlOnlineCore::SearchMode::Unranked));
+			smash4_online::MmPacket joinPkt{};
+			sockaddr_in cliAddr{};
+			BFG_CHECK(drainForQueueJoin(joinPkt, cliAddr));
+			BFG_CHECK((joinPkt.flags & smash4_online::kMmFlagHasAltManifests) != 0u);
+			BFG_CHECK(joinPkt.alt_manifests.size() == 1u);
+			BFG_CHECK(joinPkt.alt_manifests[0] == mod4xmSha);
+
+			// 3. Mock MM sends PlayIn (0x23) targeting 4xM -> PlayInSwitching + game-status.json switchTo.
+			smash4_online::MmPacket playIn{};
+			playIn.type = smash4_online::MmMsgType::kPlayIn;
+			playIn.play_in.queue_ticket = 42u;
+			playIn.play_in.target_manifest_sha256 = mod4xmSha;
+			playIn.play_in.queue_mode = smash4_online::MatchQueueMode::kForGlory1v1;
+			playIn.play_in.hold_secs = 120u;
+			playIn.play_in.opponent_tag = "RIVAL#7";
+			std::vector<uint8_t> playInWire;
+			BFG_CHECK(smash4_online::encode_mm_packet(playIn, playInWire));
+			BFG_CHECK(::sendto(mockMm, reinterpret_cast<const char*>(playInWire.data()),
+				static_cast<int>(playInWire.size()), 0,
+				reinterpret_cast<const sockaddr*>(&cliAddr), sizeof(cliAddr)) == static_cast<int>(playInWire.size()));
+
+			BrawlOnlineCore::SearchStatus playInSt{};
+			for (int tries = 0; tries < 60; ++tries)
+			{
+				ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+				playInSt = ForGloryOnline::CoreBackend::GetSearchStatus();
+				if (playInSt.state == BrawlOnlineCore::SearchState::PlayInSwitching)
+					break;
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			BFG_CHECK(playInSt.state == BrawlOnlineCore::SearchState::PlayInSwitching);
+			BFG_CHECK(playInSt.playIn.has_value());
+			BFG_CHECK(playInSt.playIn->targetManifestSha256 == mod4xmHex);
+			BFG_CHECK(playInSt.playIn->modId == "4xm-1.8.2");
+			BFG_CHECK(playInSt.playIn->modKey == "4xm");
+			BFG_CHECK(playInSt.playIn->modName == "4xM 1.8.2");
+			BFG_CHECK(playInSt.playIn->opponentTag == "RIVAL#7");
+			BFG_CHECK(playInSt.playIn->holdSecs == 120u);
+
+			// Verify game-status.json contains switchTo atomically.
+			{
+				std::ifstream stIn(tmpDir / "game-status.json", std::ios::binary);
+				BFG_CHECK(stIn.is_open());
+				std::ostringstream ss;
+				ss << stIn.rdbuf();
+				picojson::value root;
+				BFG_CHECK(picojson::parse(root, ss.str()).empty());
+				BFG_CHECK(root.is<picojson::object>());
+				const auto& obj = root.get<picojson::object>();
+				BFG_CHECK(obj.at("state").get<std::string>() == "busy");
+				BFG_CHECK(obj.at("screen").get<std::string>() == "switching");
+				BFG_CHECK(obj.find("switchTo") != obj.end());
+				const auto& swObj = obj.at("switchTo").get<picojson::object>();
+				BFG_CHECK(swObj.at("targetManifestSha256").get<std::string>() == mod4xmHex);
+				BFG_CHECK(swObj.at("modId").get<std::string>() == "4xm-1.8.2");
+				BFG_CHECK(swObj.at("modKey").get<std::string>() == "4xm");
+				BFG_CHECK(swObj.at("modName").get<std::string>() == "4xM 1.8.2");
+				BFG_CHECK(swObj.at("mode").get<std::string>() == "unranked");
+				BFG_CHECK(swObj.at("opponentTag").get<std::string>() == "RIVAL#7");
+			}
+
+			// 4. CSS "Only this mod" toggle persists onlyThis=true and suppresses alt_manifests.
+			ForGloryOnline::CoreBackend::CancelSearch();
+			BFG_CHECK(ForGloryOnline::CoreBackend::SetMultiModSearchOnlyThis(true));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StartSearch(BrawlOnlineCore::SearchMode::Unranked));
+			smash4_online::MmPacket onlyThisPkt{};
+			BFG_CHECK(drainForQueueJoin(onlyThisPkt, cliAddr));
+			BFG_CHECK((onlyThisPkt.flags & smash4_online::kMmFlagHasAltManifests) == 0u);
+			BFG_CHECK(onlyThisPkt.alt_manifests.empty());
+			ForGloryOnline::CoreBackend::CancelSearch();
+			BFG_CHECK(ForGloryOnline::CoreBackend::SetMultiModSearchOnlyThis(false));
+
+			// 5. Relaunch with join-room.json paired:true suppresses alt_manifests even with onlyThis:false.
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(mod4xmSha);
+			{
+				std::ofstream j(tmpDir / "join-room.json", std::ios::binary);
+				j << "{\"version\":1,\"id\":\"mmq-paired-1\",\"kind\":\"queue\",\"queue\":\"unranked\","
+				  << "\"paired\":true,\"targetManifestSha256\":\"" << mod4xmHex << "\",\"opponentTag\":\"RIVAL#7\"}";
+			}
+			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+			const auto pairedRoom = ForGloryOnline::CoreBackend::GetRoomSnapshot();
+			BFG_CHECK(pairedRoom.launcherDirectPaired);
+			BFG_CHECK(pairedRoom.launcherDirectOpponentTag == "RIVAL#7");
+			BFG_CHECK((pairedRoom.launcherDirectQueue & ForGloryOnline::kLauncherDirectQueueAutoQueueBit) != 0u);
+
+			BFG_CHECK(ForGloryOnline::CoreBackend::StartSearch(BrawlOnlineCore::SearchMode::Unranked));
+			smash4_online::MmPacket pairedPkt{};
+			BFG_CHECK(drainForQueueJoin(pairedPkt, cliAddr));
+			BFG_CHECK((pairedPkt.flags & smash4_online::kMmFlagHasAltManifests) == 0u);
+			BFG_CHECK(pairedPkt.alt_manifests.empty());
+			ForGloryOnline::CoreBackend::CancelSearch();
+
+			// 6. Non-DLC Ranked rejected fail-closed while Unranked multi-mod succeeds.
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304NoDlcManifestSha256);
+			ForGloryOnline::CoreBackend::SetLocalUnownedDlcStageMask(0x01u);
+			BFG_CHECK(!ForGloryOnline::CoreBackend::StartSearch(BrawlOnlineCore::SearchMode::Ranked));
+			BFG_CHECK(ForGloryOnline::CoreBackend::StartSearch(BrawlOnlineCore::SearchMode::Unranked));
+			ForGloryOnline::CoreBackend::CancelSearch();
+			ForGloryOnline::CoreBackend::SetLocalUnownedDlcStageMask(0u);
+
+			ForGloryOnline::CoreBackend::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+			wiiunet::udp::close_sock(mockMm);
+			fs::remove_all(tmpDir, ec);
+			std::printf("  [PASS] Suite 111: Multi-Mod Queueing (search-games.json, alt_manifests, PlayIn -> switchTo, onlyThis, paired:true suppression, Non-DLC Ranked gate)\n");
+		}
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 111 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

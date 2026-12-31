@@ -212,6 +212,12 @@ namespace ForGloryOnline::CoreBackend
 	BrawlOnlineCore::SearchStatus GetSearchStatus();
 	bool TakeCompletedMatch(BrawlOnlineCore::MatchHandover& out);
 
+	// ---- Multi-Mod Queueing (search-games.json + PlayIn 0x23) ----
+	BrawlOnlineCore::MultiModSearchSummary GetMultiModSearchSummary(BrawlOnlineCore::SearchMode mode);
+	bool SetMultiModSearchOnlyThis(bool onlyThis);
+	void ClearPairedRequeueState();
+	void ReloadSearchGamesNow();
+
 	std::optional<std::string> NormalizeRoomCode(const std::string& raw);
 	std::optional<std::string> NormalizeConnectCode(const std::string& raw);
 

@@ -25,6 +25,7 @@ namespace fs = std::filesystem;
 #include "smash4_online/persistence.h"
 #include "smash4_online/replay_format.h"
 #include "smash4_online/room_rotation.h"
+#include "smash4_online/search_games.h"
 #include "smash4_online/wave1_policy.h"
 #include "wiiunet/smash4/crossplay_digest.h"
 #include "wiiunet/udp_socket.h"
@@ -1157,6 +1158,13 @@ namespace ForGloryOnline::CoreBackend::Detail
 	bool ApplyRulesetJsonLocked(const std::string& jsonText);
 	void BroadcastRoomRulesS4rrLocked();
 	void StagePendingRoomRotationConfigLocked(uint8_t rotationPolicy, uint8_t activeSeatCap, uint8_t maxWinStreak) noexcept;
+
+	extern smash4_online::SearchGames g_searchGames;
+	extern bool g_pairedRequeueActive;
+	extern std::string g_pairedOpponentTag;
+	extern std::optional<smash4_online::PlayInSwitchRequest> g_activePlayInSwitch;
+	extern uint64_t g_playInSwitchSeq;
+	void ClearPlayInSwitchLocked() noexcept;
 
 	void WriteGameStatusLocked(bool force);
 	bool IsLaunchedViaLauncherLocked() noexcept;

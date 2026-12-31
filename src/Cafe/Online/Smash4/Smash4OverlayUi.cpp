@@ -2987,6 +2987,162 @@ namespace
 		}
 	}
 
+	void RenderCssMultiModToggle(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	{
+		if (!s4.onOnlineCss || s4.inRoomMode || s4.pairedRematchActive || !s4.cssMultiModAvailable ||
+		    s4.codePrompt != Smash4Online::CodePromptKind::None ||
+		    s4.quickChatOpen ||
+		    s4.bootJoinCurtainAlpha > 0.05f ||
+		    s4.playInSwitchCurtainActive)
+		{
+			return;
+		}
+
+		const bool isSearching = (s4.state == Smash4Online::State::Searching) || s4.cssLocked;
+		const bool onlyThis = s4.cssMultiModOnlyThis;
+		const std::string scopeText = (!onlyThis && !s4.cssMultiModSummary.empty())
+			? ("Searching: " + s4.cssMultiModSummary)
+			: std::string("This mod only");
+		const char* toggleLabel = "Only this mod";
+		const char* sepLabel = "  |  ";
+
+		const float txtSz = std::clamp(v.smallSz * 0.84f, 11.5f, 34.0f);
+		ImFont* const txtFont = v.pickGothic(txtSz);
+		const float boxSz = std::round(txtSz * 0.92f);
+		const float boxGap = std::round(7.0f * v.sc);
+		const float wToggle = txtFont->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, toggleLabel).x;
+		const float wSep = txtFont->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, sepLabel).x;
+		const float wScope = txtFont->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, scopeText.c_str()).x;
+		const float padX = std::round(12.0f * v.sc);
+		const float padY = std::round(5.0f * v.sc);
+		const float barW = std::round(boxSz + boxGap + wToggle + wSep + wScope + padX * 2.0f);
+		const float barH = std::round(txtSz + padY * 2.0f);
+		const float x0 = std::round(v.px(0.50f) - barW * 0.5f);
+		// Sit cleanly on the bottom safe row (or just above Hold-Z bar if 4xM PortColors bar is active).
+		const float yCenter = s4.cssDisconnectPillActive ? v.py(0.898f) : v.py(0.946f);
+		const float y0 = std::round(yCenter - barH * 0.5f);
+		const float x1 = x0 + barW;
+		const float y1 = y0 + barH;
+		const float bevel = std::round(4.0f * v.sc);
+
+		const ImGuiIO& io = ImGui::GetIO();
+		const bool hovered = !isSearching &&
+			io.MousePos.x >= x0 && io.MousePos.x <= x1 &&
+			io.MousePos.y >= y0 && io.MousePos.y <= y1;
+		if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+		{
+			Smash4Online::ToggleCssMultiModOnlyThis();
+		}
+
+		const ImU32 bgCol = hovered ? IM_COL32(22, 27, 38, 236) : IM_COL32(14, 17, 24, 224);
+		const ImU32 borderCol = hovered
+			? IM_COL32(255, 255, 255, 118)
+			: IM_COL32(255, 255, 255, isSearching ? 38 : 62);
+		v.dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), bgCol, bevel);
+		v.dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), borderCol, bevel, 0, hovered ? 1.4f : 1.0f);
+
+		float tx = x0 + padX;
+		const float boxX0 = std::round(tx);
+		const float boxY0 = std::round(y0 + (barH - boxSz) * 0.5f);
+		const float boxX1 = boxX0 + boxSz;
+		const float boxY1 = boxY0 + boxSz;
+		const float boxRad = std::round(2.5f * v.sc);
+		const ImU32 boxFill = onlyThis
+			? IM_COL32(236, 242, 250, isSearching ? 150 : 240)
+			: IM_COL32(10, 12, 18, 210);
+		const ImU32 boxBorder = IM_COL32(215, 224, 238, isSearching ? 110 : 210);
+		v.dl->AddRectFilled(ImVec2(boxX0, boxY0), ImVec2(boxX1, boxY1), boxFill, boxRad);
+		v.dl->AddRect(ImVec2(boxX0, boxY0), ImVec2(boxX1, boxY1), boxBorder, boxRad, 0, 1.2f);
+		if (onlyThis)
+		{
+			const ImU32 chkCol = IM_COL32(14, 17, 24, 255);
+			const float thick = std::max(1.6f, 2.0f * v.sc);
+			v.dl->AddLine(
+				ImVec2(boxX0 + boxSz * 0.22f, boxY0 + boxSz * 0.52f),
+				ImVec2(boxX0 + boxSz * 0.44f, boxY0 + boxSz * 0.74f),
+				chkCol, thick);
+			v.dl->AddLine(
+				ImVec2(boxX0 + boxSz * 0.44f, boxY0 + boxSz * 0.74f),
+				ImVec2(boxX0 + boxSz * 0.80f, boxY0 + boxSz * 0.28f),
+				chkCol, thick);
+		}
+		tx = boxX1 + boxGap;
+
+		const float ty = std::round(y0 + (barH - txtSz) * 0.5f);
+		const ImU32 primaryCol = isSearching ? IM_COL32(170, 178, 192, 210) : IM_COL32(242, 246, 252, 255);
+		const ImU32 mutedCol = isSearching ? IM_COL32(142, 150, 166, 200) : IM_COL32(196, 206, 220, 240);
+		AddShadowText(v.dl, txtFont, txtSz, ImVec2(tx, ty), primaryCol, toggleLabel, nullptr, 200);
+		tx += wToggle;
+		AddShadowText(v.dl, txtFont, txtSz, ImVec2(tx, ty), IM_COL32(145, 155, 172, 190), sepLabel, nullptr, 180);
+		tx += wSep;
+		AddShadowText(v.dl, txtFont, txtSz, ImVec2(tx, ty), mutedCol, scopeText.c_str(), nullptr, 200);
+	}
+
+	void RenderPlayInSwitchCurtain(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	{
+		if (!s4.playInSwitchCurtainActive)
+			return;
+
+		// Full-screen Nintendo-native Smash 4 dark bezel transition curtain (zero decorative side bars).
+		v.dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(v.winW, v.winH), IM_COL32(10, 12, 17, 248));
+
+		const std::string modName = !s4.playInSwitchModName.empty()
+			? s4.playInSwitchModName
+			: std::string("matched mod");
+		const std::string headline = "Match found on " + modName + " - Switching...";
+		std::string subline;
+		if (!s4.playInSwitchModeLabel.empty())
+			subline = s4.playInSwitchModeLabel;
+		if (!s4.playInSwitchOpponentTag.empty())
+		{
+			if (!subline.empty())
+				subline += "  |  ";
+			subline += "Opponent: " + s4.playInSwitchOpponentTag;
+		}
+
+		const float headSz = std::clamp(v.bigSz * 0.88f, 18.0f, 52.0f);
+		const float subSz = std::clamp(v.smallSz * 0.96f, 13.0f, 34.0f);
+		ImFont* const headFont = v.pickFolk(headSz);
+		ImFont* const subFont = v.pickGothic(subSz);
+		const ImVec2 hSz = headFont->CalcTextSizeA(headSz, FLT_MAX, 0.0f, headline.c_str());
+		const ImVec2 sSz = subline.empty()
+			? ImVec2(0.0f, 0.0f)
+			: subFont->CalcTextSizeA(subSz, FLT_MAX, 0.0f, subline.c_str());
+
+		const float padX = std::round(36.0f * v.sc);
+		const float padY = std::round(24.0f * v.sc);
+		const float gapY = subline.empty() ? 0.0f : std::round(10.0f * v.sc);
+		const float maxW = std::min(v.gw * 0.86f, std::max(hSz.x, sSz.x) + padX * 2.0f);
+		const float boxW = std::round(std::max(380.0f * v.sc, maxW));
+		const float boxH = std::round(hSz.y + gapY + sSz.y + padY * 2.0f);
+		const float bx0 = std::round(v.px(0.50f) - boxW * 0.5f);
+		const float by0 = std::round(v.py(0.50f) - boxH * 0.5f);
+		const float bx1 = bx0 + boxW;
+		const float by1 = by0 + boxH;
+		const float rad = std::round(6.0f * v.sc);
+
+		v.dl->AddRectFilled(
+			ImVec2(bx0 + 2.0f * v.sc, by0 + 4.0f * v.sc),
+			ImVec2(bx1 + 2.0f * v.sc, by1 + 4.0f * v.sc),
+			IM_COL32(0, 0, 0, 140), rad);
+		v.dl->AddRectFilled(ImVec2(bx0, by0), ImVec2(bx1, by1), IM_COL32(16, 19, 27, 246), rad);
+		v.dl->AddRect(ImVec2(bx0, by0), ImVec2(bx1, by1), IM_COL32(8, 10, 14, 255), rad, 0, std::max(2.0f, 2.5f * v.sc));
+		v.dl->AddRect(
+			ImVec2(bx0 + 1.5f, by0 + 1.5f),
+			ImVec2(bx1 - 1.5f, by1 - 1.5f),
+			IM_COL32(255, 255, 255, 44), rad, 0, 1.0f);
+
+		const float hx = std::round(bx0 + (boxW - hSz.x) * 0.5f);
+		const float hy = std::round(by0 + padY);
+		AddShadowText(v.dl, headFont, headSz, ImVec2(hx, hy), IM_COL32(248, 250, 255, 255), headline.c_str(), nullptr, 240);
+		if (!subline.empty())
+		{
+			const float sx = std::round(bx0 + (boxW - sSz.x) * 0.5f);
+			const float sy = std::round(hy + hSz.y + gapY);
+			AddShadowText(v.dl, subFont, subSz, ImVec2(sx, sy), IM_COL32(198, 208, 224, 245), subline.c_str(), nullptr, 210);
+		}
+	}
+
 	void RenderBootJoinCurtain(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
 	{
 		const float alpha = std::clamp(s4.bootJoinCurtainAlpha, 0.0f, 1.0f);
@@ -3229,6 +3385,7 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	RenderRoomBenchStrip(v, s4);
 	RenderPairedHoldZPrompt(v, s4);
 	RenderCssHoldZDisconnectHint(v, s4);
+	RenderCssMultiModToggle(v, s4);
 
 	// 3. Practice queue pill, BrawlOnline-style in-match HUD player names & bottom-right peer wait OSD
 	RenderPracticeQueuePill(v, s4);
@@ -3263,8 +3420,9 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	// 4. Compact BrawlOnline-restraint Replay Playback bar (active only during replay playback)
 	Smash4ReplayOverlay::Render(windowSize, fontSize);
 
-	// 5. Muted dark transition curtain during launcher join-room.json CSS boot (above menus until CSS settles)
+	// 5. Muted dark transition curtains (launcher join-room CSS boot & SM4M PlayIn cross-mod switch)
 	RenderBootJoinCurtain(v, s4);
+	RenderPlayInSwitchCurtain(v, s4);
 	Smash4SpectateOverlay::RenderSpectateOverlay({ v.gx, v.gy, v.gw, v.gh, v.sc });
 }
 
