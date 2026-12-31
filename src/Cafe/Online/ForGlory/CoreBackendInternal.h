@@ -409,6 +409,9 @@ namespace ForGloryOnline::CoreBackend::Detail
 		                            GameCube::Clock::time_point timestamp) noexcept override;
 		bool IsPrepaidRollbackPending() const noexcept override;
 		bool HasPendingPrepaidLiveWait() const noexcept override;
+		bool ShouldCaptureDeferredLocalInputNow(uint64_t* outTargetFrame = nullptr) const noexcept override;
+		bool CaptureDeferredLocalInput(const Rollback::PadInput& input) noexcept override;
+		bool TakeDeferredLocalInput(uint64_t expectedFrame, Rollback::PadInput& outInput) noexcept override;
 		void OnFrameChecksum(int32_t frame, uint64_t ramHash, uint32_t gameplayCrc) override;
 		Rollback::NetHudMetrics BuildNetHudMetrics() const override;
 		Rollback::NetStats Stats() const override;

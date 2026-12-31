@@ -99,6 +99,9 @@ namespace Rollback
 		                                    GameCube::Clock::time_point /*timestamp*/) noexcept { return false; }
 		virtual bool IsPrepaidRollbackPending() const noexcept { return false; }
 		virtual bool HasPendingPrepaidLiveWait() const noexcept { return false; }
+		virtual bool ShouldCaptureDeferredLocalInputNow(uint64_t* /*outTargetFrame*/ = nullptr) const noexcept { return false; }
+		virtual bool CaptureDeferredLocalInput(const PadInput& /*input*/) noexcept { return false; }
+		virtual bool TakeDeferredLocalInput(uint64_t /*expectedFrame*/, PadInput& /*outInput*/) noexcept { return false; }
 		virtual void OnFrameChecksum(int32_t /*frame*/, uint64_t /*ramHash*/, uint32_t /*gameplayCrc*/) {}
 		virtual NetHudMetrics BuildNetHudMetrics() const = 0;
 		virtual NetStats Stats() const = 0;
@@ -137,6 +140,21 @@ namespace Rollback
 		{
 			ITransportAdapter* tr = m_transport.load(std::memory_order_acquire);
 			return tr ? tr->HasPendingPrepaidLiveWait() : false;
+		}
+		bool ShouldCaptureDeferredLocalInputNow(uint64_t* outTargetFrame = nullptr) const noexcept
+		{
+			ITransportAdapter* tr = m_transport.load(std::memory_order_acquire);
+			return tr ? tr->ShouldCaptureDeferredLocalInputNow(outTargetFrame) : false;
+		}
+		bool CaptureDeferredLocalInput(const PadInput& input) noexcept
+		{
+			ITransportAdapter* tr = m_transport.load(std::memory_order_acquire);
+			return tr ? tr->CaptureDeferredLocalInput(input) : false;
+		}
+		bool TakeDeferredLocalInput(uint64_t expectedFrame, PadInput& outInput) noexcept
+		{
+			ITransportAdapter* tr = m_transport.load(std::memory_order_acquire);
+			return tr ? tr->TakeDeferredLocalInput(expectedFrame, outInput) : false;
 		}
 		bool TryFlushPrepaidRollback(
 			const std::function<bool(int32_t frame)>& onLoad,

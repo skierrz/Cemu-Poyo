@@ -1070,6 +1070,7 @@ namespace Rollback
 			m_pendingLivePaceDeltaUs = 0;
 			m_prepaidResimStartUs = 0u;
 			m_prepaidResimFrames = 0u;
+			m_deferredLocal.Clear();
 			m_lastLiveSubmitUs = 0u;
 			m_lastLiveFrameBoundaryUs = 0u;
 			m_perf.Reset();
@@ -1344,6 +1345,7 @@ namespace Rollback
 			m_pendingLivePaceDeltaUs = 0;
 			m_prepaidResimStartUs = 0u;
 			m_prepaidResimFrames = 0u;
+			m_deferredLocal.Clear();
 			m_lastLiveSubmitUs = 0u;
 			m_lastLiveFrameBoundaryUs = 0u;
 			m_framesSimulated = 0u;
@@ -2058,9 +2060,62 @@ namespace Rollback
 		return false;
 	}
 
+	void WiiuNetAdapter::ArmDeferredLocalInput(uint64_t targetFrame, uint64_t dueUs) noexcept
+	{
+		if (m_stopRequested.load(std::memory_order_acquire) ||
+		    m_disconnected.load(std::memory_order_acquire))
+		{
+			m_deferredLocal.Clear();
+			return;
+		}
+		m_deferredLocal.Arm(targetFrame, dueUs);
+	}
+
+	bool WiiuNetAdapter::ShouldCaptureDeferredLocalInputNow(uint64_t nowUs, uint64_t* outTargetFrame) const noexcept
+	{
+		if (m_stopRequested.load(std::memory_order_acquire) ||
+		    m_disconnected.load(std::memory_order_acquire) ||
+		    !m_connected.load(std::memory_order_acquire))
+			return false;
+		if (!m_deferredLocal.ShouldCaptureInRerun(nowUs))
+			return false;
+		if (outTargetFrame)
+			*outTargetFrame = m_deferredLocal.targetFrame;
+		return true;
+	}
+
+	bool WiiuNetAdapter::CaptureDeferredLocalInput(const PadInput& input, uint64_t nowUs) noexcept
+	{
+		if (m_stopRequested.load(std::memory_order_acquire) ||
+		    m_disconnected.load(std::memory_order_acquire) ||
+		    !m_connected.load(std::memory_order_acquire))
+		{
+			m_deferredLocal.Clear();
+			return false;
+		}
+		if (!m_deferredLocal.Capture(input, nowUs))
+			return false;
+		{
+			std::lock_guard ioLk(m_ioMtx);
+			m_perf.NoteDeferredMidRerunCapture();
+		}
+		return true;
+	}
+
+	bool WiiuNetAdapter::TakeDeferredLocalInput(uint64_t expectedFrame, PadInput& outInput) noexcept
+	{
+		if (m_stopRequested.load(std::memory_order_acquire) ||
+		    m_disconnected.load(std::memory_order_acquire) ||
+		    !m_connected.load(std::memory_order_acquire))
+		{
+			m_deferredLocal.Clear();
+			return false;
+		}
+		return m_deferredLocal.TakeCaptured(expectedFrame, outInput);
+	}
+
 	void WiiuNetAdapter::PaceAndSampleSubframe(int32_t nextInputFrame, const std::function<PadInput(double phase)>& sampleLocal)
 	{
-		(void)nextInputFrame;
 		wiiunet::mark_game_thread();
 		m_loopWatch.set_phase("pace_wait");
 		if (!m_stopRequested.load(std::memory_order_acquire))
@@ -2078,6 +2133,7 @@ namespace Rollback
 			m_liveFrameInheritedOverrun = false;
 			m_prevFrameHadSchedule = false;
 			m_holdRxActive = false;
+			m_deferredLocal.Clear();
 			PollNetwork(NowUs(), /*holdRx=*/false);
 			Rollback::SetCurrentFrameDueNs(0LL);
 			return;
@@ -2159,6 +2215,7 @@ namespace Rollback
 			// BrawlOnline-parity own-late tracking (LATE_MS = 2.0ms): measure whether the
 			// just-finished live frame missed its pacing deadline without a rollback/stall,
 			// so slow PCs set local_behind_ + fps_hint and peers engage smooth peer_follow.
+			m_deferredLocal.Clear();
 			const uint64_t nowEntryUs = NowUs();
 			int hardStallFrames = 0;
 			bool discreteCatchup = false;
@@ -2286,7 +2343,7 @@ namespace Rollback
 					m_holdRxActive = UpdateHoldRxLatch(m_holdRxActive, hri);
 
 					(void)PollNetworkLocked(now, m_holdRxActive, needLatchStall);
-					if (m_cfg.enableEarlyInputs && sampleLocal && periodUs > 0u)
+					if (!m_deferredLocal.captured && m_cfg.enableEarlyInputs && sampleLocal && periodUs > 0u)
 					{
 						earlyPhase = std::clamp(
 							(now > frameStartUs) ? static_cast<double>(now - frameStartUs) / static_cast<double>(periodUs) : 0.0,
@@ -2314,6 +2371,9 @@ namespace Rollback
 								m_pendingLiveDueUs = m_nextFrameWallUs;
 								m_pendingLivePeriodUs = periodUs;
 								m_pendingLivePaceDeltaUs = scheduledPaceDeltaUs;
+								ArmDeferredLocalInput(
+									static_cast<uint64_t>(std::max<int32_t>(0, nextInputFrame)),
+									m_pendingLiveDueUs);
 								triggerPrepaid = true;
 							}
 							else if (m_nextFrameWallUs > leadUs)
@@ -2398,6 +2458,7 @@ namespace Rollback
 			m_prepaidResimFrames = 0u;
 			m_pendingLiveDueUs = 0u;
 		}
+		m_deferredLocal.Clear();
 
 		const wiiunet::InputBlob localBlob = PackPadInputToWiiuNetBlob(localInput, m_cfg.mode, m_cfg.gcMode);
 		bool enterFrame0Barrier = false;
@@ -2727,6 +2788,7 @@ namespace Rollback
 			m_prepaidResimStartUs = 0u;
 			m_prepaidResimFrames = 0u;
 			m_pendingLiveDueUs = 0u;
+			m_deferredLocal.Clear();
 			return false;
 		}
 		if (FlushPendingRollback(nowUs, onLoad, outOps))
@@ -2754,6 +2816,7 @@ namespace Rollback
 		m_prepaidResimStartUs = 0u;
 		m_prepaidResimFrames = 0u;
 		m_pendingLiveDueUs = 0u;
+		m_deferredLocal.Clear();
 		return false;
 	}
 
@@ -2889,6 +2952,7 @@ namespace Rollback
 			m_pendingLivePaceDeltaUs = 0;
 			m_prepaidResimStartUs = 0u;
 			m_prepaidResimFrames = 0u;
+			m_deferredLocal.Clear();
 			m_lastLiveSubmitUs = 0u;
 			m_lastLiveFrameBoundaryUs = 0u;
 			m_perf.Reset();
@@ -3321,6 +3385,7 @@ namespace Rollback
 			m_pendingLiveDueUs = 0u;
 			m_pendingLivePeriodUs = m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683ull;
 			m_pendingLivePaceDeltaUs = 0;
+			m_deferredLocal.Clear();
 			m_lastLiveSubmitUs = 0u;
 			m_lastLiveFrameBoundaryUs = 0u;
 			m_perf.Reset();

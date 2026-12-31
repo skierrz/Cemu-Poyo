@@ -1,7 +1,9 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #include "Cafe/Online/ForGlory/HighResPacingTimer.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Rollback/SubframeInputHistory.h"
+#include "input/InputPollPacer.h"
 
 #include <algorithm>
 #include <array>
@@ -1340,6 +1342,351 @@ namespace
 		}
 		std::printf("[OK] Test421_NoBlindHoldRxDeferralAndPrepaidOwnLateIsolation\n");
 	}
+
+	// =========================================================================
+	// W2.1: DeferredLocalInputState pure invariants
+	// =========================================================================
+	void TestW2_1_DeferredLocalInputStateMachineAndInvariants()
+	{
+		Rollback::DeferredLocalInputState st{};
+		W1_CHECK(!st.armed);
+		W1_CHECK(!st.captured);
+		W1_CHECK(!st.ShouldCaptureInRerun(500'000ull));
+
+		// Arming with dueUs == 0 clears cleanly instead of triggering immediately.
+		st.Arm(10ull, 0ull);
+		W1_CHECK(!st.armed);
+		W1_CHECK(!st.ShouldCaptureInRerun(500'000ull));
+
+		// Arm for frame 10 at due = 200'000 us.
+		st.Arm(10ull, 200'000ull);
+		W1_CHECK(st.armed);
+		W1_CHECK(!st.captured);
+		W1_CHECK(!st.ShouldCaptureInRerun(199'999ull));
+		W1_CHECK(st.ShouldCaptureInRerun(200'000ull));
+		W1_CHECK(st.ShouldCaptureInRerun(205'000ull));
+
+		// First capture latches due-time input; second capture is idempotently rejected.
+		const Rollback::PadInput firstPad = MakeGcPadInput(GameCube::BTN_X, 180u, 96u);
+		const Rollback::PadInput secondPad = MakeGcPadInput(GameCube::BTN_Y, 64u, 200u);
+		W1_CHECK(st.Capture(firstPad, 200'100ull));
+		W1_CHECK(st.captured);
+		W1_CHECK(!st.ShouldCaptureInRerun(201'000ull));
+		W1_CHECK(!st.Capture(secondPad, 201'000ull));
+
+		// Mismatched expectedFrame rejects stale capture and clears state.
+		Rollback::PadInput taken{};
+		W1_CHECK(!st.TakeCaptured(11ull, taken));
+		W1_CHECK(!st.armed);
+		W1_CHECK(!st.captured);
+
+		// Matching expectedFrame returns exact captured input and clears state.
+		st.Arm(12ull, 300'000ull);
+		W1_CHECK(st.Capture(firstPad, 300'050ull));
+		W1_CHECK(st.TakeCaptured(12ull, taken));
+		W1_CHECK(taken.hasRawGC);
+		W1_CHECK(taken.rawGC.buttons == GameCube::BTN_X);
+		W1_CHECK(taken.rawGC.stickX == 180u);
+		W1_CHECK(taken.rawGC.stickY == 96u);
+		W1_CHECK(!st.armed);
+		W1_CHECK(!st.TakeCaptured(12ull, taken));
+
+		// Armed but uncaptured clears cleanly on TakeCaptured.
+		st.Arm(13ull, 400'000ull);
+		W1_CHECK(!st.TakeCaptured(13ull, taken));
+		W1_CHECK(!st.armed);
+
+		std::printf("[OK] TestW2_1_DeferredLocalInputStateMachineAndInvariants\n");
+	}
+
+	// =========================================================================
+	// W2.2: PacedSleepLead + ArmDeferredLocalInput mid-rerun capture & determinism
+	// =========================================================================
+	void TestW2_2_PacedSleepLeadDeferredMidRerunCaptureAndReplayDeterminism()
+	{
+		const int startFail = g_failures;
+		Rollback::WiiuNetAdapter p0;
+		Rollback::WiiuNetAdapter p1;
+		W1_CHECK(OpenAndHandshakePair(p0, p1, /*localDelay=*/1, /*enableEarlyInputs=*/true, /*periodUs=*/16683u));
+		if (g_failures > startFail)
+			return;
+
+		p0.SetDeferLateRxMsOverride(0.0);
+		p1.SetDeferLateRxMsOverride(0.0);
+		auto okLoad = [](int32_t) -> bool { return true; };
+		std::vector<Rollback::WiiuNetAdvanceOp> ops0;
+		std::vector<Rollback::WiiuNetAdvanceOp> ops1;
+		const Rollback::PadInput neutral = MakeGcPadInput(0u);
+		const uint64_t tStart = Rollback::WiiuNetAdapter::NowUs();
+
+		for (int f = 0; f <= 1; ++f)
+		{
+			const uint64_t now = tStart + static_cast<uint64_t>(f) * 1000ull;
+			W1_CHECK(p0.StepSession(neutral, now, okLoad, ops0, false));
+			W1_CHECK(p1.StepSession(neutral, now, okLoad, ops1, false));
+		}
+		for (int f = 2; f <= 4; ++f)
+			W1_CHECK(p0.StepSession(neutral, Rollback::WiiuNetAdapter::NowUs(), okLoad, ops0, false));
+		for (int f = 2; f <= 3; ++f)
+		{
+			const uint64_t now = Rollback::WiiuNetAdapter::NowUs();
+			p1.PollNetwork(now, false);
+			W1_CHECK(p1.StepSession(MakeGcPadInput(GameCube::BTN_B), now, okLoad, ops1, false));
+		}
+
+		// 1) Arm PacedSleepLead early wake for live frame 5 -> arms DeferredLocalInput(5, due).
+		p0.PaceAndSampleSubframe(5, nullptr);
+		W1_CHECK(p0.IsPrepaidRollbackPending());
+		W1_CHECK(p0.IsDeferredLocalInputArmed());
+		W1_CHECK(!p0.HasCapturedDeferredLocalInput());
+		const uint64_t scheduledDueUs = static_cast<uint64_t>(Rollback::GetCurrentFrameDueNs() / 1000LL);
+		W1_CHECK(scheduledDueUs > 0ull);
+
+		// Flush prepaid rollback ops; deferred local input stays armed across the resim burst.
+		W1_CHECK(p0.TryFlushPrepaidRollback(Rollback::WiiuNetAdapter::NowUs(), okLoad, ops0));
+		W1_CHECK(!ops0.empty());
+		W1_CHECK(p0.IsDeferredLocalInputArmed());
+
+		// Before scheduledDueUs: ShouldCaptureDeferredLocalInputNow must remain false.
+		if (const uint64_t beforeDue = Rollback::WiiuNetAdapter::NowUs(); beforeDue < scheduledDueUs)
+		{
+			W1_CHECK(!p0.ShouldCaptureDeferredLocalInputNow(beforeDue));
+		}
+
+		// Simulate prepaid resim burst crossing scheduledDueUs mid-rerun:
+		// Wait until steady_clock >= scheduledDueUs and capture immediately at the rerun boundary.
+		Rollback::HighResPacingTimer waitTimer(Rollback::PacingTimerMode::Auto);
+		(void)waitTimer.WaitUntilSteadyUs(scheduledDueUs + 200ull, 0ull, nullptr);
+		const uint64_t rerunCrossUs = Rollback::WiiuNetAdapter::NowUs();
+		uint64_t deferredFrame = 0ull;
+		W1_CHECK(p0.ShouldCaptureDeferredLocalInputNow(rerunCrossUs, &deferredFrame));
+		W1_CHECK(deferredFrame == 5ull);
+
+		const Rollback::PadInput dueButtonX = MakeGcPadInput(GameCube::BTN_X, 192u, 128u);
+		W1_CHECK(p0.CaptureDeferredLocalInput(dueButtonX, rerunCrossUs));
+		W1_CHECK(p0.HasCapturedDeferredLocalInput());
+		W1_CHECK(!p0.ShouldCaptureDeferredLocalInputNow(rerunCrossUs + 500ull));
+		W1_CHECK(p0.PerfSnapshot().deferredMidRerunCaptures == 1u);
+
+		// Finishing PaceAndSampleSubframe after overrun must NOT invoke sampleLocal for stale early
+		// suggestions and must preserve the captured deferred input until TakeDeferredLocalInput.
+		bool earlyCallbackHit = false;
+		p0.PaceAndSampleSubframe(5, [&](double) -> Rollback::PadInput {
+			earlyCallbackHit = true;
+			return neutral;
+		});
+		W1_CHECK(!earlyCallbackHit);
+		W1_CHECK(p0.HasCapturedDeferredLocalInput());
+
+		// TakeDeferredLocalInput commits exact captured BTN_X input before StepSession.
+		Rollback::PadInput taken{};
+		W1_CHECK(p0.TakeDeferredLocalInput(5ull, taken));
+		W1_CHECK(taken.hasRawGC);
+		W1_CHECK(taken.rawGC.buttons == GameCube::BTN_X);
+		W1_CHECK(!p0.IsDeferredLocalInputArmed());
+
+		// Step both peers through frame 6 (frame 5 + localDelay 1) and verify deterministic confirmed
+		// inputs match bit-for-bit across both peers (.sm4rep parity, 0 desyncs).
+		W1_CHECK(p0.StepSession(taken, Rollback::WiiuNetAdapter::NowUs(), okLoad, ops0, false));
+		for (int i = 0; i < 6; ++i)
+		{
+			const uint64_t now = Rollback::WiiuNetAdapter::NowUs();
+			p0.PollNetwork(now, false);
+			p1.PollNetwork(now, false);
+			(void)p1.StepSession(MakeGcPadInput(GameCube::BTN_A), now, okLoad, ops1, false);
+			if (i >= 1)
+				(void)p0.StepSession(neutral, now, okLoad, ops0, false);
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+
+		// Target frame submitted by frame 5 (local_delay=1) is confirmed frame 6.
+		std::array<uint16_t, 8> btns0{};
+		std::array<uint16_t, 8> btns1{};
+		bool foundConfirmed = false;
+		for (int32_t cf = 4; cf <= 7; ++cf)
+		{
+			if (p0.GetConfirmedFrameButtons(cf, btns0) && p1.GetConfirmedFrameButtons(cf, btns1))
+			{
+				W1_CHECK(btns0[0] == btns1[0]);
+				W1_CHECK(btns0[1] == btns1[1]);
+				if (btns0[0] == GameCube::BTN_X)
+					foundConfirmed = true;
+			}
+		}
+		W1_CHECK(foundConfirmed);
+
+		// 2) ResetForNextMatchPreserveTransport and Shutdown must clear any armed deferred input.
+		p0.ArmDeferredLocalInput(99ull, Rollback::WiiuNetAdapter::NowUs() + 50'000ull);
+		W1_CHECK(p0.IsDeferredLocalInputArmed());
+		W1_CHECK(p0.ResetForNextMatchPreserveTransport(1u, 0xCAFEBABEull, true));
+		W1_CHECK(!p0.IsDeferredLocalInputArmed());
+
+		p0.ArmDeferredLocalInput(100ull, Rollback::WiiuNetAdapter::NowUs() + 50'000ull);
+		W1_CHECK(p0.IsDeferredLocalInputArmed());
+		p0.Shutdown(true);
+		p1.Shutdown(true);
+		W1_CHECK(!p0.IsDeferredLocalInputArmed());
+
+		std::printf("[OK] TestW2_2_PacedSleepLeadDeferredMidRerunCaptureAndReplayDeterminism\n");
+	}
+
+	// =========================================================================
+	// W2.3: Non-G2.1 InputManager::update_thread 1000 Hz InputPollPacer tests
+	// =========================================================================
+	void TestW2_3_InputPollPacer1000HzCadenceAndLockFairness()
+	{
+		// Pure InputPollCadence determinism & lock-fairness verification.
+		InputPollCadence c{};
+		c.Reset(100'000ull);
+
+		// Fast 50 us poll with active mapped pad -> exact 1000 us grid, no idle penalty.
+		c.OnPollStart(100'000ull);
+		W1_CHECK(c.ComputeNextWakeUs(100'000ull, 100'050ull, /*hadActivePad=*/true) == 101'000ull);
+		W1_CHECK(c.idleEnforcedCount == 0u);
+		W1_CHECK(c.missedPeriodsSkipped == 0u);
+
+		// Slow 500 us poll -> idlePerBusy = 3 enforces earliest = end + 1500 us (<= 25% busy duty).
+		c.OnPollStart(101'000ull);
+		W1_CHECK(c.ComputeNextWakeUs(101'000ull, 101'500ull, /*hadActivePad=*/true) == 103'000ull);
+		W1_CHECK(c.idleEnforcedCount == 1u);
+
+		// OS stall skipping 6 periods -> skips missed grid slots cleanly with zero burst catch-up.
+		c.OnPollStart(109'100ull);
+		W1_CHECK(c.missedPeriodsSkipped >= 6u);
+		const uint64_t afterStallWake = c.ComputeNextWakeUs(109'100ull, 109'140ull, /*hadActivePad=*/true);
+		W1_CHECK(afterStallWake > 109'140ull && afterStallWake <= 111'000ull);
+
+		// Idle backoff when no mapped VPAD/WPAD is attached (GC-only / idle saves wakeups).
+		const uint64_t backoffWake = c.ComputeNextWakeUs(110'000ull, 110'010ull, /*hadActivePad=*/false);
+		W1_CHECK(backoffWake == 114'010ull);
+		W1_CHECK(c.inactiveBackoffCount == 1u);
+
+		// Snaps straight back to 1000 us grid once a mapped pad attaches.
+		c.OnPollStart(114'010ull);
+		W1_CHECK(c.ComputeNextWakeUs(114'010ull, 114'050ull, /*hadActivePad=*/true) == 115'010ull);
+
+		// Live timer precision & instant shutdown cancel verification.
+		InputPollPacer pacer(InputPollTimerMode::Auto);
+#if defined(_WIN32)
+		W1_CHECK(pacer.IsHighResolution());
+#endif
+		const uint64_t t0 = InputPollPacer::SteadyNowUs();
+		for (int i = 1; i <= 8; ++i)
+			W1_CHECK(pacer.WaitUntilSteadyUs(t0 + static_cast<uint64_t>(i) * 1000ull));
+		const uint64_t elapsed8Ms = InputPollPacer::SteadyNowUs() - t0;
+		W1_CHECK(elapsed8Ms >= 7'000ull && elapsed8Ms < 25'000ull);
+
+		// Cancel wakes a 500 ms wait immediately (< 30 ms).
+		std::atomic<bool> waiterDone{ false };
+		const uint64_t cancelTarget = InputPollPacer::SteadyNowUs() + 500'000ull;
+		std::thread waiter([&]() {
+			const bool completed = pacer.WaitUntilSteadyUs(cancelTarget);
+			W1_CHECK(!completed);
+			waiterDone.store(true, std::memory_order_release);
+		});
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		const uint64_t cancelT0 = InputPollPacer::SteadyNowUs();
+		pacer.Cancel();
+		waiter.join();
+		const uint64_t cancelElapsed = InputPollPacer::SteadyNowUs() - cancelT0;
+		W1_CHECK(waiterDone.load(std::memory_order_acquire));
+		W1_CHECK(cancelElapsed < 30'000ull);
+
+		std::printf("[OK] TestW2_3_InputPollPacer1000HzCadenceAndLockFairness\n");
+	}
+
+	// =========================================================================
+	// W2.4: Live input-delay.json parsing & Offline 0%-interference invariant
+	// =========================================================================
+	void TestW2_4_OfflineDelayIpcAndZeroInterference()
+	{
+		using namespace ForGloryOnline;
+
+		// Offline-only update toggles explicit offline delay without disturbing online delay.
+		const auto off2 = ParseInputDelayIpcValues(std::nullopt, 2, std::nullopt);
+		W1_CHECK(off2.valid);
+		W1_CHECK(!off2.hasOnlineSetting);
+		W1_CHECK(off2.hasOfflineSetting);
+		W1_CHECK(off2.offlinePolicy.enabled);
+		W1_CHECK(!off2.offlinePolicy.matchOnlineDelay);
+		W1_CHECK(off2.offlinePolicy.explicitFrames == 2);
+
+		// Offline delay 0 disables offline delay cleanly (0% interference).
+		const auto off0 = ParseInputDelayIpcValues(std::nullopt, 0, std::nullopt);
+		W1_CHECK(off0.valid);
+		W1_CHECK(off0.hasOfflineSetting);
+		W1_CHECK(!off0.offlinePolicy.enabled);
+		W1_CHECK(off0.offlinePolicy.explicitFrames == 0);
+
+		// High explicit offline frames (7..9) clamp cleanly to kMaxInputDelayFrames (6).
+		const auto off8 = ParseInputDelayIpcValues(8, 8, std::nullopt);
+		W1_CHECK(off8.valid);
+		W1_CHECK(off8.hasOnlineSetting && off8.onlinePolicy.mode == DelayMode::Fixed && off8.onlinePolicy.fixedFrames == 6);
+		W1_CHECK(off8.hasOfflineSetting && off8.offlinePolicy.enabled && off8.offlinePolicy.explicitFrames == 6);
+
+		// Invalid values rejected fail-closed.
+		W1_CHECK(!ParseInputDelayIpcValues(std::nullopt, -1, std::nullopt).valid);
+		W1_CHECK(!ParseInputDelayIpcValues(std::nullopt, 10, std::nullopt).valid);
+		W1_CHECK(!ParseInputDelayIpcValues(-4, std::nullopt, std::nullopt).valid);
+
+		// Runtime suppression gate: strictly 0 in Menus, Online, Rollback, and Replay playback.
+		DelayPolicyConfig onlineAuto{};
+		onlineAuto.mode = DelayMode::Auto;
+		onlineAuto.profile = AutoDelayProfile::Normal;
+		OfflineDelayRuntimeState rt{};
+		rt.inOfflineMatch = true;
+		W1_CHECK(ComputeEffectiveOfflineDelayFrames(off2.offlinePolicy, onlineAuto, 2, rt) == 2);
+		W1_CHECK(ComputeEffectiveOfflineDelayFrames(off0.offlinePolicy, onlineAuto, 2, rt) == 0);
+
+		rt.rollbackActive = true;
+		W1_CHECK(ComputeEffectiveOfflineDelayFrames(off2.offlinePolicy, onlineAuto, 2, rt) == 0);
+		rt.rollbackActive = false;
+		rt.replayPlayback = true;
+		W1_CHECK(ComputeEffectiveOfflineDelayFrames(off2.offlinePolicy, onlineAuto, 2, rt) == 0);
+		rt.replayPlayback = false;
+		rt.inOnlineMenuOrRoom = true;
+		W1_CHECK(ComputeEffectiveOfflineDelayFrames(off2.offlinePolicy, onlineAuto, 2, rt) == 0);
+		rt.inOnlineMenuOrRoom = false;
+		rt.inOfflineMatch = false;
+		W1_CHECK(ComputeEffectiveOfflineDelayFrames(off2.offlinePolicy, onlineAuto, 2, rt) == 0);
+
+		// OfflineInputDelayControllerBank: 0-frame pass-through & smooth live 0 -> 2 -> 1 -> 0 transition.
+		OfflineInputDelayControllerBank bank{};
+		for (uint64_t f = 1u; f <= 5u; ++f)
+		{
+			OfflineGcPadSample s{};
+			s.connected = true;
+			s.buttons = static_cast<uint16_t>(f);
+			W1_CHECK(!bank.ApplyGcPortAtFrame(0, 0u, f, s));
+			W1_CHECK(s.buttons == static_cast<uint16_t>(f)); // 0% interference bypass
+		}
+		// Switch live to 2f delay on frames 6..9, then shrink live to 1f on frames 10..11, then 0f on frame 12.
+		for (uint64_t f = 6u; f <= 9u; ++f)
+		{
+			OfflineGcPadSample s{};
+			s.connected = true;
+			s.buttons = static_cast<uint16_t>(100u + f);
+			W1_CHECK(bank.ApplyGcPortAtFrame(0, 2u, f, s));
+			if (f >= 8u)
+				W1_CHECK(s.buttons == static_cast<uint16_t>(100u + f - 2u));
+		}
+		{
+			OfflineGcPadSample s{};
+			s.connected = true;
+			s.buttons = 110u;
+			W1_CHECK(bank.ApplyGcPortAtFrame(0, 1u, 10u, s));
+			W1_CHECK(s.buttons == 109u);
+		}
+		{
+			OfflineGcPadSample s{};
+			s.connected = true;
+			s.buttons = 111u;
+			W1_CHECK(!bank.ApplyGcPortAtFrame(0, 0u, 11u, s));
+			W1_CHECK(s.buttons == 111u);
+		}
+
+		std::printf("[OK] TestW2_4_OfflineDelayIpcAndZeroInterference\n");
+	}
 } // namespace
 
 int main()
@@ -1353,6 +1700,10 @@ int main()
 	Test397_StaleFrameDueClearedAcrossStallBypassAndSessionReset();
 	Test397_PrepaidFalseAlarmFinishesPendingLiveWait();
 	Test421_NoBlindHoldRxDeferralAndPrepaidOwnLateIsolation();
+	TestW2_1_DeferredLocalInputStateMachineAndInvariants();
+	TestW2_2_PacedSleepLeadDeferredMidRerunCaptureAndReplayDeterminism();
+	TestW2_3_InputPollPacer1000HzCadenceAndLockFairness();
+	TestW2_4_OfflineDelayIpcAndZeroInterference();
 
 	if (g_failures > 0)
 	{

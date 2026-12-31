@@ -1,4 +1,5 @@
 #include "input/InputManager.h"
+#include "input/InputPollPacer.h"
 
 #if BOOST_OS_WINDOWS
 #include "input/api/DirectInput/DirectInputControllerProvider.h"
@@ -816,30 +817,67 @@ std::optional<glm::ivec2> InputManager::get_right_down_mouse_info(bool* is_pad)
 void InputManager::update_thread()
 {
 	SetThreadName("Input_update");
-	while (!m_update_thread_shutdown.load(std::memory_order::relaxed))
+	InputPollPacer pacer{};
 	{
-		std::shared_lock lock(m_mutex);
-		for (auto& pad : m_vpad)
+		std::lock_guard pacerLk(m_update_pacer_mtx);
+		m_update_pacer = &pacer;
+		if (m_update_thread_shutdown.load(std::memory_order::acquire))
+			pacer.Cancel();
+	}
+	struct PacerUnregisterGuard
+	{
+		InputManager* self;
+		~PacerUnregisterGuard() noexcept
 		{
-			if (pad)
-				pad->update();
+			std::lock_guard pacerLk(self->m_update_pacer_mtx);
+			self->m_update_pacer = nullptr;
+		}
+	} pacerGuard{ this };
+
+	InputPollCadence cadence{};
+	cadence.Reset(InputPollPacer::SteadyNowUs());
+	while (!m_update_thread_shutdown.load(std::memory_order::acquire))
+	{
+		const uint64_t startUs = InputPollPacer::SteadyNowUs();
+		cadence.OnPollStart(startUs);
+
+		bool hadActivePad = false;
+		{
+			std::shared_lock lock(m_mutex);
+			for (auto& pad : m_vpad)
+			{
+				if (pad)
+				{
+					pad->update();
+					hadActivePad = true;
+				}
+			}
+
+			for (auto& pad : m_wpad)
+			{
+				if (pad)
+				{
+					pad->update();
+					hadActivePad = true;
+				}
+			}
 		}
 
-		for (auto& pad : m_wpad)
-		{
-			if (pad)
-				pad->update();
-		}
-		lock.unlock();
-
-		std::this_thread::sleep_for(std::chrono::milliseconds(1));
-		std::this_thread::yield();
+		const uint64_t endUs = InputPollPacer::SteadyNowUs();
+		const uint64_t wakeUs = cadence.ComputeNextWakeUs(startUs, endUs, hadActivePad);
+		if (!pacer.WaitUntilSteadyUs(wakeUs, &m_update_thread_shutdown))
+			break;
 	}
 }
 
 void InputManager::Shutdown()
 {
-    m_update_thread_shutdown = true;
+    m_update_thread_shutdown.store(true, std::memory_order::release);
+    {
+        std::lock_guard pacerLk(m_update_pacer_mtx);
+        if (m_update_pacer)
+            m_update_pacer->Cancel();
+    }
 
     if (m_update_thread.joinable())
     {
