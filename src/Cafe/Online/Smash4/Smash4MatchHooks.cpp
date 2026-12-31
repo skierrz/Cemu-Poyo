@@ -3045,7 +3045,8 @@ namespace Smash4Online::Detail
 				std::lock_guard lk(g_mtx);
 				decision = EvaluateOnlinePauseUnpausedHook(
 					stUnpaused, g_inRoomSessionMode, g_roomRules.pauseNormal,
-					g_activeSetup.pauseEnabled, g_activeSetup.rankedMode, g_activeSetup.startNetSession);
+					g_activeSetup.pauseEnabled, g_activeSetup.rankedMode, g_activeSetup.startNetSession,
+					Rollback::IsReplayPlaybackActive() || Rollback::IsSpectatePlaybackActive());
 			}
 			if (decision.blockPauseEntryFlag && IsGuestWritable(meleePause + 0x18Eu, 1u))
 				WriteU8(meleePause + 0x18Eu, 0u);
@@ -3336,7 +3337,8 @@ namespace Smash4Online::Detail
 				decision = EvaluateOnlinePauseUpdatePausedHook(
 					st, g_inRoomSessionMode, g_roomRules.pauseNormal,
 					g_activeSetup.pauseEnabled, g_activeSetup.rankedMode, g_activeSetup.startNetSession,
-					peerDisc, pendingAbort);
+					peerDisc, pendingAbort,
+					Rollback::IsReplayPlaybackActive() || Rollback::IsSpectatePlaybackActive());
 			}
 			if (decision.forceUnpauseFlag && meleePause >= 0x10000000u && IsGuestWritable(meleePause + 0xD0u, 1u))
 				WriteU8(meleePause + 0xD0u, 0u);

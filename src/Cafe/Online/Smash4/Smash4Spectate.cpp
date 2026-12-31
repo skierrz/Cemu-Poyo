@@ -5,6 +5,7 @@
 #include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
+#include "smash4_online/guest_layout.h"
 #include "smash4_online/mii_sync.h"
 #include "smash4_online/nametag_filter.h"
 #include "smash4_online/replay_format.h"
@@ -359,6 +360,12 @@ namespace Smash4Spectate
 			// Active deterministic frame slot for Smash4InputRouter injection.
 			bool hasActiveStep = false;
 			int32_t activeFrameIndex = -1;
+			int32_t lastVerifiedCrcFrame = -1;
+			bool desyncLoggedForCurrentGame = false;
+			uint8_t activeStageId = 0u;
+			uint8_t activeStageForm = 0u;
+			uint16_t activeHandicapPct = 0u;
+			std::array<uint8_t, 8> activeHandicapIdxs{};
 			uint8_t activePortsMask = 0u;
 			uint8_t activeGcMask = 0u;
 			uint8_t denseSlotCount = 0u;
@@ -692,6 +699,12 @@ namespace Smash4Spectate
 			g_sp.catchupProgress = {};
 			g_sp.hasActiveStep = false;
 			g_sp.activeFrameIndex = -1;
+			g_sp.lastVerifiedCrcFrame = -1;
+			g_sp.desyncLoggedForCurrentGame = false;
+			g_sp.activeStageId = 0u;
+			g_sp.activeStageForm = 0u;
+			g_sp.activeHandicapPct = 0u;
+			g_sp.activeHandicapIdxs.fill(0u);
 			g_sp.activePortsMask = 0u;
 			g_sp.activeGcMask = 0u;
 			g_sp.activeGcPads.fill(GameCube::PadStatus::Neutral());
@@ -1106,6 +1119,75 @@ namespace Smash4Spectate
 					ApplyDecodedReplayStepLocked(step);
 				}
 			}
+		}
+
+		bool VerifyCompletedFrameCrcLocked(uint32_t localGameplayCrc,
+		                                   bool* outMatched = nullptr,
+		                                   bool* outLoggedDesync = nullptr)
+		{
+			if (outMatched)
+				*outMatched = true;
+			if (outLoggedDesync)
+				*outLoggedDesync = false;
+			if (!g_sp.hasActiveStep || g_sp.activeFrameIndex < 0 ||
+			    g_sp.activeFrameIndex == g_sp.lastVerifiedCrcFrame)
+				return false;
+			const int32_t doneFrame = g_sp.activeFrameIndex;
+			if (!g_sp.client.has_expected_crc(doneFrame))
+				return false;
+			uint32_t expectedCrc = 0u;
+			(void)g_sp.client.peek_expected_crc(doneFrame, expectedCrc);
+			g_sp.lastVerifiedCrcFrame = doneFrame;
+			const bool matched = g_sp.client.verify_gameplay_crc(doneFrame, localGameplayCrc);
+			if (outMatched)
+				*outMatched = matched;
+			if (!matched && !g_sp.desyncLoggedForCurrentGame)
+			{
+				g_sp.desyncLoggedForCurrentGame = true;
+				if (outLoggedDesync)
+					*outLoggedDesync = true;
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+				if ((g_sp.activePortsMask & 0xF0u) != 0u)
+				{
+					cemuLog_log(LogType::Force,
+						"[Smash4Spectate] DESYNC detected at frame={} game={} actual=0x{:08x} expected=0x{:08x} "
+						"(stage={} form={} handicapPct={} handicapIdx=[{},{},{},{},{},{},{},{}])",
+						doneFrame,
+						static_cast<unsigned>(g_sp.activeGameNumber),
+						localGameplayCrc,
+						expectedCrc,
+						static_cast<unsigned>(g_sp.activeStageId),
+						static_cast<unsigned>(g_sp.activeStageForm),
+						static_cast<unsigned>(g_sp.activeHandicapPct),
+						static_cast<unsigned>(g_sp.activeHandicapIdxs[0]),
+						static_cast<unsigned>(g_sp.activeHandicapIdxs[1]),
+						static_cast<unsigned>(g_sp.activeHandicapIdxs[2]),
+						static_cast<unsigned>(g_sp.activeHandicapIdxs[3]),
+						static_cast<unsigned>(g_sp.activeHandicapIdxs[4]),
+						static_cast<unsigned>(g_sp.activeHandicapIdxs[5]),
+						static_cast<unsigned>(g_sp.activeHandicapIdxs[6]),
+						static_cast<unsigned>(g_sp.activeHandicapIdxs[7]));
+				}
+				else
+				{
+					cemuLog_log(LogType::Force,
+						"[Smash4Spectate] DESYNC detected at frame={} game={} actual=0x{:08x} expected=0x{:08x} "
+						"(stage={} form={} handicapPct={} handicapIdx=[{},{},{},{}])",
+						doneFrame,
+						static_cast<unsigned>(g_sp.activeGameNumber),
+						localGameplayCrc,
+						expectedCrc,
+						static_cast<unsigned>(g_sp.activeStageId),
+						static_cast<unsigned>(g_sp.activeStageForm),
+						static_cast<unsigned>(g_sp.activeHandicapPct),
+						static_cast<unsigned>(g_sp.activeHandicapIdxs[0]),
+						static_cast<unsigned>(g_sp.activeHandicapIdxs[1]),
+						static_cast<unsigned>(g_sp.activeHandicapIdxs[2]),
+						static_cast<unsigned>(g_sp.activeHandicapIdxs[3]));
+				}
+#endif
+			}
+			return true;
 		}
 	} // namespace
 
@@ -1728,20 +1810,208 @@ namespace Smash4Spectate
 		return true;
 	}
 
+	void PopulateSpectateHeaderMetaAndS4msRules(const Smash4Online::MatchSetup& setup,
+	                                            const SpectateHeaderRuleInputs& rules,
+	                                            smash4_online::MatchSetupPacket& inOutS4ms,
+	                                            std::string& outMetaJson)
+	{
+		const uint8_t effStyle = (rules.style <= 2u) ? rules.style : 1u;
+		const uint8_t effDamageRatio = std::clamp<uint8_t>(
+			rules.damageRatio,
+			smash4_online::kMatchSetupMinLaunchRateX10,
+			smash4_online::kMatchSetupMaxLaunchRateX10);
+		const uint8_t effItemFreq = std::min<uint8_t>(rules.itemFrequency, 3u);
+		const uint8_t effHandicapMode = (rules.handicapMode == 2u) ? 2u : 0u;
+		const uint16_t effMaxHandicapPct = (effHandicapMode == 2u)
+			? std::min<uint16_t>(rules.maxHandicapPct, 300u)
+			: 0u;
+
+		inOutS4ms.launch_rate_x10 = effDamageRatio;
+		if (effItemFreq > 0u)
+			inOutS4ms.ruleset_bits |= smash4_online::kRuleItemsOn;
+		else
+			inOutS4ms.ruleset_bits &= ~smash4_online::kRuleItemsOn;
+		inOutS4ms.stock_count = (effStyle == 0u)
+			? 0u
+			: std::clamp<uint8_t>(setup.stockCount, 1u, smash4_online::kMatchSetupMaxStockCount);
+
+		auto populateObject = [&](bool includeBaseInfo) -> std::string {
+			picojson::object smetaInfo;
+			if (includeBaseInfo && !rules.baseInfoJson.empty() &&
+			    ForGloryOnline::Hygiene::ValidateJsonNestingDepth(rules.baseInfoJson))
+			{
+				picojson::value parsedInfo;
+				if (picojson::parse(parsedInfo, rules.baseInfoJson).empty() &&
+				    parsedInfo.is<picojson::object>())
+				{
+					smetaInfo = parsedInfo.get<picojson::object>();
+				}
+			}
+			if (smetaInfo.empty())
+			{
+				if (!rules.matchId.empty())
+					smetaInfo["matchId"] = picojson::value(rules.matchId);
+				smetaInfo["game"] = picojson::value(static_cast<double>(rules.gameNumber));
+				smetaInfo["stageId"] = picojson::value(static_cast<double>(setup.stageId));
+				smetaInfo["stockCount"] = picojson::value(static_cast<double>(setup.stockCount));
+				smetaInfo["timeMinutes"] = picojson::value(static_cast<double>(setup.timeMinutes));
+			}
+
+			smetaInfo["modKey"] = picojson::value(rules.modKey);
+			const bool isNonVanillaMod = !rules.modKey.empty() && rules.modKey != "vanilla";
+			smetaInfo["isMod"] = picojson::value(isNonVanillaMod);
+			smetaInfo["competitiveTimeoutTiebreak"] = picojson::value(setup.competitiveTimeoutTiebreak);
+			if (!rules.modLabel.empty())
+				smetaInfo["modLabel"] = picojson::value(rules.modLabel);
+
+			smetaInfo["style"] = picojson::value(static_cast<double>(effStyle));
+			smetaInfo["damageRatio"] = picojson::value(static_cast<double>(effDamageRatio));
+			smetaInfo["itemFrequency"] = picojson::value(static_cast<double>(effItemFreq));
+			const bool hasItemMask = (effItemFreq > 0u) &&
+				((rules.itemSwitchMask[0] | rules.itemSwitchMask[1] | rules.itemSwitchMask[2]) != 0u);
+			if (hasItemMask)
+			{
+				picojson::array maskArr;
+				for (uint32_t w : rules.itemSwitchMask)
+					maskArr.emplace_back(static_cast<double>(w));
+				smetaInfo["itemSwitchMask"] = picojson::value(std::move(maskArr));
+			}
+			else
+			{
+				smetaInfo.erase("itemSwitchMask");
+			}
+			smetaInfo["scoreDisplay"] = picojson::value(rules.scoreDisplay);
+			smetaInfo["damageGauge"] = picojson::value(rules.damageGauge);
+			smetaInfo["handicapMode"] = picojson::value(static_cast<double>(effHandicapMode));
+			smetaInfo["maxHandicapPct"] = picojson::value(static_cast<double>(effMaxHandicapPct));
+			smetaInfo["substageVariant"] = picojson::value(static_cast<double>(std::clamp<int8_t>(setup.substageVariant, 0, 2)));
+			smetaInfo["pauseEnabled"] = picojson::value(rules.pauseEnabled);
+
+			uint16_t maxSlotHandicapPct = 0u;
+			picojson::array playersArr;
+			picojson::array miisArr;
+			for (uint8_t s = 0u; s < 8u; ++s)
+			{
+				const auto& ps = setup.players[s];
+				if (!ps.active)
+					continue;
+				uint8_t effSlotHcIdx = 0u;
+				if (effHandicapMode == 2u && effMaxHandicapPct > 0u)
+				{
+					effSlotHcIdx = smash4_online::guest_layout::clamp_handicap_idx(ps.handicapIdx, effMaxHandicapPct);
+					const uint16_t slotPct = smash4_online::guest_layout::handicap_damage_for_idx(effSlotHcIdx);
+					maxSlotHandicapPct = std::max<uint16_t>(maxSlotHandicapPct, slotPct);
+				}
+
+				picojson::object po;
+				po["slot"] = picojson::value(static_cast<double>(s));
+				if (!ps.displayName.empty())
+					po["displayName"] = picojson::value(smash4_online::sanitize_replay_display_text(ps.displayName, 32u));
+				if (!ps.connectCode.empty())
+					po["connectCode"] = picojson::value(smash4_online::sanitize_replay_display_text(ps.connectCode, 16u));
+				if (!ps.nametag.empty())
+					po["nametag"] = picojson::value(smash4_online::sanitize_replay_display_text(ps.nametag, 32u));
+				po["handicapIdx"] = picojson::value(static_cast<double>(effSlotHcIdx));
+				const uint8_t cleanPortColor = ForGloryOnline::Hygiene::SanitizePortColor(ps.portColor);
+				if (cleanPortColor != ForGloryOnline::Hygiene::kS4msPortColorUnset)
+					po["portColor"] = picojson::value(static_cast<double>(cleanPortColor));
+				const bool isMii = (ps.fighterId >= 1u && ps.fighterId <= 3u);
+				const bool hasNonZeroSpecial =
+					ps.customSpecials[0] != 0u || ps.customSpecials[1] != 0u ||
+					ps.customSpecials[2] != 0u || ps.customSpecials[3] != 0u;
+				if (setup.customSpecialsEnabled || isMii || hasNonZeroSpecial)
+				{
+					picojson::array spArr;
+					for (uint8_t sp : ps.customSpecials)
+						spArr.emplace_back(static_cast<double>(sp <= 2u ? sp : 0u));
+					po["customSpecials"] = picojson::value(std::move(spArr));
+				}
+				playersArr.emplace_back(std::move(po));
+
+				if (isMii)
+				{
+					smash4_online::CustomMiiSyncRecord rec{};
+					const uint8_t cls = static_cast<uint8_t>(ps.fighterId - 1u);
+					if (ps.hasMii)
+					{
+						rec.mii_class = cls;
+						rec.voice = ps.miiVoice;
+						rec.hat_id = ps.miiHatId;
+						rec.outfit_id = ps.miiOutfitId;
+						rec.fav_color = ps.miiFavColor;
+						rec.flags = ps.miiCustomSize ? smash4_online::kMiiSyncFlagCustomSize : 0u;
+						rec.ffl_store_data = ps.miiStoreData;
+						if (!smash4_online::scrub_custom_mii_sync_record_name(rec) ||
+						    !smash4_online::sanitize_custom_mii_sync_record(rec, setup.allowCustomMiiSize))
+						{
+							(void)smash4_online::build_default_custom_mii_sync_record(cls, rec);
+						}
+					}
+					else
+					{
+						(void)smash4_online::build_default_custom_mii_sync_record(cls, rec);
+					}
+					rec.fav_color = smash4_online::extract_ffl_fav_color(rec.ffl_store_data.data());
+					picojson::object mo;
+					mo["slot"] = picojson::value(static_cast<double>(s));
+					mo["miiClass"] = picojson::value(static_cast<double>(rec.mii_class));
+					mo["voice"] = picojson::value(static_cast<double>(rec.voice));
+					mo["hatId"] = picojson::value(static_cast<double>(rec.hat_id));
+					mo["outfitId"] = picojson::value(static_cast<double>(rec.outfit_id));
+					mo["favColor"] = picojson::value(static_cast<double>(rec.fav_color));
+					mo["customSize"] = picojson::value(rec.has_custom_size());
+					picojson::array spArr;
+					for (uint8_t sp : ps.customSpecials)
+						spArr.emplace_back(static_cast<double>(sp <= 2u ? sp : 0u));
+					mo["specials"] = picojson::value(std::move(spArr));
+					mo["storeDataHex"] = picojson::value(
+						smash4_online::bytes_to_lower_hex(rec.ffl_store_data.data(), rec.ffl_store_data.size()));
+					miisArr.emplace_back(std::move(mo));
+				}
+			}
+
+			smetaInfo["handicapPct"] = picojson::value(static_cast<double>(maxSlotHandicapPct));
+			smetaInfo["players"] = picojson::value(std::move(playersArr));
+			if (!miisArr.empty())
+				smetaInfo["miis"] = picojson::value(std::move(miisArr));
+			else
+				smetaInfo.erase("miis");
+
+			return picojson::value(std::move(smetaInfo)).serialize();
+		};
+
+		constexpr size_t kMaxCompactMetaJsonBytes = 16u * 1024u;
+		outMetaJson = populateObject(/*includeBaseInfo=*/true);
+		if (outMetaJson.size() >= kMaxCompactMetaJsonBytes)
+			outMetaJson = populateObject(/*includeBaseInfo=*/false);
+	}
+
 	bool BuildMatchSetupFromSpectateHeader(const smash4_online::SpectateStreamHeader& hdr,
 	                                       const smash4_online::MatchSetupPacket& s4ms,
 	                                       Smash4Online::MatchSetup& outSetup,
-	                                       uint8_t& outGcMask)
+	                                       uint8_t& outGcMask,
+	                                       Smash4Online::ReplayRuleOverrides* outRuleOverrides)
 	{
 		if (s4ms.players.size() < 2u)
 			return false;
 		outSetup = {};
 		outGcMask = 0u;
 
+		Smash4Online::ReplayRuleOverrides ruleOverrides = Smash4Online::ResolveReplayRuleOverridesFromMeta(
+			/*hasMatchSetup=*/true,
+			s4ms.stock_count,
+			s4ms.launch_rate_x10,
+			s4ms.ruleset_bits,
+			/*replayFlags=*/0u,
+			/*replayHandicapPct=*/0u);
+
 		outSetup.stageId = static_cast<uint8_t>(std::min<uint16_t>(s4ms.stage_id, 255u));
 		outSetup.stageForm = s4ms.stage_form;
 		outSetup.bgmId = 0xFFu;
-		outSetup.stockCount = std::clamp<uint8_t>(s4ms.stock_count, 1u, 99u);
+		outSetup.substageVariant = 0;
+		outSetup.stockCount = (s4ms.stock_count > 0u)
+			? std::clamp<uint8_t>(s4ms.stock_count, 1u, 99u)
+			: 2u;
 		outSetup.timeMinutes = static_cast<uint8_t>(std::min<uint32_t>(99u, (static_cast<uint32_t>(s4ms.time_seconds) + 59u) / 60u));
 		outSetup.teamBattle = (s4ms.ruleset_bits & smash4_online::kRuleTeamsOn) != 0u;
 		outSetup.teamAttack = (s4ms.ruleset_bits & smash4_online::kRuleTeamAttack) != 0u;
@@ -1765,6 +2035,10 @@ namespace Smash4Spectate
 		// Determine whether mod key-config substick/extended action IDs should be preserved
 		// (e.g. 4xM / custom mods) vs strictly clamped to Vanilla Smash 4 action IDs.
 		bool allowModKeyConfig = false;
+		bool hasMetaHandicapMode = false;
+		uint8_t metaHandicapMode = 0u;
+		uint16_t metaMaxHandicapPct = 0u;
+		uint16_t metaHandicapPct = 0u;
 		picojson::value parsedMeta;
 		bool hasMetaObj = false;
 		if (!hdr.meta_json.empty() && ForGloryOnline::Hygiene::ValidateJsonNestingDepth(hdr.meta_json))
@@ -1785,6 +2059,49 @@ namespace Smash4Spectate
 					if (!mk.empty() && mk != "vanilla")
 						allowModKeyConfig = true;
 				}
+				if (auto it = mo.find("stockCount"); s4ms.stock_count == 0u && it != mo.end() && it->second.is<double>())
+					outSetup.stockCount = static_cast<uint8_t>(SafeIntFromDouble(it->second.get<double>(), 1, 99, 2));
+				if (auto it = mo.find("substageVariant"); it != mo.end() && it->second.is<double>())
+					outSetup.substageVariant = static_cast<int8_t>(SafeIntFromDouble(it->second.get<double>(), 0, 2, 0));
+				if (auto it = mo.find("pauseEnabled"); it != mo.end() && it->second.is<bool>())
+					outSetup.pauseEnabled = it->second.get<bool>();
+				bool hadScoreDisplay = false;
+				if (auto it = mo.find("style"); it != mo.end() && it->second.is<double>())
+					ruleOverrides.style = static_cast<uint8_t>(SafeIntFromDouble(it->second.get<double>(), 0, 2, ruleOverrides.style));
+				if (auto it = mo.find("damageRatio"); it != mo.end() && it->second.is<double>())
+					ruleOverrides.damageRatio = static_cast<uint8_t>(SafeIntFromDouble(it->second.get<double>(), 5, 20, ruleOverrides.damageRatio));
+				if (auto it = mo.find("itemFrequency"); it != mo.end() && it->second.is<double>())
+					ruleOverrides.itemFrequency = static_cast<uint8_t>(SafeIntFromDouble(it->second.get<double>(), 0, 3, ruleOverrides.itemFrequency));
+				if (auto it = mo.find("scoreDisplay"); it != mo.end() && it->second.is<bool>())
+				{
+					ruleOverrides.scoreDisplay = it->second.get<bool>();
+					hadScoreDisplay = true;
+				}
+				if (!hadScoreDisplay)
+					ruleOverrides.scoreDisplay = (ruleOverrides.style == 0u);
+				if (auto it = mo.find("damageGauge"); it != mo.end() && it->second.is<bool>())
+					ruleOverrides.damageGauge = it->second.get<bool>();
+				if (auto mit = mo.find("itemSwitchMask"); mit != mo.end() && mit->second.is<picojson::array>())
+				{
+					const auto& arr = mit->second.get<picojson::array>();
+					for (size_t i = 0u; i < 3u && i < arr.size(); ++i)
+					{
+						if (arr[i].is<double>() && std::isfinite(arr[i].get<double>()))
+						{
+							const double dv = std::clamp(arr[i].get<double>(), 0.0, 4294967295.0);
+							ruleOverrides.itemSwitchMask[i] = static_cast<uint32_t>(dv);
+						}
+					}
+				}
+				if (auto it = mo.find("handicapMode"); it != mo.end() && it->second.is<double>())
+				{
+					hasMetaHandicapMode = true;
+					metaHandicapMode = static_cast<uint8_t>(SafeIntFromDouble(it->second.get<double>(), 0, 2, 0));
+				}
+				if (auto it = mo.find("maxHandicapPct"); it != mo.end() && it->second.is<double>())
+					metaMaxHandicapPct = static_cast<uint16_t>(SafeIntFromDouble(it->second.get<double>(), 0, 300, 0));
+				if (auto it = mo.find("handicapPct"); it != mo.end() && it->second.is<double>())
+					metaHandicapPct = static_cast<uint16_t>(SafeIntFromDouble(it->second.get<double>(), 0, 300, 0));
 			}
 		}
 #if !defined(CEMU_SPECTATE_HEADLESS_TEST)
@@ -1807,6 +2124,7 @@ namespace Smash4Spectate
 			dst.costumeId = mp.costume_id;
 			dst.teamId = (mp.team_id < 4u) ? mp.team_id : 0u;
 			dst.handicapIdx = 0u;
+			dst.portColor = ForGloryOnline::Hygiene::kS4msPortColorUnset;
 			if (mp.name_len > 0u)
 			{
 				dst.nametag = smash4_online::filter_synced_custom_nametag(
@@ -1831,94 +2149,162 @@ namespace Smash4Spectate
 			}
 		}
 
-		// Optional metadata enrichment (displayName, connectCode, nametag, miis[]) from S4SH meta_json.
+		// Metadata enrichment (displayName, connectCode, nametag, handicapIdx, portColor,
+		// customSpecials, miis[]) from S4SH meta_json.
 		if (hasMetaObj)
 		{
 			const auto& mo = parsedMeta.get<picojson::object>();
-				if (auto pit = mo.find("players"); pit != mo.end() && pit->second.is<picojson::array>())
+			if (auto pit = mo.find("players"); pit != mo.end() && pit->second.is<picojson::array>())
+			{
+				for (const auto& pv : pit->second.get<picojson::array>())
 				{
-					for (const auto& pv : pit->second.get<picojson::array>())
+					if (!pv.is<picojson::object>())
+						continue;
+					const auto& po = pv.get<picojson::object>();
+					const int slot = (po.find("slot") != po.end() && po.at("slot").is<double>())
+						? SafeIntFromDouble(po.at("slot").get<double>(), -1, 7, -1)
+						: -1;
+					if (slot < 0 || slot >= 8 || !outSetup.players[slot].active)
+						continue;
+					auto& dst = outSetup.players[slot];
+					if (auto it = po.find("displayName"); it != po.end() && it->second.is<std::string>())
+						dst.displayName = smash4_online::sanitize_replay_display_text(it->second.get<std::string>(), 32u);
+					if (auto it = po.find("connectCode"); it != po.end() && it->second.is<std::string>())
+						dst.connectCode = smash4_online::sanitize_replay_display_text(it->second.get<std::string>(), 16u);
+					if (auto it = po.find("nametag"); it != po.end() && it->second.is<std::string>())
+						dst.nametag = smash4_online::filter_synced_custom_nametag(
+							smash4_online::sanitize_replay_display_text(it->second.get<std::string>(), 32u));
+					if (auto it = po.find("handicapIdx"); it != po.end() && it->second.is<double>())
 					{
-						if (!pv.is<picojson::object>())
-							continue;
-						const auto& po = pv.get<picojson::object>();
-						const int slot = (po.find("slot") != po.end() && po.at("slot").is<double>())
-							? SafeIntFromDouble(po.at("slot").get<double>(), -1, 7, -1)
-							: -1;
-						if (slot < 0 || slot >= 8 || !outSetup.players[slot].active)
-							continue;
-						auto& dst = outSetup.players[slot];
-						if (auto it = po.find("displayName"); it != po.end() && it->second.is<std::string>())
-							dst.displayName = smash4_online::sanitize_replay_display_text(it->second.get<std::string>(), 32u);
-						if (auto it = po.find("connectCode"); it != po.end() && it->second.is<std::string>())
-							dst.connectCode = smash4_online::sanitize_replay_display_text(it->second.get<std::string>(), 16u);
-						if (auto it = po.find("nametag"); it != po.end() && it->second.is<std::string>())
-							dst.nametag = smash4_online::filter_synced_custom_nametag(
-								smash4_online::sanitize_replay_display_text(it->second.get<std::string>(), 32u));
+						dst.handicapIdx = static_cast<uint8_t>(SafeIntFromDouble(
+							it->second.get<double>(),
+							0,
+							static_cast<int>(smash4_online::guest_layout::kMaxHandicapIdx),
+							0));
+					}
+					if (auto it = po.find("portColor"); it != po.end() && it->second.is<double>())
+					{
+						const int rawCol = SafeIntFromDouble(it->second.get<double>(), 0, 255, 255);
+						dst.portColor = ForGloryOnline::Hygiene::SanitizePortColor(static_cast<uint8_t>(rawCol));
+					}
+					if (auto sit = po.find("customSpecials"); sit != po.end() && sit->second.is<picojson::array>())
+					{
+						const auto& sarr = sit->second.get<picojson::array>();
+						for (size_t si = 0u; si < 4u && si < sarr.size(); ++si)
+						{
+							if (sarr[si].is<double>())
+								dst.customSpecials[si] = static_cast<uint8_t>(SafeIntFromDouble(sarr[si].get<double>(), 0, 2, 0));
+						}
 					}
 				}
+			}
 
-				if (auto mit = mo.find("miis"); mit != mo.end() && mit->second.is<picojson::array>())
+			if (auto mit = mo.find("miis"); mit != mo.end() && mit->second.is<picojson::array>())
+			{
+				for (const auto& item : mit->second.get<picojson::array>())
 				{
-					for (const auto& item : mit->second.get<picojson::array>())
+					if (!item.is<picojson::object>())
+						continue;
+					const auto& mio = item.get<picojson::object>();
+					const int slot = (mio.find("slot") != mio.end() && mio.at("slot").is<double>())
+						? SafeIntFromDouble(mio.at("slot").get<double>(), -1, 7, -1)
+						: -1;
+					if (slot < 0 || slot >= 8 || !outSetup.players[slot].active)
+						continue;
+					auto hit = mio.find("storeDataHex");
+					if (hit == mio.end() || !hit->second.is<std::string>())
+						continue;
+					smash4_online::CustomMiiSyncRecord rec{};
+					if (!smash4_online::hex_to_bytes_exact(
+					        hit->second.get<std::string>(),
+					        rec.ffl_store_data.data(),
+					        rec.ffl_store_data.size()))
+						continue;
+					auto mnum = [&](const char* k, int lo, int hi, int def) {
+						auto it2 = mio.find(k);
+						return (it2 != mio.end() && it2->second.is<double>())
+							? SafeIntFromDouble(it2->second.get<double>(), lo, hi, def)
+							: def;
+					};
+					rec.mii_class = static_cast<uint8_t>(mnum("miiClass", 0, 2, 0));
+					rec.voice = static_cast<uint8_t>(mnum("voice", 0, 4, 0));
+					rec.hat_id = static_cast<uint16_t>(mnum("hatId", 0, 97, 0));
+					rec.outfit_id = static_cast<uint16_t>(mnum("outfitId", 0, 124, 0));
+					rec.fav_color = static_cast<uint8_t>(mnum("favColor", 0, 11, 0));
+					const bool customSize = (mio.find("customSize") != mio.end() && mio.at("customSize").is<bool>())
+						? mio.at("customSize").get<bool>()
+						: false;
+					rec.flags = customSize ? smash4_online::kMiiSyncFlagCustomSize : 0u;
+					if (smash4_online::extract_ffl_fav_color(rec.ffl_store_data.data()) == rec.fav_color &&
+					    smash4_online::sanitize_custom_mii_sync_record(rec, outSetup.allowCustomMiiSize))
 					{
-						if (!item.is<picojson::object>())
-							continue;
-						const auto& mio = item.get<picojson::object>();
-						const int slot = (mio.find("slot") != mio.end() && mio.at("slot").is<double>())
-							? SafeIntFromDouble(mio.at("slot").get<double>(), -1, 7, -1)
-							: -1;
-						if (slot < 0 || slot >= 8 || !outSetup.players[slot].active)
-							continue;
-						auto hit = mio.find("storeDataHex");
-						if (hit == mio.end() || !hit->second.is<std::string>())
-							continue;
-						smash4_online::CustomMiiSyncRecord rec{};
-						if (!smash4_online::hex_to_bytes_exact(
-						        hit->second.get<std::string>(),
-						        rec.ffl_store_data.data(),
-						        rec.ffl_store_data.size()))
-							continue;
-						auto mnum = [&](const char* k, int lo, int hi, int def) {
-							auto it2 = mio.find(k);
-							return (it2 != mio.end() && it2->second.is<double>())
-								? SafeIntFromDouble(it2->second.get<double>(), lo, hi, def)
-								: def;
-						};
-						rec.mii_class = static_cast<uint8_t>(mnum("miiClass", 0, 2, 0));
-						rec.voice = static_cast<uint8_t>(mnum("voice", 0, 4, 0));
-						rec.hat_id = static_cast<uint16_t>(mnum("hatId", 0, 97, 0));
-						rec.outfit_id = static_cast<uint16_t>(mnum("outfitId", 0, 124, 0));
-						rec.fav_color = static_cast<uint8_t>(mnum("favColor", 0, 11, 0));
-						const bool customSize = (mio.find("customSize") != mio.end() && mio.at("customSize").is<bool>())
-							? mio.at("customSize").get<bool>()
-							: false;
-						rec.flags = customSize ? smash4_online::kMiiSyncFlagCustomSize : 0u;
-						if (smash4_online::extract_ffl_fav_color(rec.ffl_store_data.data()) == rec.fav_color &&
-						    smash4_online::sanitize_custom_mii_sync_record(rec, outSetup.allowCustomMiiSize))
+						auto& dst = outSetup.players[slot];
+						dst.hasMii = true;
+						dst.miiClass = rec.mii_class;
+						dst.miiVoice = rec.voice;
+						dst.miiHatId = rec.hat_id;
+						dst.miiOutfitId = rec.outfit_id;
+						dst.miiFavColor = rec.fav_color;
+						dst.miiCustomSize = rec.has_custom_size();
+						dst.miiStoreData = rec.ffl_store_data;
+						if (auto sit = mio.find("specials"); sit != mio.end() && sit->second.is<picojson::array>())
 						{
-							auto& dst = outSetup.players[slot];
-							dst.hasMii = true;
-							dst.miiClass = rec.mii_class;
-							dst.miiVoice = rec.voice;
-							dst.miiHatId = rec.hat_id;
-							dst.miiOutfitId = rec.outfit_id;
-							dst.miiFavColor = rec.fav_color;
-							dst.miiCustomSize = rec.has_custom_size();
-							dst.miiStoreData = rec.ffl_store_data;
-							if (auto sit = mio.find("specials"); sit != mio.end() && sit->second.is<picojson::array>())
+							const auto& sarr = sit->second.get<picojson::array>();
+							for (size_t si = 0u; si < 4u && si < sarr.size(); ++si)
 							{
-								const auto& sarr = sit->second.get<picojson::array>();
-								for (size_t si = 0u; si < 4u && si < sarr.size(); ++si)
-								{
-									if (sarr[si].is<double>())
-										dst.customSpecials[si] = static_cast<uint8_t>(SafeIntFromDouble(sarr[si].get<double>(), 0, 2, 0));
-								}
+								if (sarr[si].is<double>())
+									dst.customSpecials[si] = static_cast<uint8_t>(SafeIntFromDouble(sarr[si].get<double>(), 0, 2, 0));
 							}
 						}
 					}
 				}
+			}
 		}
+
+		// Reconcile effective handicap policy & per-slot handicapIdx cleanly across 4xM (3f buffer,
+		// Auto L-Cancel, Turbo), Room custom caps, Vanilla 0%, and legacy minimal S4SH streams.
+		uint16_t maxSlotHandicapPct = 0u;
+		for (auto& ps : outSetup.players)
+		{
+			if (!ps.active)
+				continue;
+			if (hasMetaHandicapMode && metaHandicapMode == 0u)
+			{
+				ps.handicapIdx = 0u;
+			}
+			else if (hasMetaHandicapMode && metaHandicapMode == 2u && metaMaxHandicapPct > 0u)
+			{
+				ps.handicapIdx = smash4_online::guest_layout::clamp_handicap_idx(ps.handicapIdx, metaMaxHandicapPct);
+			}
+			maxSlotHandicapPct = std::max<uint16_t>(
+				maxSlotHandicapPct,
+				smash4_online::guest_layout::handicap_damage_for_idx(ps.handicapIdx));
+		}
+		if (hasMetaHandicapMode && metaHandicapMode == 0u)
+		{
+			ruleOverrides.handicapPct = 0u;
+		}
+		else
+		{
+			const uint16_t observedPct = std::max<uint16_t>(metaHandicapPct, maxSlotHandicapPct);
+			if (observedPct > 0u)
+			{
+				ruleOverrides.handicapPct = (hasMetaHandicapMode && metaHandicapMode == 2u && metaMaxHandicapPct > 0u)
+					? std::min<uint16_t>(observedPct, metaMaxHandicapPct)
+					: std::min<uint16_t>(observedPct, 300u);
+			}
+			else if (hasMetaHandicapMode && metaHandicapMode == 2u && metaMaxHandicapPct > 0u)
+			{
+				ruleOverrides.handicapPct = std::min<uint16_t>(metaMaxHandicapPct, 300u);
+			}
+			else
+			{
+				ruleOverrides.handicapPct = 0u;
+			}
+		}
+
+		if (outRuleOverrides)
+			*outRuleOverrides = ruleOverrides;
 
 		return true;
 	}
@@ -2055,6 +2441,12 @@ namespace Smash4Spectate
 			g_sp.dlcColdBlockError.clear();
 			g_sp.hasActiveStep = false;
 			g_sp.activeFrameIndex = -1;
+			g_sp.lastVerifiedCrcFrame = -1;
+			g_sp.desyncLoggedForCurrentGame = false;
+			g_sp.activeStageId = 0u;
+			g_sp.activeStageForm = 0u;
+			g_sp.activeHandicapPct = 0u;
+			g_sp.activeHandicapIdxs.fill(0u);
 			g_sp.wasBuffering = false;
 			g_sp.wasFastForward = false;
 			g_sp.lastPacing = {};
@@ -2068,6 +2460,10 @@ namespace Smash4Spectate
 			g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
 		}
 #if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+		{
+			std::lock_guard slk(Smash4Online::Detail::g_mtx);
+			Smash4Online::Detail::g_replayRuleOverrides = {};
+		}
 		Rollback::SetSpectatePlayback(false, 0u, 0u, {});
 #endif
 		g_sp.bufferWaitCv.notify_all();
@@ -2228,6 +2624,7 @@ namespace Smash4Spectate
 		bool needLaunch = false;
 		bool needCloseApp = false;
 		Smash4Online::MatchSetup launchSetup{};
+		Smash4Online::ReplayRuleOverrides launchRuleOverrides{};
 		uint8_t launchPortsMask = 0u;
 		uint8_t launchGcMask = 0u;
 
@@ -2298,13 +2695,21 @@ namespace Smash4Spectate
 				             g_sp.client.stream_header(),
 				             g_sp.client.match_setup(),
 				             launchSetup,
-				             launchGcMask))
+				             launchGcMask,
+				             &launchRuleOverrides))
 				{
 					g_sp.matchLaunchedForCurrentFile = true;
 					g_sp.hasLaunchedAnyBaseGame = true;
 					g_sp.matchSimStarted = false;
 					g_sp.dlcStageStandby = false;
 					g_sp.dlcStageColdBlocked = false;
+					g_sp.lastVerifiedCrcFrame = -1;
+					g_sp.desyncLoggedForCurrentGame = false;
+					g_sp.activeStageId = launchSetup.stageId;
+					g_sp.activeStageForm = launchSetup.stageForm;
+					g_sp.activeHandicapPct = launchRuleOverrides.handicapPct;
+					for (size_t si = 0u; si < 8u; ++si)
+						g_sp.activeHandicapIdxs[si] = launchSetup.players[si].handicapIdx;
 					g_sp.activePortsMask = g_sp.client.match_setup().active_player_mask;
 					g_sp.activeGcMask = launchGcMask;
 					launchPortsMask = g_sp.activePortsMask;
@@ -2318,6 +2723,15 @@ namespace Smash4Spectate
 			auto dec = g_sp.client.evaluate_live_edge();
 			if (g_sp.matchSimStarted && !needDisengage && !needLaunch)
 			{
+				if (g_sp.hasActiveStep &&
+				    g_sp.activeFrameIndex >= 0 &&
+				    g_sp.activeFrameIndex != g_sp.lastVerifiedCrcFrame &&
+				    g_sp.client.has_expected_crc(g_sp.activeFrameIndex))
+				{
+					const int32_t doneFrame = g_sp.activeFrameIndex;
+					const uint32_t localCrc = Smash4Online::ComputeGameplayChecksum(doneFrame);
+					(void)VerifyCompletedFrameCrcLocked(localCrc);
+				}
 				StepPlaybackFrameLocked(lk, /*allowBufferWait=*/true, needDisengage, dec);
 			}
 			else
@@ -2356,6 +2770,10 @@ namespace Smash4Spectate
 		}
 		if (needLaunch)
 		{
+			{
+				std::lock_guard slk(Smash4Online::Detail::g_mtx);
+				Smash4Online::Detail::g_replayRuleOverrides = launchRuleOverrides;
+			}
 			Smash4Online::Detail::g_gcSlotMask.store(launchGcMask, std::memory_order_release);
 			Rollback::SpectatePlaybackSource spSource{};
 			spSource.tryGetGcInput = [](int32_t port, GameCube::PadStatus& out) noexcept -> bool {
@@ -2380,9 +2798,20 @@ namespace Smash4Spectate
 				return true;
 			};
 			Rollback::SetSpectatePlayback(true, launchPortsMask, launchGcMask, spSource);
-			cemuLog_log(LogType::Force, "[Smash4Spectate] Launching live spectate match (stage={}, seed=0x{:016x}, ports=0x{:x}, gcMask=0x{:x})",
-				launchSetup.stageId, launchSetup.matchSeed, launchPortsMask, launchGcMask);
-			(void)Smash4Online::RequestMatchLaunch(launchSetup);
+			cemuLog_log(LogType::Force,
+				"[Smash4Spectate] Launching live spectate match (stage={} form={} style={} dmgRatio={} items={} hcPct={} seed=0x{:016x} ports=0x{:x} gcMask=0x{:x})",
+				launchSetup.stageId, launchSetup.stageForm,
+				static_cast<unsigned>(launchRuleOverrides.style),
+				static_cast<unsigned>(launchRuleOverrides.damageRatio),
+				static_cast<unsigned>(launchRuleOverrides.itemFrequency),
+				static_cast<unsigned>(launchRuleOverrides.handicapPct),
+				launchSetup.matchSeed, launchPortsMask, launchGcMask);
+			if (!Smash4Online::RequestMatchLaunch(launchSetup))
+			{
+				Rollback::SetSpectatePlayback(false, 0u, 0u, {});
+				std::lock_guard slk(Smash4Online::Detail::g_mtx);
+				Smash4Online::Detail::g_replayRuleOverrides = {};
+			}
 		}
 		if (needCloseApp && !g_shutdownRequestedAtomic.load(std::memory_order_acquire))
 		{
@@ -2743,14 +3172,22 @@ namespace Smash4Spectate
 			else
 			{
 				Smash4Online::MatchSetup s{};
+				Smash4Online::ReplayRuleOverrides testOv{};
 				uint8_t gcMask = 0u;
-				if (BuildMatchSetupFromSpectateHeader(g_sp.client.stream_header(), g_sp.client.match_setup(), s, gcMask))
+				if (BuildMatchSetupFromSpectateHeader(g_sp.client.stream_header(), g_sp.client.match_setup(), s, gcMask, &testOv))
 				{
 					g_sp.matchLaunchedForCurrentFile = true;
 					g_sp.hasLaunchedAnyBaseGame = true;
 					g_sp.matchSimStarted = inMatch;
 					g_sp.dlcStageStandby = false;
 					g_sp.dlcStageColdBlocked = false;
+					g_sp.lastVerifiedCrcFrame = -1;
+					g_sp.desyncLoggedForCurrentGame = false;
+					g_sp.activeStageId = s.stageId;
+					g_sp.activeStageForm = s.stageForm;
+					g_sp.activeHandicapPct = testOv.handicapPct;
+					for (size_t si = 0u; si < 8u; ++si)
+						g_sp.activeHandicapIdxs[si] = s.players[si].handicapIdx;
 					g_sp.activePortsMask = g_sp.client.match_setup().active_player_mask;
 					g_sp.activeGcMask = gcMask;
 					ArmDenseSlotMapLocked(g_sp.client.match_setup());
@@ -2777,6 +3214,18 @@ namespace Smash4Spectate
 		UpdateOverlaySnapshotLocked(dec);
 		WriteStatusJsonLocked(true);
 		return true;
+	}
+
+	bool VerifyCompletedFrameCrcForTest(uint32_t localGameplayCrc, bool* outMatched, bool* outLoggedDesync)
+	{
+		std::lock_guard lk(g_sp.mtx);
+		return VerifyCompletedFrameCrcLocked(localGameplayCrc, outMatched, outLoggedDesync);
+	}
+
+	smash4_online::SpectateClientStatus GetClientStatusForTest()
+	{
+		std::lock_guard lk(g_sp.mtx);
+		return g_sp.client.status();
 	}
 
 	bool WaitWhileBufferingForTest(uint32_t maxWaitMs)

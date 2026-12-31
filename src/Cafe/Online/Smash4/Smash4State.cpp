@@ -297,7 +297,7 @@ namespace Smash4Online::Detail
 
 	EffectiveHandicapPolicy GetActiveOnlineHandicapPolicy() noexcept
 	{
-		if (Rollback::IsReplayPlaybackActive())
+		if (Rollback::IsReplayPlaybackActive() || Rollback::IsSpectatePlaybackActive())
 		{
 			std::lock_guard lk(g_mtx);
 			return ResolveReplayHandicapPolicy(g_replayRuleOverrides);

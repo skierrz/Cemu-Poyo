@@ -309,14 +309,15 @@ namespace Smash4Online
 		bool roomRulesPauseNormal,
 		bool setupPauseEnabled,
 		bool rankedMode,
-		bool startNetSession) noexcept
+		bool startNetSession,
+		bool isPlaybackActive = false) noexcept
 	{
 		PauseHookDecision d{};
 		if (state == State::InMatchRollback)
 		{
 			const bool pauseAllowed = ResolveEffectiveMatchPauseEnabled(
 				inRoomSessionMode, roomRulesPauseNormal, setupPauseEnabled);
-			d.blockPauseEntryFlag = (rankedMode || startNetSession) && !pauseAllowed;
+			d.blockPauseEntryFlag = (rankedMode || startNetSession || isPlaybackActive) && !pauseAllowed;
 		}
 		return d;
 	}
@@ -329,7 +330,8 @@ namespace Smash4Online
 		bool rankedMode,
 		bool startNetSession,
 		bool peerDisconnected,
-		bool pendingMeleeAbort = false) noexcept
+		bool pendingMeleeAbort = false,
+		bool isPlaybackActive = false) noexcept
 	{
 		PauseHookDecision d{};
 		if (state == State::InMatchRollback)
@@ -343,7 +345,7 @@ namespace Smash4Online
 			}
 			const bool pauseAllowed = ResolveEffectiveMatchPauseEnabled(
 				inRoomSessionMode, roomRulesPauseNormal, setupPauseEnabled);
-			const bool blockPause = (rankedMode || startNetSession) && !pauseAllowed;
+			const bool blockPause = (rankedMode || startNetSession || isPlaybackActive) && !pauseAllowed;
 			if (blockPause)
 			{
 				d.forceUnpauseFlag = true;
@@ -11874,11 +11876,13 @@ namespace Smash4Online
 	}
 
 	// Clears active replay sim/format version & rule overrides inside OnRollbackMatchEnd()
-	// once replay playback is actually disarmed (e.g. DisengageGameplayMatchRollback), while
-	// preserving newly armed replay metadata across pre-launch RestoreBaseSnapshot().
-	inline constexpr bool ShouldResetReplayMetadataOnRollbackMatchEnd(bool replayPlaybackStillArmed) noexcept
+	// once replay and spectate playback are actually disarmed (e.g. DisengageGameplayMatchRollback),
+	// while preserving newly armed replay/spectate metadata across pre-launch RestoreBaseSnapshot().
+	inline constexpr bool ShouldResetReplayMetadataOnRollbackMatchEnd(
+		bool replayPlaybackStillArmed,
+		bool spectatePlaybackStillArmed = false) noexcept
 	{
-		return !replayPlaybackStillArmed;
+		return !replayPlaybackStillArmed && !spectatePlaybackStillArmed;
 	}
 
 	// Recorded room-level rules & handicap policy restored during deterministic replay playback.

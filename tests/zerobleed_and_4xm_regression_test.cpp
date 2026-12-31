@@ -4557,13 +4557,37 @@ namespace
 			}
 		}
 
-		// Part B.2: Replay metadata reset gate on OnRollbackMatchEnd preserves newly armed replay across
-		// pre-launch RestoreBaseSnapshot while resetting cleanly once replay playback is disarmed.
+		// Part B.2: Replay/spectate metadata reset gate on OnRollbackMatchEnd preserves newly armed
+		// replay or live spectate metadata across pre-launch RestoreBaseSnapshot while resetting
+		// cleanly once both replay and spectate playback are disarmed.
 		{
 			CHECK(!Smash4Online::ShouldResetReplayMetadataOnRollbackMatchEnd(/*replayPlaybackStillArmed=*/true),
 				"Part B.2: preserve newly armed replay sim_version across pre-launch RestoreBaseSnapshot");
-			CHECK(Smash4Online::ShouldResetReplayMetadataOnRollbackMatchEnd(/*replayPlaybackStillArmed=*/false),
-				"Part B.2: reset replay sim_version & rule overrides on match end after disarm");
+			CHECK(!Smash4Online::ShouldResetReplayMetadataOnRollbackMatchEnd(/*replayPlaybackStillArmed=*/false, /*spectatePlaybackStillArmed=*/true),
+				"Part B.2: preserve newly armed live spectate rule overrides across pre-launch RestoreBaseSnapshot");
+			CHECK(Smash4Online::ShouldResetReplayMetadataOnRollbackMatchEnd(/*replayPlaybackStillArmed=*/false, /*spectatePlaybackStillArmed=*/false),
+				"Part B.2: reset replay/spectate rule overrides on match end after both are disarmed");
+
+			const auto spPauseBlocked = Smash4Online::EvaluateOnlinePauseUnpausedHook(
+				Smash4Online::State::InMatchRollback, /*inRoomSessionMode=*/false,
+				/*roomRulesPauseNormal=*/false, /*setupPauseEnabled=*/false,
+				/*rankedMode=*/false, /*startNetSession=*/false, /*isPlaybackActive=*/true);
+			CHECK(spPauseBlocked.blockPauseEntryFlag,
+				"Part B.2: live spectate/replay blocks Pause entry when recorded setupPauseEnabled=false");
+			const auto spPauseAllowed = Smash4Online::EvaluateOnlinePauseUnpausedHook(
+				Smash4Online::State::InMatchRollback, /*inRoomSessionMode=*/false,
+				/*roomRulesPauseNormal=*/false, /*setupPauseEnabled=*/true,
+				/*rankedMode=*/false, /*startNetSession=*/false, /*isPlaybackActive=*/true);
+			CHECK(!spPauseAllowed.blockPauseEntryFlag,
+				"Part B.2: live spectate allows Pause entry when recorded room setupPauseEnabled=true");
+			const auto spUpdBlocked = Smash4Online::EvaluateOnlinePauseUpdatePausedHook(
+				Smash4Online::State::InMatchRollback, false, false, false, false, false, false, false, true);
+			CHECK(spUpdBlocked.forceUnpauseFlag && spUpdBlocked.clearGlobalPauseMask,
+				"Part B.2: live spectate/replay forces unpause when recorded setupPauseEnabled=false");
+			const auto spUpdAllowed = Smash4Online::EvaluateOnlinePauseUpdatePausedHook(
+				Smash4Online::State::InMatchRollback, false, false, true, false, false, false, false, true);
+			CHECK(!spUpdAllowed.forceUnpauseFlag,
+				"Part B.2: live spectate preserves pause when recorded room setupPauseEnabled=true");
 		}
 
 		// Part B.3: Per-slot .sm4rep handicapIdx flag packing & non-linear handicap_damage_for_idx mapping.
