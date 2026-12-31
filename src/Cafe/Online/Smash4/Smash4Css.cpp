@@ -623,13 +623,25 @@ namespace Smash4Online::Detail
 		if (sl.watching)
 			return baseName + " (WATCHING)";
 		if (sl.sittingOut)
+		{
+			if (rm.rotationPolicy != 0u)
+			{
+				const uint8_t qPos = FindRoomSlotBenchQueuePos(rm, rslot);
+				if (qPos == 1u)
+					return baseName + " (UP NEXT)";
+				if (qPos > 1u)
+					return baseName + " (#" + std::to_string(qPos) + ")";
+			}
 			return baseName + " (SIT OUT)";
+		}
+		const bool showStreak = (rm.rotationPolicy == 1u && rm.winStreakSlot == static_cast<uint8_t>(rslot) && rm.winStreakCount >= 2u);
+		const std::string streakSuffix = showStreak ? (" " + std::to_string(rm.winStreakCount) + "W") : std::string{};
 		const bool isRdy = (rslot == rm.localSlot) ? localReady : sl.ready;
 		if (isRdy)
-			return baseName + " [RDY]";
+			return baseName + streakSuffix + " [RDY]";
 		if (sl.host)
-			return baseName + " \xE2\x98\x85";
-		return baseName;
+			return baseName + streakSuffix + " \xE2\x98\x85";
+		return baseName + streakSuffix;
 	}
 
 	std::string BuildPanelStatusText(const BrawlOnlineCore::RoomSnapshot& rm, int panelIdx, bool localReady, bool localCoinPlaced)
@@ -643,7 +655,17 @@ namespace Smash4Online::Detail
 		if (sl.watching)
 			return "WATCHING";
 		if (sl.sittingOut)
+		{
+			if (rm.rotationPolicy != 0u)
+			{
+				const uint8_t qPos = FindRoomSlotBenchQueuePos(rm, rslot);
+				if (qPos == 1u)
+					return "UP NEXT";
+				if (qPos > 1u)
+					return "QUEUE #" + std::to_string(qPos);
+			}
 			return "SIT OUT";
+		}
 		if (sl.inGame)
 			return "BRAWLING...";
 		if (rslot == rm.localSlot)
@@ -4219,9 +4241,19 @@ namespace Smash4Online::Detail
 			return;
 		if (roomStartAction == RoomCssStartAction::UnSitOut)
 		{
-			if (rm.localSlot < 0 || rm.localSlot >= 4)
+			if (rm.localSlot < 0 || rm.localSlot >= static_cast<int>(rm.slots.size()))
+				return;
+			if (rm.rotationPolicy != 0u && FindRoomSlotBenchQueuePos(rm, rm.localSlot) > 0u)
+			{
+				std::lock_guard lk(g_mtx);
+				SetTransientCssErrorLocked("In rotation queue - waiting for your turn", 2);
+				g_pendingCssSfx.store(3u, std::memory_order_release);
+				return;
+			}
+			if (rm.rotationPolicy == 0u && rm.localSlot >= 4)
 				return;
 			RoomSetSitOut(rm.localSlot, false);
+			if (rm.localSlot < 4)
 			{
 				std::lock_guard lk(g_mtx);
 				g_lastCommittedPanel[rm.localSlot] = {};
@@ -4896,12 +4928,15 @@ namespace Smash4Online::Detail
 			uint8_t openMask = 0u;
 			for (int s = 0; s < 4 && s < static_cast<int>(rm.slots.size()); ++s)
 				if (IsRoomSlotOpen(rm, s)) openMask |= static_cast<uint8_t>(1u << s);
-			char rkey[224]{};
-			std::snprintf(rkey, sizeof(rkey), "%d:%d:%s:%u:%u:%d:%u:%u:%u",
+			char rkey[256]{};
+			std::snprintf(rkey, sizeof(rkey), "%d:%d:%s:%u:%u:%d:%u:%u:%u:%u:%u:%u:%u:%u:%zu",
 				rm.inRoom ? 1 : 0, rm.joining ? 1 : 0, rm.code.c_str(),
 				static_cast<unsigned>(rm.teamsMode), static_cast<unsigned>(rm.visibility),
 				rm.inviteOnly ? 1 : 0, static_cast<unsigned>(rm.roomStatus),
-				static_cast<unsigned>(rm.maxPlayers), static_cast<unsigned>(openMask));
+				static_cast<unsigned>(rm.maxPlayers), static_cast<unsigned>(openMask),
+				static_cast<unsigned>(rm.rotationPolicy), static_cast<unsigned>(rm.activeSeatCap),
+				static_cast<unsigned>(rm.maxWinStreak), static_cast<unsigned>(rm.winStreakSlot),
+				static_cast<unsigned>(rm.winStreakCount), rm.benchQueueSlots.size());
 			std::lock_guard lk(g_mtx);
 			if (rm.inRoom && rm.localSlot >= 0 && rm.localSlot < static_cast<int>(rm.slots.size()))
 			{
@@ -5218,7 +5253,12 @@ namespace Smash4Online::Detail
 						EnsureLocalRoomCursorActive(ctx, newSlot, capturedPadSlot, capturedPadObj);
 
 					// 5. Commit newSlot (holderSlot = newSlot if empty, 0xFF if fighter placed) and vacate old/Slot 0.
-					const bool localHeldEmpty = (initFid == 0xFFu);
+					// If rotated into an auto-benched slot < 4 (e.g. slot 2/3 in 1v1 WinnerStays), keep panel empty (kind=1).
+					const uint8_t commitKind = localSittingOnTrans ? 1u : 2u;
+					const bool commitHeld = localSittingOnTrans ? false : (initFid == 0xFFu);
+					const uint8_t commitFid = localSittingOnTrans ? 0xFFu : initFid;
+					const uint8_t commitCid = localSittingOnTrans ? 0u : initCid;
+					const uint32_t commitMii = localSittingOnTrans ? 0xFFFFFFFFu : initMiiSlot;
 					const uint32_t slotEntryVa = VaSlotEntry92Scratch();
 					if (g_hasCommitSlotEntry && !g_inCommitSlotEntry &&
 					    !ShouldDeferGuestCommitSlotEntry(HasActiveLocalCssSubWidget()) &&
@@ -5228,7 +5268,7 @@ namespace Smash4Online::Detail
 						const uint32_t savedR3 = ctx.gpr[3];
 						const uint32_t savedR4 = ctx.gpr[4];
 						g_inCommitSlotEntry = true;
-						PrepareSlotEntry92(dst, newSlot, localHeldEmpty, 2u, initFid, initCid, initTeam, initMiiSlot);
+						PrepareSlotEntry92(dst, newSlot, commitHeld, commitKind, commitFid, commitCid, initTeam, commitMii);
 						PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(newSlot), slotEntryVa);
 						if (oldLocalSlot >= 0 && oldLocalSlot < 4 && oldLocalSlot != newSlot)
 						{
@@ -5256,10 +5296,10 @@ namespace Smash4Online::Detail
 								SyncPlacedCoinAndTrack(ctx, 0, s0Fid);
 						}
 						g_inCommitSlotEntry = false;
-						if (!localHeldEmpty)
+						if (!commitHeld && commitKind == 2u && commitFid != 0xFFu)
 						{
 							ClearStaleHeldCoinIfSlotPlaced(newSlot);
-							SyncPlacedCoinAndTrack(ctx, newSlot, initFid);
+							SyncPlacedCoinAndTrack(ctx, newSlot, commitFid);
 							ApplyLocalCursorSelectedState(newSlot);
 							std::lock_guard lk(g_mtx);
 							g_cssCoinEntrySnapPending = false;
@@ -5280,24 +5320,73 @@ namespace Smash4Online::Detail
 						}
 						if (newSlot > 0 && oldLocalSlot != 0)
 							WriteU8(kVaCssSelectionBlock + 0x18u + 0x03u, 0xFFu);
-						WriteU8(sbNew + 0x18u + 0x02u, initFid);
-						WriteU8(sbNew + 0x18u + 0x03u, ResolveSlotEntryHolderSlot(newSlot, localHeldEmpty));
-						WriteU8(sbNew + 0x18u + 0x04u, initCid);
+						WriteU8(sbNew + 0x18u + 0x02u, commitFid);
+						WriteU8(sbNew + 0x18u + 0x03u, localSittingOnTrans ? 0xFFu : ResolveSlotEntryHolderSlot(newSlot, commitHeld));
+						WriteU8(sbNew + 0x18u + 0x04u, commitCid);
 						WriteU8(sbNew + 0x18u + 0x05u, initTeam);
-						WriteU8(sbNew + 0x18u + 0x06u, 2u);
-						WriteU8(sbNew + 0x18u + 0x07u, initFid);
-						WriteU8(sbNew + 0x18u + 0x08u, initCid);
+						WriteU8(sbNew + 0x18u + 0x06u, commitKind);
+						WriteU8(sbNew + 0x18u + 0x07u, commitFid);
+						WriteU8(sbNew + 0x18u + 0x08u, commitCid);
 						WriteU8(sbNew + 0x18u + 0x09u, static_cast<uint8_t>(newSlot));
 						bool swapCustomFighters = false;
 						{
 							std::lock_guard lkSwap(g_mtx);
 							swapCustomFighters = ResolveEffectiveRoomCustomFighters(g_inRoomSessionMode, g_roomRules.customFighters);
 						}
-						ClearNonMiiCssSlotCustomMoveFields(sbNew, 2u, initFid, swapCustomFighters);
+						ClearNonMiiCssSlotCustomMoveFields(sbNew, commitKind, commitFid, swapCustomFighters);
 					}
 					std::lock_guard lk(g_mtx);
 					g_lastCommittedPanel.fill({});
-					g_lastCommittedPanel[newSlot] = { 2u, initFid, initCid, initTeam, g_cssMockVersion };
+					g_lastCommittedPanel[newSlot] = { commitKind, commitFid, commitCid, initTeam, g_cssMockVersion };
+				}
+			}
+			else if (rmSlotProbe.inRoom && rmSlotProbe.localSlot >= 4 && rmSlotProbe.localSlot < 8 && cssF >= kRoomCssCursorReadyFrame)
+			{
+				int oldLocalSlot = -1;
+				bool movedToBench = false;
+				{
+					std::lock_guard lk(g_mtx);
+					if (g_lastRoomLocalSlot != rmSlotProbe.localSlot)
+					{
+						oldLocalSlot = g_lastRoomLocalSlot;
+						g_lastRoomLocalSlot = rmSlotProbe.localSlot;
+						g_roomSlotTransitionFrame = cssF;
+						g_roomLocalReady = false;
+						if (!g_charPickActive)
+							g_onlineCssLock = false;
+						g_panelTexts.fill({});
+						g_cssLastPanelOccMask = 0xFFu;
+						g_lastCommittedPanel.fill({});
+						g_cssCoinPosSync.ResetAll();
+						movedToBench = true;
+					}
+				}
+				if (movedToBench)
+				{
+					cemuLog_log(LogType::Force, "[Smash4OnlineUI] Room localSlot rotated onto bench {} -> {}",
+						oldLocalSlot, rmSlotProbe.localSlot);
+					if (oldLocalSlot >= 0 && oldLocalSlot < 4)
+					{
+						uint8_t oldIdx = ForGloryOnline::Hygiene::kNoNameTagIdx;
+						std::array<uint8_t, 60> oldKc{};
+						std::string oldTag;
+						if (ReadLocalCssKeyConfigForSlot(oldLocalSlot, oldIdx, oldKc, oldTag) &&
+						    oldIdx < ForGloryOnline::Hygiene::kNoNameTagIdx)
+						{
+							std::lock_guard lk(g_mtx);
+							g_rememberedNameTagIdx = oldIdx;
+							g_hasRememberedKeyConfig = true;
+							g_rememberedKeyConfig = oldKc;
+							g_rememberedNameTag = oldTag;
+						}
+						WriteU8(kVaAppState + 0xB58u + static_cast<uint32_t>(oldLocalSlot) * 12u + 1u,
+							ForGloryOnline::Hygiene::kNoNameTagIdx);
+						WriteLocalCssSlotNameTagUtf16Be(oldLocalSlot, {});
+					}
+					int32_t ignoredPad = -1;
+					uint32_t ignoredObj = 0u;
+					DeactivateNonLocalRoomCursors(ctx, -1, ignoredPad, ignoredObj);
+					BumpFilterSnapEpoch();
 				}
 			}
 		}

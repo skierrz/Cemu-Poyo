@@ -1645,7 +1645,7 @@ namespace Smash4Online
 								{
 								case 0: maxRows = rm.set.active ? 7 : 6; break; // RULES
 								case 1: maxRows = 5; break;                     // MORE RULES
-								case 2: maxRows = 6; break;                     // MATCH SETUP
+								case 2: maxRows = 9; break;                     // MATCH SETUP (+ Rotation Mode, Active Seats, Win Streak)
 								case 4: maxRows = 2; break;                     // ITEMS
 								case 5: maxRows = 1; break;                     // LOCAL
 								default: maxRows = 1; break;

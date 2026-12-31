@@ -2290,6 +2290,33 @@ namespace Smash4Online::Detail
 			g_pairedLastStageId = g_activeSetup.stageId;
 		}
 
+		// Phase B Room Rotation: report authoritative outcome when a Free-Play match or completed
+		// Bo3/Bo5/Bo7 Room Set ends (including draws & No Contest), never mid-set.
+		if (g_inRoomSessionMode && !g_pendingBo3NextGame && !g_mockRoomActive &&
+		    BrawlOnlineCore::IsAvailable() && g_coreInited)
+		{
+			std::array<uint8_t, 4> rawRanks{ 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+			for (int s = 0; s < 4; ++s)
+				rawRanks[static_cast<size_t>(s)] = mr.players[s].rank;
+			const bool isNoContestEnd = (endReason == 9u);
+			const auto rotOut = ResolveRoomRotationMatchOutcome(
+				g_activeSetup.teamBattle,
+				g_activeSetup.players,
+				mr.winnerSlot,
+				mr.winnerTeam,
+				validWinner,
+				isNoContestEnd,
+				false,
+				0u,
+				rawRanks);
+			BrawlOnlineCore::RoomReportMatchOutcome(
+				rotOut.outcomeKind,
+				rotOut.winnerMask,
+				rotOut.forfeiterMask,
+				rotOut.winnerTeam,
+				rotOut.placements);
+		}
+
 		// Atomically enter MatchEndedPendingExit with explicit ExitDisposition so post-game
 		// disconnect banners, LRAS aborts, and stale handovers are permanently suppressed for this game.
 		const bool stayPaired = (g_pairedRematchState == PairedRematchState::StayAfterGameEnd);

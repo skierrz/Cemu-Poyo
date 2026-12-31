@@ -24,6 +24,7 @@ namespace fs = std::filesystem;
 #include "smash4_online/matchmaking_client.h"
 #include "smash4_online/persistence.h"
 #include "smash4_online/replay_format.h"
+#include "smash4_online/room_rotation.h"
 #include "smash4_online/wave1_policy.h"
 #include "wiiunet/smash4/crossplay_digest.h"
 #include "wiiunet/udp_socket.h"
@@ -90,6 +91,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 	inline constexpr size_t kMmRoomRosterMaxWireBytes =
 		smash4_online::kMmHeaderBytes + kMmRoomRosterFixedBodyBytes +
 		static_cast<size_t>(wiiunet::kMaxPlayers) * kMmRoomRosterEntryBytes; // 354B
+	inline constexpr size_t kMmRoomRosterExtMaxWireBytes =
+		kMmRoomRosterMaxWireBytes + smash4_online::kRoomRosterRotationExtBytes; // 370B
 	inline constexpr size_t kMmRoomMemberStateFixedBodyBytes = 8u + smash4_online::kMmRoomCodeMax + 4u; // 20B
 	inline constexpr size_t kMmRoomMemberStateMinWireBytes =
 		smash4_online::kMmHeaderBytes + kMmRoomMemberStateFixedBodyBytes; // 32B
@@ -131,6 +134,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 		uint8_t hostSlot = 0u;
 		uint32_t rosterSeq = 0u;
 		std::vector<RoomRosterMemberWire> members;
+		bool hasRotationExt = false;
+		smash4_online::RoomRosterRotationExt rotationExt{};
 	};
 
 	struct RoomMemberStatePacket
@@ -944,6 +949,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	bool ApplyRoomRulesetCodeLocked(const std::string& code);
 	bool ApplyRulesetJsonLocked(const std::string& jsonText);
 	void BroadcastRoomRulesS4rrLocked();
+	void StagePendingRoomRotationConfigLocked(uint8_t rotationPolicy, uint8_t activeSeatCap, uint8_t maxWinStreak) noexcept;
 
 	void WriteGameStatusLocked(bool force);
 	bool IsLaunchedViaLauncherLocked() noexcept;

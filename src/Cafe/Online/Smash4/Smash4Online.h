@@ -13,6 +13,7 @@
 #include "input/api/GameCube/GCPadStatus.h"
 #include "smash4_online/guest_layout.h"
 #include "smash4_online/random_fighter_pool.h"
+#include "smash4_online/room_rotation.h"
 #include "smash4_online/weighted_random_stage_pool.h"
 
 #include <algorithm>
@@ -2051,6 +2052,43 @@ namespace Smash4Online
 		std::string rulesetCode;
 		std::string rulesetName;
 		bool rulesetCustom = false;
+		uint8_t rotationPolicy = 0; // 0=Manual, 1=WinnerStays, 2=LoserStays, 3=RoundRobin
+		uint8_t activeSeatCap = 0;  // 0=Auto (2 for rotation, 4 for Manual/Teams), or 2..4
+		uint8_t maxWinStreak = 0;   // 0=Unlimited, 1..9 (WinnerStays only)
+	};
+
+	struct RoomBenchStripEntry
+	{
+		uint8_t slot = 0xFFu;
+		std::string displayName;
+		uint8_t queuePosition = 0u; // 1=Up Next, 2..6=Queue #2..#6, 0=Voluntary sit-out / Manual bench
+		bool watching = false;
+		bool voluntarySitOut = false;
+		bool isHost = false;
+		bool isLocal = false;
+		bool isUpNext = false;
+	};
+
+	struct RoomBenchStripLayout
+	{
+		bool visible = false;
+		bool liftedAboveBottomTicker = false;
+		float barX0 = 0.0f;
+		float barY0 = 0.0f;
+		float barX1 = 0.0f;
+		float barY1 = 0.0f;
+		float modeTagW = 0.0f;
+		size_t maxVisibleChips = 0u;
+		size_t overflowCount = 0u;
+	};
+
+	struct RoomRotationOutcomeSummary
+	{
+		uint8_t outcomeKind = 0u;
+		uint8_t winnerMask = 0u;
+		uint8_t forfeiterMask = 0u;
+		uint8_t winnerTeam = 0xFFu;
+		std::array<uint8_t, 4> placements{ 0xFFu, 0xFFu, 0xFFu, 0xFFu };
 	};
 
 	struct OverlayHudState
@@ -2091,6 +2129,13 @@ namespace Smash4Online
 		std::string roomSummary;     // e.g. "Room KFQB [2/4, 1 ready]"
 		BrawlOnlineCore::RoomSnapshot roomSnapshot{};
 		RoomRulesConfig roomRules{};
+		uint8_t roomRotationPolicy = 0u;
+		uint8_t roomActiveSeatCap = 4u;
+		uint8_t roomMaxWinStreak = 0u;
+		uint8_t roomWinStreakSlot = 0xFFu;
+		uint8_t roomWinStreakCount = 0u;
+		std::string roomWinStreakHolderName;
+		std::vector<RoomBenchStripEntry> roomBenchEntries;
 		bool roomLocalReady = false;
 		bool roomBarFocused = false;
 		int roomBarFocusIdx = 0;     // 0=Rules, 1=Teams, 2=Vis, 3=SitOut, 4..7=Slots P1..P4
@@ -4067,10 +4112,234 @@ namespace Smash4Online
 	bool RoomSetTeamColor(uint8_t team0to2);
 	bool RoomSetSitOut(int slot0to7, bool sitOut);
 	bool RoomSetWatching(bool watching);
+	bool RoomSetRotation(uint8_t rotationPolicy, uint8_t activeSeatCap = 0u, uint8_t maxWinStreak = 0u);
 	bool RoomKick(int slot0to7);
 	bool StartRoomWatch();
 	void StopRoomWatch();
 	bool IsRoomWatchActive() noexcept;
+
+	inline const char* BuildRoomRotationModeShortLabel(uint8_t rotationPolicy) noexcept
+	{
+		switch (rotationPolicy)
+		{
+		case 1u: return "WINNER STAYS";
+		case 2u: return "LOSER STAYS";
+		case 3u: return "ROUND ROBIN";
+		default: return "BENCH";
+		}
+	}
+
+	// Returns 1-based queue position (1 = Up Next, 2..6 = Queue #2..#6), or 0 if not in benchQueueSlots.
+	inline uint8_t FindRoomSlotBenchQueuePos(const BrawlOnlineCore::RoomSnapshot& rm, int slot) noexcept
+	{
+		if (slot < 0 || slot >= 8)
+			return 0u;
+		for (size_t i = 0; i < rm.benchQueueSlots.size() && i < 8u; ++i)
+		{
+			if (static_cast<int>(rm.benchQueueSlots[i]) == slot)
+				return static_cast<uint8_t>(i + 1u);
+		}
+		return 0u;
+	}
+
+	// Builds deterministic ordered bench entries for the 8P Room CSS Bench Strip.
+	// Queued fighters appear first in authoritative server rotation order (index 0 = Up Next),
+	// followed by any remaining occupied sitting-out/watching bench members sorted by slot.
+	inline std::vector<RoomBenchStripEntry> BuildRoomBenchEntries(const BrawlOnlineCore::RoomSnapshot& rm)
+	{
+		std::vector<RoomBenchStripEntry> out;
+		if (!rm.inRoom || rm.slots.empty())
+			return out;
+		std::array<bool, 8> emitted{};
+		auto appendSlot = [&](int s, uint8_t qPos, bool voluntary) {
+			if (s < 0 || s >= static_cast<int>(rm.slots.size()) || s >= 8)
+				return;
+			if (emitted[static_cast<size_t>(s)])
+				return;
+			const auto& sl = rm.slots[static_cast<size_t>(s)];
+			if (!sl.occupied)
+				return;
+			emitted[static_cast<size_t>(s)] = true;
+			RoomBenchStripEntry e{};
+			e.slot = static_cast<uint8_t>(s);
+			e.displayName = !sl.name.empty() ? sl.name : ("Player " + std::to_string(s + 1));
+			e.queuePosition = qPos;
+			e.watching = sl.watching;
+			e.voluntarySitOut = voluntary;
+			e.isHost = sl.host || (rm.hostSlot == s);
+			e.isLocal = (rm.localSlot == s);
+			e.isUpNext = (qPos == 1u);
+			out.push_back(std::move(e));
+		};
+		uint8_t nextPos = 1u;
+		for (uint8_t qs : rm.benchQueueSlots)
+		{
+			if (qs < rm.slots.size() && rm.slots[qs].occupied && (rm.slots[qs].sittingOut || rm.slots[qs].watching))
+			{
+				appendSlot(static_cast<int>(qs), nextPos, false);
+				++nextPos;
+			}
+		}
+		for (int s = 0; s < static_cast<int>(rm.slots.size()) && s < 8; ++s)
+		{
+			const auto& sl = rm.slots[static_cast<size_t>(s)];
+			if (!sl.occupied || emitted[static_cast<size_t>(s)])
+				continue;
+			if (sl.sittingOut || sl.watching || s >= 4)
+			{
+				const bool voluntary = (rm.rotationPolicy != 0u) && sl.sittingOut && !sl.watching;
+				appendSlot(s, 0u, voluntary);
+			}
+		}
+		return out;
+	}
+
+	// Computes collision-free 16:9 safe-zone layout for the 8P Room CSS Bench Strip.
+	// Hidden automatically in plain 1v1/2v2/4P Manual rooms (rotationPolicy==0 && entries==0),
+	// during live gameplay, RoomWatch, and modal prompts; lifts cleanly above BottomTickerFallback
+	// on custom CSS mods so zero overlap ever occurs.
+	inline RoomBenchStripLayout ComputeRoomBenchStripLayout(
+		bool onOnlineCss,
+		bool inRoomMode,
+		bool inRoom,
+		bool inMatchOrWatch,
+		bool modalOrChatOpen,
+		uint8_t rotationPolicy,
+		size_t benchEntryCount,
+		CssChromePlacementMode chromeMode,
+		float gx,
+		float gy,
+		float gw,
+		float gh,
+		float sc) noexcept
+	{
+		RoomBenchStripLayout lay{};
+		if (!onOnlineCss || !inRoomMode || !inRoom || inMatchOrWatch || modalOrChatOpen)
+			return lay;
+		if (rotationPolicy == 0u && benchEntryCount == 0u)
+			return lay;
+
+		lay.visible = true;
+		lay.liftedAboveBottomTicker = (chromeMode == CssChromePlacementMode::BottomTickerFallback);
+		const float safeMarginX = 24.0f * sc;
+		const float barH = std::clamp(30.0f * sc, 22.0f, 56.0f);
+		lay.barX0 = gx + safeMarginX;
+		lay.barX1 = gx + gw - safeMarginX;
+		if (lay.liftedAboveBottomTicker)
+		{
+			lay.barY1 = gy + 0.946f * gh;
+			lay.barY0 = lay.barY1 - barH;
+		}
+		else
+		{
+			lay.barY1 = gy + 0.994f * gh;
+			lay.barY0 = lay.barY1 - barH;
+		}
+		const float barW = std::max(120.0f, lay.barX1 - lay.barX0);
+		lay.modeTagW = std::clamp(168.0f * sc, 110.0f, barW * 0.28f);
+		const float availChipsW = std::max(0.0f, barW - lay.modeTagW - 22.0f * sc);
+		const float minChipW = std::clamp(124.0f * sc, 88.0f, 220.0f);
+		const size_t fitCount = (availChipsW > 0.0f) ? static_cast<size_t>(availChipsW / minChipW) : 0u;
+		const size_t capChips = std::clamp<size_t>(fitCount, 1u, 6u);
+		if (benchEntryCount <= capChips)
+		{
+			lay.maxVisibleChips = benchEntryCount;
+			lay.overflowCount = 0u;
+		}
+		else
+		{
+			const size_t keep = (capChips > 1u) ? (capChips - 1u) : 1u;
+			lay.maxVisibleChips = keep;
+			lay.overflowCount = benchEntryCount - keep;
+		}
+		return lay;
+	}
+
+	// Deterministic converter from Smash 4 MatchResult / abort state to RoomMatchOutcome wire payload.
+	inline RoomRotationOutcomeSummary ResolveRoomRotationMatchOutcome(
+		bool teamBattle,
+		const std::array<PlayerSetup, 8>& players,
+		uint8_t winnerSlot,
+		uint8_t winnerTeam,
+		bool validWinner,
+		bool isNoContest,
+		bool isDisconnectForfeit,
+		uint8_t forfeiterMask,
+		const std::array<uint8_t, 4>& rawRanks) noexcept
+	{
+		RoomRotationOutcomeSummary out{};
+		if (isNoContest)
+		{
+			out.outcomeKind = static_cast<uint8_t>(smash4_online::RoomMatchOutcomeKind::kNoContestOrAbort);
+			return out;
+		}
+		if (isDisconnectForfeit)
+		{
+			out.outcomeKind = static_cast<uint8_t>(smash4_online::RoomMatchOutcomeKind::kDisconnectForfeit);
+			out.forfeiterMask = forfeiterMask;
+			for (uint8_t s = 0u; s < 4u; ++s)
+			{
+				if (!players[s].active)
+					continue;
+				if ((forfeiterMask & static_cast<uint8_t>(1u << s)) != 0u)
+				{
+					out.placements[s] = 3u;
+				}
+				else
+				{
+					out.winnerMask |= static_cast<uint8_t>(1u << s);
+					out.placements[s] = 0u;
+					if (teamBattle && out.winnerTeam == 0xFFu && players[s].teamId <= 1u)
+						out.winnerTeam = players[s].teamId;
+				}
+			}
+			return out;
+		}
+		out.outcomeKind = static_cast<uint8_t>(smash4_online::RoomMatchOutcomeKind::kNormal);
+		if (!validWinner)
+		{
+			for (uint8_t s = 0u; s < 4u; ++s)
+				if (players[s].active)
+					out.placements[s] = 0u;
+			return out;
+		}
+		if (teamBattle)
+		{
+			uint8_t resolvedTeam = (winnerTeam <= 1u) ? winnerTeam : 0xFFu;
+			if (resolvedTeam == 0xFFu && winnerSlot < 4u && players[winnerSlot].active && players[winnerSlot].teamId <= 1u)
+				resolvedTeam = players[winnerSlot].teamId;
+			out.winnerTeam = resolvedTeam;
+			for (uint8_t s = 0u; s < 4u; ++s)
+			{
+				if (!players[s].active)
+					continue;
+				if (resolvedTeam <= 1u && players[s].teamId == resolvedTeam)
+				{
+					out.winnerMask |= static_cast<uint8_t>(1u << s);
+					out.placements[s] = 0u;
+				}
+				else
+				{
+					out.placements[s] = 1u;
+				}
+			}
+			return out;
+		}
+		if (winnerSlot < 4u && players[winnerSlot].active)
+		{
+			out.winnerMask = static_cast<uint8_t>(1u << winnerSlot);
+			for (uint8_t s = 0u; s < 4u; ++s)
+			{
+				if (!players[s].active)
+					continue;
+				if (s == winnerSlot)
+					out.placements[s] = 0u;
+				else
+					out.placements[s] = (rawRanks[s] > 0u && rawRanks[s] < 0xFFu) ? rawRanks[s] : 1u;
+			}
+		}
+		return out;
+	}
 
 	// Pure BrawlOnline-clear Room CSS status line builder (unit-tested in CTest).
 	inline std::string BuildRoomCssStatusLine(
@@ -4086,7 +4355,18 @@ namespace Smash4Online
 			if (localSl.watching)
 				return "Watching match - Press B to return";
 			if (localSl.sittingOut)
+			{
+				if (rm.rotationPolicy != 0u)
+				{
+					const uint8_t qPos = FindRoomSlotBenchQueuePos(rm, rm.localSlot);
+					if (qPos == 1u)
+						return "Up next - waiting for current match";
+					if (qPos > 1u)
+						return "In queue (#" + std::to_string(qPos) + ") - waiting for your turn";
+					return "Sitting out - Press START to join queue";
+				}
 				return "Sitting out - Press START to play";
+			}
 		}
 		int activePlaying = 0;
 		bool hasTeam0 = false;

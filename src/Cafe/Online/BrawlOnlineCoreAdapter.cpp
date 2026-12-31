@@ -870,6 +870,29 @@ namespace BrawlOnlineCore
 		return false;
 	}
 
+	bool RoomSetRotation(uint8_t rotationPolicy, uint8_t activeSeatCap, uint8_t maxWinStreak)
+	{
+		FORGLORY_DELEGATE_RET(RoomSetRotation, rotationPolicy, activeSeatCap, maxWinStreak);
+		(void)rotationPolicy;
+		(void)activeSeatCap;
+		(void)maxWinStreak;
+		return false;
+	}
+
+	void RoomReportMatchOutcome(uint8_t outcomeKind,
+	                            uint8_t winnerMask,
+	                            uint8_t forfeiterMask,
+	                            uint8_t winnerTeam,
+	                            const std::array<uint8_t, 4>& placements)
+	{
+		FORGLORY_DELEGATE_VOID(RoomReportMatchOutcome, outcomeKind, winnerMask, forfeiterMask, winnerTeam, placements);
+		(void)outcomeKind;
+		(void)winnerMask;
+		(void)forfeiterMask;
+		(void)winnerTeam;
+		(void)placements;
+	}
+
 	bool RoomKick(int slot0to7)
 	{
 		FORGLORY_DELEGATE_RET(RoomKick, slot0to7);

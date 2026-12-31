@@ -2246,6 +2246,18 @@ namespace Smash4Online
 			// Milestone 3: Room summary (matches docs/design/rooms.md - hides code when Invite-only)
 			const auto room = GetEffectiveRoomSnapshot();
 			out.roomSnapshot = room;
+			out.roomRotationPolicy = room.rotationPolicy;
+			out.roomActiveSeatCap = room.activeSeatCap;
+			out.roomMaxWinStreak = room.maxWinStreak;
+			out.roomWinStreakSlot = room.winStreakSlot;
+			out.roomWinStreakCount = room.winStreakCount;
+			out.roomWinStreakHolderName.clear();
+			if (room.inRoom && room.winStreakSlot < room.slots.size() && room.slots[room.winStreakSlot].occupied)
+			{
+				const auto& ws = room.slots[room.winStreakSlot];
+				out.roomWinStreakHolderName = !ws.name.empty() ? ws.name : ("P" + std::to_string(room.winStreakSlot + 1u));
+			}
+			out.roomBenchEntries = BuildRoomBenchEntries(room);
 			if (out.inRoomMode && room.inRoom && room.localSlot >= 0 &&
 			    room.localSlot < static_cast<int>(room.slots.size()))
 			{
@@ -3499,6 +3511,34 @@ namespace Smash4Online
 			}
 		}
 		return BrawlOnlineCore::RoomSetSitOut(slot0to7, sitOut);
+	}
+
+	bool RoomSetRotation(uint8_t rotationPolicy, uint8_t activeSeatCap, uint8_t maxWinStreak)
+	{
+		const uint8_t normPolicy = static_cast<uint8_t>(smash4_online::normalize_room_rotation_mode(rotationPolicy));
+		const uint8_t normStreak = (normPolicy == 1u) ? std::min<uint8_t>(maxWinStreak, 9u) : 0u;
+		{
+			std::lock_guard lk(g_mtx);
+			g_roomRules.rotationPolicy = normPolicy;
+			g_roomRules.activeSeatCap = activeSeatCap;
+			g_roomRules.maxWinStreak = normStreak;
+			if (g_mockRoomActive)
+			{
+				g_mockRoomSnapshot.rotationPolicy = normPolicy;
+				g_mockRoomSnapshot.activeSeatCap = smash4_online::resolve_effective_active_seat_cap(
+					smash4_online::normalize_room_rotation_mode(normPolicy),
+					activeSeatCap,
+					g_mockRoomSnapshot.maxPlayers,
+					g_mockRoomSnapshot.teams);
+				g_mockRoomSnapshot.maxWinStreak = normStreak;
+				++g_cssMockVersion;
+				g_cssMsbtRefreshPending = true;
+				return true;
+			}
+		}
+		if (!BrawlOnlineCore::IsAvailable() || !g_coreInited)
+			return false;
+		return BrawlOnlineCore::RoomSetRotation(normPolicy, activeSeatCap, normStreak);
 	}
 
 	bool RoomSetWatching(bool watching)
@@ -6897,6 +6937,10 @@ namespace Smash4Online
 				uint16_t curStageId = 1u;
 				uint8_t curStageForm = 0u;
 				bool rankedNow = false;
+				bool inRoomAbortNow = false;
+				bool mockAbortNow = false;
+				uint8_t abortActiveCount = 0u;
+				MatchSetup abortSetupSnap{};
 				uint32_t gameNumNow = 1u;
 				uint32_t recCount = 0u;
 				uint8_t localSlotNow = 0u;
@@ -6915,6 +6959,12 @@ namespace Smash4Online
 					curStageId = g_activeSetup.stageId;
 					curStageForm = (g_activeSetup.stageForm != 0u) ? 1u : 0u;
 					rankedNow = g_activeSetup.rankedMode;
+					inRoomAbortNow = g_inRoomSessionMode;
+					mockAbortNow = g_mockRoomActive;
+					abortSetupSnap = g_activeSetup;
+					for (int s = 0; s < 4; ++s)
+						if (g_activeSetup.players[s].active)
+							++abortActiveCount;
 					gameNumNow = std::max<uint32_t>(1u, g_activeGameNumber);
 					recCount = g_desyncRecoveryCount;
 					localSlotNow = static_cast<uint8_t>(std::clamp(g_activeHandover.localSlot, 0, 7));
@@ -6956,6 +7006,29 @@ namespace Smash4Online
 							isDesyncAbort, isPeerDiscAbort, isLocalLrasAbort,
 							false, gameNumNow, curStageId,
 							simFramesNow, recCount, localSlotNow);
+					}
+					else if (inRoomAbortNow && !mockAbortNow && (isDesyncAbort || isPeerDiscAbort || isLocalLrasAbort))
+					{
+						uint8_t forfeiterMask = 0u;
+						if (isPeerDiscAbort && abortActiveCount == 2u && localSlotNow < 2u)
+							forfeiterMask = static_cast<uint8_t>(1u << (1u - localSlotNow));
+						const std::array<uint8_t, 4> noRanks{ 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+						const auto rotAbort = ResolveRoomRotationMatchOutcome(
+							abortSetupSnap.teamBattle,
+							abortSetupSnap.players,
+							0xFFu,
+							0xFFu,
+							false,
+							!isPeerDiscAbort,
+							isPeerDiscAbort,
+							forfeiterMask,
+							noRanks);
+						BrawlOnlineCore::RoomReportMatchOutcome(
+							rotAbort.outcomeKind,
+							rotAbort.winnerMask,
+							rotAbort.forfeiterMask,
+							rotAbort.winnerTeam,
+							rotAbort.placements);
 					}
 				}
 			}

@@ -341,6 +341,30 @@ namespace ForGloryOnline::CoreBackend
 		uint64_t g_lastRoomRosterCatchupReqMs = 0u;
 		uint8_t g_hostDesiredRoomMaxPlayers = 0u;
 		uint8_t g_hostDesiredRoomMaxRetries = 0u;
+		struct RoomRotationClientState
+		{
+			bool capProbeSent = false;
+			bool hasPendingConfig = false;
+			uint8_t pendingPolicy = 0u;
+			uint8_t pendingActiveSeatCap = 0u;
+			uint8_t pendingMaxWinStreak = 0u;
+			uint64_t lastMatchSessionSeed = 0ull;
+			bool hasPendingOutcome = false;
+			smash4_online::RoomMatchOutcomeWire pendingOutcome{};
+
+			void Reset() noexcept
+			{
+				capProbeSent = false;
+				hasPendingConfig = false;
+				pendingPolicy = 0u;
+				pendingActiveSeatCap = 0u;
+				pendingMaxWinStreak = 0u;
+				lastMatchSessionSeed = 0ull;
+				hasPendingOutcome = false;
+				pendingOutcome = smash4_online::RoomMatchOutcomeWire{};
+			}
+		};
+		RoomRotationClientState g_roomRotation{};
 		uint64_t g_lastNotEnoughPlayersLogMs = 0u;
 		bool g_lastSentRoomMemberStateValid = false;
 		std::string g_lastSentRoomMemberCode;
@@ -441,6 +465,7 @@ namespace ForGloryOnline::CoreBackend
 			g_lastRoomRosterCatchupReqMs = 0u;
 			g_hostDesiredRoomMaxPlayers = 0u;
 			g_hostDesiredRoomMaxRetries = 0u;
+			g_roomRotation.capProbeSent = false;
 			g_lastNotEnoughPlayersLogMs = 0u;
 			g_roomLobbySync.Reset();
 			g_lastSentRoomMemberStateValid = false;
@@ -450,6 +475,97 @@ namespace ForGloryOnline::CoreBackend
 			g_lastSentRoomMemberCostume = 0u;
 			g_lastSentRoomMemberTeam = smash4_online::kMatchNoTeam;
 			g_roomMatchStartRequestedAtMs = 0u;
+		}
+
+		void StagePendingRoomRotationConfigLocked(uint8_t rotationPolicy, uint8_t activeSeatCap, uint8_t maxWinStreak) noexcept
+		{
+			const uint8_t normPolicy = static_cast<uint8_t>(smash4_online::normalize_room_rotation_mode(rotationPolicy));
+			const uint8_t normCap = (activeSeatCap == 0u) ? 0u : std::clamp<uint8_t>(activeSeatCap, 2u, 4u);
+			const uint8_t normStreak = (normPolicy == static_cast<uint8_t>(smash4_online::RoomRotationMode::kWinnerStays))
+				? std::min<uint8_t>(maxWinStreak, smash4_online::kMaxRoomRotationWinStreak)
+				: 0u;
+			g_roomRotation.hasPendingConfig = true;
+			g_roomRotation.pendingPolicy = normPolicy;
+			g_roomRotation.pendingActiveSeatCap = normCap;
+			g_roomRotation.pendingMaxWinStreak = normStreak;
+			g_room.rotationPolicy = normPolicy;
+			g_room.activeSeatCap = smash4_online::resolve_effective_active_seat_cap(
+				static_cast<smash4_online::RoomRotationMode>(normPolicy),
+				normCap,
+				g_room.maxPlayers,
+				g_room.teams);
+			g_room.maxWinStreak = normStreak;
+		}
+
+		void SendRoomRotationConfigLocked(bool applyConfig,
+		                                  uint8_t rotationPolicy,
+		                                  uint8_t activeSeatCap,
+		                                  uint8_t maxWinStreak)
+		{
+			if (!g_initialized || g_clientId == 0ull || !g_room.inRoom || g_room.code.empty())
+				return;
+			if (g_searchMode == BrawlOnlineCore::SearchMode::Direct && !g_activeDirectCode.empty())
+				return;
+			if (g_handoverConsumed ||
+			    g_mmClient.state() == smash4_online::MatchmakingState::kMatchFound ||
+			    !g_mmSock.IsOpen())
+			{
+				return;
+			}
+			const std::string normCode = ToUpperAscii(g_room.code);
+			if (normCode.empty() || normCode.size() > smash4_online::kMmRoomCodeMax)
+				return;
+			smash4_online::RoomRotationConfigWire pkt{};
+			pkt.client_id = g_clientId;
+			pkt.room_code = normCode;
+			pkt.rotation_policy = smash4_online::normalize_room_rotation_mode(rotationPolicy);
+			pkt.active_seat_cap = (activeSeatCap == 0u) ? 0u : std::clamp<uint8_t>(activeSeatCap, 2u, 4u);
+			pkt.max_win_streak = (pkt.rotation_policy == smash4_online::RoomRotationMode::kWinnerStays)
+				? std::min<uint8_t>(maxWinStreak, smash4_online::kMaxRoomRotationWinStreak)
+				: 0u;
+			pkt.flags = applyConfig
+				? smash4_online::kRoomRotCfgFlagApplyConfig
+				: smash4_online::kRoomRotCfgFlagCapProbe;
+			pkt.has_account =
+				g_userIdentity.present &&
+				g_userIdentity.uuid_valid &&
+				!g_userIdentity.play_key.empty() &&
+				g_userIdentity.play_key.size() <= smash4_online::kPlayKeyWireMax;
+			if (pkt.has_account)
+			{
+				pkt.uid = g_userIdentity.uuid;
+				pkt.play_key = g_userIdentity.play_key;
+			}
+			std::vector<uint8_t> wire;
+			if (!smash4_online::encode_room_rotation_config_wire(pkt, wire))
+				return;
+			if (g_mmSock.SendDatagram(wire.data(), wire.size()))
+			{
+				g_roomRotation.capProbeSent = true;
+				if (applyConfig)
+					g_roomRotation.hasPendingConfig = false;
+			}
+		}
+
+		void SendPendingRoomMatchOutcomeLocked(bool allowFireAndForget)
+		{
+			if (!g_initialized || !g_roomRotation.hasPendingOutcome)
+				return;
+			std::vector<uint8_t> wire;
+			if (!smash4_online::encode_room_match_outcome_wire(g_roomRotation.pendingOutcome, wire))
+			{
+				g_roomRotation.hasPendingOutcome = false;
+				return;
+			}
+			const bool canUsePrimary = !g_handoverConsumed && g_mmSock.IsOpen();
+			if (canUsePrimary)
+			{
+				(void)g_mmSock.SendDatagram(wire.data(), wire.size());
+			}
+			else if (allowFireAndForget)
+			{
+				(void)g_mmSock.SendFireAndForgetToConfiguredPeer(wire.data(), wire.size());
+			}
 		}
 
 		bool SendIdempotentRoomIpv6RefreshLocked()
@@ -810,7 +926,7 @@ namespace ForGloryOnline::CoreBackend
 
 			const std::string localTag = g_userIdentity.effective_player_tag();
 			const std::string localCode = g_userIdentity.connect_code;
-			if (g_room.localSlot < 0 && !localCode.empty())
+			if (!localCode.empty())
 			{
 				for (const auto& m : roster.members)
 				{
@@ -919,6 +1035,38 @@ namespace ForGloryOnline::CoreBackend
 			g_room.hostSlot = static_cast<int>(roster.hostSlot);
 			if (g_room.localSlot >= 0)
 				g_room.isHost = (g_room.localSlot == g_room.hostSlot);
+			if (roster.hasRotationExt)
+			{
+				g_room.rotationPolicy = static_cast<uint8_t>(roster.rotationExt.rotation_policy);
+				g_room.activeSeatCap = roster.rotationExt.active_seat_cap;
+				g_room.maxWinStreak = roster.rotationExt.max_win_streak;
+				g_room.winStreakSlot = roster.rotationExt.win_streak_slot;
+				g_room.winStreakCount = roster.rotationExt.win_streak_count;
+				g_room.benchQueueSlots.clear();
+				g_room.benchQueueSlots.reserve(roster.rotationExt.queue_len);
+				for (uint8_t i = 0u; i < roster.rotationExt.queue_len && i < smash4_online::kMaxRoomRotationMembers; ++i)
+				{
+					const uint8_t qSlot = roster.rotationExt.queue_order[i];
+					if (qSlot < smash4_online::kMaxRoomRotationMembers)
+						g_room.benchQueueSlots.push_back(qSlot);
+				}
+			}
+			else
+			{
+				g_room.activeSeatCap = smash4_online::resolve_effective_active_seat_cap(
+					smash4_online::normalize_room_rotation_mode(g_room.rotationPolicy),
+					0u,
+					g_room.maxPlayers,
+					g_room.teams);
+				g_room.winStreakSlot = smash4_online::kRoomRotationInvalidSlot;
+				g_room.winStreakCount = 0u;
+				g_room.benchQueueSlots.clear();
+				for (size_t i = 4u; i < g_room.slots.size(); ++i)
+				{
+					if (g_room.slots[i].occupied && g_room.slots[i].sittingOut)
+						g_room.benchQueueSlots.push_back(static_cast<uint8_t>(i));
+				}
+			}
 			const bool hasConfirmedMmMax = (g_mmClient.room_max_players() > 0u);
 			const uint8_t mmMaxP = hasConfirmedMmMax
 				? std::clamp<uint8_t>(g_mmClient.room_max_players(), 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers))
@@ -1921,6 +2069,14 @@ namespace ForGloryOnline::CoreBackend
 			const uint8_t clampedMax = std::clamp<uint8_t>(maxPlayers, 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
 			const size_t slotCount = std::max<size_t>(4u, static_cast<size_t>(clampedMax));
 			g_room.maxPlayers = clampedMax;
+			g_room.rotationPolicy = 0u;
+			g_room.activeSeatCap = smash4_online::resolve_effective_active_seat_cap(
+				smash4_online::RoomRotationMode::kManual, 0u, clampedMax, g_room.teams);
+			g_room.maxWinStreak = 0u;
+			g_room.winStreakSlot = smash4_online::kRoomRotationInvalidSlot;
+			g_room.winStreakCount = 0u;
+			g_room.benchQueueSlots.clear();
+			g_roomRotation.Reset();
 			g_room.slots.assign(slotCount, BrawlOnlineCore::RoomSlotInfo{});
 			for (size_t i = 0u; i < slotCount; ++i)
 			{
@@ -2165,6 +2321,15 @@ namespace ForGloryOnline::CoreBackend
 			s4rr.team_attack = g_room.rules.teamAttack;
 			s4rr.items_enabled = (g_room.rules.itemFrequency > 0u);
 			s4rr.custom_specials = g_room.rules.customFighters;
+			s4rr.rotation_policy = smash4_online::room_rotation_policy_from_mode(
+				smash4_online::normalize_room_rotation_mode(g_room.rotationPolicy));
+			s4rr.room_capacity = std::clamp<uint8_t>(
+				g_room.maxPlayers,
+				s4rr.match_size(),
+				static_cast<uint8_t>(wiiunet::kMaxPlayers));
+			s4rr.max_win_streak = (s4rr.rotation_policy == smash4_online::RoomRotationPolicy::kWinnerStays)
+				? std::min<uint8_t>(g_room.maxWinStreak, smash4_online::kMaxRoomRotationWinStreak)
+				: 0u;
 			s4rr.launch_rate_x10 = std::clamp<uint8_t>(g_room.rules.damageRatio, 5u, 20u);
 			s4rr.best_of = g_room.ruleset.bestOf;
 			s4rr.extra_ruleset_bits = smash4_online::kRuleSkipResults;
@@ -2551,6 +2716,23 @@ namespace ForGloryOnline::CoreBackend
 					g_roomLobbySync.OnConfirmed();
 					if (!g_mmClient.room_code().empty())
 						g_room.code = g_mmClient.room_code();
+					if (g_roomRotation.hasPendingConfig && g_room.isHost)
+					{
+						SendRoomRotationConfigLocked(
+							/*applyConfig=*/true,
+							g_roomRotation.pendingPolicy,
+							g_roomRotation.pendingActiveSeatCap,
+							g_roomRotation.pendingMaxWinStreak);
+					}
+					else if (!g_roomRotation.capProbeSent)
+					{
+						SendRoomRotationConfigLocked(/*applyConfig=*/false, 0u, 0u, 0u);
+					}
+					if (g_roomRotation.hasPendingOutcome)
+					{
+						SendPendingRoomMatchOutcomeLocked(/*allowFireAndForget=*/false);
+						g_roomRotation.hasPendingOutcome = false;
+					}
 					const bool hasAuthoritativeRoster =
 						g_hasRoomRosterSnapshot &&
 						!g_room.code.empty() &&
@@ -2954,6 +3136,12 @@ namespace ForGloryOnline::CoreBackend
 					g_storedAssignment = g_mmClient.match_assignment();
 					g_hasStoredAssignment = true;
 					g_handoverConsumed = false;
+					if (g_room.inRoom || g_room.joining)
+					{
+						const uint64_t mSeed = g_storedAssignment.effective_session_seed();
+						if (mSeed != 0ull)
+							g_roomRotation.lastMatchSessionSeed = mSeed;
+					}
 					if (g_storedAssignment.official_ruleset_rev != 0u)
 						MaybeRefreshOfficialRulesetsForRevLocked(g_storedAssignment.official_ruleset_rev);
 					smash4_online::MatchHandoverBuildOptions opts{};
@@ -4295,7 +4483,8 @@ namespace ForGloryOnline::CoreBackend
 		std::lock_guard lk(Detail::g_mtx);
 		if (!Detail::g_room.inRoom || slot0to7 < 0 || slot0to7 >= wiiunet::kMaxPlayers)
 			return false;
-		if (!sitOut && slot0to7 >= 4)
+		const bool isAutoRotation = (Detail::g_room.rotationPolicy != 0u);
+		if (!sitOut && !isAutoRotation && slot0to7 >= 4)
 			return false;
 		const size_t minSlots = std::max<size_t>(4u, static_cast<size_t>(slot0to7) + 1u);
 		if (Detail::g_room.slots.size() < minSlots)
@@ -4346,6 +4535,67 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_roomLobbySync.readyReconcileTxMs = 0u;
 		Detail::SendRoomMemberStateLocked(/*wantsRoster=*/true, /*force=*/true);
 		return true;
+	}
+
+	bool RoomSetRotation(uint8_t rotationPolicy, uint8_t activeSeatCap, uint8_t maxWinStreak)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_room.inRoom || !Detail::g_room.isHost)
+			return false;
+		Detail::StagePendingRoomRotationConfigLocked(rotationPolicy, activeSeatCap, maxWinStreak);
+		Detail::SendRoomRotationConfigLocked(
+			/*applyConfig=*/true,
+			Detail::g_roomRotation.pendingPolicy,
+			Detail::g_roomRotation.pendingActiveSeatCap,
+			Detail::g_roomRotation.pendingMaxWinStreak);
+		Detail::BroadcastRoomRulesS4rrLocked();
+		if (Detail::g_initialized)
+			Detail::WriteGameStatusLocked(true);
+		return true;
+	}
+
+	void RoomReportMatchOutcome(uint8_t outcomeKind,
+	                            uint8_t winnerMask,
+	                            uint8_t forfeiterMask,
+	                            uint8_t winnerTeam,
+	                            const std::array<uint8_t, 4>& placements)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_initialized || !Detail::g_room.inRoom || Detail::g_room.code.empty())
+			return;
+		if (Detail::g_searchMode == BrawlOnlineCore::SearchMode::Direct && !Detail::g_activeDirectCode.empty())
+			return;
+		uint64_t seed = Detail::g_roomRotation.lastMatchSessionSeed;
+		if (seed == 0ull && Detail::g_hasStoredAssignment)
+			seed = Detail::g_storedAssignment.effective_session_seed();
+		if (seed == 0ull || Detail::g_clientId == 0ull)
+			return;
+
+		smash4_online::RoomMatchOutcomeWire pkt{};
+		pkt.client_id = Detail::g_clientId;
+		pkt.room_code = Detail::ToUpperAscii(Detail::g_room.code);
+		pkt.match_session_seed = seed;
+		pkt.outcome_kind = (outcomeKind <= static_cast<uint8_t>(smash4_online::RoomMatchOutcomeKind::kDisconnectForfeit))
+			? static_cast<smash4_online::RoomMatchOutcomeKind>(outcomeKind)
+			: smash4_online::RoomMatchOutcomeKind::kNormal;
+		pkt.winner_mask = static_cast<uint8_t>(winnerMask & 0x0Fu);
+		pkt.forfeiter_mask = static_cast<uint8_t>(forfeiterMask & 0x0Fu);
+		pkt.winner_team = (winnerTeam <= 1u) ? winnerTeam : smash4_online::kMatchNoTeam;
+		for (size_t i = 0u; i < 4u; ++i)
+			pkt.placements[i] = (placements[i] < 4u) ? placements[i] : 0xFFu;
+		pkt.has_account =
+			Detail::g_userIdentity.present &&
+			Detail::g_userIdentity.uuid_valid &&
+			!Detail::g_userIdentity.play_key.empty() &&
+			Detail::g_userIdentity.play_key.size() <= smash4_online::kPlayKeyWireMax;
+		if (pkt.has_account)
+		{
+			pkt.uid = Detail::g_userIdentity.uuid;
+			pkt.play_key = Detail::g_userIdentity.play_key;
+		}
+		Detail::g_roomRotation.pendingOutcome = pkt;
+		Detail::g_roomRotation.hasPendingOutcome = true;
+		Detail::SendPendingRoomMatchOutcomeLocked(/*allowFireAndForget=*/true);
 	}
 
 	bool RoomKick(int slot0to7)

@@ -2084,6 +2084,173 @@ namespace
 		uiFont->Scale = savedFontScale;
 	}
 
+	// Smash 4 Wii U native-style 8P Room Bench Strip rendered cleanly along the bottom CSS edge.
+	// Hidden automatically in live gameplay, RoomWatch, modals, and plain 1v1/2v2/4P Manual rooms.
+	// Uses Smash 4 Pass 3 geometry (+20 deg single shared slash on mode header, semicircular stadium
+	// chips, crisp #0A0B0E ink outline, zero colored side-tab bars).
+	void RenderRoomBenchStrip(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	{
+		const bool inMatchOrWatch = (s4.state == Smash4Online::State::InMatchRollback) || s4.roomWatchActive;
+		const bool modalOrChatOpen = (s4.codePrompt != Smash4Online::CodePromptKind::None) || s4.quickChatOpen;
+		const auto lay = Smash4Online::ComputeRoomBenchStripLayout(
+			s4.onOnlineCss,
+			s4.inRoomMode,
+			s4.roomSnapshot.inRoom,
+			inMatchOrWatch,
+			modalOrChatOpen,
+			s4.roomRotationPolicy,
+			s4.roomBenchEntries.size(),
+			s4.cssChromePlan.mode,
+			v.gx, v.gy, v.gw, v.gh, v.sc);
+		if (!lay.visible)
+			return;
+
+		const auto& pal = Pal();
+		const ImU32 frameBlack = IM_COL32(10, 11, 14, 255);
+		const ImU32 barBg = IM_COL32(16, 20, 29, 232);
+		const ImU32 topBevel = IM_COL32(255, 255, 255, 42);
+		const float bx0 = std::round(lay.barX0);
+		const float by0 = std::round(lay.barY0);
+		const float bx1 = std::round(lay.barX1);
+		const float by1 = std::round(lay.barY1);
+		const float bh = std::max(20.0f, by1 - by0);
+		const float borderW = std::max(1.5f, 1.8f * v.sc);
+
+		// Grounded dark horizontal bar with thick Smash 4 black ink outline and crisp top bevel.
+		v.dl->AddRectFilled(ImVec2(bx0, by0), ImVec2(bx1, by1), barBg, 2.0f * v.sc);
+		v.dl->AddLine(ImVec2(bx0 + 1.0f, by0 + 1.0f), ImVec2(bx1 - 1.0f, by0 + 1.0f), topBevel, 1.0f);
+		v.dl->AddRect(ImVec2(bx0, by0), ImVec2(bx1, by1), frameBlack, 2.0f * v.sc, 0, borderW);
+
+		// Left-anchored mode header with Smash 4's +20 deg right slash.
+		std::string modeTxt = Smash4Online::BuildRoomRotationModeShortLabel(s4.roomRotationPolicy);
+		if (s4.roomRotationPolicy == 1u && s4.roomMaxWinStreak > 0u)
+			modeTxt += " (" + std::to_string(s4.roomMaxWinStreak) + "W)";
+		const float slashDx = std::round(bh * 0.36397f);
+		const float modeSz = std::clamp(bh * 0.44f, 11.0f, v.tinySz * 0.96f);
+		ImFont* const modeFont = v.pickFolk(modeSz);
+		const ImVec2 modePx = modeFont->CalcTextSizeA(modeSz, FLT_MAX, 0.0f, modeTxt.c_str());
+		const float tagW = std::clamp(modePx.x + slashDx + 22.0f * v.sc, lay.modeTagW * 0.72f, lay.modeTagW * 1.25f);
+		ImVec2 tagPoly[4] = {
+			ImVec2(bx0, by0),
+			ImVec2(bx0 + tagW, by0),
+			ImVec2(bx0 + tagW - slashDx, by1),
+			ImVec2(bx0, by1),
+		};
+		v.dl->AddConvexPolyFilled(tagPoly, 4, IM_COL32(28, 35, 50, 248));
+		v.dl->AddLine(tagPoly[1], tagPoly[2], frameBlack, borderW);
+		AddShadowText(v.dl, modeFont, modeSz,
+			ImVec2(std::round(bx0 + 10.0f * v.sc), std::round(by0 + (bh - modePx.y) * 0.5f)),
+			(s4.roomRotationPolicy != 0u) ? pal.accentGold : pal.textPrimary, modeTxt.c_str());
+
+		float cursorX = bx0 + tagW + 8.0f * v.sc;
+		const float rightLimit = bx1 - 10.0f * v.sc;
+		const float chipH = std::max(16.0f, bh - 6.0f * v.sc);
+		const float chipY0 = std::round(by0 + (bh - chipH) * 0.5f);
+		const float chipRad = chipH * 0.5f;
+		const float chipGap = 7.0f * v.sc;
+		const float txtSz = std::clamp(chipH * 0.56f, 10.5f, v.tinySz * 0.92f);
+		ImFont* const chipFont = v.pickGothic(txtSz);
+
+		// Optional active champion streak callout when Winner Stays has an active >= 2W streak.
+		if (s4.roomRotationPolicy == 1u && s4.roomWinStreakCount >= 2u && !s4.roomWinStreakHolderName.empty())
+		{
+			std::string streakLabel = s4.roomWinStreakHolderName + " " + std::to_string(s4.roomWinStreakCount) + "W";
+			const ImVec2 spx = chipFont->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, streakLabel.c_str());
+			const float sw = std::round(spx.x + 16.0f * v.sc);
+			if (cursorX + sw < rightLimit - 40.0f * v.sc)
+			{
+				v.dl->AddRectFilled(ImVec2(cursorX, chipY0), ImVec2(cursorX + sw, chipY0 + chipH), IM_COL32(42, 34, 18, 232), chipRad);
+				v.dl->AddRect(ImVec2(cursorX, chipY0), ImVec2(cursorX + sw, chipY0 + chipH), pal.accentGold, chipRad, 0, 1.2f);
+				AddShadowText(v.dl, chipFont, txtSz,
+					ImVec2(std::round(cursorX + 8.0f * v.sc), std::round(chipY0 + (chipH - spx.y) * 0.5f)),
+					pal.accentGold, streakLabel.c_str());
+				cursorX += sw + chipGap;
+			}
+		}
+
+		if (s4.roomBenchEntries.empty())
+		{
+			const char* emptyHint = "No players waiting on bench";
+			const ImVec2 epx = chipFont->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, emptyHint);
+			v.dl->AddText(chipFont, txtSz,
+				ImVec2(std::round(cursorX + 4.0f * v.sc), std::round(by0 + (bh - epx.y) * 0.5f)),
+				pal.textSecondary, emptyHint);
+			return;
+		}
+
+		size_t drawn = 0u;
+		for (size_t i = 0; i < s4.roomBenchEntries.size() && drawn < lay.maxVisibleChips; ++i)
+		{
+			const auto& e = s4.roomBenchEntries[i];
+			std::string badge;
+			ImU32 badgeCol = pal.textSecondary;
+			ImU32 chipBorder = IM_COL32(255, 255, 255, 58);
+			ImU32 chipFill = IM_COL32(24, 29, 41, 224);
+			if (e.isUpNext)
+			{
+				badge = "UP NEXT";
+				badgeCol = pal.accentGold;
+				chipBorder = pal.accentGold;
+				chipFill = IM_COL32(36, 33, 24, 236);
+			}
+			else if (e.queuePosition > 1u)
+			{
+				badge = "#" + std::to_string(e.queuePosition);
+				badgeCol = IM_COL32(204, 214, 232, 255);
+			}
+			else if (e.watching)
+			{
+				badge = "WATCHING";
+				badgeCol = IM_COL32(150, 206, 255, 255);
+			}
+			else
+			{
+				badge = "SIT OUT";
+				badgeCol = pal.textSecondary;
+			}
+			if (e.isLocal)
+				chipBorder = IM_COL32(255, 255, 255, 225);
+
+			std::string namePart = e.displayName;
+			if (e.watching && e.queuePosition > 0u)
+				namePart += " (WATCH)";
+			const std::string fullPrefix = badge + " ";
+			const ImVec2 bpx = chipFont->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, fullPrefix.c_str());
+			const ImVec2 npx = chipFont->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, namePart.c_str());
+			const float maxChipW = std::clamp(196.0f * v.sc, 120.0f, 340.0f);
+			const float chipW = std::min(maxChipW, std::round(bpx.x + npx.x + 18.0f * v.sc));
+			const bool needOverflowReserve = (i + 1u < s4.roomBenchEntries.size());
+			const float reserveW = needOverflowReserve ? (48.0f * v.sc) : 0.0f;
+			if (cursorX + chipW + reserveW > rightLimit && drawn > 0u)
+				break;
+
+			v.dl->AddRectFilled(ImVec2(cursorX, chipY0), ImVec2(cursorX + chipW, chipY0 + chipH), chipFill, chipRad);
+			v.dl->AddRect(ImVec2(cursorX, chipY0), ImVec2(cursorX + chipW, chipY0 + chipH), chipBorder, chipRad, 0, e.isLocal ? 1.6f : 1.1f);
+			v.dl->PushClipRect(ImVec2(cursorX + 6.0f * v.sc, chipY0), ImVec2(cursorX + chipW - 6.0f * v.sc, chipY0 + chipH), true);
+			const float ty = std::round(chipY0 + (chipH - bpx.y) * 0.5f);
+			const float tx = std::round(cursorX + 9.0f * v.sc);
+			AddShadowText(v.dl, chipFont, txtSz, ImVec2(tx, ty), badgeCol, fullPrefix.c_str());
+			AddShadowText(v.dl, chipFont, txtSz, ImVec2(tx + bpx.x, ty), pal.textPrimary, namePart.c_str());
+			v.dl->PopClipRect();
+
+			cursorX += chipW + chipGap;
+			++drawn;
+		}
+
+		const size_t remaining = (s4.roomBenchEntries.size() > drawn) ? (s4.roomBenchEntries.size() - drawn) : 0u;
+		if (remaining > 0u && cursorX + 36.0f * v.sc <= rightLimit)
+		{
+			const std::string moreTxt = "+" + std::to_string(remaining);
+			const ImVec2 mpx = chipFont->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, moreTxt.c_str());
+			const float mw = std::round(mpx.x + 14.0f * v.sc);
+			v.dl->AddRectFilled(ImVec2(cursorX, chipY0), ImVec2(cursorX + mw, chipY0 + chipH), IM_COL32(28, 34, 48, 228), chipRad);
+			v.dl->AddRect(ImVec2(cursorX, chipY0), ImVec2(cursorX + mw, chipY0 + chipH), IM_COL32(255, 255, 255, 76), chipRad, 0, 1.0f);
+			AddShadowText(v.dl, chipFont, txtSz,
+				ImVec2(std::round(cursorX + 7.0f * v.sc), std::round(chipY0 + (chipH - mpx.y) * 0.5f)),
+				pal.textPrimary, moreTxt.c_str());
+		}
+	}
+
 	void RenderRoomKickBar(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
 	{
 		if (!s4.onOnlineCss || !s4.inRoomMode)
@@ -2978,6 +3145,7 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	RenderRankedCharPickStatusStrip(v, s4);
 	RenderRoomRulesToast(v, s4);
 	RenderRoomKickBar(v, s4);
+	RenderRoomBenchStrip(v, s4);
 	RenderRoomWatchOfferPill(v, s4);
 	RenderPairedHoldZPrompt(v, s4);
 	RenderCssHoldZDisconnectHint(v, s4);

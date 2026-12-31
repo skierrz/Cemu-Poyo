@@ -757,6 +757,15 @@ namespace ForGloryOnline::CoreBackend
 					g_room.teamColors = teamsRequested;
 					InitRoomSlotsLocked(maxPlayers, true, g_mmClient.room_code().empty() ? roomCode : g_mmClient.room_code());
 					g_room.rules.teamAttack = teamAttackRequested;
+					const std::string rotSlug = getStr("rotationPolicy");
+					smash4_online::RoomRotationMode parsedRot = smash4_online::RoomRotationMode::kManual;
+					if (!rotSlug.empty() && smash4_online::parse_room_rotation_mode_slug(rotSlug, parsedRot))
+					{
+						const uint8_t reqCap = getU8("activeSeatCap", 0u);
+						const uint8_t reqStreak = getU8("maxWinStreak", 0u);
+						StagePendingRoomRotationConfigLocked(
+							static_cast<uint8_t>(parsedRot), reqCap, reqStreak);
+					}
 					// Pre-staged custom ruleset from launcher (inline rulesetData/ruleset JSON object,
 					// safe rulesetPath inside onlineDir, or ruleset/rulesetCode lookup in mod-separated store).
 					bool appliedRuleset = false;
