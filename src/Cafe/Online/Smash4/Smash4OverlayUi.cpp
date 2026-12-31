@@ -1,4 +1,5 @@
 #include "Cafe/Online/Smash4/Smash4OverlayUi.h"
+#include "Cafe/Online/Smash4/Smash4ClipboardSanitizer.h"
 #include "Cafe/Online/Smash4/Smash4ReplayOverlay.h"
 #include "Cafe/Online/Smash4/Smash4Spectate.h"
 #include "Cafe/Online/Smash4/Smash4SpectateOverlay.h"
@@ -17,6 +18,7 @@
 #include <array>
 #include <atomic>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -41,6 +43,50 @@ namespace
 
 	// Active Smash 4 palette (extracted from mounted game files when available, with Smash 4 sampled defaults)
 	const Smash4Theme::Palette& Pal() noexcept { return Smash4Theme::GetPalette(); }
+
+	// Transient visual feedback timer for "[Copied!]" state on Room Code controls.
+	std::chrono::steady_clock::time_point g_roomCodeCopiedUntil{};
+
+	bool IsRoomCodeCopiedFlashActive() noexcept
+	{
+		return std::chrono::steady_clock::now() < g_roomCodeCopiedUntil;
+	}
+
+	Smash4Online::RoomCodeVisibility ToRoomCodeVisibility(BrawlOnlineCore::RoomVisibility vis) noexcept
+	{
+		switch (vis)
+		{
+		case BrawlOnlineCore::RoomVisibility::Friends: return Smash4Online::RoomCodeVisibility::Friends;
+		case BrawlOnlineCore::RoomVisibility::Invite:  return Smash4Online::RoomCodeVisibility::Invite;
+		case BrawlOnlineCore::RoomVisibility::Private: return Smash4Online::RoomCodeVisibility::Private;
+		case BrawlOnlineCore::RoomVisibility::Public:
+		default:                                       return Smash4Online::RoomCodeVisibility::Public;
+		}
+	}
+
+	void TriggerCopyRoomCode(const Smash4Online::RoomCodeDisplayState& disp)
+	{
+		if (disp.isInviteOnly)
+		{
+			Smash4Online::SetRoomRulesToast(disp.copyToastText, 2);
+			return;
+		}
+		if (!disp.canCopy)
+			return;
+		const std::string clean = Smash4Online::SanitizeClipboardForPrompt(
+			Smash4Online::ClipboardPromptKind::JoinRoomCode, disp.sanitizedCode);
+		if (clean.empty())
+			return;
+		ImGui::SetClipboardText(clean.c_str());
+		g_roomCodeCopiedUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(1800);
+		Smash4Online::SetRoomRulesToast(disp.copyToastText, 2);
+	}
+
+	void TriggerToggleHideRoomCode()
+	{
+		const bool nowHidden = Smash4Online::ToggleRoomCodeHidden();
+		Smash4Online::SetRoomRulesToast(nowHidden ? "Room code hidden" : "Room code visible", 2);
+	}
 
 	// Updated once per frame in Render() so LatteOverlay stacks bottom-right Cemu notifications
 	// cleanly above any active BrawlOnline-style bottom-right peer-wait OSD with zero overlap.
@@ -1271,7 +1317,26 @@ namespace
 
 		const auto& pal = Pal();
 		const auto pillCopy = Smash4Online::ResolveWaitingRoomPillCopy(
-			s4.inRoomMode, s4.modeLabel, s4.statusLine);
+			s4.inRoomMode,
+			s4.modeLabel,
+			s4.statusLine,
+			s4.roomSnapshot.inRoom ? std::string_view(s4.roomSnapshot.code) : std::string_view{},
+			static_cast<uint8_t>(s4.roomSnapshot.visibility),
+			s4.roomSnapshot.inviteOnly,
+			s4.hideRoomCode);
+		const bool copiedFlash = IsRoomCodeCopiedFlashActive();
+		const auto roomDisp = Smash4Online::ResolveRoomCodeDisplayState(
+			Smash4Online::RoomCodeSurface::WaitingRoom,
+			s4.inRoomMode,
+			s4.roomSnapshot.inRoom,
+			s4.inPracticeQueue,
+			s4.state == Smash4Online::State::InMatchRollback || s4.roomWatchActive,
+			false,
+			s4.roomSnapshot.code,
+			ToRoomCodeVisibility(s4.roomSnapshot.visibility),
+			s4.roomSnapshot.inviteOnly,
+			s4.hideRoomCode,
+			copiedFlash);
 		const std::string& modeLbl = pillCopy.modeLabel;
 		const std::string& statusLbl = pillCopy.statusLine;
 		const char* cancelTail = pillCopy.cancelTail;
@@ -1290,22 +1355,41 @@ namespace
 		const float sz = v.smallSz * 0.90f;
 		const float modeSz = v.smallSz * 0.92f;
 		const float bSz = sz * 0.94f;
+		const float actionSz = std::max(11.0f, sz * 0.84f);
 		ImFont* const modeFont = v.pickFolk(modeSz);
 		ImFont* const statusFont = v.pickGothic(sz);
 		ImFont* const cancelFont = v.pickGothic(sz);
+		ImFont* const actionFont = v.pickGothic(actionSz);
 		ImFont* const startCapFont = v.pickGothic(CalcStartCapFontSize(bSz));
 		const float divGap = std::round(13.0f * v.sc);
 		const float divThick = std::max(2.0f, std::round(1.5f * v.sc));
 		const float sepW = divGap * 2.0f + divThick;
 		// Optical right-bearing compensation on bold Folk uppercase digits ("1V1") so Divider 1 sits visually centered.
 		const float wMode = std::max(1.0f, std::round(modeFont->CalcTextSizeA(modeSz, FLT_MAX, 0.0f, modeLbl.c_str()).x - (pillCopy.isRoomPill ? 0.0f : 3.0f * v.sc)));
+		const bool showCodeSeg = pillCopy.hasRoomCodeSegment && !pillCopy.roomCodeSegment.empty();
+		const float actionPadX = std::round(8.0f * v.sc);
+		const float actionGap = std::round(5.0f * v.sc);
+		const float codeToActionGap = std::round(8.0f * v.sc);
+		const float copyFixedW = std::round(std::max(
+			actionFont->CalcTextSizeA(actionSz, FLT_MAX, 0.0f, "Copy").x,
+			actionFont->CalcTextSizeA(actionSz, FLT_MAX, 0.0f, "Copied!").x) + actionPadX * 2.0f);
+		const float hideFixedW = std::round(std::max(
+			actionFont->CalcTextSizeA(actionSz, FLT_MAX, 0.0f, "Hide").x,
+			actionFont->CalcTextSizeA(actionSz, FLT_MAX, 0.0f, "Show").x) + actionPadX * 2.0f);
+		const float wCodeText = showCodeSeg
+			? std::round(modeFont->CalcTextSizeA(sz, FLT_MAX, 0.0f, pillCopy.roomCodeSegment.c_str()).x)
+			: 0.0f;
+		const float wCodeActions = (showCodeSeg && pillCopy.canCopyRoomCode)
+			? (codeToActionGap + copyFixedW + actionGap + hideFixedW)
+			: 0.0f;
+		const float wCodeBlock = showCodeSeg ? (sepW + wCodeText + wCodeActions) : 0.0f;
 		const float wStatus = std::round(statusFont->CalcTextSizeA(sz, FLT_MAX, 0.0f, statusLbl.c_str()).x);
 		const float wHold = std::round(cancelFont->CalcTextSizeA(sz, FLT_MAX, 0.0f, cancelVerb).x);
 		const float badgeGap = std::round(2.5f * v.sc);
 		const float wBtn = CalcButtonBadgeWidth(startCapFont, v.icons, bSz, cancelBtn, v.isGc);
 		const float wTail = std::round(cancelFont->CalcTextSizeA(sz, FLT_MAX, 0.0f, cancelTail).x);
 		const float padX = std::round(18.0f * v.sc);
-		const float pillW = std::round(wMode + sepW + wStatus + sepW + wHold + badgeGap + wBtn + badgeGap + wTail + padX * 2.0f);
+		const float pillW = std::round(wMode + wCodeBlock + sepW + wStatus + sepW + wHold + badgeGap + wBtn + badgeGap + wTail + padX * 2.0f);
 		const float badgeH = std::ceil(bSz * 1.32f);
 		const float pillH = std::round(badgeH + 22.0f * v.sc);
 		const float px0 = std::round(v.px(0.50f) - pillW * 0.5f);
@@ -1330,6 +1414,72 @@ namespace
 
 		AddShadowText(v.dl, modeFont, modeSz, ImVec2(tx, mty), modeTextCol, modeLbl.c_str(), nullptr, 220);
 		tx += wMode;
+		if (showCodeSeg)
+		{
+			const float divCodeX = std::round(tx + divGap);
+			v.dl->AddRectFilled(ImVec2(divCodeX, divY0), ImVec2(divCodeX + divThick, divY0 + divH), sepCol);
+			tx += sepW;
+
+			const bool allowMouse = !ForGloryOnline::OnlineChatUi::IsTyping() &&
+				s4.codePrompt == Smash4Online::CodePromptKind::None;
+			const ImVec2 mp = ImGui::GetMousePos();
+			const float actH = std::round(std::min(pillH - 12.0f * v.sc, actionSz + 8.0f * v.sc));
+			const float actY0 = std::round(rowCenterY - actH * 0.5f);
+			const float actRad = actH * 0.5f;
+			const Smash4Online::RoomCodeRect codeRect{ tx - 4.0f * v.sc, actY0, tx + wCodeText + 4.0f * v.sc, actY0 + actH };
+			const bool codeHovered = allowMouse && pillCopy.canCopyRoomCode && codeRect.Contains(mp.x, mp.y, 1.5f * v.sc);
+
+			const ImU32 codeCol = pillCopy.isInviteOnly
+				? pal.textSecondary
+				: (codeHovered ? pal.accentGold : IM_COL32(255, 255, 255, 255));
+			AddShadowText(v.dl, modeFont, sz, ImVec2(tx, ty), codeCol, pillCopy.roomCodeSegment.c_str(), nullptr, 225);
+			tx += wCodeText;
+
+			if (pillCopy.canCopyRoomCode)
+			{
+				tx += codeToActionGap;
+				const Smash4Online::RoomCodeRect copyRect{ tx, actY0, tx + copyFixedW, actY0 + actH };
+				const bool copyHov = allowMouse && (copyRect.Contains(mp.x, mp.y, 1.5f * v.sc) || codeHovered);
+				const ImU32 copyFill = copiedFlash
+					? MixColor(pal.accentUnranked, pal.cardRowSel, 0.45f)
+					: (copyHov ? pal.cardRowSel : pal.cardRowIdle);
+				const ImU32 copyRim = copiedFlash
+					? pal.accentUnranked
+					: (copyHov ? pal.accentGold : IM_COL32(212, 218, 230, 110));
+				v.dl->AddRectFilled(ImVec2(copyRect.x0, copyRect.y0), ImVec2(copyRect.x1, copyRect.y1), copyFill, actRad);
+				v.dl->AddRect(ImVec2(copyRect.x0, copyRect.y0), ImVec2(copyRect.x1, copyRect.y1), copyRim, actRad, 0, 1.0f);
+				const char* copyLbl = copiedFlash ? "Copied!" : "Copy";
+				const ImVec2 csz = actionFont->CalcTextSizeA(actionSz, FLT_MAX, 0.0f, copyLbl);
+				AddShadowText(v.dl, actionFont, actionSz,
+					ImVec2(std::round(copyRect.x0 + (copyFixedW - csz.x) * 0.5f), std::round(actY0 + (actH - csz.y) * 0.5f)),
+					IM_COL32(248, 250, 255, 255), copyLbl, nullptr, 210);
+				if (allowMouse && (copyRect.Contains(mp.x, mp.y, 1.5f * v.sc) || codeHovered) &&
+				    ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+				{
+					TriggerCopyRoomCode(roomDisp);
+				}
+
+				tx += copyFixedW + actionGap;
+				const Smash4Online::RoomCodeRect hideRect{ tx, actY0, tx + hideFixedW, actY0 + actH };
+				const bool hideHov = allowMouse && hideRect.Contains(mp.x, mp.y, 1.5f * v.sc);
+				const ImU32 hideFill = hideHov ? pal.cardRowSel : pal.cardRowIdle;
+				const ImU32 hideRim = hideHov
+					? pal.accentGold
+					: (pillCopy.roomCodeHidden ? FadeColor(pal.accentGold, 0.72f) : IM_COL32(212, 218, 230, 110));
+				v.dl->AddRectFilled(ImVec2(hideRect.x0, hideRect.y0), ImVec2(hideRect.x1, hideRect.y1), hideFill, actRad);
+				v.dl->AddRect(ImVec2(hideRect.x0, hideRect.y0), ImVec2(hideRect.x1, hideRect.y1), hideRim, actRad, 0, 1.0f);
+				const char* hideLbl = pillCopy.roomCodeHidden ? "Show" : "Hide";
+				const ImVec2 hsz = actionFont->CalcTextSizeA(actionSz, FLT_MAX, 0.0f, hideLbl);
+				AddShadowText(v.dl, actionFont, actionSz,
+					ImVec2(std::round(hideRect.x0 + (hideFixedW - hsz.x) * 0.5f), std::round(actY0 + (actH - hsz.y) * 0.5f)),
+					IM_COL32(240, 244, 252, 255), hideLbl, nullptr, 210);
+				if (hideHov && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+				{
+					TriggerToggleHideRoomCode();
+				}
+				tx += hideFixedW;
+			}
+		}
 		const float div1X = std::round(tx + divGap);
 		v.dl->AddRectFilled(ImVec2(div1X, divY0), ImVec2(div1X + divThick, divY0 + divH), sepCol);
 		tx += sepW;
@@ -1950,6 +2100,197 @@ namespace
 			AddShadowText(v.dl, badgeFont, badgeSz, ImVec2(cx + bw + 5.0f * v.sc, std::round(ty0 + (th - badgeSz) * 0.5f)),
 				pal.textSecondary, "Visibility");
 		}
+	}
+
+	// Shared Smash 4 +20 deg charcoal Room Code sub-chip renderer (Option B).
+	// Used on Room CSS (beside native btn_08 / 4xM header) and native Room Rules (top-right).
+	void RenderRoomCodeChip(const ViewportCtx& v,
+	                        const Smash4Online::RoomCodeDisplayState& disp,
+	                        const Smash4Online::RoomCodeChipLayout& lay,
+	                        bool allowMouse,
+	                        bool showHoverShortcutHintBelow)
+	{
+		if (!disp.visible || !lay.visible || lay.chipRect.Empty())
+			return;
+
+		const auto& pal = Pal();
+		const ImU32 frameBlack = IM_COL32(10, 11, 14, 255);
+		const ImU32 chipFill = IM_COL32(18, 21, 30, 244);
+		const float x0 = lay.chipRect.x0;
+		const float y0 = lay.chipRect.y0;
+		const float x1 = lay.chipRect.x1;
+		const float y1 = lay.chipRect.y1;
+		const float bh = lay.chipRect.Height();
+		const float slashDx = lay.slashDx;
+
+		// Single master +20 deg parallel slash on both left and right edges (Smash 4 Wii U grammar).
+		ImVec2 poly[4] = {
+			ImVec2(x0 + slashDx, y0),
+			ImVec2(x1,           y0),
+			ImVec2(x1 - slashDx, y1),
+			ImVec2(x0,           y1),
+		};
+		v.dl->AddConvexPolyFilled(poly, 4, chipFill);
+		v.dl->AddLine(ImVec2(poly[0].x + 1.0f, poly[0].y + 1.0f),
+			ImVec2(poly[1].x - 1.0f, poly[1].y + 1.0f), pal.cardBorder, 1.0f);
+		v.dl->AddPolyline(poly, 4, frameBlack, ImDrawFlags_Closed, std::max(1.5f, 2.0f * v.sc));
+
+		if (disp.isInviteOnly)
+		{
+			const float invSz = std::clamp(bh * 0.54f, 11.0f, v.smallSz * 0.88f);
+			ImFont* const invFont = v.pickGothic(invSz);
+			const ImVec2 isz = invFont->CalcTextSizeA(invSz, FLT_MAX, 0.0f, disp.displayCode.c_str());
+			const float ix = std::round(x0 + (lay.chipRect.Width() - isz.x) * 0.5f);
+			const float iy = std::round(y0 + (bh - isz.y) * 0.5f);
+			AddShadowText(v.dl, invFont, invSz, ImVec2(ix, iy), pal.textSecondary, disp.displayCode.c_str(), nullptr, 220);
+			return;
+		}
+
+		const ImVec2 mp = ImGui::GetMousePos();
+		const bool codeHov = allowMouse && lay.codeHitRect.Contains(mp.x, mp.y, 1.5f * v.sc);
+		const bool copyHov = allowMouse && lay.copyBtnRect.Contains(mp.x, mp.y, 1.5f * v.sc);
+		const bool hideHov = allowMouse && lay.hideBtnRect.Contains(mp.x, mp.y, 1.5f * v.sc);
+		const bool copyTriggerHov = codeHov || copyHov;
+
+		// Left side: muted "CODE" label + bold room code ("KFQB7X" or "******").
+		const float lblSz = std::clamp(bh * 0.44f, 10.0f, v.tinySz * 0.92f);
+		const float codeSz = std::clamp(bh * 0.58f, 12.0f, v.smallSz * 0.98f);
+		ImFont* const lblFont = v.pickGothic(lblSz);
+		ImFont* const codeFont = v.pickFolk(codeSz);
+		const ImVec2 lsz = lblFont->CalcTextSizeA(lblSz, FLT_MAX, 0.0f, "CODE");
+		const float codeTextX = std::round(lay.codeHitRect.x0 + 2.0f * v.sc);
+		const float lblY = std::round(y0 + (bh - lsz.y) * 0.5f + 0.5f);
+		AddShadowText(v.dl, lblFont, lblSz, ImVec2(codeTextX, lblY), pal.textSecondary, "CODE", nullptr, 210);
+
+		const float valX = std::round(codeTextX + lsz.x + 7.0f * v.sc);
+		const float valAvailW = std::max(24.0f, lay.codeHitRect.x1 - valX);
+		float fittedCodeSz = codeSz;
+		ImFont* fittedCodeFont = codeFont;
+		ImVec2 csz = fittedCodeFont->CalcTextSizeA(fittedCodeSz, FLT_MAX, 0.0f, disp.displayCode.c_str());
+		if (csz.x > valAvailW && csz.x > 1.0f)
+		{
+			fittedCodeSz = std::max(10.0f, fittedCodeSz * (valAvailW / csz.x));
+			fittedCodeFont = v.pickFolk(fittedCodeSz);
+			csz = fittedCodeFont->CalcTextSizeA(fittedCodeSz, FLT_MAX, 0.0f, disp.displayCode.c_str());
+		}
+		const float valY = std::round(y0 + (bh - csz.y) * 0.5f);
+		const ImU32 valCol = copyTriggerHov ? pal.accentGold : IM_COL32(255, 255, 255, 255);
+		AddShadowText(v.dl, fittedCodeFont, fittedCodeSz, ImVec2(valX, valY), valCol, disp.displayCode.c_str(), nullptr, 230);
+
+		// Semicircular stadium [Copy] / [Copied!] button.
+		const float btnSz = std::clamp(lay.copyBtnRect.Height() * 0.62f, 10.0f, v.tinySz * 0.92f);
+		ImFont* const btnFont = v.pickGothic(btnSz);
+		{
+			const auto& r = lay.copyBtnRect;
+			const float rad = r.Height() * 0.5f;
+			const ImU32 fill = disp.copiedFlashActive
+				? MixColor(pal.accentUnranked, pal.cardRowSel, 0.45f)
+				: (copyTriggerHov ? pal.cardRowSel : pal.cardRowIdle);
+			const ImU32 rim = disp.copiedFlashActive
+				? pal.accentUnranked
+				: (copyTriggerHov ? pal.accentGold : IM_COL32(212, 218, 230, 118));
+			v.dl->AddRectFilled(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), fill, rad);
+			v.dl->AddRect(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), rim, rad, 0, 1.0f);
+			const ImVec2 tsz = btnFont->CalcTextSizeA(btnSz, FLT_MAX, 0.0f, disp.copyButtonLabel.c_str());
+			AddShadowText(v.dl, btnFont, btnSz,
+				ImVec2(std::round(r.x0 + (r.Width() - tsz.x) * 0.5f), std::round(r.y0 + (r.Height() - tsz.y) * 0.5f)),
+				IM_COL32(250, 252, 255, 255), disp.copyButtonLabel.c_str(), nullptr, 210);
+		}
+
+		// Semicircular stadium [Hide] / [Show] button.
+		{
+			const auto& r = lay.hideBtnRect;
+			const float rad = r.Height() * 0.5f;
+			const ImU32 fill = hideHov ? pal.cardRowSel : pal.cardRowIdle;
+			const ImU32 rim = hideHov
+				? pal.accentGold
+				: (disp.hidden ? FadeColor(pal.accentGold, 0.72f) : IM_COL32(212, 218, 230, 118));
+			v.dl->AddRectFilled(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), fill, rad);
+			v.dl->AddRect(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), rim, rad, 0, 1.0f);
+			const ImVec2 tsz = btnFont->CalcTextSizeA(btnSz, FLT_MAX, 0.0f, disp.hideButtonLabel.c_str());
+			AddShadowText(v.dl, btnFont, btnSz,
+				ImVec2(std::round(r.x0 + (r.Width() - tsz.x) * 0.5f), std::round(r.y0 + (r.Height() - tsz.y) * 0.5f)),
+				IM_COL32(240, 244, 252, 255), disp.hideButtonLabel.c_str(), nullptr, 210);
+		}
+
+		if (showHoverShortcutHintBelow && copyTriggerHov && !disp.copiedFlashActive)
+		{
+			const char* hintTxt = "Click or Ctrl+C to copy";
+			const float hSz = std::max(10.0f, v.tinySz * 0.80f);
+			ImFont* const hFont = v.pickGothic(hSz);
+			const ImVec2 hsz = hFont->CalcTextSizeA(hSz, FLT_MAX, 0.0f, hintTxt);
+			AddShadowText(v.dl, hFont, hSz,
+				ImVec2(std::round(x1 - slashDx - hsz.x), std::round(y1 + 4.0f * v.sc)),
+				pal.textSecondary, hintTxt, nullptr, 220);
+		}
+
+		if (allowMouse && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+		{
+			if (hideHov)
+			{
+				TriggerToggleHideRoomCode();
+			}
+			else if (copyTriggerHov)
+			{
+				TriggerCopyRoomCode(disp);
+			}
+		}
+	}
+
+	void RenderCssRoomCodeChip(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	{
+		const bool inMatchOrWatch = (s4.state == Smash4Online::State::InMatchRollback) || s4.roomWatchActive;
+		const bool modalOrChatOpen = (s4.codePrompt != Smash4Online::CodePromptKind::None) ||
+			s4.quickChatOpen || ForGloryOnline::OnlineChatUi::IsTyping();
+		const auto disp = Smash4Online::ResolveRoomCodeDisplayState(
+			Smash4Online::RoomCodeSurface::CssHeader,
+			s4.inRoomMode,
+			s4.roomSnapshot.inRoom,
+			s4.onOnlineCss,
+			inMatchOrWatch,
+			modalOrChatOpen,
+			s4.roomSnapshot.code,
+			ToRoomCodeVisibility(s4.roomSnapshot.visibility),
+			s4.roomSnapshot.inviteOnly,
+			s4.hideRoomCode,
+			IsRoomCodeCopiedFlashActive());
+		if (!disp.visible)
+			return;
+		const auto lay = Smash4Online::ComputeCssRoomCodeChipLayout(
+			disp.visible,
+			disp.isInviteOnly,
+			disp.sanitizedCode.size(),
+			s4.cssChromePlan.mode,
+			v.gx, v.gy, v.gw, v.gh, v.sc);
+		RenderRoomCodeChip(v, disp, lay, /*allowMouse=*/!modalOrChatOpen, /*showHoverShortcutHintBelow=*/false);
+	}
+
+	void RenderRoomRulesCodeChip(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	{
+		const bool inRulesSurface = s4.inNativeRoomRules ||
+			(s4.codePrompt == Smash4Online::CodePromptKind::RoomRulesModal);
+		const bool inMatchOrWatch = (s4.state == Smash4Online::State::InMatchRollback) || s4.roomWatchActive;
+		const bool chatTyping = s4.quickChatOpen || ForGloryOnline::OnlineChatUi::IsTyping();
+		const auto disp = Smash4Online::ResolveRoomCodeDisplayState(
+			Smash4Online::RoomCodeSurface::RoomRules,
+			s4.inRoomMode,
+			s4.roomSnapshot.inRoom,
+			inRulesSurface,
+			inMatchOrWatch,
+			chatTyping,
+			s4.roomSnapshot.code,
+			ToRoomCodeVisibility(s4.roomSnapshot.visibility),
+			s4.roomSnapshot.inviteOnly,
+			s4.hideRoomCode,
+			IsRoomCodeCopiedFlashActive());
+		if (!disp.visible)
+			return;
+		const auto lay = Smash4Online::ComputeRoomRulesCodeChipLayout(
+			disp.visible,
+			disp.isInviteOnly,
+			disp.sanitizedCode.size(),
+			v.gx, v.gy, v.gw, v.gh, v.sc);
+		RenderRoomCodeChip(v, disp, lay, /*allowMouse=*/!chatTyping, /*showHoverShortcutHintBelow=*/true);
 	}
 
 	void RenderRoomRulesToast(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
@@ -3357,25 +3698,38 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 
 	RenderInteractiveChat(v, s4, dpiScale, topLeftPingRightPx);
 
-	// Allow Ctrl+C on Online CSS (outside Keypad & Chat typing) to copy the active Room Code
-	// or own Connect Code with a brief confirmation toast.
-	if (s4.onOnlineCss &&
-	    s4.codePrompt == Smash4Online::CodePromptKind::None &&
-	    !ForGloryOnline::OnlineChatUi::IsTyping())
+	// Allow Ctrl+C on Online CSS, Room Rules, and Room Waiting Room (outside Keypad & Chat typing)
+	// to copy the active Room Code (blocked on Invite-only rooms) or own Connect Code cleanly.
+	const bool allowCodeCopyShortcut =
+		(s4.onOnlineCss ||
+		 (s4.inRoomMode && (s4.inNativeRoomRules || s4.inPracticeQueue))) &&
+		(s4.codePrompt == Smash4Online::CodePromptKind::None ||
+		 s4.codePrompt == Smash4Online::CodePromptKind::RoomRulesModal) &&
+		!ForGloryOnline::OnlineChatUi::IsTyping();
+	if (allowCodeCopyShortcut)
 	{
 		const ImGuiIO& io = ImGui::GetIO();
 		if ((io.KeyCtrl || io.KeySuper) && ImGui::IsKeyPressed(ImGuiKey_C, false))
 		{
-			if (s4.inRoomMode && !s4.roomSnapshot.code.empty())
+			if (s4.inRoomMode && s4.roomSnapshot.inRoom)
 			{
-				ImGui::SetClipboardText(s4.roomSnapshot.code.c_str());
-				const bool hideCode = s4.roomSnapshot.inviteOnly ||
-					s4.roomSnapshot.visibility == BrawlOnlineCore::RoomVisibility::Invite;
-				Smash4Online::SetRoomRulesToast(
-					hideCode ? "Copied room code (Invite)" : ("Copied room code " + s4.roomSnapshot.code),
-					2);
+				const auto disp = Smash4Online::ResolveRoomCodeDisplayState(
+					s4.inPracticeQueue ? Smash4Online::RoomCodeSurface::WaitingRoom
+					                   : (s4.inNativeRoomRules ? Smash4Online::RoomCodeSurface::RoomRules
+					                                           : Smash4Online::RoomCodeSurface::CssHeader),
+					true,
+					true,
+					true,
+					false,
+					false,
+					s4.roomSnapshot.code,
+					ToRoomCodeVisibility(s4.roomSnapshot.visibility),
+					s4.roomSnapshot.inviteOnly,
+					s4.hideRoomCode,
+					false);
+				TriggerCopyRoomCode(disp);
 			}
-			else if (!s4.inRoomMode && !s4.connectCode.empty())
+			else if (!s4.inRoomMode && s4.onOnlineCss && !s4.connectCode.empty())
 			{
 				ImGui::SetClipboardText(s4.connectCode.c_str());
 				Smash4Online::SetRoomRulesToast("Copied connect code " + s4.connectCode, 2);
@@ -3385,8 +3739,10 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 
 	ImGui::PushFont(v.med);
 
-	// 2. Mod-agnostic CSS header fallback (no-op on Vanilla), Direct scrim pill, room feedback & Hold-Z chrome
+	// 2. Mod-agnostic CSS header fallback (no-op on Vanilla), Room Code chip, Direct scrim pill & room feedback
 	RenderModSafeZoneHeader(v, s4);
+	RenderCssRoomCodeChip(v, s4);
+	RenderRoomRulesCodeChip(v, s4);
 	RenderDirectCssStatusPill(v, s4);
 	RenderCssMiiSpecialsPill(v, s4);
 	RenderRankedCharPickStatusStrip(v, s4);

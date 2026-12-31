@@ -253,6 +253,64 @@ namespace Smash4Persistence
         }
     }
 
+    bool LoadHideRoomCodePref(const std::string& onlineDir, const std::string& uid, bool& outHidden)
+    {
+        try
+        {
+            const auto path = FilePathFor(onlineDir, uid, "ui-prefs.json");
+            std::string contents;
+            if (!ReadFileToString(path, contents))
+                return false;
+
+            picojson::value root;
+            if (!ForGloryOnline::Hygiene::ValidateJsonNestingDepth(contents) ||
+                !picojson::parse(root, contents).empty() || !root.is<picojson::object>())
+                return false;
+
+            const auto& obj = root.get<picojson::object>();
+            const auto it = obj.find("hideRoomCode");
+            if (it == obj.end() || !it->second.is<bool>())
+                return false;
+
+            outHidden = it->second.get<bool>();
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    bool SaveHideRoomCodePref(const std::string& onlineDir, const std::string& uid, bool hidden)
+    {
+        try
+        {
+            const auto path = FilePathFor(onlineDir, uid, "ui-prefs.json");
+            if (path.empty())
+                return false;
+
+            picojson::object obj;
+            // Preserve any sibling keys already stored in ui-prefs.json.
+            std::string existing;
+            if (ReadFileToString(path, existing))
+            {
+                picojson::value prev;
+                if (ForGloryOnline::Hygiene::ValidateJsonNestingDepth(existing) &&
+                    picojson::parse(prev, existing).empty() && prev.is<picojson::object>())
+                {
+                    obj = prev.get<picojson::object>();
+                }
+            }
+            obj["version"] = picojson::value(1.0);
+            obj["hideRoomCode"] = picojson::value(hidden);
+            return WriteFileAtomic(path, picojson::value(obj).serialize());
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
     namespace
     {
         TagSelectionMode ParseTagSelectionMode(const std::string& s) noexcept

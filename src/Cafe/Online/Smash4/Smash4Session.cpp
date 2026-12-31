@@ -2033,6 +2033,8 @@ namespace Smash4Online
 				!g_inMeleeScene.load(std::memory_order_acquire);
 			out.sssSceneLive = (g_sssLifecycle.load(std::memory_order_acquire) == SssSceneLifecycle::Live);
 			out.inRoomMode = g_inRoomSessionMode;
+			out.inNativeRoomRules = g_inNativeRuleFlow.load(std::memory_order_acquire);
+			out.hideRoomCode = IsRoomCodeHidden();
 			out.inPracticeQueue = g_inPracticeQueue.load(std::memory_order_acquire);
 			out.practiceCancelHoldProgress = out.inPracticeQueue
 				? ComputePracticeCancelHoldProgress(g_practiceCancelHoldFrames.load(std::memory_order_acquire))
@@ -2412,6 +2414,8 @@ namespace Smash4Online
 		if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 		{
 			const auto acc = BrawlOnlineCore::GetAccountInfo();
+			EnsureHideRoomCodePrefLoaded(acc.uid);
+			out.hideRoomCode = IsRoomCodeHidden();
 			out.loggedIn = acc.loggedIn;
 			out.accountName = acc.displayName;
 			out.connectCode = acc.connectCode;
@@ -2539,7 +2543,14 @@ namespace Smash4Online
 				}
 				if (room.inRoom)
 				{
-					const std::string codeStr = (!room.inviteOnly && !room.code.empty()) ? (" " + room.code) : " (Invite Only)";
+					const bool inv = room.inviteOnly || room.visibility == BrawlOnlineCore::RoomVisibility::Invite;
+					std::string codeStr = " (Invite Only)";
+					if (!inv && !room.code.empty())
+					{
+						codeStr = out.hideRoomCode
+							? (" " + std::string(room.code.size(), '*'))
+							: (" " + room.code);
+					}
 					out.roomSummary = "Room" + codeStr + " [" + std::to_string(occ) + "/" + std::to_string(std::max(openCnt, 2)) + ", " + std::to_string(rdy) + " ready]";
 					if (!room.statusText.empty())
 						out.roomSummary += " - " + room.statusText;
@@ -8790,7 +8801,10 @@ namespace Smash4Online
 			g_preFrame0Forensics = {};
 			g_persistentTagOverlay.Reset();
 			g_tagPersistenceSync.Reset();
+			g_loadedHideRoomCodeUid.clear();
+			g_loadedHideRoomCodeAttempted = false;
 		}
+		g_hideRoomCode.store(false, std::memory_order_release);
 		g_baseSnapshotBootFrame.store(0u, std::memory_order_release);
 		g_visitedOffline3dBeforeBaseSnapshot.store(false, std::memory_order_release);
 		ResetActiveReplaySimVersion();
@@ -8802,6 +8816,58 @@ namespace Smash4Online
 		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().Reset();
 		ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Shutdown();
 		TransitionPhase(MatchLifecyclePhase::Disabled, ExitDisposition::None);
+	}
+
+	void EnsureHideRoomCodePrefLoaded(const std::string& uid)
+	{
+		std::string onlineDir;
+		{
+			std::lock_guard lk(g_mtx);
+			if (g_loadedHideRoomCodeAttempted && g_loadedHideRoomCodeUid == uid)
+				return;
+			onlineDir = g_onlineDir;
+			g_loadedHideRoomCodeUid = uid;
+			g_loadedHideRoomCodeAttempted = true;
+		}
+		if (onlineDir.empty())
+			return;
+		bool persistedHidden = false;
+		if (Smash4Persistence::LoadHideRoomCodePref(onlineDir, uid, persistedHidden))
+		{
+			g_hideRoomCode.store(persistedHidden, std::memory_order_release);
+			std::lock_guard lk(g_mtx);
+			g_cssMsbtRefreshPending = true;
+		}
+	}
+
+	bool IsRoomCodeHidden() noexcept
+	{
+		return g_hideRoomCode.load(std::memory_order_acquire);
+	}
+
+	void SetRoomCodeHidden(bool hidden)
+	{
+		g_hideRoomCode.store(hidden, std::memory_order_release);
+		std::string onlineDir;
+		{
+			std::lock_guard lk(g_mtx);
+			onlineDir = g_onlineDir;
+			g_cssMsbtRefreshPending = true;
+		}
+		if (!onlineDir.empty())
+		{
+			std::string uid;
+			if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+				uid = BrawlOnlineCore::GetAccountInfo().uid;
+			(void)Smash4Persistence::SaveHideRoomCodePref(onlineDir, uid, hidden);
+		}
+	}
+
+	bool ToggleRoomCodeHidden()
+	{
+		const bool next = !g_hideRoomCode.load(std::memory_order_acquire);
+		SetRoomCodeHidden(next);
+		return next;
 	}
 
 } // namespace Smash4Online

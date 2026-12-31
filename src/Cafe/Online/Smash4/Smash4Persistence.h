@@ -122,6 +122,10 @@ namespace Smash4Persistence
     bool LoadCssPick(const std::string& onlineDir, const std::string& uid, SavedCssPick& out);
     bool SaveCssPick(const std::string& onlineDir, const std::string& uid, const SavedCssPick& pick);
 
+    // Streamer-safe Room Code hide/mask preference (<onlineDir>/<uid_or_local>/ui-prefs.json).
+    bool LoadHideRoomCodePref(const std::string& onlineDir, const std::string& uid, bool& outHidden);
+    bool SaveHideRoomCodePref(const std::string& onlineDir, const std::string& uid, bool hidden);
+
     // Cross-boot active/default tag persistence & SaveData profile dirty signal for launcher/cloud sync.
     bool LoadTagSelection(const std::string& onlineDir, const std::string& uid, SavedTagSelection& out);
     bool SaveTagSelection(const std::string& onlineDir, const std::string& uid, const SavedTagSelection& sel);

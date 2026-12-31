@@ -654,6 +654,9 @@ namespace Smash4Online::Detail
 	extern std::string g_onlineDir;
 	extern std::string g_loadedPickUid;
 	extern bool g_loadedPickAttempted;
+	extern std::atomic<bool> g_hideRoomCode;
+	extern std::string g_loadedHideRoomCodeUid;
+	extern bool g_loadedHideRoomCodeAttempted;
 	extern bool g_pendingSavePick;
 	extern uint8_t g_pendingSavePickFid;
 	extern uint8_t g_pendingSavePickCid;
@@ -1286,6 +1289,7 @@ namespace Smash4Online::Detail
 	std::string BuildPanelDisplayName(const BrawlOnlineCore::RoomSnapshot& rm, int panelIdx, bool localReady);
 	std::string BuildPanelStatusText(const BrawlOnlineCore::RoomSnapshot& rm, int panelIdx, bool localReady, bool localCoinPlaced);
 	void EnsurePersistedPickLoaded(const std::string& uid);
+	void EnsureHideRoomCodePrefLoaded(const std::string& uid);
 	void FlushPendingSavedPick();
 	void QueueSaveActiveNameTag(const std::string& tagUtf8);
 	void FlushPendingSavedTag();

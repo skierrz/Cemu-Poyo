@@ -9,6 +9,7 @@
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
+#include "Cafe/Online/Smash4/Smash4RoomCodeUi.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "input/api/GameCube/GCPadStatus.h"
 #include "smash4_online/guest_layout.h"
@@ -2220,6 +2221,8 @@ namespace Smash4Online
 		bool cssSceneVisible = false;  // True while CharacterSelectBaseScene is visibly on screen (including CSS -> SSS fade-out)
 		bool sssSceneLive = false;     // True only once StageSelectScene lifecycle is Live (never while fading out of CSS)
 		bool inRoomMode = false;       // True for 4-panel Room CSS
+		bool inNativeRoomRules = false; // True while inside native Smash 4 RuleSequenceScene during a Room
+		bool hideRoomCode = false;     // Streamer-safe Hide/Show toggle (masks KFQB7X -> ****** across UI)
 		bool inPracticeQueue = false;  // True while practicing in Online Training (PracticeScene) during queue
 		float practiceCancelHoldProgress = 0.0f; // 0.0..1.0 Hold-START cancel progress in PracticeScene
 		bool cssLocked = false;        // True while searching or locked-in ready on CSS (edits blocked)
@@ -4997,6 +5000,9 @@ namespace Smash4Online
 	bool StartReplayPlayback(const std::string& path, std::string& errOut);
 	void SetRoomBarFocus(bool focused, int idx = 0);
 	void TriggerRoomBarButton(int idx); // 0=Rules, 1=Teams, 2=Vis, 3=SitOut
+	bool IsRoomCodeHidden() noexcept;
+	void SetRoomCodeHidden(bool hidden);
+	bool ToggleRoomCodeHidden();
 	void ToggleStageSwitchEntry(uint16_t stageId);
 	void SetStageSwitchCursor(int idx);
 	void SelectRulesetByIndex(int idx);
@@ -8365,20 +8371,53 @@ namespace Smash4Online
 		std::string modeLabel;
 		std::string statusLine;
 		const char* cancelTail = " to cancel";
+		bool hasRoomCodeSegment = false;
+		bool isInviteOnly = false;
+		bool roomCodeHidden = false;
+		bool canCopyRoomCode = false;
+		std::string roomCodeSegment; // e.g. "CODE KFQB7X", "CODE ******", or "INVITE ONLY"
+		std::string sanitizedRoomCode;
 	};
 
 	inline WaitingRoomPillCopy ResolveWaitingRoomPillCopy(
 		bool inRoomMode,
 		std::string_view rawModeLabel,
-		std::string_view rawStatusLine)
+		std::string_view rawStatusLine,
+		std::string_view rawRoomCode = {},
+		uint8_t roomVisibility = 0u,
+		bool inviteOnly = false,
+		bool hideRoomCode = false)
 	{
 		WaitingRoomPillCopy out{};
 		if (inRoomMode)
 		{
 			out.isRoomPill = true;
-			out.modeLabel = "PUBLIC ROOM";
+			const auto visEnum = static_cast<RoomCodeVisibility>(
+				(roomVisibility <= static_cast<uint8_t>(RoomCodeVisibility::Private)) ? roomVisibility : 0u);
+			out.isInviteOnly = inviteOnly || (visEnum == RoomCodeVisibility::Invite);
+			out.modeLabel = WaitingRoomModeLabelForVisibility(visEnum, out.isInviteOnly);
 			out.statusLine = "Waiting for player";
 			out.cancelTail = " for room";
+			if (out.isInviteOnly)
+			{
+				out.hasRoomCodeSegment = true;
+				out.roomCodeSegment = "INVITE ONLY";
+				out.canCopyRoomCode = false;
+				out.roomCodeHidden = false;
+			}
+			else if (!rawRoomCode.empty())
+			{
+				const std::string clean = SanitizeRoomCodeForCopy(rawRoomCode);
+				if (!clean.empty())
+				{
+					out.hasRoomCodeSegment = true;
+					out.canCopyRoomCode = true;
+					out.roomCodeHidden = hideRoomCode;
+					out.sanitizedRoomCode = clean;
+					out.roomCodeSegment = std::string("CODE ") +
+						(hideRoomCode ? std::string(clean.size(), '*') : clean);
+				}
+			}
 			return out;
 		}
 		out.isRoomPill = false;
