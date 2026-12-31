@@ -33,6 +33,8 @@ constexpr double kFollowMaxStep = 0.04; // Smooth ramp: 4%/250ms from 1.0 (non-j
 constexpr double kFollowMinSpeed = 0.50;
 constexpr double kFollowTargetMin = 0.5;
 constexpr double kFollowTargetMax = 2.5;
+constexpr int kLocalBehindEngageIntervals = 2; // 2 * 250 ms = 500 ms persistence debounce against single heavy VFX / hitstun frames
+constexpr int kFollowEngageIntervals = 2;      // 2 * 250 ms = 500 ms persistence debounce before engaging peer_follow
 constexpr int kFollowReleaseIntervals = 6; // 6 * 250 ms = 1.5 s sustained recovery before releasing follow
 
 constexpr double kQualityPingMildMs = 180.0;
@@ -1081,12 +1083,14 @@ void RollbackSession::reset(const SessionConfig& cfg) noexcept {
     last_follow_check_frame_ = -1;
     follow_prev_own_late_ = 0;
     follow_prev_us_ = 0;
+    follow_engage_count_ = 0;
     follow_release_count_ = 0;
     peer_fps_ = 0.0;
     local_estimated_fps_ = 0.0;
     own_late_frames_ = 0;
     followed_frames_ = 0;
     local_behind_ = false;
+    local_behind_intervals_ = 0;
     local_behind_override_active_ = false;
     local_fps_hint_ = 0;
     quality_debt_ = 0;
@@ -1221,6 +1225,7 @@ void RollbackSession::note_local_frame_timing(bool own_late_without_rollback, ui
 void RollbackSession::set_local_behind_override(bool behind, double local_fps) noexcept {
     local_behind_override_active_ = true;
     local_behind_ = behind;
+    local_behind_intervals_ = behind ? kLocalBehindEngageIntervals : 0;
     local_fps_hint_ = behind ? encode_fps_hint(local_fps) : 0u;
 }
 
@@ -1325,8 +1330,18 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
         const double local_fps = frames / dt_s;
         local_estimated_fps_ = local_fps;
         // Require BOTH >50% non-rollback own_late frames AND actual throughput below nominal - 1.5 FPS
-        // so transient scheduling jitter on a healthy 59.94 FPS PC never falsely flags local_behind_.
-        local_behind_ = (own_late * 2.0 > frames) && (local_fps < (nominal_fps - 1.5));
+        // across kLocalBehindEngageIntervals consecutive 250 ms intervals (~500 ms) so single heavy
+        // VFX / high-knockback / red-spark frames on a 60 FPS PC never blip local_behind_.
+        const bool raw_local_behind = (own_late * 2.0 > frames) && (local_fps < (nominal_fps - 1.5));
+        if (raw_local_behind) {
+            if (local_behind_intervals_ < kLocalBehindEngageIntervals) {
+                ++local_behind_intervals_;
+            }
+            local_behind_ = (local_behind_intervals_ >= kLocalBehindEngageIntervals);
+        } else {
+            local_behind_intervals_ = 0;
+            local_behind_ = false;
+        }
         local_fps_hint_ = local_behind_ ? encode_fps_hint(local_fps) : 0u;
     }
 
@@ -1459,6 +1474,8 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
     if (!cfg_.enable_time_sync || !cfg_.enable_peer_follow) {
         following_peer_ = false;
         follow_speed_ = 1.0;
+        follow_engage_count_ = 0;
+        follow_release_count_ = 0;
         return;
     }
 
@@ -1485,9 +1502,21 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
     if (!following_peer_) {
         if (!effective_peer_behind || effective_over <= kFollowEngage ||
             (!last_step_stalled_ && change < -kFollowClosing) || local_behind_) {
+            follow_engage_count_ = 0;
+            return;
+        }
+        // Legacy inferred peers already persisted for 6 consecutive 250 ms intervals (~1.5 s);
+        // explicit peer_behind requires kFollowEngageIntervals (~500 ms) persistence so
+        // single-interval VFX/hitstun blips from a 60 FPS peer never trigger peer_follow.
+        const int required_engage = any_inferred_behind ? 1 : kFollowEngageIntervals;
+        if (follow_engage_count_ < required_engage) {
+            ++follow_engage_count_;
+        }
+        if (follow_engage_count_ < required_engage) {
             return;
         }
         following_peer_ = true;
+        follow_engage_count_ = 0;
         follow_release_count_ = 0;
         just_engaged = true;
         if (std::isfinite(min_behind_peer_fps) && min_behind_peer_fps > 0.0) {

@@ -5,6 +5,7 @@
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "Cafe/Rollback/SubframeInputHistory.h"
+#include "audio/AudioLatencyRing.h"
 #include "input/InputPollPacer.h"
 #include "wiiunet/smash4/hpad_policy.h"
 
@@ -1305,11 +1306,18 @@ namespace
 			W1_CHECK(!Rollback::ShouldExcludePrepaidFromOwnLate(/*overran=*/false, /*prepaidResimFrames=*/0u));
 		}
 
-		// 2. Host audio slow-pace rate gating: stays strictly 1.0x for fast-vs-fast or minor
-		//    <3% engage ripples, and smoothly tracks confirmed slow-PC follow or slow local PC (<0.97x).
+		// 2. Host audio slow-pace rate gating: stays strictly 1.0x for fast-vs-fast or mild
+		//    55-58 FPS VFX/hitstun peer_follow dips (>= 0.88x), and tracks confirmed deep
+		//    slow-PC follow or slow local PC (< 0.88x).
 		{
 			W1_CHECK(Rollback::ResolveHostAudioSlowPaceRate(false, 1.0, false, 59.94, kBaseUs) == 1.0);
 			W1_CHECK(Rollback::ResolveHostAudioSlowPaceRate(true, 0.985, false, 59.94, kBaseUs) == 1.0);
+			// Bug #465 (JAVI#794): first peer_follow step (0.96) and mild 55-58 FPS dips (0.92, 0.89)
+			// MUST stay strictly at 1.0x (zero BGM pitch shift).
+			W1_CHECK(Rollback::ResolveHostAudioSlowPaceRate(true, 0.96, false, 59.94, kBaseUs) == 1.0);
+			W1_CHECK(Rollback::ResolveHostAudioSlowPaceRate(true, 0.92, false, 59.94, kBaseUs) == 1.0);
+			W1_CHECK(Rollback::ResolveHostAudioSlowPaceRate(true, 0.89, false, 59.94, kBaseUs) == 1.0);
+			W1_CHECK(Rollback::ResolveHostAudioSlowPaceRate(false, 1.0, true, 55.0, kBaseUs) == 1.0);
 			W1_CHECK(std::fabs(Rollback::ResolveHostAudioSlowPaceRate(true, 0.82, false, 59.94, kBaseUs) - 0.82) < 1e-9);
 			const double local49 = Rollback::ResolveHostAudioSlowPaceRate(false, 1.0, true, 49.0, kBaseUs);
 			W1_CHECK(local49 >= 0.80 && local49 <= 0.84);
@@ -2782,6 +2790,235 @@ namespace
 
 		std::printf("[OK] TestRefAuditP1_TriggerChatterDiagnosticAndAtomicGcLocalPort\n");
 	}
+
+	void TestBug465_OnlineHostAudioSlowPaceGateAndRingEndToEnd()
+	{
+		// Bug #465 (JAVI#794): End-to-end HostAudioSlowPaceGate + AudioLatencyRing verification.
+		constexpr uint64_t kBaseUs = 16683ull;
+		constexpr uint32_t kRate = 48000u;
+		constexpr uint32_t kChannels = 2u;
+		constexpr uint32_t kBlockFrames = 576u; // 12 ms @ 48 kHz
+		constexpr uint32_t kDelayBlocks = 2u;
+		constexpr uint32_t kPullFrames = 480u;  // 10 ms @ 48 kHz
+		std::vector<int16_t> blockBuf(kBlockFrames * kChannels, 0);
+		std::vector<int16_t> pullBuf(kPullFrames * kChannels, 0);
+		auto fillTone = [&](uint64_t blkIdx) {
+			for (size_t f = 0; f < kBlockFrames; ++f)
+			{
+				const double t = static_cast<double>(blkIdx * kBlockFrames + f) / static_cast<double>(kRate);
+				const int16_t s = static_cast<int16_t>(std::lround(10000.0 * std::sin(2.0 * 3.14159265358979323846 * 440.0 * t)));
+				blockBuf[f * kChannels + 0] = s;
+				blockBuf[f * kChannels + 1] = s;
+			}
+		};
+
+		// 1. JAVI M01/M02 exact scenario: peer_follow dipping to 0.96 (plus mild 0.92 dips and
+		//    a brief 0.8s dip to 0.85 < 1.5s persistence) with +/-15 ms rollback ring jitter,
+		//    underruns, and catch-up overflows -> audio MUST remain strictly pitch-locked inside
+		//    [0.995, 1.005] (zero slow-pace engage, zero audible warble).
+		{
+			Rollback::HostAudioSlowPaceGate gate;
+			AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16u, 24u);
+			ring.SetOnlineRollbackMode(true);
+			uint64_t blk = 0;
+			for (int i = 0; i < 2; ++i)
+			{
+				fillTone(blk++);
+				ring.PushBlock(blockBuf.data(), kDelayBlocks);
+			}
+
+			double minSkew = 10.0;
+			double maxSkew = 0.0;
+			bool anySlowPace = false;
+			uint64_t nowUs = 1'000'000ull;
+			double nextPushMs = 12.0;
+			double nextPullMs = 10.0;
+			double nextFrameMs = 16.683;
+			double nextJitterMs = 400.0;
+			bool dip = true;
+			for (double tMs = 0.0; tMs <= 10000.0; tMs += 0.2)
+			{
+				if (tMs >= nextFrameMs)
+				{
+					nextFrameMs += 16.683;
+					nowUs = 1'000'000ull + static_cast<uint64_t>(std::llround(tMs * 1000.0));
+					bool following = false;
+					double scale = 1.0;
+					if (tMs >= 1000.0 && tMs < 3500.0)
+					{
+						following = true;
+						scale = 0.96; // First peer_follow step (JAVI M01/M02)
+					}
+					else if (tMs >= 4500.0 && tMs < 6500.0)
+					{
+						following = true;
+						scale = 0.92; // Mild 55 FPS VFX dip
+					}
+					else if (tMs >= 7500.0 && tMs < 8300.0)
+					{
+						following = true;
+						scale = 0.85; // Brief 0.8s dip (< 1.5s persistence gate)
+					}
+					const double gatedRate = gate.Update(nowUs, following, scale, false, 59.94, kBaseUs);
+					W1_CHECK(gatedRate == 1.0);
+					W1_CHECK(!gate.IsEngaged());
+					ring.SetSlowPaceRate(gatedRate);
+				}
+				if (tMs >= nextJitterMs)
+				{
+					nextJitterMs += 600.0;
+					ring.NoteRollback(5u);
+					if (dip)
+					{
+						nextPushMs = std::max(nextPushMs, tMs + 15.0); // 15 ms starvation dip
+					}
+					else
+					{
+						for (int b = 0; b < 2; ++b)
+						{
+							fillTone(blk++);
+							ring.PushBlock(blockBuf.data(), kDelayBlocks);
+						}
+					}
+					dip = !dip;
+				}
+				while (tMs >= nextPushMs)
+				{
+					nextPushMs += 12.0;
+					fillTone(blk++);
+					ring.PushBlock(blockBuf.data(), kDelayBlocks);
+				}
+				while (tMs >= nextPullMs)
+				{
+					nextPullMs += 10.0;
+					ring.Pull(pullBuf.data(), kPullFrames, kDelayBlocks);
+					if (ring.IsSlowPaceActive())
+						anySlowPace = true;
+					const double r = ring.GetSkewRate();
+					minSkew = std::min(minSkew, r);
+					maxSkew = std::max(maxSkew, r);
+				}
+			}
+			std::printf("  [Bug465 M01/M02 E2E @ 0.96/0.92/brief-0.85 + +/-15ms jitter] skew=[%.5f, %.5f] slowPace=%d\n",
+				minSkew, maxSkew, anySlowPace ? 1 : 0);
+			W1_CHECK(!anySlowPace);
+			W1_CHECK(minSkew >= 0.995 - 1e-6);
+			W1_CHECK(maxSkew <= 1.005 + 1e-6);
+		}
+
+		// 2. Genuine sustained 45 FPS (0.75x for >= 2s) slow-PC playback smoothly engages
+		//    SetSlowPaceRate after 1.5s, stays tightly bounded within +/-1.5% of 0.75 under
+		//    +/-15 ms fill jitter, honors 0.88..0.93 hysteresis, and cleanly recovers to unity.
+		{
+			Rollback::HostAudioSlowPaceGate gate;
+			AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16u, 24u);
+			ring.SetOnlineRollbackMode(true);
+			uint64_t blk = 0;
+			for (int i = 0; i < 2; ++i)
+			{
+				fillTone(blk++);
+				ring.PushBlock(blockBuf.data(), kDelayBlocks);
+			}
+
+			bool engagedBefore1400ms = false;
+			bool engagedBy1700ms = false;
+			double settledMin = 10.0;
+			double settledMax = 0.0;
+			double nextPushMs = 12.0 / 0.75;
+			double nextPullMs = 10.0;
+			double nextFrameMs = 22.222;
+			double nextJitterMs = 2600.0;
+			bool dip = true;
+			for (double tMs = 0.0; tMs <= 8000.0; tMs += 0.2)
+			{
+				if (tMs >= nextFrameMs)
+				{
+					nextFrameMs += 22.222;
+					const uint64_t nowUs = 1'000'000ull + static_cast<uint64_t>(std::llround(tMs * 1000.0));
+					const double gatedRate = gate.Update(nowUs, true, 0.75, false, 59.94, kBaseUs);
+					if (tMs < 1400.0 && gate.IsEngaged())
+						engagedBefore1400ms = true;
+					if (tMs >= 1700.0 && gate.IsEngaged())
+						engagedBy1700ms = true;
+					ring.SetSlowPaceRate(gatedRate);
+				}
+				if (tMs >= 2500.0 && tMs >= nextJitterMs)
+				{
+					nextJitterMs += 700.0;
+					ring.NoteRollback(4u);
+					if (dip)
+						nextPushMs = std::max(nextPushMs, tMs + 15.0);
+					else
+					{
+						for (int b = 0; b < 2; ++b)
+						{
+							fillTone(blk++);
+							ring.PushBlock(blockBuf.data(), kDelayBlocks);
+						}
+					}
+					dip = !dip;
+				}
+				while (tMs >= nextPushMs)
+				{
+					nextPushMs += 12.0 / 0.75;
+					fillTone(blk++);
+					ring.PushBlock(blockBuf.data(), kDelayBlocks);
+				}
+				while (tMs >= nextPullMs)
+				{
+					nextPullMs += 10.0;
+					ring.Pull(pullBuf.data(), kPullFrames, kDelayBlocks);
+					if (tMs >= 3000.0)
+					{
+						const double r = ring.GetSkewRate();
+						settledMin = std::min(settledMin, r);
+						settledMax = std::max(settledMax, r);
+					}
+				}
+			}
+			std::printf("  [Bug465 45FPS E2E @ 0.75 + +/-15ms jitter] settledSkew=[%.5f, %.5f] (maxDev=%.2f%%)\n",
+				settledMin, settledMax,
+				100.0 * std::max(std::abs(settledMin - 0.75), std::abs(settledMax - 0.75)) / 0.75);
+			W1_CHECK(!engagedBefore1400ms);
+			W1_CHECK(engagedBy1700ms);
+			W1_CHECK(ring.IsSlowPaceActive());
+			W1_CHECK(settledMin >= 0.75 * (1.0 - 0.015) - 1e-4);
+			W1_CHECK(settledMax <= 0.75 * (1.0 + 0.015) + 1e-4);
+
+			// Hysteresis: dipping into [0.88, 0.93) stays smoothly engaged; recovering >= 0.93
+			// for >= 0.5 s releases cleanly to 1.0.
+			uint64_t tUs = 10'000'000ull;
+			for (int i = 0; i < 60; ++i)
+			{
+				tUs += kBaseUs;
+				const double r = gate.Update(tUs, true, 0.90, false, 59.94, kBaseUs);
+				W1_CHECK(gate.IsEngaged());
+				W1_CHECK(std::fabs(r - 0.90) < 1e-9);
+			}
+			for (int i = 0; i < 40; ++i)
+			{
+				tUs += kBaseUs;
+				(void)gate.Update(tUs, true, 0.96, false, 59.94, kBaseUs);
+			}
+			W1_CHECK(!gate.IsEngaged());
+			W1_CHECK(gate.Update(tUs + kBaseUs, true, 0.96, false, 59.94, kBaseUs) == 1.0);
+		}
+
+		// 3. Single 2.5s shader/OS freeze stall & hostile floats MUST NOT spoof 1.5s persistence.
+		{
+			Rollback::HostAudioSlowPaceGate gate;
+			W1_CHECK(gate.Update(1'000'000ull, true, 0.75, false, 59.94, kBaseUs) == 1.0);
+			W1_CHECK(gate.Update(3'500'000ull, true, 0.75, false, 59.94, kBaseUs) == 1.0); // 2.5s single stall clamped to 100ms
+			W1_CHECK(!gate.IsEngaged());
+			W1_CHECK(gate.SlowAccumUs() <= Rollback::kHostAudioSlowPaceMaxStepDtUs);
+			W1_CHECK(gate.Update(3'516'683ull, true, std::numeric_limits<double>::quiet_NaN(), false, 59.94, kBaseUs) == 1.0);
+			W1_CHECK(gate.Update(3'533'366ull, true, std::numeric_limits<double>::infinity(), false, 59.94, kBaseUs) == 1.0);
+			W1_CHECK(gate.Update(3'550'049ull, true, -0.5, false, 59.94, kBaseUs) == 1.0);
+			W1_CHECK(!gate.IsEngaged());
+		}
+
+		std::printf("[OK] TestBug465_OnlineHostAudioSlowPaceGateAndRingEndToEnd\n");
+	}
 } // namespace
 
 int main()
@@ -2804,6 +3041,7 @@ int main()
 	TestGateB_ShutdownSummaryFlushAndSelfTestMappedKpad();
 	TestGateB2_WindowsLockedIpcRetryNoSilentDrop();
 	TestRefAuditP1_TriggerChatterDiagnosticAndAtomicGcLocalPort();
+	TestBug465_OnlineHostAudioSlowPaceGateAndRingEndToEnd();
 
 	if (g_failures > 0)
 	{

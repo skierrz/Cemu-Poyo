@@ -808,12 +808,14 @@ private:
     int32_t last_follow_check_frame_ = -1;
     uint64_t follow_prev_own_late_ = 0;
     uint64_t follow_prev_us_ = 0;
+    int follow_engage_count_ = 0;
     int follow_release_count_ = 0;
     double peer_fps_ = 0.0;
     double local_estimated_fps_ = 0.0;
     uint64_t own_late_frames_ = 0;
     uint64_t followed_frames_ = 0;
     bool local_behind_ = false;
+    int local_behind_intervals_ = 0;
     bool local_behind_override_active_ = false;
     uint8_t local_fps_hint_ = 0;
     int quality_debt_ = 0;

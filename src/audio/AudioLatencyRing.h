@@ -43,16 +43,18 @@ public:
 	static constexpr double kSkewDisengageDeadbandSec = 0.0005;
 	static constexpr double kSoftTrimFallbackHoldSec = 1.5;
 
-	// Sustained slow-pace audio rate-matching (peer_follow / slow-PC < 59.5 FPS).
+	// Sustained slow-pace audio rate-matching (confirmed slow-PC / peer_follow).
 	// Keeps normal 59.7..60.3 FPS playback 100% bit-exact unity passthrough while allowing
-	// RenderCubicS16 to match sustained 30..58.5 FPS delivery with zero ring underruns.
+	// RenderCubicS16 to match sustained slow-PC delivery without pitch whipsaw under
+	// rollback ring jitter: PI trim is bounded to +/-1.5% of baseRate with critically
+	// damped gains (zeta ~= 1.0) and smooth 200 ms rate filtering.
 	static constexpr double kMinSlowPaceRate = 0.50;
 	static constexpr double kSlowPaceEngageThreshold = 0.995;
-	static constexpr double kSlowPacePiTrim = 0.12;
-	static constexpr double kSlowPaceKp = 6.0;
-	static constexpr double kSlowPaceKi = 2.5;
-	static constexpr double kSlowPaceFillAvgTauSec = 0.06;
-	static constexpr double kSlowPaceRateSmoothTauSec = 0.05;
+	static constexpr double kSlowPacePiTrim = 0.015;
+	static constexpr double kSlowPaceKp = 0.90;
+	static constexpr double kSlowPaceKi = 0.20;
+	static constexpr double kSlowPaceFillAvgTauSec = 0.18;
+	static constexpr double kSlowPaceRateSmoothTauSec = 0.20;
 	static constexpr double kSlowPaceRecoverTauSec = 0.12;
 	static constexpr double kAutoSlowWindowSec = 0.30; // Exact LCM(12 ms block, 10 ms WASAPI) = 25 blocks
 	static constexpr double kAutoSlowMinRatio = 0.45;
@@ -169,6 +171,11 @@ public:
 		{
 			if (!wasSlow)
 				m_skewIntegral = 0.0;
+			else
+			{
+				const double maxTrim = sanitized * kSlowPacePiTrim;
+				m_skewIntegral = std::clamp(m_skewIntegral, -maxTrim, maxTrim);
+			}
 			m_skewEngaged = true;
 		}
 		else if (!m_autoSlowActive)
@@ -1112,6 +1119,8 @@ private:
 		const double fillAlpha = std::min(1.0, dt / fillTau);
 		if (!m_fillAvgInit)
 		{
+			if (slowPace)
+				m_skewRate = baseRate;
 			m_fillAvgFrames = target + (midLevel - target) * fillAlpha;
 			m_fillAvgInit = true;
 		}
@@ -1127,8 +1136,9 @@ private:
 			m_skewEngaged = true;
 			const double minRate = kMinSlowPaceRate;
 			const double maxRate = 1.0 + kMaxRateShift;
-			const double loTrim = std::max(-kSlowPacePiTrim, minRate - baseRate);
-			const double hiTrim = std::min(kSlowPacePiTrim, maxRate - baseRate);
+			const double maxTrim = baseRate * kSlowPacePiTrim;
+			const double loTrim = std::max(-maxTrim, minRate - baseRate);
+			const double hiTrim = std::min(maxTrim, maxRate - baseRate);
 			const double rawTrim = errorSec * kSlowPaceKp + m_skewIntegral;
 			const bool pushingUpperSat = (rawTrim >= hiTrim && errorSec > 0.0);
 			const bool pushingLowerSat = (rawTrim <= loTrim && errorSec < 0.0);
