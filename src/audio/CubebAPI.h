@@ -44,6 +44,11 @@ public:
 		std::lock_guard<std::mutex> lock(m_mutex);
 		m_ring.SetSlowPaceRate(rate);
 	}
+	void SetOnlineRollbackMode(bool active) override
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		m_ring.SetOnlineRollbackMode(active);
+	}
 	bool GetRingStats(AudioLatencyRing::Stats& outStats) const override;
 	void SetVolume(sint32 volume) override;
 

@@ -135,7 +135,25 @@ public:
 	bool IsSkewEngaged() const noexcept { return m_skewEngaged; }
 	double GetSlowPaceRate() const noexcept { return EffectiveSlowPaceBaseRate(); }
 	bool IsSlowPaceActive() const noexcept { return EffectiveSlowPaceBaseRate() < kSlowPaceEngageThreshold; }
+	bool IsOnlineRollbackMode() const noexcept { return m_onlineRollbackMode; }
 	uint32_t GetRollbackExtraMs() const noexcept { return m_rollbackExtraMs; }
+
+	// Gates automatic starvation pitch-drop (UpdateAutoSlowPaceLocked) off while an online
+	// rollback match is active so network lag spikes, jitter, and transient stalls stay strictly
+	// inside the crisp +/-0.5% clock-skew servo + crossfaded reprime envelope. Explicit
+	// SetSlowPaceRate() from confirmed peer_follow / local_behind remains active when needed.
+	void SetOnlineRollbackMode(bool active) noexcept
+	{
+		if (m_onlineRollbackMode == active)
+			return;
+		m_onlineRollbackMode = active;
+		if (active)
+		{
+			ResetAutoSlowPaceLocked();
+			if (m_explicitSlowPaceRate >= kSlowPaceEngageThreshold)
+				m_skewIntegral = std::clamp(m_skewIntegral, -kMaxSkewIntegral, kMaxSkewIntegral);
+		}
+	}
 
 	// Sets explicit slow-pace target speed scale in [0.50, 1.0] (e.g. online peer_follow).
 	// Values >= 0.995 or non-finite/non-positive return cleanly to normal 1.0x mode.
@@ -1254,10 +1272,11 @@ private:
 			return;
 		}
 
-		// Gate off aggressive [0.50, 0.975] auto slow-pace pitch-down during active rollback
-		// bursts (#318): keep playback inside the crisp +/-0.5% clock-skew servo + crossfaded
-		// reprime envelope so heavy rollbacks never warp/pitch-down stage music.
-		if (hadRollback)
+		// Gate off aggressive [0.50, 0.975] auto slow-pace pitch-down during online rollback
+		// matches or active rollback bursts (#318, #421): keep online lag/stalls strictly inside
+		// the crisp +/-0.5% clock-skew servo + crossfaded reprime envelope so network lag never
+		// warps or pitches down stage music. Confirmed slow-PC matches drive SetSlowPaceRate explicitly.
+		if (m_onlineRollbackMode || hadRollback)
 		{
 			m_autoSlowWindows = 0u;
 			m_autoFreezeWindows = 0u;
@@ -1587,6 +1606,7 @@ private:
 
 	// Slow-pace audio rate-matching state (explicit peer_follow hint + auto sustained-deficit).
 	double m_explicitSlowPaceRate = 1.0;
+	bool m_onlineRollbackMode = false;
 	bool m_autoSlowActive = false;
 	uint32_t m_autoSlowWindows = 0u;
 	uint32_t m_autoFreezeWindows = 0u;

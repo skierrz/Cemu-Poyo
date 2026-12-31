@@ -3164,7 +3164,7 @@ void test_3p_slow_peer_follow_prematch_jitter_and_relay_cutover() {
             sc.enable_time_sync = true;
             sc.enable_peer_follow = true;
             sc.enable_input_compression = true;
-            sc.enable_packet_bundling = true;
+            sc.enable_packet_bundling = (i != 0 || p0_reports_own_late);
             sc.enable_early_inputs = false;
             sc.disconnect_timeout_us = 10'000'000ull;
             sess[static_cast<size_t>(i)].reset(sc);
@@ -3200,6 +3200,17 @@ void test_3p_slow_peer_follow_prematch_jitter_and_relay_cutover() {
                 q.to = dst;
                 q.len = static_cast<uint16_t>(len);
                 std::memcpy(q.data.data(), data, len);
+                // When simulating a legacy peer (!p0_reports_own_late), clear kWireFlagPeerBehindKnown
+                // on P0's outgoing packets (matching actual legacy builds that omit the behind bit)
+                // and recompute the wire CRC32 trailer so the packet decodes cleanly.
+                if (src == 0 && !p0_reports_own_late && len >= kWireHeaderBytes + kWireCrcBytes) {
+                    q.data[7] = static_cast<uint8_t>(q.data[7] & ~(kWireFlagPeerBehindKnown | kWireFlagPeerBehind | kWireFpsHintMask));
+                    const uint32_t crc = crc32(q.data.data(), len - kWireCrcBytes);
+                    q.data[len - 4] = static_cast<uint8_t>((crc >> 24) & 0xFFu);
+                    q.data[len - 3] = static_cast<uint8_t>((crc >> 16) & 0xFFu);
+                    q.data[len - 2] = static_cast<uint8_t>((crc >> 8) & 0xFFu);
+                    q.data[len - 1] = static_cast<uint8_t>(crc & 0xFFu);
+                }
                 wire_q.push_back(q);
             });
         };
@@ -4699,6 +4710,489 @@ void test_bug420_asymmetric_direct_blackhole_failover() {
     std::printf("[PASS] test_bug420_asymmetric_direct_blackhole_failover\n");
 }
 
+void test_bug421_lag_pacing_no_slowdown_yoyo() {
+    auto make_pad = [](int frame, int slot) {
+        InputBlob b{};
+        b.flags = kInputFlagConnected;
+        b.data[0] = static_cast<uint8_t>((frame * 3 + slot * 19) & 0xFF);
+        b.data[1] = static_cast<uint8_t>(((frame / 4) ^ (slot * 31)) & 0xFF);
+        return b;
+    };
+
+    // Subtest A: Post-startup (frame > 120) recommended_pace_delta_us() MUST strictly obey
+    // BrawlOnline / Slippi's imperceptible [-167 us/f (+1.0%), +83 us/f (-0.5%)] envelope
+    // even under extreme +3.5f / -3.5f transient ahead swings (ZERO +1500 us/f 55 FPS slowdown
+    // or -1500 us/f 66 FPS yoyo!).
+    {
+        SessionConfig sc{};
+        sc.session_id = 0x42100001u;
+        sc.num_players = 2;
+        sc.local_slot = 0;
+        sc.local_delay = 2;
+        sc.max_rollback = 8;
+        sc.input_size = 8;
+        sc.enable_time_sync = true;
+        sc.enable_peer_follow = true;
+        sc.disconnect_timeout_us = 0;
+        RollbackSession s(sc);
+
+        // Advance cleanly to frame 140.
+        for (int f = 0; f < 140; ++f) {
+            const uint64_t now = 1'000'000ull + static_cast<uint64_t>(f) * 16683ull;
+            s.submit_local_input(make_pad(f, 0), now);
+            WirePacket in{};
+            in.type = PacketType::kInput;
+            in.session_id = sc.session_id;
+            in.sender_slot = 1;
+            in.peer_behind_known = true;
+            in.peer_behind = false;
+            in.latest_frame = f;
+            in.ack_frame = f;
+            in.remote_adv_q8 = 0;
+            in.input_count = 1u;
+            in.inputs[0] = make_pad(f, 1);
+            std::array<uint8_t, kMaxDatagramBytes> buf{};
+            size_t len = 0u;
+            CHECK(encode_wire_packet(in, buf, len, 8));
+            s.on_packet_received(std::span<const uint8_t>(buf.data(), len), now, 1);
+            (void)s.plan_step(now, true);
+            s.drain_outgoing([](int, const uint8_t*, size_t) {});
+        }
+
+        // Drive frames_ahead strongly positive (> +2.0f): pace delta must NEVER exceed +83 us/f!
+        for (int k = 0; k < 40; ++k) {
+            const int f = 140 + k;
+            const uint64_t now = 1'000'000ull + static_cast<uint64_t>(f) * 16683ull;
+            s.submit_local_input(make_pad(f, 0), now);
+            WirePacket in{};
+            in.type = PacketType::kInput;
+            in.session_id = sc.session_id;
+            in.sender_slot = 1;
+            in.peer_behind_known = true;
+            in.peer_behind = false;
+            in.latest_frame = f;
+            in.ack_frame = f;
+            in.remote_adv_q8 = static_cast<int16_t>(-4 * 256);
+            in.input_count = 1u;
+            in.inputs[0] = make_pad(f, 1);
+            std::array<uint8_t, kMaxDatagramBytes> buf{};
+            size_t len = 0u;
+            CHECK(encode_wire_packet(in, buf, len, 8));
+            s.on_packet_received(std::span<const uint8_t>(buf.data(), len), now, 1);
+            (void)s.plan_step(now, true);
+            s.drain_outgoing([](int, const uint8_t*, size_t) {});
+            const int32_t dp = s.recommended_pace_delta_us();
+            CHECK(dp <= 83);
+            CHECK(dp >= -167);
+        }
+        CHECK(s.frames_ahead() > 1.0f);
+        CHECK(s.recommended_pace_delta_us() <= 83);
+
+        // Drive frames_ahead strongly negative (< -2.0f): pace delta must NEVER go below -167 us/f!
+        for (int k = 0; k < 50; ++k) {
+            const int f = 180 + k;
+            const uint64_t now = 1'000'000ull + static_cast<uint64_t>(f) * 16683ull;
+            s.submit_local_input(make_pad(f, 0), now);
+            WirePacket in{};
+            in.type = PacketType::kInput;
+            in.session_id = sc.session_id;
+            in.sender_slot = 1;
+            in.peer_behind_known = true;
+            in.peer_behind = false;
+            in.latest_frame = f + 3;
+            in.ack_frame = f;
+            in.remote_adv_q8 = static_cast<int16_t>(5 * 256);
+            in.input_count = 4u;
+            for (int j = 0; j < 4; ++j) in.inputs[static_cast<size_t>(j)] = make_pad(f + j, 1);
+            std::array<uint8_t, kMaxDatagramBytes> buf{};
+            size_t len = 0u;
+            CHECK(encode_wire_packet(in, buf, len, 8));
+            s.on_packet_received(std::span<const uint8_t>(buf.data(), len), now, 1);
+            (void)s.plan_step(now, true);
+            s.drain_outgoing([](int, const uint8_t*, size_t) {});
+            const int32_t dp = s.recommended_pace_delta_us();
+            CHECK(dp <= 83);
+            CHECK(dp >= -167);
+        }
+        CHECK(s.frames_ahead() < -1.0f);
+        CHECK(s.recommended_pace_delta_us() >= -167);
+    }
+
+    // Subtest B: 2P & 4P Fast-vs-Fast simulation under harsh WAN lag (40-150ms RTT, 15-40ms jitter,
+    // 3-5% loss, 250ms spikes, and sustained 2-second bufferbloat latency ramp):
+    //   - ZERO peer_follow frames across all peers
+    //   - ZERO inferred_behind on modern behind_known=true peers
+    //   - Steady-state (frame > 120) pace delta strictly inside [-167, +83] us/f (steady ~59.94 FPS)
+    //   - ZERO discreteCatchup yoyo oscillation under jitter
+    //   - ZERO desyncs
+    auto run_fast_lag_sim = [&](const char* label, int num_players, uint64_t base_one_way_us,
+                                uint64_t jitter_span_us, uint32_t loss_pct,
+                                bool bufferbloat_ramp, bool inject_250ms_spikes) {
+        constexpr uint64_t kBaseUs = 16683ull;
+        std::array<RollbackSession, 4> sess;
+        for (int i = 0; i < num_players; ++i) {
+            SessionConfig sc{};
+            sc.session_id = 0x42100010u + static_cast<uint32_t>(num_players) + (inject_250ms_spikes ? 10u : 0u);
+            sc.num_players = num_players;
+            sc.local_slot = i;
+            sc.local_delay = 2;
+            sc.max_rollback = 8;
+            sc.input_size = 8;
+            sc.enable_time_sync = true;
+            sc.enable_peer_follow = true;
+            sc.enable_input_compression = true;
+            sc.enable_packet_bundling = true;
+            sc.enable_early_inputs = false;
+            sc.disconnect_timeout_us = 10'000'000ull;
+            sess[static_cast<size_t>(i)].reset(sc);
+        }
+
+        struct WireItem {
+            uint64_t deliver_us = 0;
+            int from = 0;
+            int to = 0;
+            uint16_t len = 0;
+            std::array<uint8_t, kMaxDatagramBytes> data{};
+        };
+        std::vector<WireItem> wire;
+        wire.reserve(8192u);
+        uint32_t rng = 0x421BEEF1u + static_cast<uint32_t>(num_players) * 97u + (inject_250ms_spikes ? 31u : 0u);
+        auto next_u32 = [&]() {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            return rng;
+        };
+
+        auto flush_from = [&](int src, uint64_t now_us) {
+            sess[static_cast<size_t>(src)].drain_outgoing([&](int dst, const uint8_t* data, size_t len) {
+                if (dst < 0 || dst >= num_players || dst == src || len == 0u || len > kMaxDatagramBytes) return;
+                if (loss_pct > 0u && (next_u32() % 100u) < loss_pct) return;
+                uint64_t ow = base_one_way_us + static_cast<uint64_t>((src + dst) % 3) * 8'000ull;
+                // Optional asymmetric 250ms (15-frame) lag spikes on P0 -> peers at t=6s and t=12s.
+                if (inject_250ms_spikes && src == 0 &&
+                    ((now_us >= 6'000'000ull && now_us < 6'250'000ull) ||
+                     (now_us >= 12'000'000ull && now_us < 12'250'000ull))) {
+                    ow += 250'000ull;
+                }
+                // Sustained 2.5s asymmetric bufferbloat ramp (20ms -> 110ms) that previously
+                // fooled inferred_behind on modern behind_known=true peers!
+                if (bufferbloat_ramp && src == 0 && now_us >= 8'000'000ull && now_us < 10'500'000ull) {
+                    const uint64_t progress_ms = (now_us - 8'000'000ull) / 1000ull;
+                    ow += (progress_ms * 90'000ull) / 2500ull;
+                }
+                if (jitter_span_us > 0u) {
+                    const int64_t j =
+                        static_cast<int64_t>(next_u32() % (jitter_span_us + 1ull)) -
+                        static_cast<int64_t>(jitter_span_us / 2ull);
+                    ow = static_cast<uint64_t>(std::max<int64_t>(4'000ll, static_cast<int64_t>(ow) + j));
+                }
+                WireItem w{};
+                w.deliver_us = now_us + ow;
+                w.from = src;
+                w.to = dst;
+                w.len = static_cast<uint16_t>(len);
+                std::memcpy(w.data.data(), data, len);
+                wire.push_back(w);
+            });
+        };
+
+        auto deliver_due = [&](int dst, uint64_t now_us) {
+            size_t wr = 0u;
+            for (size_t i = 0u; i < wire.size(); ++i) {
+                if (wire[i].to == dst && wire[i].deliver_us <= now_us) {
+                    sess[static_cast<size_t>(dst)].on_packet_received(
+                        std::span<const uint8_t>(wire[i].data.data(), wire[i].len),
+                        now_us, wire[i].from);
+                } else {
+                    if (wr != i) wire[wr] = wire[i];
+                    ++wr;
+                }
+            }
+            wire.resize(wr);
+        };
+
+        // Pre-match RTT warmup
+        for (uint64_t t = 0ull; t <= 450'000ull; t += 5'000ull) {
+            for (int i = 0; i < num_players; ++i) {
+                deliver_due(i, t);
+                sess[static_cast<size_t>(i)].tick_network(t);
+                flush_from(i, t);
+            }
+        }
+
+        uint64_t next_due[4] = {500'000ull, 500'000ull, 500'000ull, 500'000ull};
+        int32_t max_steady_pos_delta = 0;
+        int32_t min_steady_neg_delta = 0;
+        uint64_t total_followed = 0u;
+        uint64_t total_inferred = 0u;
+        uint64_t total_discrete = 0u;
+        uint64_t pre_spike_discrete = 0u;
+
+        for (uint64_t now = 500'000ull; now <= 17'000'000ull; now += 1'000ull) {
+            for (int i = 0; i < num_players; ++i) {
+                deliver_due(i, now);
+                sess[static_cast<size_t>(i)].tick_network(now);
+                flush_from(i, now);
+
+                if (now >= next_due[i]) {
+                    auto& s = sess[static_cast<size_t>(i)];
+                    const int32_t cf = s.current_frame();
+                    s.submit_local_input(make_pad(cf, i), now);
+                    flush_from(i, now);
+                    const StepPlan plan = s.plan_step(now, true);
+                    flush_from(i, now);
+
+                    if (!plan.stalled && !plan.need_rollback) {
+                        s.note_local_frame_timing(false, now);
+                    }
+                    if (s.following_peer()) ++total_followed;
+                    const auto st = s.stats();
+                    for (int p = 0; p < num_players; ++p) {
+                        if (p != i && st.peers[static_cast<size_t>(p)].inferred_behind) {
+                            ++total_inferred;
+                        }
+                    }
+
+                    if (plan.stalled) {
+                        next_due[i] = now + 2'000ull;
+                    } else {
+                        const int hard_stall = s.recommended_hard_sync_stall_frames();
+                        const bool disc = (hard_stall <= 0) && s.consume_discrete_catchup_frame();
+                        if (disc) {
+                            ++total_discrete;
+                            if (now < 6'000'000ull) ++pre_spike_discrete;
+                        }
+                        const int32_t dp = s.recommended_pace_delta_us();
+                        if (cf > 120) {
+                            max_steady_pos_delta = std::max(max_steady_pos_delta, dp);
+                            min_steady_neg_delta = std::min(min_steady_neg_delta, dp);
+                        }
+                        if (hard_stall > 0) {
+                            next_due[i] = now + kBaseUs * static_cast<uint64_t>(1 + hard_stall);
+                        } else if (disc) {
+                            next_due[i] = now;
+                        } else if (s.following_peer()) {
+                            const double sc_scale = std::clamp(s.recommended_speed_scale(), 0.50, 1.0);
+                            next_due[i] = now + static_cast<uint64_t>(std::llround(static_cast<double>(kBaseUs) / sc_scale));
+                        } else {
+                            next_due[i] = now + static_cast<uint64_t>(std::max<int64_t>(1000ll, static_cast<int64_t>(kBaseUs) + dp));
+                        }
+                    }
+                }
+            }
+        }
+
+        std::printf("  [bug421-%s] followed=%llu inferred=%llu posDelta=%d negDelta=%d discrete=%llu preSpike=%llu\n",
+                    label,
+                    static_cast<unsigned long long>(total_followed),
+                    static_cast<unsigned long long>(total_inferred),
+                    max_steady_pos_delta, min_steady_neg_delta,
+                    static_cast<unsigned long long>(total_discrete),
+                    static_cast<unsigned long long>(pre_spike_discrete));
+        CHECK(total_followed == 0u);
+        CHECK(total_inferred == 0u);
+        CHECK(max_steady_pos_delta <= 83);
+        CHECK(min_steady_neg_delta >= -167);
+        CHECK(pre_spike_discrete == 0u);
+        if (!inject_250ms_spikes) {
+            // Steady harsh WAN jitter + loss + bufferbloat must produce ZERO discrete catch-up hops!
+            CHECK(total_discrete == 0u);
+        } else {
+            // Across two 250ms (15-frame) asymmetric stall spikes on P0 -> peers, each of the
+            // (num_players - 1) lagging peers recovers its real stall deficit in bounded batches
+            // (<= 6 catch-up frames per lagging peer per 15-frame spike).
+            CHECK(total_discrete <= static_cast<uint64_t>(num_players - 1) * 12u);
+        }
+        for (int i = 0; i < num_players; ++i) {
+            CHECK(!sess[static_cast<size_t>(i)].desync_info().detected);
+            CHECK(sess[static_cast<size_t>(i)].current_frame() >= 800);
+        }
+    };
+
+    // 2P steady harsh WAN: 130ms RTT + 35ms jitter + 4% loss + 2.5s bufferbloat ramp (no 250ms blackout spikes).
+    run_fast_lag_sim("2p-jitter-bloat", /*num_players=*/2, /*base_one_way_us=*/65'000ull,
+                     /*jitter_span_us=*/35'000ull, /*loss_pct=*/4u, /*bufferbloat_ramp=*/true,
+                     /*inject_250ms_spikes=*/false);
+    // 4P steady harsh WAN: 90-120ms asymmetric RTT + 25ms jitter + 3% loss (no 250ms blackout spikes).
+    run_fast_lag_sim("4p-jitter", /*num_players=*/4, /*base_one_way_us=*/45'000ull,
+                     /*jitter_span_us=*/25'000ull, /*loss_pct=*/3u, /*bufferbloat_ramp=*/false,
+                     /*inject_250ms_spikes=*/false);
+    // 2P + 4P with 2x250ms hard stall spikes on top of jitter + loss + bufferbloat.
+    run_fast_lag_sim("2p-spikes", /*num_players=*/2, /*base_one_way_us=*/65'000ull,
+                     /*jitter_span_us=*/30'000ull, /*loss_pct=*/4u, /*bufferbloat_ramp=*/true,
+                     /*inject_250ms_spikes=*/true);
+    run_fast_lag_sim("4p-spikes", /*num_players=*/4, /*base_one_way_us=*/45'000ull,
+                     /*jitter_span_us=*/20'000ull, /*loss_pct=*/3u, /*bufferbloat_ramp=*/false,
+                     /*inject_250ms_spikes=*/true);
+
+    // Subtest C: Genuine slow-PC peer (49 FPS, explicit behind=1) -> smooth engage ramp from 1.0,
+    // ZERO consume_discrete_catchup_frame() conflict while following_peer_ or any_peer_behind(),
+    // and clean recovery back to 1.0!
+    {
+        constexpr uint64_t kBaseUs = 16683ull;
+        constexpr uint64_t kSlowUs = 20408ull; // 49.0 FPS
+        std::array<RollbackSession, 2> sess;
+        for (int i = 0; i < 2; ++i) {
+            SessionConfig sc{};
+            sc.session_id = 0x42100020u;
+            sc.num_players = 2;
+            sc.local_slot = i;
+            sc.local_delay = 2;
+            sc.max_rollback = 8;
+            sc.input_size = 8;
+            sc.enable_time_sync = true;
+            sc.enable_peer_follow = true;
+            sc.disconnect_timeout_us = 10'000'000ull;
+            sess[static_cast<size_t>(i)].reset(sc);
+        }
+
+        struct Pkt {
+            uint64_t at;
+            int from;
+            int to;
+            uint16_t len;
+            std::array<uint8_t, kMaxDatagramBytes> data{};
+        };
+        std::vector<Pkt> q;
+        auto flush = [&](int src, uint64_t now) {
+            sess[static_cast<size_t>(src)].drain_outgoing([&](int dst, const uint8_t* data, size_t len) {
+                Pkt p{};
+                p.at = now + 35'000ull; // 70ms RTT
+                p.from = src;
+                p.to = dst;
+                p.len = static_cast<uint16_t>(len);
+                std::memcpy(p.data.data(), data, len);
+                q.push_back(p);
+            });
+        };
+        auto deliver = [&](int dst, uint64_t now) {
+            size_t wr = 0u;
+            for (size_t i = 0u; i < q.size(); ++i) {
+                if (q[i].to == dst && q[i].at <= now) {
+                    sess[static_cast<size_t>(dst)].on_packet_received(
+                        std::span<const uint8_t>(q[i].data.data(), q[i].len), now, q[i].from);
+                } else {
+                    if (wr != i) q[wr] = q[i];
+                    ++wr;
+                }
+            }
+            q.resize(wr);
+        };
+
+        for (uint64_t t = 0ull; t <= 450'000ull; t += 5'000ull) {
+            for (int i = 0; i < 2; ++i) {
+                deliver(i, t);
+                sess[static_cast<size_t>(i)].tick_network(t);
+                flush(i, t);
+            }
+        }
+
+        uint64_t next_due[2] = {500'000ull, 500'000ull};
+        double first_engaged_scale = 0.0;
+        double min_engaged_scale = 1.0;
+        uint64_t discrete_while_following = 0u;
+        for (uint64_t now = 500'000ull; now <= 19'000'000ull; now += 1'000ull) {
+            for (int i = 0; i < 2; ++i) {
+                deliver(i, now);
+                sess[static_cast<size_t>(i)].tick_network(now);
+                flush(i, now);
+                if (now >= next_due[i]) {
+                    auto& s = sess[static_cast<size_t>(i)];
+                    const bool slow_now = (i == 1) && (now < 12'000'000ull);
+                    s.submit_local_input(make_pad(s.current_frame(), i), now);
+                    flush(i, now);
+                    const StepPlan plan = s.plan_step(now, true);
+                    flush(i, now);
+                    if (!plan.stalled && !plan.need_rollback) {
+                        s.note_local_frame_timing(slow_now, now);
+                    }
+                    if (i == 0 && s.following_peer()) {
+                        const double sc_scale = s.recommended_speed_scale();
+                        if (first_engaged_scale == 0.0) first_engaged_scale = sc_scale;
+                        min_engaged_scale = std::min(min_engaged_scale, sc_scale);
+                        if (s.consume_discrete_catchup_frame()) ++discrete_while_following;
+                    }
+                    if (plan.stalled) {
+                        next_due[i] = now + 2'000ull;
+                    } else if (slow_now) {
+                        next_due[i] = now + kSlowUs;
+                    } else if (s.following_peer()) {
+                        next_due[i] = now + static_cast<uint64_t>(std::llround(
+                            static_cast<double>(kBaseUs) / std::clamp(s.recommended_speed_scale(), 0.50, 1.0)));
+                    } else {
+                        next_due[i] = now + static_cast<uint64_t>(static_cast<int64_t>(kBaseUs) + s.recommended_pace_delta_us());
+                    }
+                }
+            }
+        }
+
+        std::printf("  [bug421-slow49] first=%.3f min=%.3f discreteWhileFollow=%llu endFollow=%d\n",
+                    first_engaged_scale, min_engaged_scale,
+                    static_cast<unsigned long long>(discrete_while_following),
+                    sess[0].following_peer() ? 1 : 0);
+        // Smooth engage from 1.0 (first engaged step >= 0.94, never instantaneous snap to 0.81!).
+        CHECK(first_engaged_scale >= 0.94 && first_engaged_scale <= 1.0);
+        // Converged smoothly to match 49 FPS peer (~0.82x).
+        CHECK(min_engaged_scale >= 0.72 && min_engaged_scale <= 0.88);
+        // ZERO discrete catchup frames while following_peer_ is active!
+        CHECK(discrete_while_following == 0u);
+        // Released cleanly after slow peer recovered to 60 FPS!
+        CHECK(!sess[0].following_peer());
+    }
+
+    // Subtest D: Backward arrival timestamp (now_us < last_frame_step_us_) must interpolate
+    // cleanly backward instead of clamping to `current_frame_ - 1` (+0.5f upward bias!).
+    {
+        SessionConfig sc{};
+        sc.session_id = 0x42100030u;
+        sc.num_players = 2;
+        sc.local_slot = 0;
+        sc.local_delay = 2;
+        sc.max_rollback = 8;
+        sc.input_size = 8;
+        sc.enable_time_sync = true;
+        sc.disconnect_timeout_us = 0;
+        RollbackSession s_direct(sc);
+        RollbackSession s_deferred(sc);
+
+        for (int f = 0; f < 40; ++f) {
+            const uint64_t t = 1'000'000ull + static_cast<uint64_t>(f) * 16683ull;
+            s_direct.submit_local_input(make_pad(f, 0), t);
+            s_deferred.submit_local_input(make_pad(f, 0), t);
+
+            WirePacket in{};
+            in.type = PacketType::kInput;
+            in.session_id = sc.session_id;
+            in.sender_slot = 1;
+            in.peer_behind_known = true;
+            in.peer_behind = false;
+            in.latest_frame = f + 2;
+            in.ack_frame = f + 2;
+            in.remote_adv_q8 = 0;
+            in.input_count = 1u;
+            in.inputs[0] = make_pad(f + 2, 1);
+            std::array<uint8_t, kMaxDatagramBytes> buf{};
+            size_t len = 0u;
+            CHECK(encode_wire_packet(in, buf, len, 8));
+
+            const uint64_t arrival_us = t - 8'000ull; // Arrived 8 ms BEFORE step at `t`
+            // Direct receives BEFORE plan_step(t); deferred receives AFTER plan_step(t) with same arrival_us!
+            s_direct.on_packet_received(std::span<const uint8_t>(buf.data(), len), arrival_us, 1);
+            (void)s_direct.plan_step(t, true);
+            (void)s_deferred.plan_step(t, true);
+            s_deferred.on_packet_received(std::span<const uint8_t>(buf.data(), len), arrival_us, 1);
+            s_direct.drain_outgoing([](int, const uint8_t*, size_t) {});
+            s_deferred.drain_outgoing([](int, const uint8_t*, size_t) {});
+        }
+        // After fixing continuous_local_frame() backward interpolation, both sessions MUST agree
+        // within 0.05f (previously biased by +0.25..+0.50f!).
+        CHECK(std::fabs(s_direct.frames_ahead() - s_deferred.frames_ahead()) < 0.05f);
+    }
+
+    std::printf("[PASS] test_bug421_lag_pacing_no_slowdown_yoyo\n");
+}
+
 } // namespace
 
 int main() {
@@ -4724,9 +5218,10 @@ int main() {
     test_smash4_hpad_3stage_stick_thresholds();
     test_early_input_local_delay_and_judge_integrity();
     test_bug420_asymmetric_direct_blackhole_failover();
+    test_bug421_lag_pacing_no_slowdown_yoyo();
 
     if (g_failures == 0) {
-        std::printf("[PASS] wiiunet_core_test: all 22 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms+JpPppoeStride+VanillaDigitalClick+BrawlOnlineNatP0P1+3PSlowPeerJitterCutover+Smash4Hpad3Stage+EarlyInputDelayJudge+Bug420AsymFailover)\n");
+        std::printf("[PASS] wiiunet_core_test: all 23 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms+JpPppoeStride+VanillaDigitalClick+BrawlOnlineNatP0P1+3PSlowPeerJitterCutover+Smash4Hpad3Stage+EarlyInputDelayJudge+Bug420AsymFailover+Bug421LagPacing)\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] wiiunet_core_test: %d failure(s)\n", g_failures);

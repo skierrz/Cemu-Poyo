@@ -3478,6 +3478,54 @@ void TestSlowPeer495FpsZeroUnderrunAndRecovery()
 		REACHED("rollback_starvation_no_auto_slow_pitch_drop");
 	}
 
+	// Subtest G (Bug #421): While SetOnlineRollbackMode(true) is active, sustained network lag
+	// or stall-induced starvation WITHOUT rollback callbacks MUST NOT trigger UpdateAutoSlowPaceLocked
+	// pitch-down! Explicit SetSlowPaceRate() from confirmed peer_follow still rate-matches cleanly.
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		ring.SetOnlineRollbackMode(true);
+		CHECK(ring.IsOnlineRollbackMode());
+		uint64_t blk = 0;
+		for (int i = 0; i < 2; ++i)
+		{
+			makeToneBlock(blk++);
+			ring.PushBlock(blockBuf.data(), kDelayBlocks);
+		}
+		double nextPushMs = 12.0 / 0.88; // 12% lag/stall starvation with ZERO NoteRollback() calls
+		double nextPullMs = 10.0;
+		double minObservedRate = 2.0;
+		bool anyAutoSlow = false;
+		for (double now = 0.0; now <= 4000.0; now += kStepMs)
+		{
+			while (now >= nextPushMs)
+			{
+				nextPushMs += 12.0 / 0.88;
+				makeToneBlock(blk++);
+				ring.PushBlock(blockBuf.data(), kDelayBlocks);
+			}
+			while (now >= nextPullMs)
+			{
+				nextPullMs += 10.0;
+				ring.Pull(pullBuf.data(), kPullFrames, kDelayBlocks);
+				if (ring.IsSlowPaceActive())
+					anyAutoSlow = true;
+				minObservedRate = std::min(minObservedRate, ring.GetSkewRate());
+			}
+		}
+		CHECK(!anyAutoSlow);
+		CHECK(!ring.IsSlowPaceActive());
+		CHECK(minObservedRate >= 1.0 - AudioLatencyRing::kMaxRateShift - 1e-6);
+
+		// Explicit SetSlowPaceRate(0.825) for a confirmed slow-PC peer still engages cleanly!
+		ring.SetSlowPaceRate(0.825);
+		CHECK(ring.IsSlowPaceActive());
+		ring.SetSlowPaceRate(1.0);
+		CHECK(!ring.IsSlowPaceActive());
+		ring.SetOnlineRollbackMode(false);
+		CHECK(!ring.IsOnlineRollbackMode());
+		REACHED("online_rollback_mode_blocks_auto_slow_pitch_drop");
+	}
+
 	std::printf("  [PASS] Slow-peer 49.5 FPS audio rate-matching (explicit 0 underruns, +/-6%% PI trim, auto-deficit 0 steady underruns, rollback pitch-drop immune, smooth 60 FPS unity recovery)\n");
 }
 
@@ -5365,6 +5413,7 @@ int main()
 		"prune_session_bgm_preserves_nus3_and_nus2_banks",
 		"bgm_keyon_cleared_on_immediate_stop_and_reuse",
 		"audio_fs_zero_byte_tail_read_accepted_strict",
+		"online_rollback_mode_blocks_auto_slow_pitch_drop",
 	};
 	for (const char* tag : requiredTags)
 	{

@@ -71,6 +71,7 @@ public:
 	virtual void NotifyRollbackBurst(uint32 rollbackFrames) {}
 	virtual void NotifyTransitionFade() {}
 	virtual void SetSlowPaceRate(double /*rate*/) {}
+	virtual void SetOnlineRollbackMode(bool /*active*/) {}
 	virtual bool GetRingStats(AudioLatencyRing::Stats& outStats) const { return false; }
 	void SetAudioDelayOverride(uint32 delay);
 	uint32 GetAudioDelay() const;

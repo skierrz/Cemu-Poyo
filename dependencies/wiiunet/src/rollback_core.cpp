@@ -24,16 +24,16 @@ constexpr int16_t kRemoteAdvOmitted = std::numeric_limits<int16_t>::min();
 constexpr double kNtscFramePeriodUs = 1001000.0 / 60.0; // Exact 59.94005994 Hz = 16683.333333 us
 
 constexpr int32_t kPeerFollowIntervalFrames = 15;
-constexpr uint64_t kPeerFollowIntervalUs = 250'000ull; // 250 ms cadence for rapid slow-PC track & recovery
+constexpr uint64_t kPeerFollowIntervalUs = 250'000ull; // 250 ms cadence for smooth slow-PC ramp & recovery
 constexpr int32_t kPeerFollowStartAfterFrame = 120;
 constexpr double kFollowEngage = 1.0;
 constexpr double kFollowClosing = 0.25;
 constexpr double kFollowCloseRate = 0.02;
-constexpr double kFollowMaxStep = 0.04;
+constexpr double kFollowMaxStep = 0.04; // Smooth ramp: 4%/250ms from 1.0 (non-jarring engage, locks 49 FPS in ~1.2s)
 constexpr double kFollowMinSpeed = 0.50;
 constexpr double kFollowTargetMin = 0.5;
 constexpr double kFollowTargetMax = 2.5;
-constexpr int kFollowReleaseIntervals = 4;
+constexpr int kFollowReleaseIntervals = 6; // 6 * 250 ms = 1.5 s sustained recovery before releasing follow
 
 constexpr double kQualityPingMildMs = 180.0;
 constexpr double kQualityPingBadMs = 220.0;
@@ -1067,8 +1067,9 @@ void RollbackSession::reset(const SessionConfig& cfg) noexcept {
     last_tick_network_us_ = 0;
     last_step_stalled_ = false;
     last_hard_sync_frame_ = -1;
+    last_discrete_eval_frame_ = -1;
     last_discrete_catchup_frame_ = -100;
-    discrete_catchup_burst_count_ = 0;
+    discrete_catchup_remaining_ = 0;
     tx_seq_ = 0;
     storage_->outbox_ring.clear();
     desync_ = {};
@@ -1082,6 +1083,7 @@ void RollbackSession::reset(const SessionConfig& cfg) noexcept {
     follow_prev_us_ = 0;
     follow_release_count_ = 0;
     peer_fps_ = 0.0;
+    local_estimated_fps_ = 0.0;
     own_late_frames_ = 0;
     followed_frames_ = 0;
     local_behind_ = false;
@@ -1292,15 +1294,19 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
         (follow_prev_us_ > 0 && now_us > follow_prev_us_) ? static_cast<double>(now_us - follow_prev_us_) / 1e6 : 0.0;
 
     if (dt_s > 0.0 && !local_behind_override_active_ && frames > 0.0 && current_frame_ >= 60) {
-        local_behind_ = (own_late * 2.0 > frames);
         const double local_fps = frames / dt_s;
+        local_estimated_fps_ = local_fps;
+        // Require BOTH >50% non-rollback own_late frames AND actual throughput below nominal - 1.5 FPS
+        // so transient scheduling jitter on a healthy 59.94 FPS PC never falsely flags local_behind_.
+        local_behind_ = (own_late * 2.0 > frames) && (local_fps < (nominal_fps - 1.5));
         local_fps_hint_ = local_behind_ ? encode_fps_hint(local_fps) : 0u;
     }
 
     const double target = follow_target_gap();
 
     // Measure actual confirmed-frame progress per remote peer over this interval (immune to AdvantageWindow clamp).
-    // Also detect sustained non-blackout slow-PC peers (defense-in-depth for older builds that omit behind=1).
+    // Legacy-only fallback detector (strictly gated on !p.behind_known, matching BrawlOnline Bug #101):
+    // never override a modern peer's explicit behind_known=true && behind=false report during network jitter or bufferbloat.
     double min_behind_peer_fps = std::numeric_limits<double>::infinity();
     double min_hint_fps = std::numeric_limits<double>::infinity();
     double worst_ping_ms = 0.0;
@@ -1326,11 +1332,15 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
             if (hfps > 0.0) min_hint_fps = std::min(min_hint_fps, hfps);
         }
 
-        // Sustained slow-peer fallback detector: requires fresh non-blackout RX, steady frame
-        // delivery strictly below nominal (15..nominal-2.5 FPS), healthy local PC, and persistent
-        // positive lead over THIS specific peer for >=6 consecutive intervals (~1.5s) so jitter,
-        // blackouts, and 3P recovery ramps never falsely trigger mutual slow-mo deadlocks.
-        if (current_frame_ >= kPeerFollowStartAfterFrame && dt_s >= 0.15 && dt_s <= 1.0 && !local_behind_) {
+        // Legacy slow-peer fallback detector: runs ONLY for legacy peers that omit kWireFlagPeerBehindKnown
+        // (!p.behind_known). Requires fresh non-blackout RX, steady frame delivery strictly below nominal
+        // (15..nominal-2.5 FPS), healthy local PC, and persistent positive lead over THIS peer for >=6
+        // consecutive 250 ms intervals (~1.5s) so jitter, bufferbloat, and blackouts never cause mutual slow-mo.
+        // Observation starts at frame 60 (matching local_behind_), while engage still waits for frame 120.
+        if (p.behind_known || local_behind_) {
+            p.inferred_slow_intervals = 0u;
+            p.inferred_behind = false;
+        } else if (current_frame_ >= 60 && dt_s >= 0.15 && dt_s <= 1.0) {
             const bool rx_live =
                 (p.last_rx_us != 0u && now_us >= p.last_rx_us && (now_us - p.last_rx_us) <= 100'000ull);
             const bool advancing =
@@ -1345,7 +1355,7 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
                     : (wall_gap >= std::max<int32_t>(3, cfg_.max_rollback - 3));
             const bool peer_recovering =
                 (pfps >= (nominal_fps - 2.0)) ||
-                (p.advantage.count > 0 && p.advantage.average() < -0.5f);
+                (!following_peer_ && p.advantage.count > 0 && p.advantage.average() < -0.5f);
             const bool steady_slow = rx_live && advancing && pfps >= 15.0 && pfps <= (nominal_fps - 2.5);
             if (peer_recovering) {
                 p.observed_fps_ema = (p.observed_fps_ema > 0.0) ? (p.observed_fps_ema * 0.5 + pfps * 0.5) : pfps;
@@ -1363,12 +1373,8 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
                     if (p.inferred_slow_intervals == 0u) p.inferred_behind = false;
                 }
             } else if (!ahead_of_peer && !p.inferred_behind) {
-                p.inferred_slow_intervals =
-                    (p.inferred_slow_intervals >= 2u) ? static_cast<uint8_t>(p.inferred_slow_intervals - 2u) : 0u;
+                p.inferred_slow_intervals = 0u;
             }
-        } else if (local_behind_) {
-            p.inferred_slow_intervals = 0u;
-            p.inferred_behind = false;
         }
 
         if (p.inferred_behind) {
@@ -1461,9 +1467,10 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
         } else if (std::isfinite(min_hint_fps) && min_hint_fps > 0.0) {
             peer_fps_ = std::clamp(min_hint_fps, nominal_fps * kFollowMinSpeed, nominal_fps);
         }
-        // Seed initial follow_speed_ directly to the slow peer's measured speed on engage
-        // so we immediately break off the rollback wall without overshooting.
-        follow_speed_ = (peer_fps_ > 0.0) ? std::clamp(peer_fps_ / nominal_fps, kFollowMinSpeed, 1.0) : 1.0;
+        // Start smooth ramp from 1.0 (BrawlOnline GameplaySession.cpp:7616) rather than snapping
+        // instantaneously to peer_fps / nominal_fps so engage is non-jarring and audio glides smoothly.
+        follow_speed_ = 1.0;
+        discrete_catchup_remaining_ = 0;
     }
 
     if (frames <= 0.0 && last_step_stalled_ && effective_peer_behind && !just_engaged && follow_speed_ < 0.99) {
@@ -1476,7 +1483,7 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
     const double peer_speed =
         effective_peer_behind ? std::clamp(peer_fps_ / nominal_fps, kFollowMinSpeed, 1.0) : 1.0;
     const double want = effective_peer_behind
-                            ? (peer_speed - std::clamp(effective_over, -1.5, 4.0) * kFollowCloseRate)
+                            ? (peer_speed - std::clamp(effective_over, -1.0, 3.0) * kFollowCloseRate)
                             : 1.0;
     const double up_step = effective_peer_behind ? kFollowMaxStep : 0.10;
     const double down_step = kFollowMaxStep;
@@ -1515,12 +1522,13 @@ float RollbackSession::continuous_local_frame(uint64_t now_us) const noexcept {
         return static_cast<float>(current_frame_);
     }
     const float base = static_cast<float>(current_frame_ - 1);
-    if (now_us <= last_frame_step_us_) {
-        return base;
-    }
     const double period_us = (cfg_.nominal_frame_period_us == 16683u)
                                  ? kNtscFramePeriodUs
                                  : static_cast<double>(cfg_.nominal_frame_period_us);
+    if (now_us < last_frame_step_us_) {
+        const float back = static_cast<float>(static_cast<double>(last_frame_step_us_ - now_us) / period_us);
+        return std::max(0.0f, base - std::clamp(back, 0.0f, 2.0f));
+    }
     const float frac = static_cast<float>(static_cast<double>(now_us - last_frame_step_us_) / period_us);
     return base + std::clamp(frac, 0.0f, 1.5f);
 }
@@ -3022,7 +3030,8 @@ int32_t RollbackSession::recommended_pace_delta_us() const noexcept {
     const float ahead = frames_ahead();
 
     // Measure worst active peer jitter (from both pong jitter_ms and AdvantageWindow MAD spread)
-    // to widen deadband gently on jittery WiFi without exceeding +/-0.15f convergence bounds.
+    // to widen the steady-state deadband smoothly up to BrawlOnline's +8 ms (+0.48f) on jittery WAN links
+    // while keeping clean LAN links tightly locked inside +/-0.15f.
     float worst_jitter_frames = 0.0f;
     for (int i = 0; i < cfg_.num_players; ++i) {
         if (i == cfg_.local_slot) continue;
@@ -3032,58 +3041,46 @@ int32_t RollbackSession::recommended_pace_delta_us() const noexcept {
         worst_jitter_frames = std::max(worst_jitter_frames, std::max(pong_jf, p.advantage.spread()));
     }
 
-    // Smooth drift controller:
-    // - Startup window (frames 0..120): rapid proportional ramp up to +/-1500 us/f
-    //   so initial launch phase skew converges cleanly without stalling.
-    // - Steady state (frame > 120): jitter-adaptive hysteresis deadband keeping peers locked
-    //   tightly inside 0.0 +/- 0.15f while preventing oscillation/micro-stalls on WiFi jitter.
-    //   Caps normal drift pacing to -0.5% (+83 us/f) / +1.0% (-167 us/f), smoothly escalating
-    //   beyond the hitch knee (up to +/-1500 us/f).
-    const float excess_jitter = std::max(0.0f, worst_jitter_frames - 0.25f);
-    const float jitter_pad = std::clamp(excess_jitter * 0.08f, 0.0f, 0.04f);
-    const float neg_deadband = 0.015f + jitter_pad; // [0.015 .. 0.055]
-    const float pos_deadband = 0.12f + jitter_pad;  // [0.120 .. 0.160]
-    constexpr float kSteadyMaxSlowUs = 83.0f;      // -0.5% of 16683 us
-    constexpr float kSteadyMaxFastUs = 167.0f;     // +1.0% of 16683 us
-    constexpr float kMaxDeltaUs = 1500.0f;
+    // BrawlOnline / Slippi battle-tested drift controller (GameplaySession.cpp:7504-7665):
+    // - Startup window (frames 0..120): smooth proportional alignment up to +/-500 us/f
+    //   (working alongside HardTimeSync for large startup skew without audio drag).
+    // - Steady state (frame > 120): strictly hard-capped at -0.5% (+83 us/f = 59.64 FPS)
+    //   and +1.0% (-167 us/f = 60.54 FPS). Transient network lag, jitter, packet loss, and
+    //   ping spikes are absorbed cleanly by rollback at steady 59.94 FPS rather than braking
+    //   to 55 FPS or yoyoing into 66 FPS catch-up bursts.
+    constexpr float kSteadyMaxSlowUs = 83.0f;      // -0.5% of 16683 us (MAX_SLOW_DOWN = 0.005)
+    constexpr float kSteadyMaxFastUs = 167.0f;     // +1.0% of 16683 us (MAX_SPEED_UP  = 0.010)
+    constexpr float kStartupMaxDeltaUs = 500.0f;   // +/-3.0% during 3..2..1..GO! startup only
 
     if (current_frame_ <= 120) {
         constexpr float kStartupDeadband = 0.05f;
-        constexpr float kStartupGainUs = 1000.0f;
+        constexpr float kStartupGainUs = 600.0f;
         if (ahead > kStartupDeadband) {
-            const float us = std::clamp((ahead - kStartupDeadband) * kStartupGainUs, 0.0f, kMaxDeltaUs);
+            const float us = std::clamp((ahead - kStartupDeadband) * kStartupGainUs, 0.0f, kStartupMaxDeltaUs);
             return static_cast<int32_t>(std::lround(us));
         }
         if (ahead < -kStartupDeadband && !last_step_stalled_) {
-            const float us = std::clamp(((-ahead) - kStartupDeadband) * kStartupGainUs, 0.0f, kMaxDeltaUs);
+            const float us = std::clamp(((-ahead) - kStartupDeadband) * kStartupGainUs, 0.0f, kStartupMaxDeltaUs);
             return -static_cast<int32_t>(std::lround(us));
         }
         return 0;
     }
 
+    const float excess_jitter = std::max(0.0f, worst_jitter_frames - 0.25f);
+    const float neg_deadband = 0.015f + std::clamp(excess_jitter * 0.15f, 0.0f, 0.10f); // [0.015 .. 0.115]
+    const float pos_deadband = 0.12f + std::clamp(excess_jitter * 0.60f, 0.0f, 0.36f);  // [0.120 .. 0.480]
+
     if (ahead > pos_deadband) {
-        constexpr float kPosHitchKnee = 0.85f;
-        const float gentle_gain = (worst_jitter_frames > 0.45f) ? 450.0f : 800.0f;
-        float us = 0.0f;
-        if (ahead <= kPosHitchKnee) {
-            us = std::clamp((ahead - pos_deadband) * gentle_gain, 0.0f, kSteadyMaxSlowUs);
-        } else {
-            us = std::clamp(kSteadyMaxSlowUs + (ahead - kPosHitchKnee) * 1000.0f,
-                            kSteadyMaxSlowUs, kMaxDeltaUs);
-        }
+        // Clean links converge crystal clock skew tightly (< 0.15f); jittery links use
+        // BrawlOnline's gentle 3-frame window slope. Hard-capped at +83 us/f (-0.5%).
+        const float gain = (worst_jitter_frames > 0.45f) ? (kSteadyMaxSlowUs / 3.0f) : 800.0f;
+        const float us = std::clamp((ahead - pos_deadband) * gain, 0.0f, kSteadyMaxSlowUs);
         return static_cast<int32_t>(std::lround(us));
     }
     if (ahead < -neg_deadband && !last_step_stalled_) {
-        constexpr float kNegHitchKnee = 0.70f;
         const float behind = -ahead;
-        const float gentle_gain = (worst_jitter_frames > 0.45f) ? 550.0f : 1000.0f;
-        float us = 0.0f;
-        if (behind <= kNegHitchKnee) {
-            us = std::clamp((behind - neg_deadband) * gentle_gain, 0.0f, kSteadyMaxFastUs);
-        } else {
-            us = std::clamp(kSteadyMaxFastUs + (behind - kNegHitchKnee) * 1200.0f,
-                            kSteadyMaxFastUs, kMaxDeltaUs);
-        }
+        const float gain = (worst_jitter_frames > 0.45f) ? (kSteadyMaxFastUs / 3.0f) : 1000.0f;
+        const float us = std::clamp((behind - neg_deadband) * gain, 0.0f, kSteadyMaxFastUs);
         return -static_cast<int32_t>(std::lround(us));
     }
     return 0;
@@ -3116,16 +3113,44 @@ int RollbackSession::recommended_hard_sync_stall_frames() noexcept {
 }
 
 bool RollbackSession::consume_discrete_catchup_frame() noexcept {
-    if (!cfg_.enable_time_sync || current_frame_ <= 120 || last_step_stalled_ || local_behind_) return false;
-    const float ahead = frames_ahead();
-    if (ahead >= -0.6f) {
-        discrete_catchup_burst_count_ = 0;
+    if (!cfg_.enable_time_sync || current_frame_ <= 120 || last_step_stalled_ ||
+        local_behind_ || following_peer_ || any_peer_behind()) {
+        discrete_catchup_remaining_ = 0;
         return false;
     }
-    if (ahead < -1.6f && (current_frame_ - last_discrete_catchup_frame_) >= 5 &&
-        discrete_catchup_burst_count_ < 3) {
+    const float ahead = frames_ahead();
+    if (ahead >= -0.6f) {
+        discrete_catchup_remaining_ = 0;
+        return false;
+    }
+
+    // BrawlOnline UpdateTimeSync parity (GameplaySession.cpp:7649-7682):
+    // Arm a bounded catch-up batch (1..3 frames) only at TIME_SYNC_INTERVAL (30f = 500 ms),
+    // with a jitter-aware trigger threshold so Wi-Fi jitter spikes never trigger delay+catch-up hops.
+    constexpr int32_t kTimeSyncInterval = 30;
+    constexpr int32_t kAdvanceEvery = 5;
+    if (discrete_catchup_remaining_ <= 0 &&
+        (current_frame_ % kTimeSyncInterval) == 0 &&
+        current_frame_ != last_discrete_eval_frame_) {
+        last_discrete_eval_frame_ = current_frame_;
+        float worst_jitter_frames = 0.0f;
+        for (int i = 0; i < cfg_.num_players; ++i) {
+            if (i == cfg_.local_slot) continue;
+            const PeerState& p = storage_->peers[static_cast<size_t>(i)];
+            if (!p.active || p.disconnected) continue;
+            const float pong_jf = p.jitter_ms / 16.683333f;
+            worst_jitter_frames = std::max(worst_jitter_frames, std::max(pong_jf, p.advantage.spread()));
+        }
+        const float trigger_ahead = -1.6f - std::clamp(worst_jitter_frames * 0.25f, 0.0f, 0.4f);
+        if (ahead < trigger_ahead) {
+            const int batch = static_cast<int>(std::floor((-ahead) - 0.6f)) + 1;
+            discrete_catchup_remaining_ = std::clamp(batch, 1, 3);
+        }
+    }
+
+    if (discrete_catchup_remaining_ > 0 && (current_frame_ - last_discrete_catchup_frame_) >= kAdvanceEvery) {
         last_discrete_catchup_frame_ = current_frame_;
-        ++discrete_catchup_burst_count_;
+        --discrete_catchup_remaining_;
         return true;
     }
     return false;

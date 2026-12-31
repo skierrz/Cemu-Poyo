@@ -1238,6 +1238,108 @@ namespace
 		p1.Shutdown(true);
 		std::printf("[OK] Test397_PrepaidFalseAlarmFinishesPendingLiveWait\n");
 	}
+
+	// =========================================================================
+	// #421: Default zero blind holdRx deferral, prepaid rollback own_late
+	//       exclusion, inherited rollback overrun immunity, and audio slow-pace
+	//       threshold gating.
+	// =========================================================================
+	void Test421_NoBlindHoldRxDeferralAndPrepaidOwnLateIsolation()
+	{
+		constexpr uint64_t kBaseUs = 16683ull;
+
+		// 1. Inherited prior-frame rollback overrun debt must NOT mark a healthy 7 ms
+		//    follow-up live frame as own_late, whereas BOTH a 49 FPS (20.4 ms/f) and a
+		//    55 FPS (18.2 ms/f) genuine slow PC MUST still be detected as own_late.
+		{
+			const uint64_t scheduledDueUs = 1'000'000ull;
+			const uint64_t actualStartLateUs = scheduledDueUs + 12'000ull; // Started 12 ms late from prior rollback overrun
+			const uint64_t fastFinishUs = actualStartLateUs + 7'000ull;    // Healthy 7 ms live frame work
+			const uint64_t effectiveDue =
+				Rollback::ComputeEffectiveOwnLateDueUs(scheduledDueUs, actualStartLateUs, /*inheritedRollbackDebt=*/true);
+			W1_CHECK(effectiveDue == actualStartLateUs);
+			W1_CHECK(!Rollback::IsLocalFrameOwnLateUs(fastFinishUs, effectiveDue, kBaseUs, kBaseUs, false));
+
+			// Genuine 55 FPS slow PC (18.2 ms/f with NO prior rollback): frame 2 starts 1.5 ms past
+			// scheduledDueUs, so without rollback debt it accumulates against scheduledDueUs and flags ownLate!
+			const uint64_t slow55Due = scheduledDueUs + kBaseUs;
+			const uint64_t slow55Start = scheduledDueUs + 18'200ull;
+			const uint64_t slow55Finish = slow55Start + 18'200ull;
+			const uint64_t slow55EffDue =
+				Rollback::ComputeEffectiveOwnLateDueUs(slow55Due, slow55Start, /*inheritedRollbackDebt=*/false);
+			W1_CHECK(slow55EffDue == slow55Due);
+			W1_CHECK(Rollback::IsLocalFrameOwnLateUs(slow55Finish, slow55EffDue, kBaseUs, kBaseUs, false));
+
+			// Genuine 49 FPS slow PC (20.4 ms live work starting on schedule) MUST still flag ownLate!
+			const uint64_t slowStartUs = scheduledDueUs;
+			const uint64_t slowFinishUs = slowStartUs + 20'408ull;
+			const uint64_t slowEffDue =
+				Rollback::ComputeEffectiveOwnLateDueUs(scheduledDueUs, slowStartUs, /*inheritedRollbackDebt=*/false);
+			W1_CHECK(Rollback::IsLocalFrameOwnLateUs(slowFinishUs, slowEffDue, kBaseUs, kBaseUs, false));
+
+			// On-time prepaid rollback (prepaidResimFrames > 0, overran == false) MUST be excluded
+			// from own_late (BrawlOnline late_after_rollback parity), while false-alarm early wake
+			// (prepaidResimFrames == 0, overran == false) preserves normal own_late detection.
+			W1_CHECK(Rollback::ShouldExcludePrepaidFromOwnLate(/*overran=*/false, /*prepaidResimFrames=*/2u));
+			W1_CHECK(Rollback::ShouldExcludePrepaidFromOwnLate(/*overran=*/true, /*prepaidResimFrames=*/0u));
+			W1_CHECK(!Rollback::ShouldExcludePrepaidFromOwnLate(/*overran=*/false, /*prepaidResimFrames=*/0u));
+		}
+
+		// 2. Host audio slow-pace rate gating: stays strictly 1.0x for fast-vs-fast or minor
+		//    <3% engage ripples, and smoothly tracks confirmed slow-PC follow or slow local PC (<0.97x).
+		{
+			W1_CHECK(Rollback::ResolveHostAudioSlowPaceRate(false, 1.0, false, 59.94, kBaseUs) == 1.0);
+			W1_CHECK(Rollback::ResolveHostAudioSlowPaceRate(true, 0.985, false, 59.94, kBaseUs) == 1.0);
+			W1_CHECK(std::fabs(Rollback::ResolveHostAudioSlowPaceRate(true, 0.82, false, 59.94, kBaseUs) - 0.82) < 1e-9);
+			const double local49 = Rollback::ResolveHostAudioSlowPaceRate(false, 1.0, true, 49.0, kBaseUs);
+			W1_CHECK(local49 >= 0.80 && local49 <= 0.84);
+			// Hostile NaN/negative inputs safely resolve to 1.0.
+			W1_CHECK(Rollback::ResolveHostAudioSlowPaceRate(true, std::numeric_limits<double>::quiet_NaN(), false, 59.94, kBaseUs) == 1.0);
+			W1_CHECK(Rollback::ResolveHostAudioSlowPaceRate(true, -1.0, false, 59.94, kBaseUs) == 1.0);
+		}
+
+		// 3. Default WiiuNetAdapter (WITHOUT calling SetDeferLateRxMsOverride(0.0)) must NOT
+		//    engage blind holdRx deferral: late packets must arrive immediately for PacedSleepLead
+		//    with holdRxDefers == 0!
+		const int startFail = g_failures;
+		Rollback::WiiuNetAdapter p0;
+		Rollback::WiiuNetAdapter p1;
+		W1_CHECK(OpenAndHandshakePair(p0, p1, /*localDelay=*/1, /*enableEarlyInputs=*/false, /*periodUs=*/16683u));
+		if (g_failures == startFail)
+		{
+			auto okLoad = [](int32_t) -> bool { return true; };
+			std::vector<Rollback::WiiuNetAdvanceOp> ops0;
+			std::vector<Rollback::WiiuNetAdvanceOp> ops1;
+			const Rollback::PadInput neutral = MakeGcPadInput(0u);
+			const uint64_t tStart = Rollback::WiiuNetAdapter::NowUs();
+			for (int f = 0; f <= 1; ++f)
+			{
+				const uint64_t now = tStart + static_cast<uint64_t>(f) * 1000ull;
+				W1_CHECK(p0.StepSession(neutral, now, okLoad, ops0, false));
+				W1_CHECK(p1.StepSession(neutral, now, okLoad, ops1, false));
+			}
+			for (int f = 2; f <= 4; ++f)
+				W1_CHECK(p0.StepSession(neutral, Rollback::WiiuNetAdapter::NowUs(), okLoad, ops0, false));
+			for (int f = 2; f <= 3; ++f)
+			{
+				const uint64_t now = Rollback::WiiuNetAdapter::NowUs();
+				p1.PollNetwork(now, false);
+				W1_CHECK(p1.StepSession(MakeGcPadInput(GameCube::BTN_B), now, okLoad, ops1, false));
+			}
+
+			// Default configuration: PaceAndSampleSubframe must trigger PacedSleepLead directly
+			// without deferring incoming packets into holdRx!
+			p0.PaceAndSampleSubframe(5, nullptr);
+			W1_CHECK(p0.IsPrepaidRollbackPending());
+			W1_CHECK(!p0.HoldRxActive());
+			W1_CHECK(p0.DeferredRxCount() == 0u);
+			W1_CHECK(p0.PerfSnapshot().holdRxDefers == 0u);
+
+			p0.Shutdown(true);
+			p1.Shutdown(true);
+		}
+		std::printf("[OK] Test421_NoBlindHoldRxDeferralAndPrepaidOwnLateIsolation\n");
+	}
 } // namespace
 
 int main()
@@ -1250,6 +1352,7 @@ int main()
 	Test324_PrepaidAnchorSteady5994CadenceAndRollbackPerf();
 	Test397_StaleFrameDueClearedAcrossStallBypassAndSessionReset();
 	Test397_PrepaidFalseAlarmFinishesPendingLiveWait();
+	Test421_NoBlindHoldRxDeferralAndPrepaidOwnLateIsolation();
 
 	if (g_failures > 0)
 	{

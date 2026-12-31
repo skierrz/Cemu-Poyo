@@ -206,6 +206,19 @@ namespace Rollback
 		}
 
 		std::atomic<double> g_lastAudioSlowPaceRate{1.0};
+		std::atomic<bool> g_lastAudioOnlineRollbackMode{false};
+
+		void SyncHostAudioOnlineRollbackMode(bool active)
+		{
+			const bool prev = g_lastAudioOnlineRollbackMode.exchange(active, std::memory_order_acq_rel);
+			if (prev == active)
+				return;
+			std::shared_lock<std::shared_mutex> audioLock(g_audioMutex);
+			if (g_tvAudio)
+				g_tvAudio->SetOnlineRollbackMode(active);
+			if (g_padAudio)
+				g_padAudio->SetOnlineRollbackMode(active);
+		}
 
 		void SyncHostAudioSlowPaceRate(double rate)
 		{
@@ -2512,6 +2525,7 @@ namespace Rollback
 		g_net.CancelPreMatchAsync();
 		if (g_audioClockPacer.IsInitialized())
 			g_audioClockPacer.Disarm();
+		SyncHostAudioOnlineRollbackMode(false);
 		SyncHostAudioSlowPaceRate(1.0);
 		nsyshid::GameCubeAdapterDevice::StopAllHostRumble();
 		g_prevRenderedHostMarker = 0;
@@ -2699,6 +2713,7 @@ namespace Rollback
 			return false;
 
 		g_audioClockPacer.Disarm();
+		SyncHostAudioOnlineRollbackMode(false);
 		SyncHostAudioSlowPaceRate(1.0);
 		ResetReplayHostAudioMute();
 		NotifyHostAudioTransitionFade();
@@ -2806,6 +2821,7 @@ namespace Rollback
 
 	bool EngageGameplayMatchRollback(int32_t coreIndex, bool startNetSession)
 	{
+		SyncHostAudioOnlineRollbackMode(startNetSession);
 		SyncHostAudioSlowPaceRate(1.0);
 		NotifyHostAudioTransitionFade();
 		TCL::Rollback_WaitGpuIdle();
@@ -2870,6 +2886,7 @@ namespace Rollback
 			}
 			if (cowPages == 0)
 			{
+				SyncHostAudioOnlineRollbackMode(false);
 				OnlinePlugin::OnRollbackMatchEnd();
 				return false;
 			}
@@ -2907,6 +2924,7 @@ namespace Rollback
 			SetCurrentFrameDueNs(0LL);
 			if (!g_net.StartSession(ramHash0, thrHash0))
 			{
+				SyncHostAudioOnlineRollbackMode(false);
 				OnlinePlugin::OnRollbackMatchEnd();
 				g_cow.Shutdown();
 				return false;
@@ -3046,6 +3064,7 @@ namespace Rollback
 				g_audioClockPacer.FenceOverrides());
 			g_audioClockPacer.Disarm();
 		}
+		SyncHostAudioOnlineRollbackMode(false);
 		SyncHostAudioSlowPaceRate(1.0);
 		ResetReplayHostAudioMute();
 		NotifyHostAudioTransitionFade();
@@ -4663,12 +4682,12 @@ namespace Rollback
 				g_hasActiveNetOp && g_activeNetOp.rollingBack && (g_net.GetLiveStallMs() > 0u);
 			if (!endedOnStalledResimOnly)
 			{
-#if defined(ENABLE_4GLORY_PLUGIN)
-				SyncHostAudioSlowPaceRate(WiiuNetAdapter::ActiveSlowPaceRate());
-#endif
 				g_net.PaceAndSampleSubframe(nextLocalIdx, [&](double phase) {
 					return SampleLocalNetInput(curLocalIdx, phase);
 				});
+#if defined(ENABLE_4GLORY_PLUGIN)
+				SyncHostAudioSlowPaceRate(WiiuNetAdapter::ActiveSlowPaceRate());
+#endif
 			}
 			else
 			{

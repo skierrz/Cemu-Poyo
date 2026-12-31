@@ -508,6 +508,7 @@ public:
     double recommended_speed_scale() const noexcept;
     bool following_peer() const noexcept { return following_peer_; }
     bool local_behind() const noexcept { return local_behind_; }
+    double local_estimated_fps() const noexcept { return local_estimated_fps_; }
     bool any_peer_behind() const noexcept;
     double estimated_peer_fps() const noexcept { return peer_fps_; }
     QualityCause quality_cause() const noexcept;
@@ -768,8 +769,9 @@ private:
     uint64_t last_tick_network_us_ = 0;
     bool last_step_stalled_ = false;
     int32_t last_hard_sync_frame_ = -1;
+    int32_t last_discrete_eval_frame_ = -1;
     int32_t last_discrete_catchup_frame_ = -100;
-    int discrete_catchup_burst_count_ = 0;
+    int discrete_catchup_remaining_ = 0;
     uint32_t tx_seq_ = 0;
 
     bool following_peer_ = false;
@@ -781,6 +783,7 @@ private:
     uint64_t follow_prev_us_ = 0;
     int follow_release_count_ = 0;
     double peer_fps_ = 0.0;
+    double local_estimated_fps_ = 0.0;
     uint64_t own_late_frames_ = 0;
     uint64_t followed_frames_ = 0;
     bool local_behind_ = false;

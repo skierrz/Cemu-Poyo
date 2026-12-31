@@ -1075,9 +1075,11 @@ namespace Rollback
 			m_perf.Reset();
 			m_emaResimUs = 1500.0;
 			m_nextFrameWallUs = nowUs;
+			m_lastLiveFrameStartUs = nowUs;
 			m_prevFrameNominalPeriodUs = m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683ull;
 			m_prevFrameHadSchedule = false;
 			m_prevFrameRollbackOrStall = false;
+			m_liveFrameInheritedOverrun = false;
 			m_cachedWireMode.store(static_cast<uint8_t>(m_cfg.mode), std::memory_order_release);
 			m_cachedGcMode.store(m_cfg.gcMode, std::memory_order_release);
 			m_cachedPeriodUs.store(m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683u, std::memory_order_release);
@@ -2073,6 +2075,7 @@ namespace Rollback
 		if (!isDisconnected && m_stallStartUs.load(std::memory_order_acquire) != 0u)
 		{
 			m_prevFrameRollbackOrStall = true;
+			m_liveFrameInheritedOverrun = false;
 			m_prevFrameHadSchedule = false;
 			m_holdRxActive = false;
 			PollNetwork(NowUs(), /*holdRx=*/false);
@@ -2109,6 +2112,7 @@ namespace Rollback
 			int32_t livePaceDeltaUs = 0;
 			bool followingNow = false;
 			double speedScaleNow = 1.0;
+			double audioSlowRate = 1.0;
 			{
 				std::lock_guard ioLk(m_ioMtx);
 				if (resimBurstUs > 0ull)
@@ -2118,14 +2122,17 @@ namespace Rollback
 					livePaceDeltaUs = m_session.recommended_pace_delta_us();
 					followingNow = m_session.following_peer();
 					speedScaleNow = followingNow ? std::clamp(m_session.recommended_speed_scale(), 0.50, 1.0) : 1.0;
+					audioSlowRate = ResolveHostAudioSlowPaceRate(
+						followingNow, speedScaleNow, m_session.local_behind(), m_session.local_estimated_fps(), baseUs);
 					m_perf.ObserveFramesAhead(m_session.stats().frames_ahead);
 				}
 			}
-			g_activeSlowPaceRate.store(speedScaleNow, std::memory_order_release);
+			g_activeSlowPaceRate.store(audioSlowRate, std::memory_order_release);
 
 			const PrepaidDeferredRecovery rec = ResolvePrepaidDeferredDueUs(
 				nowUs, m_pendingLiveDueUs, baseUs, m_pendingLivePaceDeltaUs, livePaceDeltaUs);
-			if (m_prepaidResimFrames > 0u)
+			const uint32_t executedPrepaidFrames = m_prepaidResimFrames;
+			if (executedPrepaidFrames > 0u)
 			{
 				std::lock_guard ioLk(m_ioMtx);
 				m_perf.NotePrepaidBurst(rec.overran, rec.severeClamp);
@@ -2143,7 +2150,8 @@ namespace Rollback
 			scheduledPaceDeltaUs = livePaceDeltaUs;
 			m_prevFrameNominalPeriodUs = preservedPeriod;
 			m_prevFrameHadSchedule = true;
-			m_prevFrameRollbackOrStall = rec.overran;
+			m_prevFrameRollbackOrStall = ShouldExcludePrepaidFromOwnLate(rec.overran, executedPrepaidFrames);
+			m_liveFrameInheritedOverrun = false;
 			m_holdRxActive = false;
 		}
 		else
@@ -2156,19 +2164,25 @@ namespace Rollback
 			bool discreteCatchup = false;
 			bool followingNow = false;
 			double speedScaleNow = 1.0;
+			double audioSlowRate = 1.0;
 			int32_t paceDeltaUs = 0;
 			int32_t entryCurrentFrame = 0;
 			bool entryNeedLatch = false;
+			bool prevWasRollbackOrStall = false;
 			{
 				std::lock_guard ioLk(m_ioMtx);
 				entryCurrentFrame = m_session.current_frame();
+				prevWasRollbackOrStall = m_prevFrameRollbackOrStall;
 				if (!isDisconnected && m_prevFrameHadSchedule && entryCurrentFrame > 0)
 				{
+					const uint64_t effectiveDueUs = ComputeEffectiveOwnLateDueUs(
+						m_nextFrameWallUs, m_lastLiveFrameStartUs, m_liveFrameInheritedOverrun);
 					const bool ownLate = IsLocalFrameOwnLateUs(
-						nowEntryUs, m_nextFrameWallUs, m_prevFrameNominalPeriodUs, baseUs, m_prevFrameRollbackOrStall);
+						nowEntryUs, effectiveDueUs, m_prevFrameNominalPeriodUs, baseUs, m_prevFrameRollbackOrStall);
 					m_session.note_local_frame_timing(ownLate, nowEntryUs);
 				}
 				m_prevFrameRollbackOrStall = false;
+				m_liveFrameInheritedOverrun = false;
 
 				// Drain any tail-deferred RX packets immediately at the start of the sleep slack
 				// so PacedSleepLead can pre-pay their rollback before the next frame deadline.
@@ -2180,6 +2194,10 @@ namespace Rollback
 				discreteCatchup = !isDisconnected && (hardStallFrames <= 0) && m_session.consume_discrete_catchup_frame();
 				followingNow = !isDisconnected && m_session.following_peer();
 				speedScaleNow = followingNow ? std::clamp(m_session.recommended_speed_scale(), 0.50, 1.0) : 1.0;
+				audioSlowRate = isDisconnected
+					? 1.0
+					: ResolveHostAudioSlowPaceRate(
+						followingNow, speedScaleNow, m_session.local_behind(), m_session.local_estimated_fps(), baseUs);
 				paceDeltaUs = isDisconnected ? 0 : m_session.recommended_pace_delta_us();
 				entryCurrentFrame = m_session.current_frame();
 				if (!isDisconnected)
@@ -2194,7 +2212,7 @@ namespace Rollback
 			if (entryNeedLatch)
 				LatchLoopWatchStallState(nowEntryUs);
 
-			g_activeSlowPaceRate.store(speedScaleNow, std::memory_order_release);
+			g_activeSlowPaceRate.store(audioSlowRate, std::memory_order_release);
 			scheduledPaceDeltaUs = paceDeltaUs;
 			periodUs = isDisconnected
 				? baseUs
@@ -2212,8 +2230,10 @@ namespace Rollback
 				if (!m_disconnected.load(std::memory_order_acquire))
 					PollNetwork(now, /*holdRx=*/false);
 				m_nextFrameWallUs = now;
+				m_lastLiveFrameStartUs = now;
 				m_prevFrameHadSchedule = false;
 				m_prevFrameRollbackOrStall = true;
+				m_liveFrameInheritedOverrun = false;
 				Rollback::SetCurrentFrameDueNs(static_cast<int64_t>(m_nextFrameWallUs) * 1000LL);
 				return;
 			}
@@ -2232,6 +2252,7 @@ namespace Rollback
 			{
 				m_nextFrameWallUs = now0;
 			}
+			m_liveFrameInheritedOverrun = prevWasRollbackOrStall && (now0 > m_nextFrameWallUs);
 			m_prevFrameNominalPeriodUs = periodUs;
 			m_prevFrameHadSchedule = true;
 			allowPrepaidRollback = !isDisconnected && (entryCurrentFrame > 0);
@@ -2338,6 +2359,7 @@ namespace Rollback
 			if (m_deferredRxCount == 0u)
 				m_holdRxActive = false;
 		}
+		m_lastLiveFrameStartUs = NowUs();
 		Rollback::SetCurrentFrameDueNs(static_cast<int64_t>(m_nextFrameWallUs) * 1000LL);
 	}
 
@@ -2504,10 +2526,12 @@ namespace Rollback
 				return false;
 			}
 			m_nextFrameWallUs = doneUs;
+			m_lastLiveFrameStartUs = doneUs;
 			Rollback::SetCurrentFrameDueNs(static_cast<int64_t>(doneUs) * 1000LL);
 			m_prevFrameNominalPeriodUs = m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683ull;
 			m_prevFrameHadSchedule = false;
 			m_prevFrameRollbackOrStall = false;
+			m_liveFrameInheritedOverrun = false;
 			{
 				std::lock_guard ioLk(m_ioMtx);
 				m_frame0BarrierDoneUs = doneUs;
@@ -2618,6 +2642,7 @@ namespace Rollback
 			ClearStallStart(lastCurUs);
 			// Reset pacing baseline after a network stall so the remote wait never counts as own_late.
 			m_nextFrameWallUs = lastCurUs;
+			m_lastLiveFrameStartUs = lastCurUs;
 			Rollback::SetCurrentFrameDueNs(static_cast<int64_t>(lastCurUs) * 1000LL);
 			m_prevFrameHadSchedule = false;
 		}
@@ -2868,9 +2893,11 @@ namespace Rollback
 			m_lastLiveFrameBoundaryUs = 0u;
 			m_perf.Reset();
 			m_nextFrameWallUs = nowUs;
+			m_lastLiveFrameStartUs = nowUs;
 			m_prevFrameNominalPeriodUs = m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683ull;
 			m_prevFrameHadSchedule = false;
 			m_prevFrameRollbackOrStall = false;
+			m_liveFrameInheritedOverrun = false;
 			m_lastPollNetworkUs = nowUs;
 			m_cachedWireMode.store(static_cast<uint8_t>(m_cfg.mode), std::memory_order_release);
 			m_cachedGcMode.store(m_cfg.gcMode, std::memory_order_release);
@@ -3276,9 +3303,11 @@ namespace Rollback
 		{
 			std::lock_guard ioLk(m_ioMtx);
 			m_nextFrameWallUs = nowUs;
+			m_lastLiveFrameStartUs = nowUs;
 			m_prevFrameNominalPeriodUs = m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683ull;
 			m_prevFrameHadSchedule = false;
 			m_prevFrameRollbackOrStall = false;
+			m_liveFrameInheritedOverrun = false;
 			m_frame0BarrierPending = true;
 			m_inFrame0Barrier = false;
 			m_frame0BarrierCompleted = false;

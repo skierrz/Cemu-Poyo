@@ -893,6 +893,57 @@ namespace Rollback
 		return (nowEntryUs > targetDue) && ((nowEntryUs - targetDue) > lateMarginUs);
 	}
 
+	// Anchors own_late evaluation to the actual wall start of the live frame ONLY when the
+	// frame started late because of prior-frame rollback/stall overrun debt (so a healthy
+	// 6 ms follow-up frame on a fast PC is never marked own_late, while a genuine 55-57 FPS
+	// slow PC still accumulates against its anchored scheduledDueUs and triggers own_late).
+	inline constexpr uint64_t ComputeEffectiveOwnLateDueUs(uint64_t scheduledDueUs,
+	                                                       uint64_t actualFrameStartUs,
+	                                                       bool inheritedRollbackDebt) noexcept
+	{
+		return (inheritedRollbackDebt && actualFrameStartUs > scheduledDueUs)
+			? actualFrameStartUs
+			: scheduledDueUs;
+	}
+
+	// Any frame preceded by an actual prepaid rollback (or an overrun) is excluded from own_late
+	// (matching BrawlOnline GameplaySession.cpp late_after_rollback), while a false-alarm early
+	// wake with zero executed resim frames preserves normal own_late detection.
+	inline constexpr bool ShouldExcludePrepaidFromOwnLate(bool overran,
+	                                                      uint32_t prepaidResimFrames) noexcept
+	{
+		return overran || (prepaidResimFrames > 0u);
+	}
+
+	// Host audio slow-pace rate resolver: only engages slow-pace audio rate-matching when
+	// confirmed peer_follow or confirmed local_behind is genuinely below 0.97x (< 58.1 FPS),
+	// keeping fast-vs-fast matches under network lag strictly at 1.0x (zero slow-mo pitch drop).
+	inline constexpr double kHostAudioSlowPaceEngageThreshold = 0.97;
+
+	inline double ResolveHostAudioSlowPaceRate(bool followingPeer,
+	                                           double followSpeedScale,
+	                                           bool localBehind,
+	                                           double localEstimatedFps,
+	                                           uint64_t baseUs = 16683ull) noexcept
+	{
+		if (followingPeer && std::isfinite(followSpeedScale) && followSpeedScale > 0.0 &&
+		    followSpeedScale < kHostAudioSlowPaceEngageThreshold)
+		{
+			return std::clamp(followSpeedScale, 0.50, 1.0);
+		}
+		if (localBehind && std::isfinite(localEstimatedFps) && localEstimatedFps > 0.0)
+		{
+			const double periodS = static_cast<double>((baseUs > 0ull) ? baseUs : 16683ull) / 1e6;
+			const double localScale = localEstimatedFps * periodS;
+			if (std::isfinite(localScale) && localScale > 0.0 &&
+			    localScale < kHostAudioSlowPaceEngageThreshold)
+			{
+				return std::clamp(localScale, 0.50, 1.0);
+			}
+		}
+		return 1.0;
+	}
+
 	// Unified frame pacing period calculator for WiiuNetAdapter::PaceAndSampleSubframe:
 	// handles startup HardTimeSync stalls (frames 1..120), discrete catch-up frames,
 	// peer_follow speed scaling (1.0 / speedScale), and steady-state EMA drift delta.
@@ -1675,12 +1726,17 @@ namespace Rollback
 		RollbackPerfTracker m_perf{};
 		double m_emaResimUs = 1500.0;
 		double m_emaBurstMs = 5.5;
-		double m_deferLateRxMsOverride = -1.0;
+		// Match BrawlOnline: process incoming confirmed inputs immediately and let PacedSleepLead
+		// pre-pay rollbacks across the full sleep window instead of blindly deferring 50-60% of
+		// packets by a full frame. Opt-in override via SetDeferLateRxMsOverride() remains for tests.
+		double m_deferLateRxMsOverride = 0.0;
 
 		uint64_t m_nextFrameWallUs = 0u;
+		uint64_t m_lastLiveFrameStartUs = 0u;
 		uint64_t m_prevFrameNominalPeriodUs = 16683ull;
 		bool m_prevFrameHadSchedule = false;
 		bool m_prevFrameRollbackOrStall = false;
+		bool m_liveFrameInheritedOverrun = false;
 		bool m_prevFrameRolledBack = false;
 		uint64_t m_framesSimulated = 0u;
 		bool m_frame0BarrierPending = false;
