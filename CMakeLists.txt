@@ -575,6 +575,24 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 	endif()
 	add_test(NAME CemuForGloryChatUi COMMAND CemuForGloryChatUiTest)
 
+	add_executable(CemuForGloryInputDisplayTest
+		tests/forglory_input_display_test.cpp
+		src/Cafe/Online/ForGlory/ForGloryInputDisplayUi.cpp
+		$<TARGET_OBJECTS:CemuTestImguiObj>
+	)
+	target_compile_definitions(CemuForGloryInputDisplayTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_include_directories(CemuForGloryInputDisplayTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/dependencies/imgui
+	)
+	target_link_libraries(CemuForGloryInputDisplayTest PRIVATE
+		smash4_online::core
+	)
+	if(MSVC)
+		set_property(TARGET CemuForGloryInputDisplayTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuForGloryInputDisplay COMMAND CemuForGloryInputDisplayTest)
+
 	add_executable(CemuForGloryChatCryptoTest
 		tests/forglory_chat_crypto_test.cpp
 		src/Cafe/Online/ForGlory/ForGloryChatCrypto.cpp

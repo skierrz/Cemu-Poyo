@@ -5,7 +5,9 @@
 #include "Cafe/Online/Smash4/Smash4SpectateOverlay.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 #include "Cafe/Online/ForGlory/ForGloryOnlineChatUi.h"
+#include "Cafe/Rollback/Rollback.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGloryInputDisplayUi.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #endif
 
@@ -4008,6 +4010,14 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	RenderCssMultiModToggle(v, s4);
 
 	// 3. Practice queue pill, BrawlOnline-style in-match HUD player names & bottom-right peer wait OSD
+#if defined(ENABLE_4GLORY_PLUGIN)
+	{
+		const bool inputDispReplayOrSpectate =
+			Rollback::IsReplayPlaybackActive() || Smash4Spectate::IsEnabled() || s4.roomWatchActive;
+		ForGloryOnline::InputDisplayUi::Render(
+			v.gx, v.gy, v.gw, v.gh, dpiScale, inputDispReplayOrSpectate, v.small);
+	}
+#endif
 	RenderPracticeQueuePill(v, s4);
 	RenderMatchHudPlayerNames(v, s4);
 	RenderStageSelectCursors(v, s4);
