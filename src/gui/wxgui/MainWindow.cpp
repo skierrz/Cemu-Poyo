@@ -1591,16 +1591,22 @@ void MainWindow::OnKeyDown(wxKeyEvent& event)
 		}
 	}
 #if defined(__APPLE__)
-       // On macOS, allow Cmd+Q to quit the application
+       // On macOS, allow Cmd+Q to quit the application.
+       // Queue close asynchronously so m_render_canvas (whose MSW/NSEvent key handler invokes
+       // OnKeyDown) is never destroyed synchronously while still on the call stack (#451).
     if (event.CmdDown() && event.GetKeyCode() == 'Q')
     {
-        Close(true);
+        if (!m_isClosing)
+            wxQueueEvent(this, new wxCommandEvent(wxEVT_REQUEST_APP_CLOSE));
     }
 #else
-     // On Windows/Linux, only Alt+F4 is allowed for quitting
+     // On Windows/Linux, only Alt+F4 is allowed for quitting.
+     // Queue wxEVT_REQUEST_APP_CLOSE asynchronously so m_render_canvas::MSWHandleMessage
+     // (WM_SYSKEYDOWN VK_F4) unwinds cleanly before OnClose destroys the window (#451).
     if (event.AltDown() && event.GetKeyCode() == WXK_F4)
     {
-        Close(true);
+        if (!m_isClosing)
+            wxQueueEvent(this, new wxCommandEvent(wxEVT_REQUEST_APP_CLOSE));
     }
 #endif
     else
@@ -1775,14 +1781,43 @@ void MainWindow::DestroyCanvas()
 	}
 	if (m_render_canvas)
 	{
-		m_render_canvas->Destroy();
+		m_render_canvas->Unbind(wxEVT_MOTION, &MainWindow::OnMouseMove, this);
+		m_render_canvas->Unbind(wxEVT_MOUSEWHEEL, &MainWindow::OnMouseWheel, this);
+		m_render_canvas->Unbind(wxEVT_LEFT_DOWN, &MainWindow::OnMouseLeft, this);
+		m_render_canvas->Unbind(wxEVT_LEFT_UP, &MainWindow::OnMouseLeft, this);
+		m_render_canvas->Unbind(wxEVT_RIGHT_DOWN, &MainWindow::OnMouseRight, this);
+		m_render_canvas->Unbind(wxEVT_RIGHT_UP, &MainWindow::OnMouseRight, this);
+		m_render_canvas->Unbind(wxEVT_GESTURE_PAN, &MainWindow::OnGesturePan, this);
+		m_render_canvas->Unbind(wxEVT_KEY_UP, &MainWindow::OnKeyUp, this);
+		m_render_canvas->Unbind(wxEVT_KEY_DOWN, &MainWindow::OnKeyDown, this);
+		m_render_canvas->Unbind(wxEVT_CHAR, &MainWindow::OnChar, this);
+		if (m_isClosing)
+		{
+			// MainWindow::OnClose skips the close event so wxTopLevelWindow schedules MainWindow
+			// (and all child windows) on wxPendingDelete. Never synchronously delete child
+			// m_render_canvas while a child MSWHandleMessage frame may still be unwinding (#451).
+			m_render_canvas->Hide();
+		}
+		else
+		{
+			m_render_canvas->Destroy();
+		}
 		m_render_canvas = nullptr;
 	}
-    if(m_game_panel)
-    {
-        m_game_panel->Destroy();
-        m_game_panel = nullptr;
-    }
+	if (m_game_panel)
+	{
+		m_game_panel->Unbind(wxEVT_KEY_UP, &MainWindow::OnKeyUp, this);
+		m_game_panel->Unbind(wxEVT_CHAR, &MainWindow::OnChar, this);
+		if (m_isClosing)
+		{
+			m_game_panel->Hide();
+		}
+		else
+		{
+			m_game_panel->Destroy();
+		}
+		m_game_panel = nullptr;
+	}
 }
 
 void MainWindow::OnSizeEvent(wxSizeEvent& event)
@@ -1993,6 +2028,8 @@ bool MainWindow::IsMenuHidden() const
 
 void MainWindow::OnTimer(wxTimerEvent& event)
 {
+	if (m_isClosing)
+		return;
 	if(m_update_available.valid() && future_is_ready(m_update_available))
 	{
 		if(m_update_available.get())
@@ -2651,6 +2688,8 @@ void MainWindow::RequestAppClose()
 
 void MainWindow::OnRequestAppClose(wxCommandEvent&)
 {
+	if (m_isClosing)
+		return;
 	cemuLog_log(LogType::Force, "[MainWindow] OnRequestAppClose closing window cleanly");
 	Close(true);
 }

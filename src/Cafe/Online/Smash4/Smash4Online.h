@@ -670,7 +670,7 @@ namespace Smash4Online
 	{
 		if (resultEntered || isExactTie || endReason == kEndReasonNoContest)
 			return false;
-		if (endReason == kEndReasonSuddenDeathEvent)
+		if (!inSuddenDeath && endReason == kEndReasonSuddenDeathEvent)
 			return true;
 		if (inMeleeScene && !inSuddenDeath)
 		{
@@ -803,18 +803,15 @@ namespace Smash4Online
 		}
 
 		constexpr void on_finalize_winner(int32_t current_sim_frame,
-		                                  bool is_resimulating,
+		                                  bool /*is_resimulating*/,
 		                                  bool in_sudden_death = false) noexcept
 		{
-			if (match_result_committed)
+			if (match_result_committed || current_sim_frame < 0)
 				return;
-			if (!is_resimulating)
-			{
-				match_end_candidate_seen = true;
-				match_end_candidate_sim_frame = current_sim_frame;
-				if (in_sudden_death)
-					in_sudden_death_at_end = true;
-			}
+			match_end_candidate_seen = true;
+			match_end_candidate_sim_frame = current_sim_frame;
+			if (in_sudden_death)
+				in_sudden_death_at_end = true;
 		}
 
 		// Disarm any unconfirmed pre-Sudden-Death match-end candidate when BattleController

@@ -187,6 +187,45 @@ namespace
 		ES_CHECK(!reqRefresh.empty());
 		ES_CHECK(reqRefresh.find("if (m_game_list)") != std::string::npos || reqRefresh.find("if(m_game_list)") != std::string::npos);
 	}
+
+	void TestMainWindowAltF4AndDeferredCloseInvariants(const std::filesystem::path& repoRoot)
+	{
+		// #451: Pressing Alt+F4 while m_render_canvas has focus enters
+		// wxWindow::MSWHandleMessage(WM_SYSKEYDOWN, VK_F4) -> HandleKeyDown -> MainWindow::OnKeyDown.
+		// Calling synchronous Close(true) inside OnKeyDown runs MainWindow::OnClose -> DestroyCanvas()
+		// -> m_render_canvas->Destroy() (synchronous delete on a child wxWindow!) while
+		// m_render_canvas->MSWHandleMessage is still on the stack, causing a 0xc0000005 WRITE
+		// use-after-free at window.cpp:3283 (m_lastKeydownProcessed = processed) right after
+		// Poyo and Smash4Online have cleanly shut down.
+		const std::string mwSrc = ReadWholeFile(repoRoot / "src/gui/wxgui/MainWindow.cpp");
+		ES_CHECK(!mwSrc.empty());
+
+		// 1. MainWindow::OnKeyDown MUST queue wxEVT_REQUEST_APP_CLOSE asynchronously instead of
+		//    calling synchronous Close(...) while child m_render_canvas::MSWHandleMessage is live.
+		const std::string onKeyDown = ExtractFunctionBody(mwSrc, "void MainWindow::OnKeyDown(");
+		ES_CHECK(!onKeyDown.empty());
+		ES_CHECK(onKeyDown.find("Close(") == std::string::npos);
+		ES_CHECK(onKeyDown.find("wxEVT_REQUEST_APP_CLOSE") != std::string::npos);
+
+		// 2. MainWindow::DestroyCanvas MUST NOT synchronously call m_render_canvas->Destroy() or
+		//    m_game_panel->Destroy() while m_isClosing is true (OnClose already calls event.Skip(),
+		//    so wxTopLevelWindow defers destruction of MainWindow + child windows via wxPendingDelete
+		//    after any active MSWHandleMessage unwinds).
+		const std::string destroyCanvas = ExtractFunctionBody(mwSrc, "void MainWindow::DestroyCanvas()");
+		ES_CHECK(!destroyCanvas.empty());
+		ES_CHECK(destroyCanvas.find("m_isClosing") != std::string::npos);
+		ES_CHECK(destroyCanvas.find("Unbind(") != std::string::npos);
+
+		// 3. MainWindow::OnTimer and MainWindow::OnRequestAppClose MUST guard against m_isClosing
+		//    so queued timer/close events never touch a half-destroyed MainWindow during teardown.
+		const std::string onTimer = ExtractFunctionBody(mwSrc, "void MainWindow::OnTimer(");
+		ES_CHECK(!onTimer.empty());
+		ES_CHECK(onTimer.find("m_isClosing") != std::string::npos);
+
+		const std::string onReqClose = ExtractFunctionBody(mwSrc, "void MainWindow::OnRequestAppClose(");
+		ES_CHECK(!onReqClose.empty());
+		ES_CHECK(onReqClose.find("m_isClosing") != std::string::npos);
+	}
 }
 
 int main()
@@ -195,6 +234,7 @@ int main()
 	TestSchedulerLockPreInitRuntime();
 	TestEarlyShutdownSourceInvariants(repoRoot);
 	TestMainWindowNullGameListInvariants(repoRoot);
+	TestMainWindowAltF4AndDeferredCloseInvariants(repoRoot);
 
 	if (g_failures != 0)
 	{

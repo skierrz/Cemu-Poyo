@@ -25759,10 +25759,97 @@ int main()
 		std::printf("[108/109] TestV0331LobbyCpuWaitingRoomAndPreserveTransport...\n");
 		std::fflush(stdout);
 		TestV0331LobbyCpuWaitingRoomAndPreserveTransport();
-		std::printf("[109/109] TestBug407OfflineAndTrainingCssMiiSpecials...\n");
+		std::printf("[109/110] TestBug407OfflineAndTrainingCssMiiSpecials...\n");
 		std::fflush(stdout);
 		TestBug407OfflineAndTrainingCssMiiSpecials();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 109 SUITES PASSED\n");
+
+		// Suite 110 (#449/#450): 300% Sudden Death 0-stock post-match transition desync fence:
+		// 1) ShouldDeferMatchResultLatch MUST NOT defer when inSuddenDeath == true even if
+		//    MatchResult+0x127D4 still holds kEndReasonSuddenDeathEvent (7) or numWinners != 1
+		//    (0-stock Sudden Death double-KO), while pre-SD inSuddenDeath == false still defers.
+		// 2) Rollback across the KO frame followed by resimulation (is_resim == true) MUST
+		//    re-arm match_end_candidate_seen, match_end_candidate_sim_frame, and
+		//    in_sudden_death_at_end for BOTH autoSkipResults=true and autoSkipResults=false peers
+		//    so once confirmed >= KO, match_result_committed latches and ShouldSuppressPostMatchDesync
+		//    suppresses post-KO transition frame f3030 (> KO) without suppressing gameplay frames <= KO.
+		std::printf("[110/110] TestBug449SuddenDeathPostKoDesyncFence...\n");
+		std::fflush(stdout);
+		{
+			using namespace Smash4Online;
+
+			// 1) Pre-SD tie (inSuddenDeath == false) STILL defers on endReason == 7.
+			BFG_CHECK(ShouldDeferMatchResultLatch(
+				kEndReasonSuddenDeathEvent, /*numWinners=*/2u, /*isTeamBattle=*/false,
+				/*inMeleeScene=*/true, /*resultEntered=*/false, /*isExactTie=*/false,
+				/*numWinTeams=*/0u, /*inSuddenDeath=*/false));
+
+			// 2) Sudden Death finish (inSuddenDeath == true) MUST NOT defer even when endReason == 7
+			//    or 0-stock double-KO (numWinners == 0 or 2) in 1v1 or 2v2!
+			BFG_CHECK(!ShouldDeferMatchResultLatch(
+				kEndReasonSuddenDeathEvent, /*numWinners=*/1u, /*isTeamBattle=*/false,
+				/*inMeleeScene=*/true, /*resultEntered=*/false, /*isExactTie=*/false,
+				/*numWinTeams=*/0u, /*inSuddenDeath=*/true));
+			BFG_CHECK(!ShouldDeferMatchResultLatch(
+				kEndReasonSuddenDeathEvent, /*numWinners=*/2u, /*isTeamBattle=*/false,
+				/*inMeleeScene=*/true, /*resultEntered=*/false, /*isExactTie=*/false,
+				/*numWinTeams=*/0u, /*inSuddenDeath=*/true));
+			BFG_CHECK(!ShouldDeferMatchResultLatch(
+				kEndReasonSuddenDeathEvent, /*numWinners=*/0u, /*isTeamBattle=*/false,
+				/*inMeleeScene=*/true, /*resultEntered=*/false, /*isExactTie=*/false,
+				/*numWinTeams=*/0u, /*inSuddenDeath=*/true));
+			BFG_CHECK(!ShouldDeferMatchResultLatch(
+				kEndReasonSuddenDeathEvent, /*numWinners=*/4u, /*isTeamBattle=*/true,
+				/*inMeleeScene=*/true, /*resultEntered=*/false, /*isExactTie=*/false,
+				/*numWinTeams=*/2u, /*inSuddenDeath=*/true));
+
+			// 3) Rollback-across-KO resimulation in 300% Sudden Death for BOTH autoSkip=true and false:
+			for (bool autoSkip : { true, false })
+			{
+				MatchEndResultGateState gate{};
+				// Initial speculative Sudden Death KO at f=3018.
+				gate.on_finalize_winner(3018, /*is_resim=*/false, /*in_sudden_death=*/true);
+				if (autoSkip)
+					gate.on_native_no_result_armed(3018, /*is_resim=*/false);
+				BFG_CHECK(gate.match_end_candidate_seen);
+				BFG_CHECK(gate.match_end_candidate_sim_frame == 3018);
+				BFG_CHECK(gate.in_sudden_death_at_end);
+
+				// 2-frame rollback to f=3016 clears unconfirmed speculative candidate cleanly.
+				gate.on_rollback_restore(3016);
+				BFG_CHECK(!gate.match_end_candidate_seen);
+				BFG_CHECK(!gate.in_sudden_death_at_end);
+				BFG_CHECK(!gate.native_no_result_armed);
+
+				// Resimulation re-hits HookOnMatchEnd at f=3018 (is_resim == true):
+				// MUST restore candidate + in_sudden_death_at_end for BOTH peers,
+				// while still refusing to commit while is_resim == true!
+				gate.on_finalize_winner(3018, /*is_resim=*/true, /*in_sudden_death=*/true);
+				if (autoSkip)
+					gate.on_native_no_result_armed(3018, /*is_resim=*/true);
+				BFG_CHECK(gate.match_end_candidate_seen);
+				BFG_CHECK(gate.match_end_candidate_sim_frame == 3018);
+				BFG_CHECK(gate.in_sudden_death_at_end);
+				BFG_CHECK(!gate.should_commit_match_result(3018, /*is_resim=*/true, /*rollback_active=*/true));
+
+				// Once live frame advances and confirmed reaches 3018, match result commits
+				// (not deferred even on SD endReason=7 / 0-stock double-KO) and post-KO
+				// transition desync at f=3030 is suppressed while gameplay <= 3018 is NOT!
+				BFG_CHECK(gate.should_commit_match_result(3018, /*is_resim=*/false, /*rollback_active=*/true));
+				BFG_CHECK(!ShouldDeferMatchResultLatch(
+					kEndReasonSuddenDeathEvent, /*numWinners=*/2u, /*isTeamBattle=*/false,
+					/*inMeleeScene=*/true, /*resultEntered=*/false, /*isExactTie=*/false,
+					/*numWinTeams=*/0u, gate.in_sudden_death_at_end));
+				gate.mark_match_result_committed();
+				BFG_CHECK(ShouldSuppressPostMatchDesync(
+					gate.match_result_committed, gate.match_end_candidate_sim_frame, /*desyncFrame=*/3030));
+				BFG_CHECK(!ShouldSuppressPostMatchDesync(
+					gate.match_result_committed, gate.match_end_candidate_sim_frame, /*desyncFrame=*/3018));
+				BFG_CHECK(!ShouldSuppressPostMatchDesync(
+					gate.match_result_committed, gate.match_end_candidate_sim_frame, /*desyncFrame=*/3000));
+			}
+			std::printf("  [PASS] Suite 110: #449/#450 300%% Sudden Death 0-Stock Post-Match Transition Desync Fence\n");
+		}
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 110 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
