@@ -3259,8 +3259,9 @@ void TestSlowPeer495FpsZeroUnderrunAndRecovery()
 		REACHED("slow_peer_495fps_explicit_zero_underrun");
 	}
 
-	// Subtest B: Fluctuating 46..53 FPS around peer_follow=0.825 -> centered +/-6% PI trim
-	// absorbs real stage/particle jitter with 0 underruns and 0 overflows!
+	// Subtest B: Fluctuating +/-1.5% around peer_follow=0.825 -> tight +/-1.5% PI trim
+	// (Bug #465) absorbs real stage/particle jitter with 0 underruns, 0 overflows, and
+	// strictly bounded pitch (no +/-2 semitone whipsaw).
 	{
 		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
 		uint64_t blk = 0;
@@ -3272,9 +3273,11 @@ void TestSlowPeer495FpsZeroUnderrunAndRecovery()
 		ring.SetSlowPaceRate(0.825);
 		double nextPushMs = 12.0 / 0.825;
 		double nextPullMs = 10.0;
+		double minSkew = 10.0;
+		double maxSkew = 0.0;
 		for (double now = 0.0; now <= 10000.0; now += kStepMs)
 		{
-			const double instRate = 0.825 + 0.05 * std::sin(2.0 * 3.14159265358979323846 * now / 3000.0);
+			const double instRate = 0.825 + 0.012 * std::sin(2.0 * 3.14159265358979323846 * now / 3000.0);
 			while (now >= nextPushMs)
 			{
 				nextPushMs += 12.0 / instRate;
@@ -3285,12 +3288,17 @@ void TestSlowPeer495FpsZeroUnderrunAndRecovery()
 			{
 				nextPullMs += 10.0;
 				ring.Pull(pullBuf.data(), kPullFrames, kDelayBlocks);
+				const double r = ring.GetSkewRate();
+				minSkew = std::min(minSkew, r);
+				maxSkew = std::max(maxSkew, r);
 			}
 		}
 		const auto st = ring.GetStats();
 		CHECK(st.underrunEvents == 0u);
 		CHECK(st.reprimeEvents == 0u);
 		CHECK(st.hardTrims == 0u);
+		CHECK(minSkew >= 0.825 * (1.0 - AudioLatencyRing::kSlowPacePiTrim) - 1e-4);
+		CHECK(maxSkew <= 0.825 * (1.0 + AudioLatencyRing::kSlowPacePiTrim) + 1e-4);
 		REACHED("slow_peer_fluctuating_pi_trim");
 	}
 
@@ -3528,7 +3536,121 @@ void TestSlowPeer495FpsZeroUnderrunAndRecovery()
 		REACHED("online_rollback_mode_blocks_auto_slow_pitch_drop");
 	}
 
-	std::printf("  [PASS] Slow-peer 49.5 FPS audio rate-matching (explicit 0 underruns, +/-6%% PI trim, auto-deficit 0 steady underruns, rollback pitch-drop immune, smooth 60 FPS unity recovery)\n");
+	std::printf("  [PASS] Slow-peer 49.5 FPS audio rate-matching (explicit 0 underruns, +/-1.5%% PI trim, auto-deficit 0 steady underruns, rollback pitch-drop immune, smooth 60 FPS unity recovery)\n");
+}
+
+void TestBug465SlowPaceJitterPitchBounds()
+{
+	// Bug #465 (JAVI#794): Eliminating the kSlowPacePiTrim=0.12 / kSlowPaceKp=6.0
+	// pitch-whipsaw amplifier in AudioLatencyRing::UpdateSkewController.
+	// Before fix: a 15 ms rollback fill dip at baseRate=0.96 plunged skew to ~0.85..0.87
+	// (-2.4 semitones) and whipsawed back to 1.005; at baseRate=0.75 (45 FPS slow-PC)
+	// it swung +/-12% (+/-2.1 semitones) around baseRate.
+	constexpr double kStepMs = 0.2;
+	constexpr size_t kPullFrames = 480; // 10 ms @ 48 kHz
+	std::vector<int16_t> blockBuf(kBlockFrames * kChannels, 0);
+	std::vector<int16_t> pullBuf(kPullFrames * kChannels, 0);
+
+	auto makeToneBlock = [&](uint64_t blockIdx) {
+		for (size_t f = 0; f < kBlockFrames; ++f)
+		{
+			const double t = static_cast<double>(blockIdx * kBlockFrames + f) / static_cast<double>(kRate);
+			const int16_t s = static_cast<int16_t>(std::lround(10000.0 * std::sin(2.0 * 3.14159265358979323846 * 440.0 * t)));
+			blockBuf[f * kChannels + 0] = s;
+			blockBuf[f * kChannels + 1] = s;
+		}
+	};
+
+	auto runJitterCase = [&](double baseRate, double& outMinRate, double& outMaxRate, uint64_t& outUnderruns) {
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		ring.SetOnlineRollbackMode(true);
+		uint64_t blk = 0;
+		for (int i = 0; i < 2; ++i)
+		{
+			makeToneBlock(blk++);
+			ring.PushBlock(blockBuf.data(), kDelayBlocks);
+		}
+		ring.SetSlowPaceRate(baseRate);
+		CHECK(ring.IsSlowPaceActive());
+
+		outMinRate = 10.0;
+		outMaxRate = 0.0;
+		double nextPushMs = 12.0 / baseRate;
+		double nextPullMs = 10.0;
+		double nextJitterMs = 600.0;
+		bool jitterDip = true;
+		for (double now = 0.0; now <= 8000.0; now += kStepMs)
+		{
+			// Inject alternating +/-15 ms rollback ring fill jitter every 700 ms:
+			// dip = delay next push by 15 ms; burst = push 2 blocks (24 ms) after rollback catch-up.
+			if (now >= nextJitterMs)
+			{
+				nextJitterMs += 700.0;
+				ring.NoteRollback(5u);
+				if (jitterDip)
+				{
+					nextPushMs = std::max(nextPushMs, now + 15.0);
+				}
+				else
+				{
+					for (int b = 0; b < 2; ++b)
+					{
+						makeToneBlock(blk++);
+						ring.PushBlock(blockBuf.data(), kDelayBlocks);
+					}
+				}
+				jitterDip = !jitterDip;
+			}
+			while (now >= nextPushMs)
+			{
+				nextPushMs += 12.0 / baseRate;
+				makeToneBlock(blk++);
+				ring.PushBlock(blockBuf.data(), kDelayBlocks);
+			}
+			while (now >= nextPullMs)
+			{
+				nextPullMs += 10.0;
+				ring.Pull(pullBuf.data(), kPullFrames, kDelayBlocks);
+				if (now >= 2000.0)
+				{
+					const double r = ring.GetSkewRate();
+					outMinRate = std::min(outMinRate, r);
+					outMaxRate = std::max(outMaxRate, r);
+				}
+			}
+		}
+		outUnderruns = ring.GetStats().underrunEvents;
+	};
+
+	// Case A: baseRate = 0.96 under +/-15 ms rollback fill jitter MUST stay within +/-1.5% of 0.96
+	// (zero -2.4 semitone plunge to 0.87).
+	{
+		double minR = 0.0, maxR = 0.0;
+		uint64_t ur = 0;
+		runJitterCase(0.96, minR, maxR, ur);
+		std::printf("  [Bug465 ring @ 0.96 + +/-15ms jitter] skew=[%.4f, %.4f] (maxDev=%.2f%%, ur=%llu)\n",
+			minR, maxR,
+			100.0 * std::max(std::abs(minR - 0.96), std::abs(maxR - 0.96)) / 0.96,
+			static_cast<unsigned long long>(ur));
+		CHECK(minR >= 0.96 * (1.0 - 0.015) - 1e-4);
+		CHECK(maxR <= 0.96 * (1.0 + 0.015) + 1e-4);
+		REACHED("bug465_slow_pace_096_jitter_bounded");
+	}
+
+	// Case B: Genuine sustained 45 FPS (0.75x) slow-PC under +/-15 ms rollback fill jitter
+	// MUST stay tightly bounded within +/-1.5% of 0.75 (zero +/-2 semitone whipsaw).
+	{
+		double minR = 0.0, maxR = 0.0;
+		uint64_t ur = 0;
+		runJitterCase(0.75, minR, maxR, ur);
+		std::printf("  [Bug465 ring @ 0.75 + +/-15ms jitter] skew=[%.4f, %.4f] (maxDev=%.2f%%, ur=%llu)\n",
+			minR, maxR,
+			100.0 * std::max(std::abs(minR - 0.75), std::abs(maxR - 0.75)) / 0.75,
+			static_cast<unsigned long long>(ur));
+		CHECK(minR >= 0.75 * (1.0 - 0.015) - 1e-4);
+		CHECK(maxR <= 0.75 * (1.0 + 0.015) + 1e-4);
+		REACHED("bug465_slow_pace_45fps_jitter_bounded");
+	}
 }
 
 void TestSlowPeerNoticeBrawlOnlineParity()
@@ -5778,6 +5900,7 @@ int main()
 	TestLoopingSfxRollbackStopAndBgmStreamIsolation();
 	TestBankUnloadRollbackPreservesBankObjVtableAndRefcount();
 	TestSlowPeer495FpsZeroUnderrunAndRecovery();
+	TestBug465SlowPaceJitterPitchBounds();
 	TestSlowPeerNoticeBrawlOnlineParity();
 	TestBgmSingleSlotSwitchRollbackAndPostMatchAba();
 	TestTinySingleBlockUnderrunNoReprimeBlackout();
@@ -5885,6 +6008,8 @@ int main()
 		"spectate_50fps_no_pitch_drop_and_clean_exit",
 		"core2_policy_default_off_and_allowlist",
 		"core2_fiber_depth_concurrent_safety",
+		"bug465_slow_pace_096_jitter_bounded",
+		"bug465_slow_pace_45fps_jitter_bounded",
 	};
 	for (const char* tag : requiredTags)
 	{

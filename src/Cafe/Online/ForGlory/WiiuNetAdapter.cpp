@@ -1231,6 +1231,7 @@ namespace Rollback
 			m_cachedLocalPadType.store(SlotPadType(m_cfg.localSlot), std::memory_order_release);
 			m_cachedPeriodUs.store(m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683u, std::memory_order_release);
 			m_earlyHookArmed.store(false, std::memory_order_release);
+			m_audioSlowPaceGate.Reset();
 			SyncCachedSessionFramesLocked();
 		}
 		Rollback::SetCurrentFrameDueNs(0LL);
@@ -1477,6 +1478,7 @@ namespace Rollback
 		m_sessionReady.store(false, std::memory_order_release);
 		{
 			std::lock_guard ioLk(m_ioMtx);
+			m_audioSlowPaceGate.Reset();
 			if (m_connected.exchange(false, std::memory_order_acq_rel) && m_transport.is_open() && sendDisconnectBurst)
 			{
 				// Send a 3-datagram kDisconnect burst so single-packet UDP loss never triggers a 7s stall.
@@ -2371,9 +2373,13 @@ namespace Rollback
 					livePaceDeltaUs = m_session.recommended_pace_delta_us();
 					followingNow = m_session.following_peer();
 					speedScaleNow = followingNow ? std::clamp(m_session.recommended_speed_scale(), 0.50, 1.0) : 1.0;
-					audioSlowRate = ResolveHostAudioSlowPaceRate(
-						followingNow, speedScaleNow, m_session.local_behind(), m_session.local_estimated_fps(), baseUs);
+					audioSlowRate = m_audioSlowPaceGate.Update(
+						nowUs, followingNow, speedScaleNow, m_session.local_behind(), m_session.local_estimated_fps(), baseUs);
 					m_perf.ObserveFramesAhead(m_session.stats().frames_ahead);
+				}
+				else
+				{
+					m_audioSlowPaceGate.Reset();
 				}
 			}
 			g_activeSlowPaceRate.store(audioSlowRate, std::memory_order_release);
@@ -2450,10 +2456,16 @@ namespace Rollback
 				discreteCatchup = !isDisconnected && (hardStallFrames <= 0) && m_session.consume_discrete_catchup_frame();
 				followingNow = !isDisconnected && m_session.following_peer();
 				speedScaleNow = followingNow ? std::clamp(m_session.recommended_speed_scale(), 0.50, 1.0) : 1.0;
-				audioSlowRate = isDisconnected
-					? 1.0
-					: ResolveHostAudioSlowPaceRate(
-						followingNow, speedScaleNow, m_session.local_behind(), m_session.local_estimated_fps(), baseUs);
+				if (isDisconnected)
+				{
+					m_audioSlowPaceGate.Reset();
+					audioSlowRate = 1.0;
+				}
+				else
+				{
+					audioSlowRate = m_audioSlowPaceGate.Update(
+						nowEntryUs, followingNow, speedScaleNow, m_session.local_behind(), m_session.local_estimated_fps(), baseUs);
+				}
 				paceDeltaUs = isDisconnected ? 0 : m_session.recommended_pace_delta_us();
 				entryCurrentFrame = m_session.current_frame();
 				if (!isDisconnected)
@@ -3256,6 +3268,7 @@ namespace Rollback
 			m_cachedGcMode.store(m_cfg.gcMode, std::memory_order_release);
 			m_cachedLocalPadType.store(SlotPadType(m_cfg.localSlot), std::memory_order_release);
 			m_cachedPeriodUs.store(m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683u, std::memory_order_release);
+			m_audioSlowPaceGate.Reset();
 			SyncCachedSessionFramesLocked();
 		}
 		Rollback::SetCurrentFrameDueNs(0LL);

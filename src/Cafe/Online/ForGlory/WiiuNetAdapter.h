@@ -990,19 +990,25 @@ namespace Rollback
 		return overran || (prepaidResimFrames > 0u);
 	}
 
-	// Host audio slow-pace rate resolver: only engages slow-pace audio rate-matching when
-	// confirmed peer_follow or confirmed local_behind is genuinely below 0.97x (< 58.1 FPS),
-	// keeping fast-vs-fast matches under network lag strictly at 1.0x (zero slow-mo pitch drop).
-	inline constexpr double kHostAudioSlowPaceEngageThreshold = 0.97;
+	// Host audio slow-pace rate gating (Bug #465):
+	// Keep online rollback BGM strictly pitch-locked (+/-0.5%) across brief or mild
+	// peer_follow dips (55-58 FPS VFX / hitstun / red-spark frames). Only leave unity
+	// 1.0x audio pacing when sustained slowdown drops below 0.88x (~52.7 FPS) for at
+	// least 1.5 s consecutive playback, with clean 0.93x / 0.5 s hysteresis on release.
+	inline constexpr double kHostAudioSlowPaceEngageThreshold = 0.88;
+	inline constexpr double kHostAudioSlowPaceReleaseThreshold = 0.93;
+	inline constexpr uint64_t kHostAudioSlowPaceEngagePersistUs = 1'500'000ull;
+	inline constexpr uint64_t kHostAudioSlowPaceReleasePersistUs = 500'000ull;
+	inline constexpr uint64_t kHostAudioSlowPaceMaxStepDtUs = 100'000ull;
 
-	inline double ResolveHostAudioSlowPaceRate(bool followingPeer,
-	                                           double followSpeedScale,
-	                                           bool localBehind,
-	                                           double localEstimatedFps,
-	                                           uint64_t baseUs = 16683ull) noexcept
+	inline double ComputeRawHostAudioSlowPaceScale(bool followingPeer,
+	                                               double followSpeedScale,
+	                                               bool localBehind,
+	                                               double localEstimatedFps,
+	                                               uint64_t baseUs = 16683ull) noexcept
 	{
 		if (followingPeer && std::isfinite(followSpeedScale) && followSpeedScale > 0.0 &&
-		    followSpeedScale < kHostAudioSlowPaceEngageThreshold)
+		    followSpeedScale < 1.0)
 		{
 			return std::clamp(followSpeedScale, 0.50, 1.0);
 		}
@@ -1010,14 +1016,104 @@ namespace Rollback
 		{
 			const double periodS = static_cast<double>((baseUs > 0ull) ? baseUs : 16683ull) / 1e6;
 			const double localScale = localEstimatedFps * periodS;
-			if (std::isfinite(localScale) && localScale > 0.0 &&
-			    localScale < kHostAudioSlowPaceEngageThreshold)
+			if (std::isfinite(localScale) && localScale > 0.0 && localScale < 1.0)
 			{
 				return std::clamp(localScale, 0.50, 1.0);
 			}
 		}
 		return 1.0;
 	}
+
+	inline double ResolveHostAudioSlowPaceRate(bool followingPeer,
+	                                           double followSpeedScale,
+	                                           bool localBehind,
+	                                           double localEstimatedFps,
+	                                           uint64_t baseUs = 16683ull) noexcept
+	{
+		const double rawScale = ComputeRawHostAudioSlowPaceScale(
+			followingPeer, followSpeedScale, localBehind, localEstimatedFps, baseUs);
+		return (rawScale < kHostAudioSlowPaceEngageThreshold) ? rawScale : 1.0;
+	}
+
+	// Stateful persistence + hysteresis gate for online host audio slow-pace engagement.
+	// Clamps per-step dt accumulation to kHostAudioSlowPaceMaxStepDtUs (100 ms) so a single
+	// long shader/OS freeze stall cannot spoof 1.5 s of sustained slow-PC playback, and
+	// sub-ms prepaid resim re-entries never double-count elapsed time.
+	class HostAudioSlowPaceGate
+	{
+	public:
+		void Reset() noexcept
+		{
+			m_engaged = false;
+			m_hasLastUpdate = false;
+			m_lastUpdateUs = 0ull;
+			m_slowAccumUs = 0ull;
+			m_recoverAccumUs = 0ull;
+		}
+
+		bool IsEngaged() const noexcept { return m_engaged; }
+		uint64_t SlowAccumUs() const noexcept { return m_slowAccumUs; }
+
+		double Update(uint64_t nowUs,
+		              bool followingPeer,
+		              double followSpeedScale,
+		              bool localBehind,
+		              double localEstimatedFps,
+		              uint64_t baseUs = 16683ull) noexcept
+		{
+			const double rawScale = ComputeRawHostAudioSlowPaceScale(
+				followingPeer, followSpeedScale, localBehind, localEstimatedFps, baseUs);
+
+			uint64_t clampedDt = 0ull;
+			if (m_hasLastUpdate && nowUs > m_lastUpdateUs)
+				clampedDt = std::min<uint64_t>(nowUs - m_lastUpdateUs, kHostAudioSlowPaceMaxStepDtUs);
+			m_lastUpdateUs = nowUs;
+			m_hasLastUpdate = true;
+
+			if (!m_engaged)
+			{
+				if (rawScale < kHostAudioSlowPaceEngageThreshold)
+				{
+					m_slowAccumUs += clampedDt;
+					if (m_slowAccumUs >= kHostAudioSlowPaceEngagePersistUs)
+					{
+						m_engaged = true;
+						m_recoverAccumUs = 0ull;
+					}
+				}
+				else
+				{
+					m_slowAccumUs = 0ull;
+				}
+			}
+			else
+			{
+				if (rawScale >= kHostAudioSlowPaceReleaseThreshold)
+				{
+					m_recoverAccumUs += clampedDt;
+					if (m_recoverAccumUs >= kHostAudioSlowPaceReleasePersistUs)
+					{
+						m_engaged = false;
+						m_slowAccumUs = 0ull;
+						m_recoverAccumUs = 0ull;
+					}
+				}
+				else
+				{
+					m_recoverAccumUs = 0ull;
+				}
+			}
+
+			return m_engaged ? std::clamp(rawScale, 0.50, 1.0) : 1.0;
+		}
+
+	private:
+		bool m_engaged = false;
+		bool m_hasLastUpdate = false;
+		uint64_t m_lastUpdateUs = 0ull;
+		uint64_t m_slowAccumUs = 0ull;
+		uint64_t m_recoverAccumUs = 0ull;
+	};
 
 	// Unified frame pacing period calculator for WiiuNetAdapter::PaceAndSampleSubframe:
 	// handles startup HardTimeSync stalls (frames 1..120), discrete catch-up frames,
@@ -2103,6 +2199,7 @@ namespace Rollback
 		uint64_t m_lastLiveSubmitUs = 0u;
 		uint64_t m_lastLiveFrameBoundaryUs = 0u;
 		RollbackPerfTracker m_perf{};
+		HostAudioSlowPaceGate m_audioSlowPaceGate{};
 		double m_emaResimUs = 1500.0;
 		double m_emaBurstMs = 5.5;
 		// Match BrawlOnline: process incoming confirmed inputs immediately and let PacedSleepLead

@@ -6940,6 +6940,236 @@ static void test_wave_e_port_block_relay_storm_split_route_and_adapter() {
     std::printf("[PASS] test_wave_e_port_block_relay_storm_split_route_and_adapter\n");
 }
 
+static void test_bug465_vfx_frame_drop_persistence_debounce() {
+    // Bug #465 (JAVI#794): Single-interval (~250 ms) heavy VFX / high-knockback red-spark
+    // frame dips on a healthy 60 FPS PC MUST NOT flip local_behind_ or engage peer_follow,
+    // while genuine sustained 45 FPS slow-PC playback still engages smoothly and recovers.
+    constexpr uint64_t kBaseUs = 16683ull;
+    constexpr uint64_t kVfxDip56FpsUs = 17857ull; // ~56.0 FPS (< nominal - 1.5 FPS)
+    constexpr uint64_t kSlow45FpsUs = 22222ull;   // 45.0 FPS
+
+    auto make_pad = [](int frame, int slot) {
+        InputBlob b{};
+        b.flags = kInputFlagConnected;
+        b.data[0] = static_cast<uint8_t>((frame + slot * 17) & 0xFF);
+        b.data[1] = static_cast<uint8_t>(((frame / 3) ^ (slot * 29)) & 0xFF);
+        return b;
+    };
+
+    auto make_session = [](int slot, uint32_t sid) {
+        SessionConfig sc{};
+        sc.session_id = sid;
+        sc.num_players = 2;
+        sc.local_slot = slot;
+        sc.local_delay = 2;
+        sc.max_rollback = 8;
+        sc.input_size = 8;
+        sc.enable_time_sync = true;
+        sc.enable_peer_follow = true;
+        sc.disconnect_timeout_us = 10'000'000ull;
+        return RollbackSession(sc);
+    };
+
+    struct Pkt {
+        uint64_t at;
+        int from;
+        int to;
+        uint16_t len;
+        std::array<uint8_t, kMaxDatagramBytes> data{};
+    };
+
+    auto run_2p = [&](uint32_t sid,
+                      uint64_t sim_end_us,
+                      auto&& p1_frame_hook,
+                      bool& out_p1_saw_local_behind,
+                      uint64_t& out_p0_followed_frames,
+                      double& out_p0_min_scale,
+                      uint64_t& out_p0_steady_stalls,
+                      bool& out_p0_released,
+                      uint64_t steady_start_us,
+                      uint64_t steady_end_us) {
+        std::array<RollbackSession, 2> sess = {make_session(0, sid), make_session(1, sid)};
+        std::vector<Pkt> q;
+        auto flush = [&](int src, uint64_t now) {
+            sess[static_cast<size_t>(src)].drain_outgoing([&](int dst, const uint8_t* data, size_t len) {
+                Pkt p{};
+                p.at = now + 27'000ull; // 54 ms RTT (JAVI M01/M02)
+                p.from = src;
+                p.to = dst;
+                p.len = static_cast<uint16_t>(len);
+                std::memcpy(p.data.data(), data, len);
+                q.push_back(p);
+            });
+        };
+        auto deliver = [&](int dst, uint64_t now) {
+            size_t wr = 0u;
+            for (size_t i = 0u; i < q.size(); ++i) {
+                if (q[i].to == dst && q[i].at <= now) {
+                    sess[static_cast<size_t>(dst)].on_packet_received(
+                        std::span<const uint8_t>(q[i].data.data(), q[i].len), now, q[i].from);
+                } else {
+                    if (wr != i) q[wr] = q[i];
+                    ++wr;
+                }
+            }
+            q.resize(wr);
+        };
+
+        for (uint64_t t = 0ull; t <= 450'000ull; t += 5'000ull) {
+            for (int i = 0; i < 2; ++i) {
+                deliver(i, t);
+                sess[static_cast<size_t>(i)].tick_network(t);
+                flush(i, t);
+            }
+        }
+
+        uint64_t next_due[2] = {500'000ull, 500'000ull};
+        out_p1_saw_local_behind = false;
+        out_p0_followed_frames = 0u;
+        out_p0_min_scale = 1.0;
+        out_p0_steady_stalls = 0u;
+
+        for (uint64_t now = 500'000ull; now <= sim_end_us; now += 1'000ull) {
+            for (int i = 0; i < 2; ++i) {
+                deliver(i, now);
+                sess[static_cast<size_t>(i)].tick_network(now);
+                flush(i, now);
+                if (now >= next_due[i]) {
+                    auto& s = sess[static_cast<size_t>(i)];
+                    s.submit_local_input(make_pad(s.current_frame(), i), now);
+                    flush(i, now);
+                    const StepPlan plan = s.plan_step(now, true);
+                    flush(i, now);
+
+                    if (i == 1) {
+                        uint64_t step_us = kBaseUs;
+                        bool own_late = false;
+                        p1_frame_hook(s, now, plan, step_us, own_late);
+                        if (!plan.stalled && !plan.need_rollback) {
+                            s.note_local_frame_timing(own_late, now);
+                        }
+                        if (s.local_behind()) out_p1_saw_local_behind = true;
+                        next_due[1] = plan.stalled ? (now + 2'000ull) : (now + step_us);
+                    } else {
+                        if (s.following_peer()) {
+                            ++out_p0_followed_frames;
+                            out_p0_min_scale = std::min(out_p0_min_scale, s.recommended_speed_scale());
+                        }
+                        if (now >= steady_start_us && now < steady_end_us && plan.stalled) {
+                            ++out_p0_steady_stalls;
+                        }
+                        if (plan.stalled) {
+                            next_due[0] = now + 2'000ull;
+                        } else if (s.following_peer()) {
+                            next_due[0] = now + static_cast<uint64_t>(std::llround(
+                                static_cast<double>(kBaseUs) / std::clamp(s.recommended_speed_scale(), 0.50, 1.0)));
+                        } else {
+                            next_due[0] = now + static_cast<uint64_t>(static_cast<int64_t>(kBaseUs) + s.recommended_pace_delta_us());
+                        }
+                    }
+                }
+            }
+        }
+        out_p0_released = !sess[0].following_peer();
+    };
+
+    // Subtest A: 3 isolated single-interval (~250 ms, 15 frames) heavy VFX dips to 56 FPS
+    // separated by 1.5 s of healthy 60 FPS -> MUST NEVER set local_behind_ or engage peer_follow.
+    {
+        bool p1_behind = false;
+        uint64_t p0_follow = 0u;
+        double p0_min_scale = 1.0;
+        uint64_t p0_stalls = 0u;
+        bool p0_rel = false;
+        run_2p(0x46500001u, 11'000'000ull,
+               [&](RollbackSession& s1, uint64_t /*now*/, const StepPlan& /*plan*/, uint64_t& step_us, bool& own_late) {
+                   const int32_t f = s1.current_frame();
+                   // Align each dip cleanly to one 15-frame peer-follow interval (frames [150..164], [255..269], [360..374]).
+                   const bool in_dip = (f >= 150 && f < 165) || (f >= 255 && f < 270) || (f >= 360 && f < 375);
+                   step_us = in_dip ? kVfxDip56FpsUs : kBaseUs;
+                   own_late = in_dip;
+               },
+               p1_behind, p0_follow, p0_min_scale, p0_stalls, p0_rel, 0ull, 0ull);
+        std::printf("  [bug465-vfx-1interval] p1Behind=%d p0Follow=%llu minScale=%.3f\n",
+                    p1_behind ? 1 : 0, static_cast<unsigned long long>(p0_follow), p0_min_scale);
+        CHECK(!p1_behind);
+        CHECK(p0_follow == 0u);
+        CHECK(p0_min_scale == 1.0);
+    }
+
+    // Subtest B: Single-interval explicit peer_behind blip (simulating unpatched peer) ->
+    // receiver's 2-interval persistence debounce MUST NOT engage following_peer_, whereas
+    // a sustained 4-interval explicit peer_behind window DOES engage cleanly.
+    {
+        bool p1_behind = false;
+        uint64_t p0_follow = 0u;
+        double p0_min_scale = 1.0;
+        uint64_t p0_stalls = 0u;
+        bool p0_rel = false;
+        run_2p(0x46500002u, 7'500'000ull,
+               [&](RollbackSession& s1, uint64_t /*now*/, const StepPlan& /*plan*/, uint64_t& step_us, bool& own_late) {
+                   const int32_t f = s1.current_frame();
+                   // Pre-build lead slightly before toggling behind for exactly 1 interval (15 frames).
+                   const bool lead_in = (f >= 150 && f < 165);
+                   const bool blip = (f >= 165 && f < 180);
+                   s1.set_local_behind_override(blip, blip ? 48.0 : 59.94);
+                   step_us = (lead_in || blip) ? 20'833ull : kBaseUs;
+                   own_late = false;
+               },
+               p1_behind, p0_follow, p0_min_scale, p0_stalls, p0_rel, 0ull, 0ull);
+        std::printf("  [bug465-rx-1interval-blip] p0Follow=%llu minScale=%.3f\n",
+                    static_cast<unsigned long long>(p0_follow), p0_min_scale);
+        CHECK(p0_follow == 0u);
+        CHECK(p0_min_scale == 1.0);
+
+        // Positive contrast: sustained 4-interval explicit peer_behind DOES engage following_peer_.
+        uint64_t p0_follow_sustained = 0u;
+        double p0_min_sustained = 1.0;
+        run_2p(0x46500004u, 9'000'000ull,
+               [&](RollbackSession& s1, uint64_t /*now*/, const StepPlan& /*plan*/, uint64_t& step_us, bool& own_late) {
+                   const int32_t f = s1.current_frame();
+                   const bool slow = (f >= 150 && f < 240);
+                   s1.set_local_behind_override(slow, slow ? 48.0 : 59.94);
+                   step_us = slow ? 20'833ull : kBaseUs;
+                   own_late = false;
+               },
+               p1_behind, p0_follow_sustained, p0_min_sustained, p0_stalls, p0_rel, 0ull, 0ull);
+        std::printf("  [bug465-rx-4interval-engage] p0Follow=%llu minScale=%.3f released=%d\n",
+                    static_cast<unsigned long long>(p0_follow_sustained), p0_min_sustained, p0_rel ? 1 : 0);
+        CHECK(p0_follow_sustained > 0u);
+        CHECK(p0_min_sustained < 0.96);
+        CHECK(p0_rel);
+    }
+
+    // Subtest C: Genuine sustained 45 FPS slow PC mid-match (t=3.5s..11.5s) ->
+    // MUST still engage local_behind_ + peer_follow smoothly, match ~0.75x with 0 steady stalls,
+    // and release cleanly once P1 recovers to 60 FPS!
+    {
+        bool p1_behind = false;
+        uint64_t p0_follow = 0u;
+        double p0_min_scale = 1.0;
+        uint64_t p0_stalls = 0u;
+        bool p0_rel = false;
+        run_2p(0x46500003u, 17'500'000ull,
+               [&](RollbackSession& /*s1*/, uint64_t now, const StepPlan& /*plan*/, uint64_t& step_us, bool& own_late) {
+                   const bool slow = (now >= 3'500'000ull && now < 11'500'000ull);
+                   step_us = slow ? kSlow45FpsUs : kBaseUs;
+                   own_late = slow;
+               },
+               p1_behind, p0_follow, p0_min_scale, p0_stalls, p0_rel, 6'500'000ull, 11'500'000ull);
+        std::printf("  [bug465-sustained-45fps] p1Behind=%d p0Follow=%llu minScale=%.3f steadyStalls=%llu released=%d\n",
+                    p1_behind ? 1 : 0, static_cast<unsigned long long>(p0_follow),
+                    p0_min_scale, static_cast<unsigned long long>(p0_stalls), p0_rel ? 1 : 0);
+        CHECK(p1_behind);
+        CHECK(p0_follow >= 180u);
+        CHECK(p0_min_scale >= 0.62 && p0_min_scale <= 0.80);
+        CHECK(p0_stalls == 0u);
+        CHECK(p0_rel);
+    }
+
+    std::printf("[PASS] test_bug465_vfx_frame_drop_persistence_debounce\n");
+}
+
 int main() {
     test_zero_alloc_hot_path();
     test_smash4_9b_parity_and_spring_return();
@@ -6969,9 +7199,10 @@ int main() {
     test_v0331_nat_p1_cgnat_qos_and_warm_standby();
     test_v0332_wall_pressure_escape_and_catchup_window();
     test_wave_e_port_block_relay_storm_split_route_and_adapter();
+    test_bug465_vfx_frame_drop_persistence_debounce();
 
     if (g_failures == 0) {
-        std::printf("[PASS] wiiunet_core_test: all 28 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms+JpPppoeStride+VanillaDigitalClick+BrawlOnlineNatP0P1+3PSlowPeerJitterCutover+Smash4Hpad3Stage+EarlyInputDelayJudge+Bug420AsymFailover+Bug421LagPacing+LiveDelay2P4P+AsymDelayHitchRecovery+V0332WallGuardCatchup+WaveEPortBlockRelayStormAdapter)\n");
+        std::printf("[PASS] wiiunet_core_test: all 29 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms+JpPppoeStride+VanillaDigitalClick+BrawlOnlineNatP0P1+3PSlowPeerJitterCutover+Smash4Hpad3Stage+EarlyInputDelayJudge+Bug420AsymFailover+Bug421LagPacing+LiveDelay2P4P+AsymDelayHitchRecovery+V0332WallGuardCatchup+WaveEPortBlockRelayStormAdapter+Bug465VfxDebounce)\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] wiiunet_core_test: %d failure(s)\n", g_failures);
