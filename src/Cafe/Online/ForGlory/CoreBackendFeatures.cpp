@@ -3111,44 +3111,279 @@ namespace ForGloryOnline::CoreBackend
 		return ForGloryOnline::GlobalChatClient().IdentityPublicKeyHex();
 	}
 
+	namespace
+	{
+		constexpr uint64_t kQuickChatOpenMs = 3500u;
+		constexpr size_t kQuickChatSlots = 16u;
+		constexpr size_t kQuickChatMaxBytes = 300u;
+
+		struct QuickChatRuntimeState
+		{
+			bool open = false;
+			int group = 0;
+			uint64_t sinceMs = 0u;
+			uint64_t lastPressMs = 0u;
+			uint16_t prevDpadMask = 0u;
+			uint16_t prevCancelMask = 0u;
+			std::string pendingSend;
+			std::filesystem::path loadedPath;
+			bool loadedFromFile = false;
+			std::filesystem::file_time_type loadedMtime{};
+			uint64_t lastDiskCheckMs = 0u;
+		};
+
+		QuickChatRuntimeState g_qcState{};
+
+		uint64_t QuickChatNowMs() noexcept
+		{
+			using namespace std::chrono;
+			return static_cast<uint64_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+		}
+
+		std::vector<std::string> DefaultQuickChatPhrases()
+		{
+			// Matches app/src/common/quick_chat.ts DEFAULT_QUICK_CHAT 1:1 (group = up/right/down/left, dir = up/right/down/left).
+			return {
+				"ggs", "one more", "brb", "good luck",
+				"well played", "that was fun", "thanks", "too good",
+				"sorry", "my b", "lol", "wow",
+				"gotta go", "one sec", "let's play again later", "bad connection",
+			};
+		}
+
+		std::string SanitizeQuickChatPhrase(std::string_view raw)
+		{
+			std::string out;
+			out.reserve(std::min<size_t>(raw.size(), kQuickChatMaxBytes));
+			for (unsigned char c : raw)
+			{
+				if (c < 0x20u || c == 0x7Fu)
+					continue;
+				if (out.size() >= kQuickChatMaxBytes)
+					break;
+				out.push_back(static_cast<char>(c));
+			}
+			// Trim leading/trailing ASCII spaces.
+			while (!out.empty() && out.front() == ' ')
+				out.erase(out.begin());
+			while (!out.empty() && out.back() == ' ')
+				out.pop_back();
+			return out;
+		}
+
+		bool QuickChatDisabledByEnv() noexcept
+		{
+			if (const char* envDis = std::getenv("FORGLORY_DISABLE_CHAT"); envDis && envDis[0])
+				return std::strcmp(envDis, "1") == 0 || std::strcmp(envDis, "true") == 0 || std::strcmp(envDis, "yes") == 0;
+			return false;
+		}
+
+		// Loads quick-chat.json from Detail::g_onlineDir when present (and hot-reloads when modified).
+		// Must be called with Detail::g_mtx held.
+		void QuickChatEnsureLoadedLocked(bool forceDiskCheck)
+		{
+			const uint64_t nowMs = QuickChatNowMs();
+			const std::filesystem::path target = Detail::g_onlineDir.empty()
+				? std::filesystem::path{}
+				: (Detail::g_onlineDir / "quick-chat.json");
+
+			if (!target.empty() && (forceDiskCheck || g_qcState.loadedPath != target || (nowMs - g_qcState.lastDiskCheckMs) >= 500u))
+			{
+				g_qcState.lastDiskCheckMs = nowMs;
+				std::error_code ec;
+				const bool exists = std::filesystem::is_regular_file(target, ec) && !ec;
+				if (exists)
+				{
+					const auto mtime = std::filesystem::last_write_time(target, ec);
+					if (!ec && (!g_qcState.loadedFromFile || g_qcState.loadedPath != target || g_qcState.loadedMtime != mtime || Detail::g_qcPhrases.size() != kQuickChatSlots))
+					{
+						std::ifstream ifs(target, std::ios::binary);
+						if (ifs.is_open())
+						{
+							std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+							picojson::value parsed;
+							const std::string err = picojson::parse(parsed, raw);
+							if (err.empty() && parsed.is<picojson::array>())
+							{
+								const auto& arr = parsed.get<picojson::array>();
+								std::vector<std::string> next(kQuickChatSlots);
+								for (size_t i = 0; i < kQuickChatSlots && i < arr.size(); ++i)
+								{
+									if (arr[i].is<std::string>())
+										next[i] = SanitizeQuickChatPhrase(arr[i].get<std::string>());
+								}
+								Detail::g_qcPhrases = std::move(next);
+								g_qcState.loadedPath = target;
+								g_qcState.loadedMtime = mtime;
+								g_qcState.loadedFromFile = true;
+								return;
+							}
+						}
+					}
+					if (g_qcState.loadedFromFile && Detail::g_qcPhrases.size() == kQuickChatSlots)
+						return;
+				}
+				else if (g_qcState.loadedFromFile)
+				{
+					// File removed: restore defaults cleanly.
+					g_qcState.loadedFromFile = false;
+					g_qcState.loadedPath.clear();
+					Detail::g_qcPhrases = DefaultQuickChatPhrases();
+					return;
+				}
+			}
+
+			if (Detail::g_qcPhrases.size() != kQuickChatSlots)
+				Detail::g_qcPhrases = DefaultQuickChatPhrases();
+		}
+
+		bool QuickChatGroupHasAnyLocked(int group)
+		{
+			if (group < 0 || group >= 4 || Detail::g_qcPhrases.size() < kQuickChatSlots)
+				return false;
+			const size_t base = static_cast<size_t>(group) * 4u;
+			for (size_t i = 0; i < 4u; ++i)
+			{
+				if (!Detail::g_qcPhrases[base + i].empty())
+					return true;
+			}
+			return false;
+		}
+	} // namespace
+
 	void QuickChatSetOnCss(bool onCss)
 	{
 		std::lock_guard lk(Detail::g_mtx);
 		Detail::g_qcOnCss = onCss;
+		if (onCss)
+		{
+			QuickChatEnsureLoadedLocked(true);
+		}
+		else
+		{
+			g_qcState.open = false;
+			g_qcState.prevDpadMask = 0u;
+			g_qcState.prevCancelMask = 0u;
+		}
 	}
 
 	void QuickChatSetDefaultPhrasesIfEmpty()
 	{
 		std::lock_guard lk(Detail::g_mtx);
-		if (!Detail::g_qcPhrases.empty())
-			return;
-		Detail::g_qcPhrases = {
-			"ggs", "one more", "brb", "good luck",
-			"well played", "my b", "wait a sec", "last game",
-			"nice!", "lol", "whoa", "oof",
-			"ready!", "switch chars", "run it back", "thanks!"
-		};
+		QuickChatEnsureLoadedLocked(true);
 	}
 
-	void QuickChatFilterPad(int, uint16_t*) {}
+	void QuickChatFilterPad(int /*chan*/, uint16_t* gcButtons)
+	{
+		if (!gcButtons)
+			return;
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_qcOnCss || QuickChatDisabledByEnv())
+		{
+			g_qcState.open = false;
+			g_qcState.prevDpadMask = 0u;
+			g_qcState.prevCancelMask = 0u;
+			return;
+		}
+		QuickChatEnsureLoadedLocked(false);
+
+		const uint64_t nowMs = QuickChatNowMs();
+		if (g_qcState.open && (nowMs - g_qcState.lastPressMs) >= kQuickChatOpenMs)
+			g_qcState.open = false;
+
+		const uint16_t curDpad = static_cast<uint16_t>(*gcButtons & 0x000Fu);
+		const uint16_t curCancel = static_cast<uint16_t>(*gcButtons & 0x0200u);
+		const uint16_t risingDpad = static_cast<uint16_t>(curDpad & ~g_qcState.prevDpadMask);
+		const uint16_t risingCancel = static_cast<uint16_t>(curCancel & ~g_qcState.prevCancelMask);
+		g_qcState.prevDpadMask = curDpad;
+		g_qcState.prevCancelMask = curCancel;
+
+		if (g_qcState.open && risingCancel != 0u)
+		{
+			g_qcState.open = false;
+			*gcButtons &= static_cast<uint16_t>(~0x0200u);
+			return;
+		}
+
+		// Map GC D-pad bits to QuickChat directions (0=up, 1=right, 2=down, 3=left).
+		int pressedDir = -1;
+		if (risingDpad & 0x0008u) pressedDir = 0;      // Up
+		else if (risingDpad & 0x0002u) pressedDir = 1; // Right
+		else if (risingDpad & 0x0004u) pressedDir = 2; // Down
+		else if (risingDpad & 0x0001u) pressedDir = 3; // Left
+
+		if (pressedDir >= 0)
+		{
+			if (!g_qcState.open)
+			{
+				if (QuickChatGroupHasAnyLocked(pressedDir))
+				{
+					g_qcState.open = true;
+					g_qcState.group = pressedDir;
+					g_qcState.sinceMs = nowMs;
+					g_qcState.lastPressMs = nowMs;
+					*gcButtons &= static_cast<uint16_t>(~0x000Fu);
+				}
+			}
+			else
+			{
+				const size_t idx = static_cast<size_t>(g_qcState.group) * 4u + static_cast<size_t>(pressedDir);
+				g_qcState.open = false;
+				g_qcState.lastPressMs = nowMs;
+				*gcButtons &= static_cast<uint16_t>(~0x000Fu);
+				if (idx < Detail::g_qcPhrases.size() && !Detail::g_qcPhrases[idx].empty())
+					g_qcState.pendingSend = Detail::g_qcPhrases[idx];
+			}
+		}
+		else if (g_qcState.open && curDpad != 0u)
+		{
+			*gcButtons &= static_cast<uint16_t>(~0x000Fu);
+		}
+	}
 
 	BrawlOnlineCore::QuickChatView QuickChatTick(std::string& sentTextOut)
 	{
-		std::lock_guard lk(Detail::g_mtx);
 		sentTextOut.clear();
+		std::string toSend;
 		BrawlOnlineCore::QuickChatView v{};
-		v.messages = Detail::g_qcPhrases;
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			QuickChatEnsureLoadedLocked(false);
+			const uint64_t nowMs = QuickChatNowMs();
+			if (g_qcState.open && (nowMs - g_qcState.lastPressMs) >= kQuickChatOpenMs)
+				g_qcState.open = false;
+			if (!g_qcState.pendingSend.empty())
+			{
+				toSend = std::move(g_qcState.pendingSend);
+				g_qcState.pendingSend.clear();
+			}
+			v.open = g_qcState.open;
+			v.group = g_qcState.group;
+			v.sinceMs = g_qcState.sinceMs;
+			v.lastPressMs = g_qcState.lastPressMs;
+			v.nowMs = nowMs;
+			v.openMs = kQuickChatOpenMs;
+			v.messages = Detail::g_qcPhrases;
+		}
+		if (!toSend.empty())
+		{
+			sentTextOut = toSend;
+			(void)ChatSend(toSend);
+		}
 		return v;
 	}
 
 	bool QuickChatSendDirect(uint8_t group, uint8_t dir, std::string& sentTextOut)
 	{
-		QuickChatSetDefaultPhrasesIfEmpty();
+		sentTextOut.clear();
+		if (group >= 4u || dir >= 4u)
+			return false;
 		std::string phrase;
 		{
 			std::lock_guard lk(Detail::g_mtx);
+			QuickChatEnsureLoadedLocked(true);
 			const size_t idx = static_cast<size_t>(group) * 4u + static_cast<size_t>(dir);
-			if (idx >= Detail::g_qcPhrases.size())
+			if (idx >= Detail::g_qcPhrases.size() || Detail::g_qcPhrases[idx].empty())
 				return false;
 			phrase = Detail::g_qcPhrases[idx];
 		}

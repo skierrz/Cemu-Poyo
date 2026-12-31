@@ -9,6 +9,7 @@
 #include "Cafe/HW/Latte/Core/LatteOverlay.h"
 #include "config/ActiveSettings.h"
 #include "config/LaunchSettings.h"
+#include "audio/IAudioAPI.h"
 #include "wxgui/GettingStartedDialog.h"
 #include "input/InputManager.h"
 #include "input/api/SDL/SDLControllerProvider.h"
@@ -576,6 +577,7 @@ int CemuApp::FilterEvent(wxEvent& event)
 		const bool active = activate_event.GetActive();
 		g_window_info.app_active = active;
 		g_window_info.push_imgui_focus(active);
+		IAudioAPI::SetWindowFocused(active);
 #if defined(ENABLE_4GLORY_PLUGIN)
 		ForGloryOnline::CoreBackend::NotifyWindowFocusChanged(active);
 #endif

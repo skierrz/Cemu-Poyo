@@ -1000,6 +1000,37 @@ if(CEMU_BUILD_TESTS)
 	endif()
 	add_test(NAME CemuAudioLatency COMMAND CemuAudioLatencyTest)
 
+	if(TARGET CemuTestCoreBackendObj)
+		add_executable(CemuBackgroundAudioTest
+			tests/background_audio_test.cpp
+			$<TARGET_OBJECTS:CemuTestCoreBackendObj>
+		)
+		target_compile_definitions(CemuBackgroundAudioTest PRIVATE
+			ENABLE_4GLORY_PLUGIN=1
+			CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+		)
+		target_include_directories(CemuBackgroundAudioTest PRIVATE
+			${CMAKE_CURRENT_SOURCE_DIR}/src
+		)
+		target_link_libraries(CemuBackgroundAudioTest PRIVATE
+			smash4_online::all
+			wiiunet::rollback_core
+			wiiunet::transport
+			wiiunet::smash4_compat
+			brawlonline::picojson
+			brawlonline::monocypher
+			ws2_32
+			winhttp
+			bcrypt
+			advapi32
+		)
+		if(MSVC)
+			set_property(TARGET CemuBackgroundAudioTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+		endif()
+		add_test(NAME CemuBackgroundAudio COMMAND CemuBackgroundAudioTest)
+		set_tests_properties(CemuBackgroundAudio PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
+	endif()
+
 	add_executable(CemuRollbackIpcQuiesceTest
 		tests/rollback_ipc_quiesce_test.cpp
 	)
