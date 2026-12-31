@@ -1663,13 +1663,14 @@ namespace ForGloryOnline::CoreBackend
 			}
 			else
 			{
+				constexpr int64_t kPickTimerGraceSeconds = 3;
 				const auto nowSteady = std::chrono::steady_clock::now();
 				const int64_t elapsedSec = (g_stage.stepStartSteady.time_since_epoch().count() != 0)
 					? std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::seconds>(nowSteady - g_stage.stepStartSteady).count())
 					: 0;
 				const int64_t remSec = static_cast<int64_t>(g_stage.stepTimeoutSeconds) - elapsedSec;
 				v.seconds = static_cast<uint8_t>(std::clamp<int64_t>(remSec, 0, 255));
-				v.timeUp = (remSec <= 0);
+				v.timeUp = (remSec <= -kPickTimerGraceSeconds);
 			}
 			if (g_stage.teamsPlan.valid && g_stage.currentActor >= 0 && g_stage.currentActor < 2)
 			{

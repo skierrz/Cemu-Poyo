@@ -437,7 +437,7 @@ namespace ForGloryOnline::CoreBackend
 			m_lastLiveRouteForSummary.clear();
 			m_cfg.maxRollback = std::clamp<int>(plan.max_rollback, 1, 12);
 			m_cfg.gcMode = (gcSlotMask != 0u);
-			m_cfg.disconnectTimeoutUs = 7'000'000ull;
+			m_cfg.disconnectTimeoutUs = Rollback::PeerSilenceTimeoutUs(m_lastMmDefaultDelay);
 			m_cfg.localSessionSeed = plan.session_seed;
 			m_cfg.explicitSessionSeed = (plan.session_seed != 0u);
 			m_cfg.contentManifestHash = plan.manifest_sha256;
