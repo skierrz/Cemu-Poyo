@@ -392,6 +392,32 @@ namespace Rollback
 		MappedController = 2,
 	};
 
+	// Pure host-rumble gate shared by nsyshid/GameCubeAdapter and padscore/WPADControlMotor:
+	// - SkipResim: rollback resimulation / scripted test runs skip hardware writes completely.
+	// - ForceStopOnly: disabled rumble, replay playback, or live spectate playback converts
+	//   start -> stop while letting stop commands flush cleanly so no motor stays buzzing.
+	// - Allow: normal pass-through of start and stop commands.
+	enum class HostRumbleCommandPolicy : uint8_t
+	{
+		Allow = 0,
+		SkipResim = 1,
+		ForceStopOnly = 2,
+	};
+
+	inline constexpr HostRumbleCommandPolicy EvaluateHostRumbleCommandPolicy(
+		bool isResimulating,
+		bool isRumbleDisabled,
+		bool isReplayPlaybackActive,
+		bool isSpectatePlaybackActive,
+		bool isScriptedRun = false) noexcept
+	{
+		if (isResimulating || isScriptedRun)
+			return HostRumbleCommandPolicy::SkipResim;
+		if (isRumbleDisabled || isReplayPlaybackActive || isSpectatePlaybackActive)
+			return HostRumbleCommandPolicy::ForceStopOnly;
+		return HostRumbleCommandPolicy::Allow;
+	}
+
 	inline HostRumbleTarget EvaluateNetplayHostRumbleTarget(
 		bool isResimulating,
 		bool isRumbleDisabled,
@@ -399,9 +425,10 @@ namespace Rollback
 		int targetGuestSlot,
 		int localPlayerSlot,
 		uint8_t activeLocalPadSource,
-		bool physicalHostAdapterConnected) noexcept
+		bool physicalHostAdapterConnected,
+		bool isReplayOrSpectatePlayback = false) noexcept
 	{
-		if (isResimulating || isRumbleDisabled)
+		if (isResimulating || isRumbleDisabled || isReplayOrSpectatePlayback)
 			return HostRumbleTarget::Suppress;
 		if (isNetConnected)
 		{
@@ -412,6 +439,63 @@ namespace Rollback
 			return HostRumbleTarget::PhysicalWup028;
 		}
 		return physicalHostAdapterConnected ? HostRumbleTarget::PhysicalWup028 : HostRumbleTarget::Suppress;
+	}
+
+	// Deterministic 8-port probe order for mid-match physical GC adapter sampling:
+	// always probes the active local port first, then the remaining 7 ports in ascending order.
+	inline constexpr std::array<uint32_t, 8> GcAdapterPortOrder(uint32_t currentLocalPort) noexcept
+	{
+		const uint32_t primary = currentLocalPort & 7u;
+		std::array<uint32_t, 8> order{};
+		order[0] = primary;
+		size_t outIdx = 1u;
+		for (uint32_t p = 0u; p < 8u; ++p)
+		{
+			if (p != primary)
+				order[outIdx++] = p;
+		}
+		return order;
+	}
+
+	// True strictly when a connected GC pad reports a real digital button press (bits 0..11,
+	// excluding upper status/origin bits 0xF000 and excluding analog stick drift).
+	inline constexpr bool HasRealGcButtonPress(const GameCube::PadStatus& pad) noexcept
+	{
+		return pad.IsConnected() && ((pad.buttons & GameCube::BTN_MASK) != 0u);
+	}
+
+	// Pure mid-match GC port selection policy:
+	// - Uses currentLocalPort unconditionally whenever it is sampled (no switch).
+	// - Only commits a mid-match switch to a spare GC port when the primary port failed to
+	//   sample AND the spare port is connected with a real digital button press (excluding
+	//   status bits), preventing idle/plugged-in spare controllers from hijacking the match.
+	inline constexpr bool SelectMidMatchGcPort(
+		uint32_t currentLocalPort,
+		const std::array<bool, 8>& portSampled,
+		const std::array<GameCube::PadStatus, 8>& portPads,
+		uint32_t& outSelectedPort,
+		bool& outCommittedSwitch) noexcept
+	{
+		outCommittedSwitch = false;
+		const auto order = GcAdapterPortOrder(currentLocalPort);
+		const uint32_t primary = order[0];
+		if (portSampled[primary])
+		{
+			outSelectedPort = primary;
+			return true;
+		}
+		for (size_t i = 1u; i < order.size(); ++i)
+		{
+			const uint32_t spare = order[i];
+			if (portSampled[spare] && HasRealGcButtonPress(portPads[spare]))
+			{
+				outSelectedPort = spare;
+				outCommittedSwitch = true;
+				return true;
+			}
+		}
+		outSelectedPort = primary;
+		return false;
 	}
 
 	// Resolves the Smash 4 rollback player slot (0..7) corresponding to a guest WPAD/KPAD channel.

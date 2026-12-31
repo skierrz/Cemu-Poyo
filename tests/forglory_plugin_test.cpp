@@ -238,7 +238,9 @@ namespace
 		uint32_t GetSyntheticPrincipalId() const override { return 42u; }
 		std::string GetSyntheticAccountId() const override { return "test"; }
 		OnlinePlugin::LocalPadSource GetActiveLocalPadSource() const override { return OnlinePlugin::LocalPadSource::GameCube; }
-		uint32_t GetActiveLocalGcPort() const override { return 0u; }
+		uint32_t GetActiveLocalGcPort() const override { return activeGcPort; }
+		void SetActiveLocalGcPort(uint32_t port) noexcept override { activeGcPort = port & 7u; }
+		uint32_t activeGcPort = 0u;
 		bool FilterVpadInput(int, uint32_t&, uint32_t&, uint32_t&, float&, float&, float&, float&) override { return false; }
 		bool FilterKpadInput(int, uint8_t, uint32_t&, uint32_t&, uint32_t&, float&, float&, float&, float&) override { return false; }
 		void FilterGCAdapterPorts(std::array<GameCube::PadStatus, GameCube::kNumPorts>&) override {}
@@ -272,6 +274,11 @@ int main()
 	OnlinePlugin::RegisterPlugin(&dp);
 	OnlinePlugin::OnTitleLoaded();
 	FG_CHECK(OnlinePlugin::GetActive() == &dp);
+	FG_CHECK(OnlinePlugin::GetActiveLocalGcPort() == 0u);
+	OnlinePlugin::SetActiveLocalGcPort(3u);
+	FG_CHECK(OnlinePlugin::GetActiveLocalGcPort() == 3u);
+	OnlinePlugin::SetActiveLocalGcPort(9u);
+	FG_CHECK(OnlinePlugin::GetActiveLocalGcPort() == 1u);
 	FG_CHECK(OnlinePlugin::UseRetailHpadClamp());
 	FG_CHECK(OnlinePlugin::IsRumbleDisabled());
 	FG_CHECK(OnlinePlugin::ShouldSuppressEmptySdDuringBoot());

@@ -1820,6 +1820,11 @@ namespace ForGloryOnline::CoreBackend
 			return m_gcLocalPort.load(std::memory_order_acquire) & kMaxLocalGcPortIndex;
 		}
 
+		void WiiuNetCoreTransport::SetGcLocalPort(uint32_t port) noexcept
+		{
+			m_gcLocalPort.store(port & kMaxLocalGcPortIndex, std::memory_order_release);
+		}
+
 		int WiiuNetCoreTransport::InputDelay() const
 		{
 			if (m_adapter.IsConnected())

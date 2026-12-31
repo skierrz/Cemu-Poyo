@@ -4,6 +4,7 @@
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
 #include "Cafe/Online/OnlinePlugin.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
 #include "Cafe/CafeSystem.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
@@ -1373,8 +1374,9 @@ namespace RollbackHarness
 		{
 			picojson::value reqVal;
 			picojson::object reply;
-			const std::string parseErr = picojson::parse(reqVal, line);
-			if (!parseErr.empty() || !reqVal.is<picojson::object>())
+			const bool depthOk = ForGloryOnline::Hygiene::ValidateJsonNestingDepth(line);
+			const std::string parseErr = depthOk ? picojson::parse(reqVal, line) : std::string("JSON nesting depth or size exceeds safety limit");
+			if (!depthOk || !parseErr.empty() || !reqVal.is<picojson::object>())
 			{
 				reply["id"] = picojson::value();
 				reply["ok"] = picojson::value(false);

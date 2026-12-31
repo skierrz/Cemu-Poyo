@@ -1379,6 +1379,15 @@ namespace Smash4Online
 		return static_cast<uint32_t>(LoadLocalOnlinePadBinding().gcPort);
 	}
 
+	void SetActiveLocalGcPort(uint32_t port) noexcept
+	{
+		LocalOnlinePadBinding nextB = LoadLocalOnlinePadBinding();
+		nextB.source = LocalPadSource::GameCube;
+		nextB.gcPort = static_cast<uint8_t>(port & 7u);
+		nextB.explicitlyChosen = true;
+		StoreLocalOnlinePadBinding(nextB, /*allowCssCursorRebind=*/false);
+	}
+
 	uint32_t GetActiveLocalKpadChannel()
 	{
 		return static_cast<uint32_t>(LoadLocalOnlinePadBinding().kpadChannel);
@@ -7303,6 +7312,7 @@ namespace Smash4Online
 							picojson::object smetaInfo;
 							picojson::value parsedInfo;
 							if (!rmeta.infoJson.empty() &&
+							    ForGloryOnline::Hygiene::ValidateJsonNestingDepth(rmeta.infoJson) &&
 							    picojson::parse(parsedInfo, rmeta.infoJson).empty() &&
 							    parsedInfo.is<picojson::object>())
 							{

@@ -7,6 +7,7 @@
 #endif
 
 #if HAS_WIIMOTE
+#include "input/api/Wiimote/NativeWiimoteController.h"
 #include "input/api/Wiimote/WiimoteControllerProvider.h"
 #endif
 
@@ -566,32 +567,60 @@ void InputManager::sync_sdl_configured_guids() const
 void InputManager::sync_sdl_configured_guids_locked() const
 {
 #ifdef HAS_SDL
-	if (m_api_available[InputAPI::SDLController].empty())
-		return;
-	auto provider = std::dynamic_pointer_cast<SDLControllerProvider>(m_api_available[InputAPI::SDLController].front());
-	if (!provider)
-		return;
-
-	std::vector<SDL_GUID> configured_guids;
-	auto collect_from_pad = [&configured_guids](const EmulatedControllerPtr& pad) {
-		if (!pad)
-			return;
-		std::shared_lock pad_lock(pad->m_mutex);
-		for (const auto& ctrl : pad->m_controllers)
+	if (!m_api_available[InputAPI::SDLController].empty())
+	{
+		if (auto provider = std::dynamic_pointer_cast<SDLControllerProvider>(m_api_available[InputAPI::SDLController].front()))
 		{
-			if (ctrl && ctrl->api() == InputAPI::SDLController)
-			{
-				configured_guids.push_back(static_cast<const SDLController*>(ctrl.get())->get_guid());
-			}
+			std::vector<SDL_GUID> configured_guids;
+			auto collect_from_pad = [&configured_guids](const EmulatedControllerPtr& pad) {
+				if (!pad)
+					return;
+				std::shared_lock pad_lock(pad->m_mutex);
+				for (const auto& ctrl : pad->m_controllers)
+				{
+					if (ctrl && ctrl->api() == InputAPI::SDLController)
+					{
+						configured_guids.push_back(static_cast<const SDLController*>(ctrl.get())->get_guid());
+					}
+				}
+			};
+
+			for (const auto& pad : m_vpad)
+				collect_from_pad(pad);
+			for (const auto& pad : m_wpad)
+				collect_from_pad(pad);
+
+			provider->set_configured_guids(std::move(configured_guids));
 		}
-	};
-
-	for (const auto& pad : m_vpad)
-		collect_from_pad(pad);
-	for (const auto& pad : m_wpad)
-		collect_from_pad(pad);
-
-	provider->set_configured_guids(std::move(configured_guids));
+	}
+#endif
+#if HAS_WIIMOTE
+	if (!m_api_available[InputAPI::Wiimote].empty())
+	{
+		if (auto wiimoteProvider = std::dynamic_pointer_cast<WiimoteControllerProvider>(m_api_available[InputAPI::Wiimote].front()))
+		{
+			uint32_t configuredSlotMask = 0u;
+			auto collect_wiimotes = [&configuredSlotMask](const EmulatedControllerPtr& pad) {
+				if (!pad)
+					return;
+				std::shared_lock pad_lock(pad->m_mutex);
+				for (const auto& ctrl : pad->m_controllers)
+				{
+					if (ctrl && ctrl->api() == InputAPI::Wiimote)
+					{
+						const size_t idx = static_cast<const NativeWiimoteController*>(ctrl.get())->index();
+						if (idx < 32u)
+							configuredSlotMask |= (1u << idx);
+					}
+				}
+			};
+			for (const auto& pad : m_vpad)
+				collect_wiimotes(pad);
+			for (const auto& pad : m_wpad)
+				collect_wiimotes(pad);
+			wiimoteProvider->set_configured_slots(configuredSlotMask);
+		}
+	}
 #endif
 }
 

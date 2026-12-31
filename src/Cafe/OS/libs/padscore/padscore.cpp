@@ -481,11 +481,18 @@ void padscoreExport_WPADControlMotor(PPCInterpreter_t* hCPU)
 	ppcDefineParamU32(command, 1);
 	cemuLog_log(LogType::InputAPI, "WPADControlMotor({}, {})", channel, command);
 
-	if (Rollback::IsResimulating() || OnlinePlugin::IsRumbleDisabled())
+	const auto rumblePolicy = Rollback::EvaluateHostRumbleCommandPolicy(
+		Rollback::IsResimulating(),
+		OnlinePlugin::IsRumbleDisabled(),
+		Rollback::IsReplayPlaybackActive(),
+		Rollback::IsSpectatePlaybackActive());
+	if (rumblePolicy == Rollback::HostRumbleCommandPolicy::SkipResim)
 	{
 		osLib_returnFromFunction(hCPU, 0);
 		return;
 	}
+	const uint32 effectiveCommand =
+		(rumblePolicy == Rollback::HostRumbleCommandPolicy::ForceStopOnly) ? kStopRumble : command;
 
 	if (channel < InputManager::kMaxWPADControllers)
 	{
@@ -512,11 +519,11 @@ void padscoreExport_WPADControlMotor(PPCInterpreter_t* hCPU)
 				activeKpad = im.get_wpad_controller(activeCh);
 			const uint8_t activeSrc = static_cast<uint8_t>(OnlinePlugin::GetActiveLocalPadSource());
 			(void)nsyshid::DeliverMappedHostRumbleToSlots(
-				slots, activeKpad, activeSrc, command == kStartRumble);
+				slots, activeKpad, activeSrc, effectiveCommand == kStartRumble);
 		}
 		else if (const auto controller = InputManager::instance().get_wpad_controller(channel))
 		{
-			if( command == kStartRumble )
+			if( effectiveCommand == kStartRumble )
 				controller->start_rumble();
 			else
 				controller->stop_rumble();

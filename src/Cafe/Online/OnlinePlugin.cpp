@@ -192,6 +192,13 @@ namespace OnlinePlugin
 		return p ? p->GetActiveLocalGcPort() : 0u;
 	}
 
+	void SetActiveLocalGcPort(uint32_t port) noexcept
+	{
+		auto* p = g_active.load(std::memory_order_acquire);
+		if (p)
+			p->SetActiveLocalGcPort(port);
+	}
+
 	uint32_t GetActiveLocalKpadChannel()
 	{
 		auto* p = g_active.load(std::memory_order_acquire);

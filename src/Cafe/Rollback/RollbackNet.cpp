@@ -4,6 +4,7 @@
 #include "Cafe/Rollback/RollbackHarness.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "Cafe/Online/OnlinePlugin.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/ForGlory/SubframeSelfTestInjector.h"
 #include "Cafe/Online/Smash4/Smash4Online.h"
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
@@ -662,7 +663,7 @@ namespace Rollback
 		if (!self->m_connected.load(std::memory_order_acquire) || !self->IsSlotGC(self->m_localPlayer) || !self->m_subframeEnabled)
 			return;
 		const uint32_t globalPort = adapterIdx * static_cast<uint32_t>(GameCube::kNumPorts) + port;
-		if (globalPort != self->m_gcLocalPort)
+		if (globalPort != self->m_gcLocalPort.load(std::memory_order_acquire))
 			return;
 		const WireInput cur = GCPadToWire(status);
 		std::lock_guard _lk(self->m_ioMtx);
@@ -1022,7 +1023,7 @@ namespace Rollback
 		if (const char* envFrames = std::getenv("CEMU_NET_FRAMES"); envFrames && envFrames[0])
 			m_sessionFrames = std::strtoull(envFrames, nullptr, 10);
 		if (const char* envGcPort = std::getenv("CEMU_NET_GC_PORT"); envGcPort && envGcPort[0])
-			m_gcLocalPort = static_cast<uint32_t>(std::clamp(std::atoi(envGcPort), 0, 7));
+			m_gcLocalPort.store(static_cast<uint32_t>(std::clamp(std::atoi(envGcPort), 0, 7)), std::memory_order_release);
 
 		// Optional scripted inputs (CEMU_NET_SCRIPT)
 		if (const char* envScript = std::getenv("CEMU_NET_SCRIPT"); envScript && envScript[0])
@@ -1054,7 +1055,7 @@ namespace Rollback
 			m_inputDelay = roomCfg.delay;
 			m_gcMode = (roomCfg.controller == "gc");
 			m_gcSlotMask = m_gcMode ? 0xFFu : 0u;
-			m_gcLocalPort = static_cast<uint32_t>(roomCfg.localPad);
+			m_gcLocalPort.store(static_cast<uint32_t>(roomCfg.localPad), std::memory_order_release);
 			m_rtc = roomCfg.rtc;
 			m_startBootFrame = roomCfg.startBootFrame;
 			m_directStartRequested.store(true, std::memory_order_release);
@@ -1074,7 +1075,8 @@ namespace Rollback
 		if (const auto machJson = LaunchSettings::GetMachineSessionJson(); machJson.has_value() && !machJson->empty())
 		{
 			picojson::value v;
-			if (picojson::parse(v, *machJson).empty() && v.is<picojson::object>())
+			if (ForGloryOnline::Hygiene::ValidateJsonNestingDepth(*machJson) &&
+			    picojson::parse(v, *machJson).empty() && v.is<picojson::object>())
 			{
 				const auto& o = v.get<picojson::object>();
 				auto getNum = [&](const char* k, double def) {
@@ -2268,9 +2270,9 @@ namespace Rollback
 			if (!envGcPort || !envGcPort[0])
 			{
 				if (OnlinePlugin::GetActiveLocalPadSource() == OnlinePlugin::LocalPadSource::GameCube)
-					m_gcLocalPort = std::clamp<uint32_t>(OnlinePlugin::GetActiveLocalGcPort(), 0u, 7u);
+					m_gcLocalPort.store(std::clamp<uint32_t>(OnlinePlugin::GetActiveLocalGcPort(), 0u, 7u), std::memory_order_release);
 				else
-					m_gcLocalPort = nsyshid::GameCubeAdapterDevice::DetectFirstConnectedPhysicalPort();
+					m_gcLocalPort.store(nsyshid::GameCubeAdapterDevice::DetectFirstConnectedPhysicalPort(), std::memory_order_release);
 			}
 		}
 		m_connected.store(true, std::memory_order_release);

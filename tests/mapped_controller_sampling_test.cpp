@@ -6,6 +6,9 @@
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "WindowSystem.h"
 #include "input/api/Controller.h"
+#include "input/api/DirectInput/DirectInputEnumPolicy.h"
+#include "input/api/SDL/SDLHintPolicy.h"
+#include "input/api/Wiimote/WiimoteScanPolicy.h"
 #include "input/emulated/ClassicController.h"
 #include "input/emulated/ProController.h"
 #include "input/emulated/VPADController.h"
@@ -1868,6 +1871,204 @@ namespace
 		CHECK(!Rollback::ShouldExposeSelfTestMappedKpadChannel(Rollback::kSelfTestPadModeMappedKpad, 0, false, false, false, true));
 		CHECK(!Rollback::ShouldExposeSelfTestMappedKpadChannel(Rollback::kSelfTestPadModeMappedKpad, 1, false, false, false, false));
 	}
+
+	// 23. Wiimote null product_string guard, already-open HID path dedup, duplicate-before-probe,
+	//     and SCAN_UNTIL_CONNECTED pause/resume policy.
+	void TestWiimoteScanPolicyNullProductDedupAndPause()
+	{
+		using namespace WiimoteScanPolicy;
+
+		const std::vector<std::string> openPaths = { "\\\\?\\hid#vid_057e&pid_0306#slot0" };
+
+		// Null product_string MUST NOT crash and MUST NOT be skipped for valid Wiimote PIDs.
+		CHECK(!ShouldSkipHidapiWiimoteEnumeration(kWiimoteProductId, nullptr, "\\\\?\\hid#vid_057e&pid_0306#slot1", openPaths));
+		CHECK(!ShouldSkipHidapiWiimoteEnumeration(kWiimoteMotionPlusProductId, nullptr, "\\\\?\\hid#vid_057e&pid_0330#slot2", openPaths));
+		// Wii U Pro Controller (PID 0x0330 + RVL-CNT-01-UC) MUST be skipped.
+		CHECK(ShouldSkipHidapiWiimoteEnumeration(kWiimoteMotionPlusProductId, kProControllerProductName, "\\\\?\\hid#vid_057e&pid_0330#pro", openPaths));
+		// Non-Wiimote PID or null/empty path MUST be skipped.
+		CHECK(ShouldSkipHidapiWiimoteEnumeration(0x0337u, nullptr, "\\\\?\\hid#wup028", openPaths));
+		CHECK(ShouldSkipHidapiWiimoteEnumeration(kWiimoteProductId, nullptr, nullptr, openPaths));
+		CHECK(ShouldSkipHidapiWiimoteEnumeration(kWiimoteProductId, nullptr, "", openPaths));
+		// Already-open path MUST be skipped to avoid 2s duplicate SDL_hid_open_path disruption.
+		CHECK(ShouldSkipHidapiWiimoteEnumeration(kWiimoteProductId, L"Nintendo RVL-CNT-01", "\\\\?\\hid#vid_057e&pid_0306#slot0", openPaths));
+
+		// Duplicate check MUST occur BEFORE sending BT kStatusRequest write_data().
+		struct FakeDev
+		{
+			std::string path;
+			int statusProbes = 0;
+			bool operator==(const FakeDev& o) const { return path == o.path; }
+		};
+		std::vector<std::shared_ptr<FakeDev>> slots;
+		slots.push_back(std::make_shared<FakeDev>(FakeDev{ "path-0", 0 }));
+		slots.push_back(nullptr); // disconnected replaceable slot
+		slots.push_back(std::make_shared<FakeDev>(FakeDev{ "path-2", 0 }));
+
+		FakeDev dupCand{ "path-0", 0 };
+		const auto dupMatch = FindWiimoteSlotBeforeProbe(
+			slots, dupCand,
+			[](const std::shared_ptr<FakeDev>& s) -> const std::shared_ptr<FakeDev>& { return s; },
+			[](const FakeDev& a, const FakeDev& b) { return a == b; });
+		CHECK(dupMatch.isDuplicate);
+		if (!dupMatch.isDuplicate)
+			++dupCand.statusProbes;
+		CHECK(dupCand.statusProbes == 0);
+
+		FakeDev newCand{ "path-new", 0 };
+		const auto newMatch = FindWiimoteSlotBeforeProbe(
+			slots, newCand,
+			[](const std::shared_ptr<FakeDev>& s) -> const std::shared_ptr<FakeDev>& { return s; },
+			[](const FakeDev& a, const FakeDev& b) { return a == b; });
+		CHECK(!newMatch.isDuplicate);
+		CHECK(newMatch.lowestReplaceableIndex == 1);
+
+		// SCAN_UNTIL_CONNECTED pause/resume truth table.
+		CHECK(!ShouldWiimoteScanContinue(0x0u, 0x0u)); // 0 configured slots -> paused
+		CHECK(ShouldWiimoteScanContinue(0x1u, 0x0u));  // slot 0 configured, disconnected -> scan
+		CHECK(!ShouldWiimoteScanContinue(0x1u, 0x1u)); // all configured connected -> paused
+		CHECK(ShouldWiimoteScanContinue(0x3u, 0x1u));  // config adds slot 1 -> resume scan
+		CHECK(!ShouldWiimoteScanContinue(0x3u, 0x3u)); // slots 0 & 1 connected -> paused
+		CHECK(ShouldWiimoteScanContinue(0x3u, 0x2u));  // slot 0 disconnects -> resume scan
+	}
+
+	// 24. Replay & Live Spectate rumble suppression (start -> stop flush) + mid-match GC port order.
+	void TestReplaySpectateRumbleAndMidMatchGcPortPolicy()
+	{
+		using Rollback::EvaluateHostRumbleCommandPolicy;
+		using Rollback::EvaluateNetplayHostRumbleTarget;
+		using Rollback::GcAdapterPortOrder;
+		using Rollback::HasRealGcButtonPress;
+		using Rollback::HostRumbleCommandPolicy;
+		using Rollback::HostRumbleTarget;
+		using Rollback::SelectMidMatchGcPort;
+
+		// Resimulation & scripted runs skip hardware rumble writes completely.
+		CHECK(EvaluateHostRumbleCommandPolicy(true, false, false, false, false) == HostRumbleCommandPolicy::SkipResim);
+		CHECK(EvaluateHostRumbleCommandPolicy(false, false, false, false, true) == HostRumbleCommandPolicy::SkipResim);
+		// Replay playback, live spectate playback, and disabled rumble force start -> stop while letting stop flush cleanly.
+		CHECK(EvaluateHostRumbleCommandPolicy(false, false, true, false, false) == HostRumbleCommandPolicy::ForceStopOnly);
+		CHECK(EvaluateHostRumbleCommandPolicy(false, false, false, true, false) == HostRumbleCommandPolicy::ForceStopOnly);
+		CHECK(EvaluateHostRumbleCommandPolicy(false, true, false, false, false) == HostRumbleCommandPolicy::ForceStopOnly);
+		// Normal gameplay allows start/stop pass-through.
+		CHECK(EvaluateHostRumbleCommandPolicy(false, false, false, false, false) == HostRumbleCommandPolicy::Allow);
+		// Netplay target also suppresses during replay/spectate playback.
+		CHECK(EvaluateNetplayHostRumbleTarget(false, false, false, 0, 0, Rollback::kLocalPadSourceGameCube, true, true) == HostRumbleTarget::Suppress);
+
+		// GcAdapterPortOrder probes active local port first, then all remaining 7 ports uniquely.
+		for (uint32_t cur = 0u; cur < 8u; ++cur)
+		{
+			const auto order = GcAdapterPortOrder(cur);
+			CHECK(order[0] == cur);
+			uint8_t seenMask = 0u;
+			for (uint32_t p : order)
+			{
+				CHECK(p < 8u);
+				seenMask |= static_cast<uint8_t>(1u << p);
+			}
+			CHECK(seenMask == 0xFFu);
+		}
+
+		// HasRealGcButtonPress excludes upper status bits (0xF000), stick drift, and disconnected pads.
+		GameCube::PadStatus statusOnly = GameCube::PadStatus::Neutral();
+		statusOnly.buttons = 0xF000u;
+		CHECK(!HasRealGcButtonPress(statusOnly));
+
+		GameCube::PadStatus stickOnly = GameCube::PadStatus::Neutral();
+		stickOnly.stickX = 250u;
+		CHECK(!HasRealGcButtonPress(stickOnly));
+
+		GameCube::PadStatus disconnectedBtn{};
+		disconnectedBtn.type = GameCube::ControllerType::None;
+		disconnectedBtn.buttons = GameCube::BTN_A;
+		CHECK(!HasRealGcButtonPress(disconnectedBtn));
+
+		GameCube::PadStatus realPress = GameCube::PadStatus::Neutral();
+		realPress.buttons = GameCube::BTN_A;
+		CHECK(HasRealGcButtonPress(realPress));
+
+		// Mid-match spare switch: idle/status-only spare port MUST NOT hijack when primary drops!
+		std::array<bool, 8> sampled{};
+		std::array<GameCube::PadStatus, 8> pads{};
+		sampled[1] = true;
+		pads[1] = statusOnly;
+		sampled[2] = true;
+		pads[2] = stickOnly;
+		uint32_t selected = 99u;
+		bool switched = true;
+		CHECK(!SelectMidMatchGcPort(0u, sampled, pads, selected, switched));
+		CHECK(!switched);
+		CHECK(selected == 0u);
+
+		// Spare port with real digital press commits mid-match switch cleanly!
+		sampled[3] = true;
+		pads[3] = realPress;
+		CHECK(SelectMidMatchGcPort(0u, sampled, pads, selected, switched));
+		CHECK(switched);
+		CHECK(selected == 3u);
+
+		// Primary port present always stays on primary without switching even if spare presses A.
+		sampled[0] = true;
+		pads[0] = GameCube::PadStatus::Neutral();
+		CHECK(SelectMidMatchGcPort(0u, sampled, pads, selected, switched));
+		CHECK(!switched);
+		CHECK(selected == 0u);
+	}
+
+	// 25. SDL3 WUP-028 override hints + DirectInput 3s timeout guard.
+	void TestSdlOverrideHintsAndDirectInputTimeoutGuard()
+	{
+		const auto hintsGc = SDLHintPolicy::BuildSdlInitHints(/*nativeGcLibusbEnabled=*/true);
+		auto findHint = [](const std::vector<SDLHintPolicy::HintEntry>& list, const char* name)
+			-> const SDLHintPolicy::HintEntry* {
+			for (const auto& h : list)
+			{
+				if (std::string_view(h.name) == name)
+					return &h;
+			}
+			return nullptr;
+		};
+		const auto* hGc = findHint(hintsGc, "SDL_JOYSTICK_HIDAPI_GAMECUBE");
+		const auto* hLibusbGc = findHint(hintsGc, "SDL_HIDAPI_LIBUSB_GAMECUBE");
+		const auto* hIgnore = findHint(hintsGc, "SDL_GAMECONTROLLER_IGNORE_DEVICES");
+		const auto* hLibusb = findHint(hintsGc, "SDL_HIDAPI_LIBUSB");
+		const auto* hDinput = findHint(hintsGc, "SDL_JOYSTICK_DIRECTINPUT");
+		const auto* hThread = findHint(hintsGc, "SDL_JOYSTICK_THREAD");
+		CHECK(hGc && std::string_view(hGc->value) == "0" && hGc->overridePriority);
+		CHECK(hLibusbGc && std::string_view(hLibusbGc->value) == "0" && hLibusbGc->overridePriority);
+		CHECK(hIgnore && std::string_view(hIgnore->value) == "0x057e/0x0337" && hIgnore->overridePriority);
+		CHECK(hLibusb && std::string_view(hLibusb->value) == "0" && hLibusb->overridePriority);
+		CHECK(hDinput && std::string_view(hDinput->value) == "0" && hDinput->overridePriority);
+		CHECK(hThread && std::string_view(hThread->value) == "1" && hThread->overridePriority);
+
+		const auto hintsNoGc = SDLHintPolicy::BuildSdlInitHints(/*nativeGcLibusbEnabled=*/false);
+		const auto* hGcOff = findHint(hintsNoGc, "SDL_JOYSTICK_HIDAPI_GAMECUBE");
+		CHECK(hGcOff && std::string_view(hGcOff->value) == "1");
+		CHECK(findHint(hintsNoGc, "SDL_HIDAPI_LIBUSB") == nullptr);
+		CHECK(findHint(hintsNoGc, "SDL_JOYSTICK_DIRECTINPUT") != nullptr);
+		CHECK(findHint(hintsNoGc, "SDL_JOYSTICK_THREAD") != nullptr);
+
+		// DirectInput bounded timeout runner: default is 3000ms, fast enum completes, hung driver times out cleanly.
+		CHECK(DirectInputEnumPolicy::kDefaultEnumTimeoutMs == 3000u);
+		int fastOut = 0;
+		const bool fastOk = DirectInputEnumPolicy::RunBoundedEnumWithTimeout(
+			500u, [](int& out) { out = 42; }, fastOut);
+		CHECK(fastOk && fastOut == 42);
+
+		auto t0 = std::chrono::steady_clock::now();
+		int slowOut = -1;
+		const bool slowOk = DirectInputEnumPolicy::RunBoundedEnumWithTimeout(
+			60u,
+			[](int& out) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(400));
+				out = 99;
+			},
+			slowOut);
+		const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now() - t0).count();
+		CHECK(!slowOk);
+		CHECK(slowOut == -1);
+		CHECK(elapsedMs < 350);
+	}
 } // namespace
 
 int main()
@@ -1895,6 +2096,9 @@ int main()
 	TestReplayAndSpectateRollbackIsolationAndMasks341_342();
 	TestIndependent1DTriggerDeadzoneAndProDiagonalParity();
 	TestSelfTestMappedKpadPadscoreAndCssSlotParity();
+	TestWiimoteScanPolicyNullProductDedupAndPause();
+	TestReplaySpectateRumbleAndMidMatchGcPortPolicy();
+	TestSdlOverrideHintsAndDirectInputTimeoutGuard();
 
 	if (g_failures != 0)
 	{

@@ -1,6 +1,7 @@
 #include "input/api/Wiimote/WiimoteControllerProvider.h"
 #include "input/api/Wiimote/NativeWiimoteController.h"
 #include "input/api/Wiimote/WiimoteMessages.h"
+#include "input/api/Wiimote/WiimoteScanPolicy.h"
 
 #ifdef HAS_HIDAPI
 #include "input/api/Wiimote/hidapi/HidapiWiimote.h"
@@ -59,9 +60,44 @@ void WiimoteControllerProvider::StopThreads()
 	}
 }
 
+void WiimoteControllerProvider::set_configured_slots(uint32_t slotMask)
+{
+	const uint32_t prev = m_configuredSlotMask.exchange(slotMask, std::memory_order_acq_rel);
+	if (prev != slotMask)
+		NotifyScanStateChanged();
+}
+
+bool WiimoteControllerProvider::should_continue_scanning() const noexcept
+{
+	return WiimoteScanPolicy::ShouldWiimoteScanContinue(
+		m_configuredSlotMask.load(std::memory_order_acquire),
+		m_connectedSlotMask.load(std::memory_order_acquire));
+}
+
+void WiimoteControllerProvider::NotifyScanStateChanged()
+{
+	std::scoped_lock lock(m_connectionMutex);
+	m_connectionCond.notify_all();
+}
+
+void WiimoteControllerProvider::UpdateConnectedSlotMaskLocked()
+{
+	uint32_t mask = 0u;
+	const size_t limit = std::min<size_t>(m_wiimotes.size(), 32u);
+	for (size_t i = 0; i < limit; ++i)
+	{
+		if (m_wiimotes[i].device)
+			mask |= (1u << i);
+	}
+	m_connectedSlotMask.store(mask, std::memory_order_release);
+}
+
 std::vector<std::shared_ptr<ControllerBase>> WiimoteControllerProvider::get_controllers()
 {
-	StartThreads();
+	if (m_threadsRunning.load(std::memory_order_acquire))
+		FindDevices();
+	else
+		StartThreads();
 	RefreshControllers();
 
 	std::scoped_lock lock(m_device_mutex);
@@ -77,42 +113,41 @@ std::vector<std::shared_ptr<ControllerBase>> WiimoteControllerProvider::get_cont
 
 void WiimoteControllerProvider::RefreshControllers()
 {
-	m_connectedDeviceMutex.lock();
-	auto devices = m_connectedDevices;
-	m_connectedDeviceMutex.unlock();
+	std::vector<WiimoteDevicePtr> devices;
+	{
+		std::scoped_lock lock(m_connectedDeviceMutex);
+		devices.swap(m_connectedDevices);
+	}
+	if (devices.empty())
+		return;
 
 	std::scoped_lock lock(m_device_mutex);
 
 	for (auto& device : devices)
 	{
-		const auto writeable = device->write_data({kStatusRequest, 0x00});
-        if (!writeable)
-            continue;
-
-		bool isDuplicate = false;
-		ssize_t lowestReplaceableIndex = -1;
-		for (ssize_t i = m_wiimotes.size() - 1; i >= 0; --i)
-		{
-			const auto& wiimoteDevice = m_wiimotes[i].device;
-			if (wiimoteDevice)
-			{
-				if (*wiimoteDevice == *device)
-				{
-					isDuplicate = true;
-					break;
-				}
-				continue;
-			}
-
-			lowestReplaceableIndex = i;
-		}
-		if (isDuplicate)
+		if (!device)
 			continue;
-		if (lowestReplaceableIndex != -1)
-			m_wiimotes.replace(lowestReplaceableIndex, std::make_unique<Wiimote>(device));
+
+		// Check duplicates BEFORE probing with kStatusRequest so already-connected Wiimotes
+		// never receive redundant BT status-request spam every second.
+		const auto slotMatch = WiimoteScanPolicy::FindWiimoteSlotBeforeProbe(
+			m_wiimotes,
+			*device,
+			[](const Wiimote& slot) -> const WiimoteDevicePtr& { return slot.device; },
+			[](const WiimoteDevice& existing, const WiimoteDevice& candidate) { return existing == candidate; });
+		if (slotMatch.isDuplicate)
+			continue;
+
+		const auto writeable = device->write_data({kStatusRequest, 0x00});
+		if (!writeable)
+			continue;
+
+		if (slotMatch.lowestReplaceableIndex != -1)
+			m_wiimotes.replace(slotMatch.lowestReplaceableIndex, std::make_unique<Wiimote>(device));
 		else
 			m_wiimotes.push_back(std::make_unique<Wiimote>(device));
 	}
+	UpdateConnectedSlotMaskLocked();
 }
 
 bool WiimoteControllerProvider::is_connected(size_t index)
@@ -189,15 +224,45 @@ void WiimoteControllerProvider::FindDevices()
 {
 	std::vector<WiimoteDevicePtr> devices;
 #ifdef HAS_HIDAPI
-	const auto& hidDevices = HidapiWiimote::get_devices();
+	std::vector<std::string> openPaths;
+	{
+		std::shared_lock lock(m_device_mutex);
+		openPaths.reserve(m_wiimotes.size());
+		for (size_t i = 0; i < m_wiimotes.size(); ++i)
+		{
+			if (const auto* hid = dynamic_cast<const HidapiWiimote*>(m_wiimotes[i].device.get()))
+				openPaths.push_back(hid->path());
+		}
+	}
+	{
+		std::scoped_lock lock(m_connectedDeviceMutex);
+		for (const auto& pending : m_connectedDevices)
+		{
+			if (const auto* hid = dynamic_cast<const HidapiWiimote*>(pending.get()))
+				openPaths.push_back(hid->path());
+		}
+	}
+	auto hidDevices = HidapiWiimote::get_devices(openPaths);
 	std::ranges::move(hidDevices, std::back_inserter(devices));
 #endif
 #ifdef HAS_BLUEZ
-	const auto& l2capDevices = L2CapWiimote::get_devices();
+	auto l2capDevices = L2CapWiimote::get_devices();
 	std::ranges::move(l2capDevices, std::back_inserter(devices));
 #endif
+	if (devices.empty())
+		return;
 	std::scoped_lock lock(m_connectedDeviceMutex);
-	m_connectedDevices = std::move(devices);
+	for (auto& dev : devices)
+	{
+		if (!dev)
+			continue;
+		const bool alreadyPending = std::any_of(
+			m_connectedDevices.begin(),
+			m_connectedDevices.end(),
+			[&dev](const WiimoteDevicePtr& existing) { return existing && (*existing == *dev); });
+		if (!alreadyPending)
+			m_connectedDevices.push_back(std::move(dev));
+	}
 }
 
 void WiimoteControllerProvider::connectionThread()
@@ -205,10 +270,28 @@ void WiimoteControllerProvider::connectionThread()
 	SetThreadName("Wiimote-connect");
 	while (m_threadsRunning.load(std::memory_order_relaxed))
 	{
-		std::unique_lock<std::mutex> lock(m_connectionMutex);
-		if (m_connectionCond.wait_for(lock, std::chrono::seconds(2), [this]() { return !m_threadsRunning.load(std::memory_order_relaxed); }))
-			return;
-		lock.unlock();
+		{
+			std::unique_lock<std::mutex> lock(m_connectionMutex);
+			if (!should_continue_scanning())
+			{
+				// SCAN_UNTIL_CONNECTED: pause background HID/BT scanning once all configured
+				// Wiimote slots are connected; resume on disconnect or configuration change.
+				m_connectionCond.wait(lock, [this]() {
+					return !m_threadsRunning.load(std::memory_order_relaxed) || should_continue_scanning();
+				});
+				if (!m_threadsRunning.load(std::memory_order_relaxed))
+					return;
+			}
+			else
+			{
+				if (m_connectionCond.wait_for(lock, std::chrono::seconds(2), [this]() {
+						return !m_threadsRunning.load(std::memory_order_relaxed);
+					}))
+					return;
+				if (!should_continue_scanning())
+					continue;
+			}
+		}
 		FindDevices();
 	}
 }
@@ -229,6 +312,7 @@ void WiimoteControllerProvider::reader_thread()
 		}
 
 		bool receivedAnyPacket = false;
+		bool disconnectedAny = false;
 		std::shared_lock lock(m_device_mutex);
 		for (size_t index = 0; index < m_wiimotes.size(); ++index)
 		{
@@ -240,6 +324,9 @@ void WiimoteControllerProvider::reader_thread()
 			if (!read_data)
 			{
 				wiimote.device.reset();
+				if (index < 32u)
+					m_connectedSlotMask.fetch_and(~(1u << index), std::memory_order_acq_rel);
+				disconnectedAny = true;
 				continue;
 			}
 			if (read_data->empty())
@@ -738,6 +825,8 @@ void WiimoteControllerProvider::reader_thread()
 		}
 
 		lock.unlock();
+		if (disconnectedAny)
+			NotifyScanStateChanged();
 		if (!receivedAnyPacket)
 		{
 			std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1002,6 +1091,7 @@ void WiimoteControllerProvider::writer_thread()
 		}
 		writer_lock.unlock();
 
+		bool disconnectedAny = false;
 		if (index != (size_t)-1 && !data.empty())
 		{
 			auto& wiimote = m_wiimotes[index];
@@ -1013,11 +1103,16 @@ void WiimoteControllerProvider::writer_thread()
 			{
 				wiimote.device.reset();
 				wiimote.rumble = false;
+				if (index < 32u)
+					m_connectedSlotMask.fetch_and(~(1u << index), std::memory_order_acq_rel);
+				disconnectedAny = true;
 			}
 			else
 				wiimote.data_ts = std::chrono::high_resolution_clock::now();
 		}
 		device_lock.unlock();
+		if (disconnectedAny)
+			NotifyScanStateChanged();
 
 		std::this_thread::sleep_for(std::chrono::milliseconds(1));
 		std::this_thread::yield();

@@ -67,6 +67,7 @@ namespace Rollback
 		virtual bool IsGCMode() const = 0;
 		virtual uint8_t GcSlotMask() const = 0;
 		virtual uint32_t GcLocalPort() const = 0;
+		virtual void SetGcLocalPort(uint32_t /*port*/) noexcept {}
 		virtual int InputDelay() const = 0;
 		virtual void SetInputDelay(int delay) = 0;
 		virtual int32_t CurrentFrame() const = 0;
@@ -231,7 +232,14 @@ namespace Rollback
 		uint32_t GcLocalPort() const
 		{
 			ITransportAdapter* tr = m_transport.load(std::memory_order_acquire);
-			return tr ? tr->GcLocalPort() : m_gcLocalPort;
+			return tr ? tr->GcLocalPort() : m_gcLocalPort.load(std::memory_order_acquire);
+		}
+		void SetGcLocalPort(uint32_t port) noexcept
+		{
+			const uint32_t clamped = port & 7u;
+			m_gcLocalPort.store(clamped, std::memory_order_release);
+			if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
+				tr->SetGcLocalPort(clamped);
 		}
 		uint8_t ActiveSlotMask() const;
 		int LocalPlayer() const
@@ -440,7 +448,7 @@ namespace Rollback
 		bool m_subframeEnabled = true;
 		bool m_gcMode = false;
 		uint8_t m_gcSlotMask = 0; // bit s = slot s uses native GameCube PadStatus wire encoding
-		uint32_t m_gcLocalPort = 0;
+		std::atomic<uint32_t> m_gcLocalPort{ 0u };
 		uint64_t m_lastHwSuggestNs = 0;
 		int32_t m_hwCrossFrame = -1;
 		intptr_t m_sock = -1;

@@ -326,6 +326,9 @@ MainWindow::MainWindow()
 		snap.reducedRate = stats.reducedRate;
 		return snap;
 	});
+	ForGloryOnline::CoreBackend::RegisterWindowFocusProvider([]() {
+		return WindowSystem::GetWindowInfo().app_active.load(std::memory_order_acquire);
+	});
 #endif
 
 	RecreateMenu();
@@ -410,6 +413,7 @@ MainWindow::~MainWindow()
 #if defined(ENABLE_4GLORY_PLUGIN)
 	ForGloryOnline::CoreBackend::RegisterCleanCloseCallback(nullptr);
 	ForGloryOnline::CoreBackend::RegisterGcAdapterPollStatsProvider(nullptr);
+	ForGloryOnline::CoreBackend::RegisterWindowFocusProvider(nullptr);
 #endif
 	if (m_padView)
 	{

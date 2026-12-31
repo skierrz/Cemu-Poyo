@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -2657,6 +2658,134 @@ namespace
 
 		std::printf("[OK] TestV0330SpectatorChatAndNonRoomS4rmGuards\n");
 	}
+
+	// =========================================================================
+	// Suite 17: Rising-edge online pad switching (anti-deadlock for stuck
+	//           secondary controllers) + JSON nesting-depth guards on all 8
+	//           formerly unguarded picojson::parse sites.
+	// =========================================================================
+	void TestV0333StuckSecondaryPadRisingEdgeAndJsonNestingGuards()
+	{
+		// 1. Stuck secondary controller with held A button or tilted/jittering stick MUST NEVER
+		//    steal focus from P1 AND MUST NEVER deadlock P1 even if it initially held ownership.
+		{
+			Smash4Online::OnlinePadEdgeTracker p1{};
+			Smash4Online::OnlinePadEdgeTracker stuckP2{};
+
+			// Frame 0: P2 is already sitting upside-down with A held and stick tilted.
+			const auto p2f0 = stuckP2.ObserveGc(true, GameCube::BTN_A, 250u, 128u, 128u, 128u, 0u, 0u);
+			SEV0_CHECK(p2f0.digitalRisingEdge && p2f0.activeDelta);
+
+			// Frame 1: P1 presses A and claims active pad at frame 1.
+			uint64_t activePadLastActiveFrame = 1u;
+			const auto p1f1 = p1.ObserveGc(true, GameCube::BTN_A, 128u, 128u, 128u, 128u, 0u, 0u);
+			SEV0_CHECK(p1f1.digitalRisingEdge && p1f1.activeDelta);
+
+			// Frames 2..120: P1 sits idle while stuck P2 continuously holds A + stick tilted with +/-3 LSB ADC jitter.
+			// P2 MUST NEVER trigger a rising edge or steal ownership!
+			for (uint64_t f = 2u; f <= 120u; ++f)
+			{
+				const uint8_t jitterX = static_cast<uint8_t>(250 + static_cast<int>((f % 5u) - 2u));
+				const auto p2f = stuckP2.ObserveGc(true, GameCube::BTN_A, jitterX, 128u, 128u, 128u, 0u, 0u);
+				SEV0_CHECK(!p2f.digitalRisingEdge);
+				SEV0_CHECK(!p2f.stickMotionDelta);
+				SEV0_CHECK(!p2f.activeDelta);
+				SEV0_CHECK(!Smash4Online::CanSwitchOnlineActivePad(
+					true, false, f, activePadLastActiveFrame, p2f.digitalRisingEdge));
+			}
+			REACHED("v0333_stuck_secondary_never_steals_focus");
+
+			// Reverse scenario: suppose stuck P2 somehow starts with ownership at frame 0.
+			// Frames 1..20: stuck P2 holds A statically -> activeDelta stays false, so activePadLastActiveFrame
+			// does NOT advance past frame 0! At frame 16 (>= kOnlinePadSwitchIdleFrames), P1 releases and
+			// presses B -> rising edge immediately reclaims ownership (zero deadlock!).
+			uint64_t stuckLastActive = 0u;
+			for (uint64_t f = 1u; f <= 16u; ++f)
+			{
+				const auto p2f = stuckP2.ObserveGc(true, GameCube::BTN_A, 250u, 128u, 128u, 128u, 0u, 0u);
+				if (p2f.activeDelta)
+					stuckLastActive = f;
+			}
+			SEV0_CHECK(stuckLastActive == 0u);
+			(void)p1.ObserveGc(true, 0u, 128u, 128u, 128u, 128u, 0u, 0u);
+			const auto p1Reclaim = p1.ObserveGc(true, GameCube::BTN_B, 128u, 128u, 128u, 128u, 0u, 0u);
+			SEV0_CHECK(p1Reclaim.digitalRisingEdge);
+			SEV0_CHECK(Smash4Online::CanSwitchOnlineActivePad(
+				true, false, 16u, stuckLastActive, p1Reclaim.digitalRisingEdge));
+			// 6-arg button mask overload also rejects static held button and accepts rising edge.
+			SEV0_CHECK(!Smash4Online::CanSwitchOnlineActivePad(true, false, 100u, 1u, GameCube::BTN_A, GameCube::BTN_A));
+			SEV0_CHECK(Smash4Online::CanSwitchOnlineActivePad(true, false, 100u, 1u, GameCube::BTN_A | GameCube::BTN_B, GameCube::BTN_A));
+			REACHED("v0333_p1_reclaims_from_stuck_secondary_no_deadlock");
+
+			// Canonical tracker: hostile floats safe + slow intentional stick sweep triggers anchor delta.
+			Smash4Online::OnlinePadEdgeTracker canon{};
+			const float kNan = std::numeric_limits<float>::quiet_NaN();
+			const float kInf = std::numeric_limits<float>::infinity();
+			const auto bad = canon.ObserveCanonical(0u, kNan, kInf, -kInf, kNan);
+			SEV0_CHECK(!bad.digitalRisingEdge && !bad.stickMotionDelta && !bad.activeDelta);
+			int sweepHits = 0;
+			for (int step = 1; step <= 20; ++step)
+			{
+				const float v = static_cast<float>(step) * 0.03f; // 0.03..0.60 slow sweep
+				if (canon.ObserveCanonical(0u, v, 0.0f, 0.0f, 0.0f).stickMotionDelta)
+					++sweepHits;
+			}
+			SEV0_CHECK(sweepHits >= 4);
+		}
+
+		// 2. JSON nesting-depth guard rejects recursive stack-overflow bombs and verifies all
+		//    4 previously unguarded source files guard every picojson::parse call.
+		{
+			const std::string bomb = std::string(128u, '[') + std::string(128u, ']');
+			SEV0_CHECK(!ForGloryOnline::Hygiene::ValidateJsonNestingDepth(bomb));
+			SEV0_CHECK(ForGloryOnline::Hygiene::ValidateJsonNestingDepth("{\"ok\":true,\"nested\":{\"a\":[1,2,3]}}"));
+
+			const std::filesystem::path repoRoot =
+#ifdef CEMU_REPO_ROOT_DIR
+				std::filesystem::path(CEMU_REPO_ROOT_DIR);
+#else
+				std::filesystem::path(__FILE__).parent_path().parent_path();
+#endif
+			const std::array<const char*, 4> guardedFiles = {
+				"src/Cafe/Rollback/BrawlOnlineBridge.cpp",
+				"src/Cafe/Rollback/RollbackNet.cpp",
+				"src/Cafe/Rollback/RollbackHarness.cpp",
+				"src/Cafe/Online/Smash4/Smash4Session.cpp",
+			};
+			for (const char* relPath : guardedFiles)
+			{
+				const std::filesystem::path fullPath = repoRoot / relPath;
+				std::ifstream in(fullPath);
+				SEV0_CHECK(in.is_open());
+				std::vector<std::string> lines;
+				std::string line;
+				while (std::getline(in, line))
+					lines.push_back(line);
+				size_t parseCalls = 0u;
+				for (size_t i = 0u; i < lines.size(); ++i)
+				{
+					if (lines[i].find("picojson::parse(") == std::string::npos)
+						continue;
+					++parseCalls;
+					bool hasGuard = false;
+					const size_t start = (i >= 8u) ? (i - 8u) : 0u;
+					for (size_t j = start; j <= i; ++j)
+					{
+						if (lines[j].find("ValidateJsonNestingDepth") != std::string::npos)
+						{
+							hasGuard = true;
+							break;
+						}
+					}
+					SEV0_CHECK(hasGuard);
+				}
+				SEV0_CHECK(parseCalls >= 1u);
+			}
+			REACHED("v0333_all_picojson_parse_sites_depth_guarded");
+		}
+
+		std::printf("[OK] TestV0333StuckSecondaryPadRisingEdgeAndJsonNestingGuards\n");
+	}
 }
 
 int main()
@@ -2677,6 +2806,7 @@ int main()
 	TestV0319Frame0CancelModulePaddingAnd4PSubFieldAttribution();
 	TestV0323MiiHudBustPostState6AFrame0Sync();
 	TestV0330SpectatorChatAndNonRoomS4rmGuards();
+	TestV0333StuckSecondaryPadRisingEdgeAndJsonNestingGuards();
 
 	// Deep-path reachability gate: ensure every critical fix path actually executed!
 	static constexpr const char* kRequiredTags[] = {
@@ -2738,6 +2868,9 @@ int main()
 		"v0323_mii_hud_bust_reset_and_fallbacks",
 		"v0330_396_active_player_never_spectator_chat",
 		"v0330_s4rm_s4im_non_room_guard_verified",
+		"v0333_stuck_secondary_never_steals_focus",
+		"v0333_p1_reclaims_from_stuck_secondary_no_deadlock",
+		"v0333_all_picojson_parse_sites_depth_guarded",
 	};
 	for (const char* tag : kRequiredTags)
 	{

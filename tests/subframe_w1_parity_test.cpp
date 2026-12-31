@@ -998,6 +998,7 @@ namespace
 		W1_CHECK(line.find("maxAhead=0.62") != std::string::npos);
 		W1_CHECK(line.find("stallMaxMs=42") != std::string::npos);
 		W1_CHECK(line.find("slowPacePct=1.0%") != std::string::npos);
+		W1_CHECK(line.find("trigChatter=0/0") != std::string::npos);
 		for (unsigned char ch : line)
 			W1_CHECK(ch < 0x80u && ch != '\n' && ch != '\r');
 
@@ -2659,6 +2660,111 @@ namespace
 		fs::remove_all(tmpDir, ec);
 		std::printf("[OK] TestGateB2_WindowsLockedIpcRetryNoSilentDrop\n");
 	}
+
+	// =========================================================================
+	// Ref-Audit P1: Read-only trigChatter=L/R counter in [RollbackPerf] +
+	//               atomic SetGcLocalPort switch for 1000 Hz early inputs
+	// =========================================================================
+	void TestRefAuditP1_TriggerChatterDiagnosticAndAtomicGcLocalPort()
+	{
+		// 1. RollbackPerfTracker::ObserveTriggerChatter: rapid 1->0->1 (<= 6f without digital click)
+		//    increments L/R independently; slow (> 6f) and digital clicks never increment.
+		{
+			Rollback::RollbackPerfTracker tr{};
+			// Steady hold -> 0/0.
+			for (int i = 0; i < 10; ++i)
+				tr.ObserveTriggerChatter(true, false, true, false);
+			W1_CHECK(tr.Snapshot().trigChatterL == 0ull && tr.Snapshot().trigChatterR == 0ull);
+
+			// L: rapid 1->0(1f)->1 without digital click -> +1.
+			tr.ObserveTriggerChatter(false, false, false, false);
+			tr.ObserveTriggerChatter(true, false, false, false);
+			W1_CHECK(tr.Snapshot().trigChatterL == 1ull && tr.Snapshot().trigChatterR == 0ull);
+
+			// L: exact 6f boundary gap 1->0(6f)->1 without digital click -> +1 (total 2).
+			for (int i = 0; i < 6; ++i)
+				tr.ObserveTriggerChatter(false, false, false, false);
+			tr.ObserveTriggerChatter(true, false, false, false);
+			W1_CHECK(tr.Snapshot().trigChatterL == 2ull);
+
+			// L: 7f gap (> 6f) -> NOT chatter (stays 2).
+			for (int i = 0; i < 7; ++i)
+				tr.ObserveTriggerChatter(false, false, false, false);
+			tr.ObserveTriggerChatter(true, false, false, false);
+			W1_CHECK(tr.Snapshot().trigChatterL == 2ull);
+
+			// L: digital click during return -> NOT chatter (stays 2).
+			tr.ObserveTriggerChatter(false, false, false, false);
+			tr.ObserveTriggerChatter(true, true, false, false);
+			W1_CHECK(tr.Snapshot().trigChatterL == 2ull);
+
+			// R: rapid 1->0(2f)->1 without digital click -> +1.
+			tr.ObserveTriggerChatter(false, false, true, false);
+			tr.ObserveTriggerChatter(false, false, false, false);
+			tr.ObserveTriggerChatter(false, false, false, false);
+			tr.ObserveTriggerChatter(false, false, true, false);
+			W1_CHECK(tr.Snapshot().trigChatterR == 1ull);
+
+			const std::string line = Rollback::FormatRollbackPerfLine(0, tr.Snapshot());
+			W1_CHECK(line.find("trigChatter=2/1") != std::string::npos);
+		}
+
+		// 2. Live WiiuNetAdapter::StepSession read-only parity: rapid analog L trigger 1->0->1
+		//    increments PerfSnapshot().trigChatterL while leaving wire trigger bytes UNMODIFIED!
+		{
+			Rollback::WiiuNetAdapter p0{};
+			Rollback::WiiuNetAdapter p1{};
+			W1_CHECK(OpenAndHandshakePair(p0, p1, /*localDelay=*/1, /*enableEarlyInputs=*/false));
+			// Sequence of raw GC triggerL values (kTriggerDeadzone=30, kTriggerLine=48 -> raw >= 78 is active):
+			// f0=0, f1=90 (high), f2=60 (low), f3=95 (high -> chatter #1!), f4=95, f5=0.
+			const std::array<uint8_t, 6> rawL = { 0u, 90u, 60u, 95u, 95u, 0u };
+			std::array<uint8_t, 8> deliveredByFrame{};
+			auto noopLoad = [](int32_t) -> bool { return true; };
+			for (size_t i = 0u; i < rawL.size() + 2u; ++i)
+			{
+				Rollback::PadInput in0 = MakeGcPadInput(0u);
+				in0.rawGC.triggerL = (i < rawL.size()) ? rawL[i] : 0u;
+				Rollback::PadInput in1 = MakeGcPadInput(0u);
+				const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+				p0.PollNetwork(nowUs, false);
+				p1.PollNetwork(nowUs, false);
+				std::vector<Rollback::WiiuNetAdvanceOp> ops0, ops1;
+				W1_CHECK(p0.StepSession(in0, nowUs, noopLoad, ops0, false));
+				W1_CHECK(p1.StepSession(in1, nowUs, noopLoad, ops1, false));
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				p1.PollNetwork(Rollback::WiiuNetAdapter::NowUs(), false);
+				for (const auto& op : ops0)
+				{
+					if (op.frame >= 1 && op.frame <= 6)
+						deliveredByFrame[static_cast<size_t>(op.frame)] = op.gcInputs[0].triggerL;
+				}
+			}
+			W1_CHECK(p0.PerfSnapshot().trigChatterL == 1ull);
+			W1_CHECK(p0.PerfSnapshot().trigChatterR == 0ull);
+			// Verify ZERO modification of raw trigger values across wire (exact retail round-trip,
+			// localDelay=1 -> submitted input i lands on frame i+1).
+			W1_CHECK(deliveredByFrame[1] == 0u);
+			W1_CHECK(deliveredByFrame[2] == 90u);
+			W1_CHECK(deliveredByFrame[3] == 60u);
+			W1_CHECK(deliveredByFrame[4] == 95u);
+			p0.Shutdown(false);
+			p1.Shutdown(false);
+		}
+
+		// 3. Atomic WiiuNetCoreTransport::SetGcLocalPort updates GcLocalPort() lock-free.
+		{
+			ForGloryOnline::CoreBackend::Detail::WiiuNetCoreTransport tr{};
+			tr.SetLocalGcPortResolver(nullptr);
+			tr.SetGcLocalPort(0u);
+			W1_CHECK(tr.GcLocalPort() == 0u);
+			tr.SetGcLocalPort(3u);
+			W1_CHECK(tr.GcLocalPort() == 3u);
+			tr.SetGcLocalPort(7u);
+			W1_CHECK(tr.GcLocalPort() == 7u);
+		}
+
+		std::printf("[OK] TestRefAuditP1_TriggerChatterDiagnosticAndAtomicGcLocalPort\n");
+	}
 } // namespace
 
 int main()
@@ -2680,6 +2786,7 @@ int main()
 	TestSubframeGcAndMappedSelfTestInjectorAndTapAuditor();
 	TestGateB_ShutdownSummaryFlushAndSelfTestMappedKpad();
 	TestGateB2_WindowsLockedIpcRetryNoSilentDrop();
+	TestRefAuditP1_TriggerChatterDiagnosticAndAtomicGcLocalPort();
 
 	if (g_failures > 0)
 	{

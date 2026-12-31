@@ -238,10 +238,8 @@ namespace nsyshid
 			GameCube::PadStatus pad{};
 		};
 
-		bool ShouldSuppressHostRumble()
+		bool IsScriptedHostRumbleDisabled()
 		{
-			if (Rollback::IsResimulating() || OnlinePlugin::IsRumbleDisabled())
-				return true;
 			static const bool scriptedRun = [] {
 				const char* envs[] = {
 					"CEMU_GC_DISABLE_HOST_RUMBLE",
@@ -260,6 +258,21 @@ namespace nsyshid
 				return false;
 			}();
 			return scriptedRun;
+		}
+
+		Rollback::HostRumbleCommandPolicy CurrentHostRumblePolicy()
+		{
+			return Rollback::EvaluateHostRumbleCommandPolicy(
+				Rollback::IsResimulating(),
+				OnlinePlugin::IsRumbleDisabled(),
+				Rollback::IsReplayPlaybackActive(),
+				Rollback::IsSpectatePlaybackActive(),
+				IsScriptedHostRumbleDisabled());
+		}
+
+		bool ShouldSuppressHostRumble()
+		{
+			return CurrentHostRumblePolicy() != Rollback::HostRumbleCommandPolicy::Allow;
 		}
 
 		struct GCScriptTable
@@ -1475,9 +1488,30 @@ namespace nsyshid
 			}
 		}
 
-		// Never buzz physical or mapped host motors during rollback re-simulation or scripted/disabled runs.
-		if (ShouldSuppressHostRumble())
+		// Never buzz physical or mapped host motors during rollback re-simulation, replay/spectate
+		// playback, or disabled/scripted runs. During replay/spectate/disabled rumble, convert
+		// start -> stop and flush stop commands cleanly so no motor stays buzzing.
+		const auto rumblePolicy = CurrentHostRumblePolicy();
+		if (rumblePolicy == Rollback::HostRumbleCommandPolicy::SkipResim)
 			return;
+		if (rumblePolicy == Rollback::HostRumbleCommandPolicy::ForceStopOnly)
+		{
+			StopAllMappedHostRumble();
+#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+			if (!IsPhysicalGcUsbDisabledByEnv())
+			{
+				if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+				{
+					auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+					const uint32 stopAdapter = port / static_cast<uint32>(GameCube::kNumPorts);
+					const uint32 stopSubPort = port % static_cast<uint32>(GameCube::kNumPorts);
+					if (stopAdapter < kMaxSupportedAdapters && prov->is_connected(stopAdapter))
+						prov->set_rumble_state(stopAdapter, stopSubPort, false);
+				}
+			}
+#endif
+			return;
+		}
 
 		const bool isNet = Rollback::IsNetConnected();
 		const int localSlot = isNet ? Rollback::GetLocalPlayerSlot() : static_cast<int>(port);
@@ -1527,8 +1561,30 @@ namespace nsyshid
 
 	void GameCubeAdapterDevice::SyncHostRumbleFromState()
 	{
-		if (ShouldSuppressHostRumble())
+		const auto rumblePolicy = CurrentHostRumblePolicy();
+		if (rumblePolicy == Rollback::HostRumbleCommandPolicy::SkipResim)
 			return;
+		if (rumblePolicy == Rollback::HostRumbleCommandPolicy::ForceStopOnly)
+		{
+			StopAllMappedHostRumble();
+#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+			if (!IsPhysicalGcUsbDisabledByEnv())
+			{
+				if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+				{
+					auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+					for (uint32 a = 0u; a < kMaxSupportedAdapters; ++a)
+					{
+						if (!prov->is_connected(a))
+							continue;
+						for (uint32 i = 0u; i < GameCube::kNumPorts; ++i)
+							prov->set_rumble_state(a, i, false);
+					}
+				}
+			}
+#endif
+			return;
+		}
 
 		std::array<uint8_t, kTotalGcPorts> st{};
 		for (size_t i = 0u; i < kTotalGcPorts; ++i)

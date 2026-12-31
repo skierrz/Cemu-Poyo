@@ -23,6 +23,7 @@ public:
 		return to_string(InputAPI::Wiimote);
 	}
 	InputAPI::Type api() const override { return InputAPI::Wiimote; }
+	size_t index() const noexcept { return m_index; }
 
 	void save(pugi::xml_node& node) override;
 	void load(const pugi::xml_node& node) override;

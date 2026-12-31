@@ -10,8 +10,9 @@ public:
     bool write_data(const std::vector<uint8> &data) override;
     std::optional<std::vector<uint8>> read_data() override;
     bool operator==(const WiimoteDevice& o) const override;
+    const std::string& path() const noexcept { return m_path; }
 
-    static std::vector<WiimoteDevicePtr> get_devices();
+    static std::vector<WiimoteDevicePtr> get_devices(const std::vector<std::string>& already_open_paths = {});
 
 private:
     struct SDL_hid_device* m_handle;
