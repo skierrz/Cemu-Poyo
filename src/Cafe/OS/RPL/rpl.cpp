@@ -2074,21 +2074,15 @@ void RPLLoader_LoadDebugSymbols(RPLModule* rplLoaderContext)
 	}
 }
 
-void RPLLoader_UnloadModule(RPLDependency* rplDependency, bool skipPPCCalls)
+static void RPLLoader_UnloadModuleDirect(RPLModule* rpl, uint32 coreinitHandle, bool skipPPCCalls)
 {
 	/*
 	  A note:
 	  Mario Party 10's mg0408.rpl (minigame Spike Ball Scramble) has a bug where it keeps running code (function 0x02086BCC for example) after RPL unload
 	  It seems to rely on the RPL loader not zeroing released memory
 	*/
-
-	if (rplDependency->rplHLEModule)
-	{
-		cemu_assert_debug(!rplDependency->rplLoaderContext);
-		// HLE module unload logic is handled by parent functions for now
+	if (!rpl)
 		return;
-	}
-	RPLModule* rpl = rplDependency->rplLoaderContext;
 	// decrease reference counters of all dependencies
 	RPLLoader_decrementModuleDependencyRefs(rpl);
 	// save module config for this module in the debugger
@@ -2099,20 +2093,29 @@ void RPLLoader_UnloadModule(RPLDependency* rplDependency, bool skipPPCCalls)
 		cemu_assert_debug(PPCInterpreter_getCurrentInstance()); // must be running on a CPU emulation thread
 		if (rpl->entrypoint)
 		{
-			PPCCoreCallback(rpl->entrypoint, rplDependency->coreinitHandle, 2); // 2 -> unload
+			PPCCoreCallback(rpl->entrypoint, coreinitHandle, 2); // 2 -> unload
 		}
 	}
 	// release memory
-	rplLoaderHeap_codeArea2.free(rpl->regionMappingBase_text.GetPtr());
-	rpl->regionMappingBase_text = nullptr;
+	if (rpl->regionMappingBase_text.GetPtr())
+	{
+		rplLoaderHeap_codeArea2.free(rpl->regionMappingBase_text.GetPtr());
+		rpl->regionMappingBase_text = nullptr;
+	}
 
 	// for some reason freeing the data allocations causes a crash in MP10 on boot
 	if (!skipPPCCalls)
 	{
-		RPLLoader_FreeData(rpl, MEMPTR<void>(rpl->regionMappingBase_data).GetPtr());
-		rpl->regionMappingBase_data = 0;
-		RPLLoader_FreeData(rpl, MEMPTR<void>(rpl->regionMappingBase_loaderInfo).GetPtr());
-		rpl->regionMappingBase_loaderInfo = 0;
+		if (rpl->regionMappingBase_data != 0)
+		{
+			RPLLoader_FreeData(rpl, MEMPTR<void>(rpl->regionMappingBase_data).GetPtr());
+			rpl->regionMappingBase_data = 0;
+		}
+		if (rpl->regionMappingBase_loaderInfo != 0)
+		{
+			RPLLoader_FreeData(rpl, MEMPTR<void>(rpl->regionMappingBase_loaderInfo).GetPtr());
+			rpl->regionMappingBase_loaderInfo = 0;
+		}
 	}
 	rpl->heapTrampolineArea.releaseAll();
 
@@ -2129,6 +2132,21 @@ void RPLLoader_UnloadModule(RPLDependency* rplDependency, bool skipPPCCalls)
 	std::erase(s_rplModuleList, rpl);
 
 	delete rpl;
+}
+
+void RPLLoader_UnloadModule(RPLDependency* rplDependency, bool skipPPCCalls)
+{
+	if (!rplDependency)
+		return;
+	if (rplDependency->rplHLEModule)
+	{
+		cemu_assert_debug(!rplDependency->rplLoaderContext);
+		// HLE module unload logic is handled by parent functions for now
+		return;
+	}
+	RPLModule* rpl = rplDependency->rplLoaderContext;
+	rplDependency->rplLoaderContext = nullptr;
+	RPLLoader_UnloadModuleDirect(rpl, rplDependency->coreinitHandle, skipPPCCalls);
 }
 
 void RPLLoader_FixModuleTLSIndex(RPLModule* rplLoaderContext)
@@ -2321,14 +2339,23 @@ void RPLLoader_RemoveDependency(uint32 handle)
 	}
 }
 
-RPLDependency* RPLLoader_GetDependencyByRPLModule(RPLModule* rpl)
+static RPLDependency* RPLLoader_FindDependencyByRPLModule(RPLModule* rpl)
 {
-	cemu_assert_debug(rpl);
+	if (!rpl)
+		return nullptr;
 	for (auto& dep : s_rplDependencyList)
 	{
 		if (dep->rplLoaderContext == rpl)
 			return dep;
 	}
+	return nullptr;
+}
+
+RPLDependency* RPLLoader_GetDependencyByRPLModule(RPLModule* rpl)
+{
+	cemu_assert_debug(rpl);
+	if (RPLDependency* dep = RPLLoader_FindDependencyByRPLModule(rpl))
+		return dep;
 	cemu_assert_suspicious(); // should never happen. Modules get loaded via dependency tracking so a dependency entry needs to exist
 	return nullptr;
 }
@@ -2515,6 +2542,17 @@ void RPLLoader_SetMainModule(RPLModule* rplLoaderContext)
 {
 	rplLoaderContext->entrypointCalled = true;
 	rplLoader_mainModule = rplLoaderContext;
+	// Bind the main executable's RPLDependency immediately so early shutdown before
+	// RPLLoader_UpdateDependencies() always finds a valid dependency for s_rplModuleList.
+	for (auto& dep : s_rplDependencyList)
+	{
+		if (!dep->rplHLEModule && dep->moduleName == rplLoaderContext->moduleName)
+		{
+			dep->rplLoaderContext = rplLoaderContext;
+			dep->loadAttempted = true;
+			break;
+		}
+	}
 }
 
 uint32 RPLLoader_GetMainModuleHandle()
@@ -2767,10 +2805,14 @@ void RPLLoader_ReleaseCodeCaveMem(MEMPTR<void> addr)
 void RPLLoader_UnloadAll()
 {
 	// unload all RPL modules
-	while (s_rplModuleList.size() > 0)
+	while (!s_rplModuleList.empty())
 	{
-		RPLDependency* dep = RPLLoader_GetDependencyByRPLModule(s_rplModuleList[0]);
-		RPLLoader_UnloadModule(dep, true);
+		RPLModule* rpl = s_rplModuleList[0];
+		RPLDependency* dep = RPLLoader_FindDependencyByRPLModule(rpl);
+		if (dep && !dep->rplHLEModule)
+			RPLLoader_UnloadModule(dep, true);
+		else
+			RPLLoader_UnloadModuleDirect(rpl, RPL_INVALID_HANDLE, true);
 	}
 	// notify every remaining HLE module its unloaded and unmapped
 	// and do it in reverse order so that coreinit comes last
