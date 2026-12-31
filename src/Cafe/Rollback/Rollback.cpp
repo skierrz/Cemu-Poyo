@@ -1092,13 +1092,23 @@ namespace Rollback
 			g_net.SetMappedSamplerFn(&SampleLiveMappedPadForOnlineSampler);
 		}
 
-		PadInput SampleLocalNetInput(uint64_t frameIdx, double subframePhase, bool useScheduledDue = false)
+		PadInput SampleLocalNetInput(uint64_t frameIdx, double subframePhase, bool useScheduledDue = false, bool* outHarnessOverride = nullptr)
 		{
+			if (outHarnessOverride)
+				*outHarnessOverride = false;
 			PadInput out{};
 			if (RollbackHarness::TryGetInjectedPad(g_net.LocalPlayer(), frameIdx, out))
+			{
+				if (outHarnessOverride)
+					*outHarnessOverride = true;
 				return out;
+			}
 			if (g_net.LocalPlayer() != 0 && RollbackHarness::TryGetInjectedPad(0, frameIdx, out))
+			{
+				if (outHarnessOverride)
+					*outHarnessOverride = true;
 				return out;
+			}
 			if (g_net.TryReadLocalScriptInput(frameIdx, subframePhase, out))
 				return out;
 			const int64_t dueNs = useScheduledDue ? GetCurrentFrameDueNs() : 0LL;
@@ -1112,6 +1122,8 @@ namespace Rollback
 				if (RollbackHarness::TryGetInjectedGCPad(g_net.LocalPlayer(), frameIdx, gc) ||
 				    (g_net.LocalPlayer() != 0 && RollbackHarness::TryGetInjectedGCPad(0, frameIdx, gc)))
 				{
+					if (outHarnessOverride)
+						*outHarnessOverride = true;
 					out.hasRawGC = true;
 					out.rawGC = gc;
 					return out;
@@ -4437,6 +4449,7 @@ namespace Rollback
 				PadInput localIn{};
 				uint64_t deferredDueUs = 0ull;
 				int64_t sampledDueNs = 0LL;
+				bool harnessOverrideUsed = false;
 				if (g_net.TakeDeferredLocalInput(nextLocalIdx, localIn, &deferredDueUs))
 				{
 					sampledDueNs = (deferredDueUs > 0ull)
@@ -4446,16 +4459,18 @@ namespace Rollback
 				else
 				{
 					sampledDueNs = GetCurrentFrameDueNs();
-					localIn = SampleLocalNetInput(nextLocalIdx, 0.0, /*useScheduledDue=*/true);
+					localIn = SampleLocalNetInput(nextLocalIdx, 0.0, /*useScheduledDue=*/true, &harnessOverrideUsed);
 				}
 				stepped = g_net.StepSession(localIn, saveFrameSlot, onLoad, g_netOps);
 				if (auto& sfRt = GetSubframeSelfTestRuntime();
 				    sfRt.armed.load(std::memory_order_acquire) &&
-				    localIn.hasRawGC &&
 				    ShouldAuditCommittedSubframeStep(
 				        stepped, !g_netOps.empty(), !g_netOps.empty() && g_netOps.back().rollingBack)) [[unlikely]]
 				{
-					sfRt.core.ObserveCommittedLocalInput(sampledDueNs, localIn.rawGC);
+					if (harnessOverrideUsed)
+						sfRt.core.NotifyHarnessOverrideFrame(sampledDueNs);
+					else if (localIn.hasRawGC)
+						sfRt.core.ObserveCommittedLocalInput(sampledDueNs, localIn.rawGC);
 				}
 			}
 			if (stepped)

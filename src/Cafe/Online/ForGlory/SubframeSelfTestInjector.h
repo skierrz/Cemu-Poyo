@@ -710,6 +710,28 @@ namespace Rollback
 			}
 		}
 
+		// Called when an external harness pad_set override (e.g. LRAS match teardown) replaces
+		// SampleLocalNetInput() for this frame: discard any synthetic tap straddling `dueNs`
+		// so the harness override neither falsifies tapsCaptured nor triggers a false tapsDropped.
+		void NotifyHarnessOverrideFrame(int64_t dueNs) noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			if (!m_cfg.Enabled() || dueNs <= 0LL)
+				return;
+			for (size_t i = 0u; i < m_pendingTapCount; ++i)
+			{
+				PendingTapRecord& rec = m_pendingTaps[i];
+				if (rec.finalized)
+					continue;
+				const int64_t effPress = rec.pressNs + kTapEdgeMarginNs;
+				const int64_t effRelease = rec.releaseNs - kTapEdgeMarginNs;
+				if (effRelease > effPress && dueNs >= effPress && dueNs < effRelease)
+				{
+					rec.finalized = true;
+				}
+			}
+		}
+
 		// Called inside nn_hpad::HPADRead on live (non-resim) frames for the local GC port.
 		void ObserveHpadRead(uint32_t holdButtons, uint8_t clampedTl, uint8_t clampedTr) noexcept
 		{

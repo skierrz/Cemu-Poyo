@@ -2,6 +2,7 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
 #include "Cafe/Online/ForGlory/EarlySuggestRules.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#include "Cafe/Online/ForGlory/SubframeSelfTestInjector.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/OS/libs/nsyshid/GcNeutralRecalibrator.h"
 #include "input/InputPollPacer.h"
@@ -855,6 +856,37 @@ namespace
 			UX_CHECK(badSnap.presentHoldNegElapsed == 34ull);
 			UX_CHECK(badSnap.liveSwapsPresented == 66ull);
 			UX_CHECK(badSnap.presentIntervalP99Ms >= 24.0);
+		}
+
+		// 14. SubframeSelfTestCore harness LRAS pad_set override exclusion:
+		//     External harness pad_set (e.g. L+R+A+START match-end abort) overlapping a synthetic
+		//     BTN_B/BTN_X/BTN_Z tap must neither falsify tapsCaptured nor cause a false tapsDropped,
+		//     while a genuinely dropped non-overridden tap still increments tapsDropped == 1.
+		{
+			using Clock = Rollback::SubframeSelfTestCore::Clock;
+			Rollback::SubframeSelfTestCore core;
+			Rollback::SubframeSelfTestConfig cfg{};
+			cfg.mode = Rollback::SubframeSelfTestMode::Gc1000Hz;
+			cfg.seed = 0u;
+			core.Reset(cfg);
+			const int64_t t0Ns = 1'000'000'000LL;
+			// Anchor frameSeq=1 at t0Ns, then advance to frameSeq=5 (slot 5 -> BTN_B tap at +8 ms)
+			(void)core.Step1000Hz(Clock::time_point(std::chrono::nanoseconds(t0Ns)), t0Ns, true);
+			const int64_t f5DueNs = t0Ns + 4LL * 16'683'000LL;
+			const int64_t tap1StartNs = f5DueNs + 8'000'000LL;
+			(void)core.Step1000Hz(Clock::time_point(std::chrono::nanoseconds(tap1StartNs)), f5DueNs, true);
+			// Harness LRAS override straddles the BTN_B tap window (+5 ms inside tap)
+			core.NotifyHarnessOverrideFrame(tap1StartNs + 5'000'000LL);
+			// Advance to frameSeq=9 (slot 9 -> BTN_X tap at +12 ms) and genuinely drop it
+			const int64_t f9DueNs = t0Ns + 8LL * 16'683'000LL;
+			const int64_t tap2StartNs = f9DueNs + 12'000'000LL;
+			(void)core.Step1000Hz(Clock::time_point(std::chrono::nanoseconds(tap2StartNs)), f9DueNs, true);
+			GameCube::PadStatus neutralPad = GameCube::PadStatus::Neutral();
+			core.ObserveCommittedLocalInput(tap2StartNs + 5'000'000LL, neutralPad);
+			const auto snap = core.FinalizeAndSnapshot();
+			UX_CHECK(snap.tapsInjected == 1ull);
+			UX_CHECK(snap.tapsCaptured == 0ull);
+			UX_CHECK(snap.tapsDropped == 1ull);
 		}
 
 		std::printf("[OK] TestAdaptivePresentHoldPacingAndBackoff\n");
