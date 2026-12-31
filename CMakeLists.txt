@@ -956,6 +956,37 @@ if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 	)
 	add_test(NAME CemuMappedControllerSampling COMMAND CemuMappedControllerSamplingTest)
 
+	add_executable(CemuInputControllerRemovalTest
+		tests/input_controller_removal_test.cpp
+		src/input/api/Controller.cpp
+		src/input/api/ControllerState.cpp
+		src/input/emulated/EmulatedController.cpp
+		src/input/emulated/WPADController.cpp
+		src/input/emulated/ProController.cpp
+		src/input/emulated/ClassicController.cpp
+		src/input/emulated/WiimoteController.cpp
+		src/input/emulated/VPADController.cpp
+	)
+	target_compile_definitions(CemuInputControllerRemovalTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	if(MSVC)
+		target_compile_options(CemuInputControllerRemovalTest PRIVATE /UHAS_SDL /UHAS_WIIMOTE)
+		set_property(TARGET CemuInputControllerRemovalTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	else()
+		target_compile_options(CemuInputControllerRemovalTest PRIVATE -UHAS_SDL -UHAS_WIIMOTE)
+	endif()
+	target_precompile_headers(CemuInputControllerRemovalTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/Common/precompiled.h")
+	target_include_directories(CemuInputControllerRemovalTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/src/gui/interface
+		${CMAKE_CURRENT_SOURCE_DIR}/src/input
+	)
+	target_link_libraries(CemuInputControllerRemovalTest PRIVATE
+		CemuCommon
+		glm::glm
+		pugixml::pugixml
+	)
+	add_test(NAME CemuInputControllerRemoval COMMAND CemuInputControllerRemovalTest)
+
 	add_executable(CemuTitleListMandatoryScanTest
 		tests/titlelist_mandatory_scan_test.cpp
 		src/Cafe/TitleList/TitleList.cpp

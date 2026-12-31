@@ -7,6 +7,8 @@
 #include "input/api/InputAPI.h"
 
 #include <boost/signals2/connection.hpp>
+#include <memory>
+#include <mutex>
 
 struct ControllerPage;
 class ControllerBase;
@@ -18,6 +20,12 @@ public:
 	~InputSettings2();
 
 private:
+	struct AliveGuard
+	{
+		std::mutex mutex;
+		InputSettings2* owner = nullptr;
+	};
+
 	const wxString kDefaultProfileName = _("<profile name>");
 
 	wxNotebook* m_notebook;
@@ -31,9 +39,11 @@ private:
 	std::shared_ptr<ControllerBase> get_active_controller() const;
 
 	bool has_settings(InputAPI::Type type);
+	ControllerPage* try_get_current_page_data() const;
 	ControllerPage& get_current_page_data() const;
 	void update_state();
 
+	std::shared_ptr<AliveGuard> m_alive_guard;
 	boost::signals2::connection m_controller_changed;
 	void on_controller_changed();
 

@@ -16,9 +16,12 @@
 #include <wx/statline.h>
 #include <wx/bmpbuttn.h>
 #include <wx/settings.h>
+#include <wx/app.h>
+#include <wx/thread.h>
 
 #include "config/ActiveSettings.h"
 #include "wxgui/input/InputAPIAddWindow.h"
+#include "wxgui/input/InputSettingsControllerOps.h"
 #include "input/ControllerFactory.h"
 
 #ifdef HAS_BLUEZ
@@ -118,12 +121,42 @@ InputSettings2::InputSettings2(wxWindow* parent)
 	m_timer = new wxTimer(this);
 	m_timer->Start(25);
 
-	m_controller_changed = EventService::instance().connect<Events::ControllerChanged>(&InputSettings2::on_controller_changed, this);
+	m_alive_guard = std::make_shared<AliveGuard>();
+	m_alive_guard->owner = this;
+	std::weak_ptr<AliveGuard> weak_alive = m_alive_guard;
+	m_controller_changed = EventService::instance().connect<Events::ControllerChanged>([weak_alive]() {
+		auto guard = weak_alive.lock();
+		if (!guard)
+			return;
+		if (wxThread::IsMain())
+		{
+			std::lock_guard lock(guard->mutex);
+			if (guard->owner)
+				guard->owner->on_controller_changed();
+		}
+		else if (auto* app = wxApp::GetInstance())
+		{
+			app->CallAfter([weak_alive]() {
+				auto deferred_guard = weak_alive.lock();
+				if (!deferred_guard)
+					return;
+				std::lock_guard lock(deferred_guard->mutex);
+				if (deferred_guard->owner)
+					deferred_guard->owner->on_controller_changed();
+			});
+		}
+	});
 }
 
 InputSettings2::~InputSettings2()
 {
+	if (m_alive_guard)
+	{
+		std::lock_guard lock(m_alive_guard->mutex);
+		m_alive_guard->owner = nullptr;
+	}
 	m_controller_changed.disconnect();
+	m_alive_guard.reset();
 
 	g_inputConfigWindowHasFocus.store(false, std::memory_order_release);
 	m_timer->Stop();
@@ -311,12 +344,14 @@ wxWindow* InputSettings2::initialize_page(size_t index)
 
 std::shared_ptr<ControllerBase> InputSettings2::get_active_controller() const
 {
-	auto& page_data = get_current_page_data();
+	auto* page_data = try_get_current_page_data();
+	if (!page_data)
+		return {};
 
-	const auto selection = page_data.m_controllers->GetSelection();
-	if(selection != wxNOT_FOUND)
+	const auto selection = page_data->m_controllers->GetSelection();
+	if (selection != wxNOT_FOUND)
 	{
-		if(auto* controller = (wxControllerData*)page_data.m_controllers->GetClientObject(selection))
+		if (auto* controller = (wxControllerData*)page_data->m_controllers->GetClientObject(selection))
 			return controller->ref();
 	}
 
@@ -337,21 +372,27 @@ bool InputSettings2::has_settings(InputAPI::Type type)
 void InputSettings2::update_state()
 {
 	auto* page = m_notebook->GetCurrentPage();
+	if (!page)
+		return;
 	wxWindowUpdateLocker lock(page);
 
 	auto* page_data_ptr = (wxControllerPageData*)page->GetClientObject();
 	wxASSERT(page_data_ptr);
+	if (!page_data_ptr)
+		return;
 	auto& page_data = page_data_ptr->ref();
 
 	page_data.m_profile_status->Hide();
 
 	EmulatedControllerPtr emulated_controller = page_data.m_controller;
+	std::vector<ControllerPtr> controllers_snapshot;
 	auto has_controllers = false;
 
 	// update emulated
 	if(emulated_controller)
 	{
-		has_controllers = !emulated_controller->get_controllers().empty();
+		controllers_snapshot = emulated_controller->get_controllers_snapshot();
+		has_controllers = !controllers_snapshot.empty();
 
 		const auto emulated_type = emulated_controller->type();
 		int index = page_data.m_emulated_controller->Append(wxString::FromUTF8(emulated_controller->type_to_string(emulated_type)));
@@ -361,8 +402,10 @@ void InputSettings2::update_state()
 		page_data.m_controllers->Clear();
 		if (has_controllers)
 		{
-			for (const auto& c : emulated_controller->get_controllers())
+			for (const auto& c : controllers_snapshot)
 			{
+				if (!c)
+					continue;
 				page_data.m_controllers->Append(fmt::format("{} [{}]", c->display_name(), c->api_name()), new wxCustomData(c));
 			}
 
@@ -392,8 +435,9 @@ void InputSettings2::update_state()
 		page_data.m_controller_connected->SetBitmap(m_disconnected);
 
 	// update controller
-	page_data.m_controller_calibrate->Enable(has_controllers);
-	page_data.m_controller_api_remove->Enable(has_controllers);
+	const bool can_remove_selected = has_controllers || (page_data.m_controllers->GetSelection() != wxNOT_FOUND);
+	page_data.m_controller_calibrate->Enable(has_controllers || (controller != nullptr));
+	page_data.m_controller_api_remove->Enable(can_remove_selected);
 	page_data.m_controller_settings->Enable(controller && has_settings(controller->api()));
 
 	// update settings
@@ -469,8 +513,8 @@ void InputSettings2::update_state()
 		}
 
 		panel->load_controller(page_data.m_controller);
-		if (has_controllers)
-			panel->set_selected_controller(emulated_controller, emulated_controller->get_controllers()[0]);
+		if (!controllers_snapshot.empty() && controllers_snapshot[0])
+			panel->set_selected_controller(emulated_controller, controllers_snapshot[0]);
 
 		panel->Show();
 		page->wxWindowBase::Layout();
@@ -516,31 +560,28 @@ void InputSettings2::on_notebook_page_changed(wxBookCtrlEvent& event)
 
 void InputSettings2::on_timer(wxTimerEvent&)
 {
-	auto& page_data = get_current_page_data();
-	if (!page_data.m_controller) {
+	auto* page_data = try_get_current_page_data();
+	if (!page_data || !page_data->m_controller)
 		return;
-	}
 
-	auto* panel = page_data.m_panels[page_data.m_controller->type()];
+	auto* panel = InputSettingsControllerOps::ResolveActivePanel(page_data->m_panels, page_data->m_controller);
 	if (!panel)
 		return;
 
 	auto controller = get_active_controller();
-	if (controller) {
-		panel->on_timer(page_data.m_controller, controller);
-	}
+	if (controller)
+		panel->on_timer(page_data->m_controller, controller);
 }
 
 void InputSettings2::on_left_click(wxMouseEvent& event)
 {
 	event.Skip();
 
-	auto& page_data = get_current_page_data();
-	if (!page_data.m_controller) {
+	auto* page_data = try_get_current_page_data();
+	if (!page_data || !page_data->m_controller)
 		return;
-	}
 
-	auto* panel = page_data.m_panels[page_data.m_controller->type()];
+	auto* panel = InputSettingsControllerOps::ResolveActivePanel(page_data->m_panels, page_data->m_controller);
 	if (!panel)
 		return;
 
@@ -721,25 +762,32 @@ void InputSettings2::on_emulated_controller_selected(wxCommandEvent& event)
 			// set new controller
 			const auto new_controller = InputManager::instance().set_controller(page_index, type);
 			page_data.m_controller = new_controller;
+			if (!new_controller)
+			{
+				update_state();
+				return;
+			}
 
 			// append controllers if some were already added before
-			if (new_controller->get_controllers().empty())
+			if (new_controller->get_controllers_snapshot().empty())
 			{
 				// test if we had no emulated controller before but still assigned controllers we want to transfer now
 				for (uint32 i = 0; i < page_data.m_controllers->GetCount(); ++i)
 				{
 					if (auto* controller = (wxControllerData*)page_data.m_controllers->GetClientObject(i))
 					{
-						new_controller->add_controller(controller->ref());
+						if (const auto& ctrl = controller->ref())
+							new_controller->add_controller(ctrl);
 					}
 				}
 				InputManager::instance().sync_sdl_configured_guids();
 			}
 
 			// set default mappings if any controllers available
-			for(const auto& c: new_controller->get_controllers())
+			for (const auto& c : new_controller->get_controllers_snapshot())
 			{
-				new_controller->set_default_mapping(c);
+				if (c)
+					new_controller->set_default_mapping(c);
 			}
 		}
 		catch (const std::exception&)
@@ -789,37 +837,57 @@ void InputSettings2::on_emulated_controller_dropdown(wxCommandEvent& event)
 
 void InputSettings2::on_controller_selected(wxCommandEvent& event)
 {
-	auto& page_data = get_current_page_data();
+	auto* page_data_ptr = try_get_current_page_data();
+	if (!page_data_ptr)
+		return;
+	auto& page_data = *page_data_ptr;
 
-	const auto enabled = event.GetSelection() != wxNOT_FOUND;
+	const auto selection = event.GetSelection();
+	const auto enabled = selection != wxNOT_FOUND;
 	page_data.m_controller_api_remove->Enable(enabled);
-	// page_data->ref().m_controller_list->Clear();
-	if(enabled)
+	if (enabled)
 	{
-		// get selected controller if any todo
-		if (auto* controller = (wxControllerData*)page_data.m_controllers->GetClientObject(event.GetSelection()))
+		if (auto* controller = (wxControllerData*)page_data.m_controllers->GetClientObject(selection))
 		{
-			page_data.m_controller_settings->Enable(has_settings(controller->ref()->api()));
-
-			if(page_data.m_controller)
+			if (const auto& ctrl = controller->ref())
 			{
-				page_data.m_panels[page_data.m_controller->type()]->set_selected_controller(page_data.m_controller, controller->ref());
+				page_data.m_controller_settings->Enable(has_settings(ctrl->api()));
+				page_data.m_controller_calibrate->Enable(true);
+				page_data.m_controller_connected->SetBitmap(ctrl->is_connected() ? m_connected : m_disconnected);
+
+				if (auto* panel = InputSettingsControllerOps::ResolveActivePanel(page_data.m_panels, page_data.m_controller))
+				{
+					panel->set_selected_controller(page_data.m_controller, ctrl);
+				}
 			}
 		}
-		
 	}
 }
 
 void InputSettings2::on_controller_dropdown(wxCommandEvent& event)
 {
-	if(auto* controllers = dynamic_cast<wxComboBox*>(event.GetEventObject()))
+	if (auto* controllers = dynamic_cast<wxComboBox*>(event.GetEventObject()))
 	{
-		if(controllers->GetCount()== 0)
+		if (controllers->GetCount() == 0)
 		{
 			on_controller_add(event);
-			controllers->SetSelection(0);
+			if (controllers->GetCount() > 0)
+				controllers->SetSelection(0);
 		}
 	}
+}
+
+ControllerPage* InputSettings2::try_get_current_page_data() const
+{
+	if (!m_notebook)
+		return nullptr;
+	auto* page = m_notebook->GetCurrentPage();
+	if (!page)
+		return nullptr;
+	auto* page_data_ptr = (wxControllerPageData*)page->GetClientObject();
+	if (!page_data_ptr)
+		return nullptr;
+	return &page_data_ptr->ref();
 }
 
 ControllerPage& InputSettings2::get_current_page_data() const
@@ -851,14 +919,20 @@ void InputSettings2::on_controller_connect(wxCommandEvent& event)
 
 void InputSettings2::on_controller_add(wxCommandEvent& event)
 {
-	auto& page_data = get_current_page_data();
+	auto* page_data_ptr = try_get_current_page_data();
+	if (!page_data_ptr)
+		return;
+	auto& page_data = *page_data_ptr;
 
 	std::vector<ControllerPtr> controllers;
 	controllers.reserve(page_data.m_controllers->GetCount());
-	for(uint32 i = 0; i < page_data.m_controllers->GetCount(); ++i)
+	for (uint32 i = 0; i < page_data.m_controllers->GetCount(); ++i)
 	{
 		if (auto* controller = (wxControllerData*)page_data.m_controllers->GetClientObject(i))
-			controllers.emplace_back(controller->ref());
+		{
+			if (const auto& ctrl = controller->ref())
+				controllers.emplace_back(ctrl);
+		}
 	}
 
 	InputAPIAddWindow wnd(this, wxGetMousePosition() + wxSize(5, 5), controllers);
@@ -868,24 +942,27 @@ void InputSettings2::on_controller_add(wxCommandEvent& event)
 	wxASSERT(wnd.is_valid());
 
 	const auto controller = wnd.get_controller();
+	if (!controller)
+		return;
 
 	const auto api_type = wnd.get_type();
 	controller->connect();
 	const int index = page_data.m_controllers->Append(fmt::format("{} [{}]", controller->display_name(), to_string(api_type)), new wxCustomData(controller));
 
 	page_data.m_controllers->Select(index);
-	
-	if(page_data.m_controller)
+
+	if (const EmulatedControllerPtr ec = page_data.m_controller)
 	{
-		page_data.m_controller->add_controller(controller);
+		ec->add_controller(controller);
 		InputManager::instance().sync_sdl_configured_guids();
 
-		const auto type = page_data.m_controller->type();
+		auto* panel = InputSettingsControllerOps::ResolveActivePanel(page_data.m_panels, ec);
 		// if first controller and we got no mappings, add default mappings
-		if(page_data.m_controller->set_default_mapping(controller))
-			page_data.m_panels[type]->load_controller(page_data.m_controller);
-		
-		page_data.m_panels[type]->set_selected_controller(page_data.m_controller, controller);
+		if (ec->set_default_mapping(controller) && panel)
+			panel->load_controller(ec);
+
+		if (panel)
+			panel->set_selected_controller(ec, controller);
 	}
 
 	update_state();
@@ -893,36 +970,39 @@ void InputSettings2::on_controller_add(wxCommandEvent& event)
 
 void InputSettings2::on_controller_remove(wxCommandEvent& event)
 {
-	auto& page_data = get_current_page_data();
+	auto* page_data_ptr = try_get_current_page_data();
+	if (!page_data_ptr)
+		return;
+	auto& page_data = *page_data_ptr;
 
 	auto* api_box = page_data.m_controllers;
-	int selection = api_box->GetSelection();
-	if (selection == wxNOT_FOUND)
+	if (!api_box)
 		return;
 
-	if (page_data.m_controller) {
-		if (auto* controller = (wxControllerData*)page_data.m_controllers->GetClientObject(selection))
-		{
-			page_data.m_controller->remove_controller(controller->ref());
-			InputManager::instance().sync_sdl_configured_guids();
-			page_data.m_panels[page_data.m_controller->type()]->load_controller(page_data.m_controller);
-		}
-	}
+	const int selection = api_box->GetSelection();
+	const int itemCount = static_cast<int>(api_box->GetCount());
+	if (selection == wxNOT_FOUND || selection < 0 || selection >= itemCount)
+		return;
 
-	page_data.m_panels[page_data.m_controller->type()]->reset_colours();
+	ControllerPtr selectedController;
+	if (auto* data = (wxControllerData*)api_box->GetClientObject(selection))
+		selectedController = data->ref();
 
-	api_box->Delete(selection);
-	api_box->Refresh();
-
-	update_state();
-
-	if (api_box->GetCount() > 0)
-	{
-		selection = selection > 0 ? (selection - 1) : 0;
-		api_box->SetSelection(selection);
-	}
-
-	update_state();
+	InputSettingsControllerOps::ExecuteControllerRemoval(
+		page_data.m_controller,
+		page_data.m_panels,
+		selectedController,
+		selection,
+		itemCount,
+		[]() { InputManager::instance().sync_sdl_configured_guids(); },
+		[](InputPanel* panel, const EmulatedControllerPtr& ec) { panel->load_controller(ec); },
+		[](InputPanel* panel) { panel->reset_colours(); },
+		[api_box](int idx) {
+			api_box->Delete(idx);
+			api_box->Refresh();
+		},
+		[api_box](int idx) { api_box->SetSelection(idx); },
+		[this]() { update_state(); });
 }
 
 void InputSettings2::on_controller_calibrate(wxCommandEvent& event)
@@ -933,12 +1013,15 @@ void InputSettings2::on_controller_calibrate(wxCommandEvent& event)
 
 void InputSettings2::on_controller_clear(wxCommandEvent& event)
 {
-	auto& page_data = get_current_page_data();
-	if (page_data.m_controller) {
-		const auto type = page_data.m_controller->type();
-
-		page_data.m_panels[type]->reset_configuration();
-		page_data.m_controller->clear_mappings();
+	auto* page_data_ptr = try_get_current_page_data();
+	if (!page_data_ptr)
+		return;
+	auto& page_data = *page_data_ptr;
+	if (const EmulatedControllerPtr ec = page_data.m_controller)
+	{
+		if (auto* panel = InputSettingsControllerOps::ResolveActivePanel(page_data.m_panels, ec))
+			panel->reset_configuration();
+		ec->clear_mappings();
 	}
 }
 
@@ -970,6 +1053,8 @@ void InputSettings2::on_controller_settings(wxCommandEvent& event)
 	case InputAPI::Wiimote: {
 		const auto wiimote = std::dynamic_pointer_cast<NativeWiimoteController>(controller);
 		wxASSERT(wiimote);
+		if (!wiimote)
+			break;
 		WiimoteControllerSettings wnd(this, wxGetMousePosition() + wxSize(5, 5), wiimote);
 		wnd.ShowModal();
 		break;
