@@ -30,6 +30,17 @@ public:
 		}
 	}
 
+	template <Events event, typename TCallable>
+	boost::signals2::connection connect(TCallable&& fn)
+	{
+		if constexpr (event == Events::ControllerChanged)
+			return m_controller_changed_signal.connect(std::forward<TCallable>(fn));
+		else
+		{
+			cemu_assert_suspicious();
+		}
+	}
+
 	template <Events event>
 	void disconnect(const boost::signals2::connection& slot)
 	{

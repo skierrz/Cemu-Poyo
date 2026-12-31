@@ -275,6 +275,9 @@ PositionVisibility EmulatedController::GetPositionVisibility() const
 
 void EmulatedController::add_controller(std::shared_ptr<ControllerBase> controller, bool auto_connect)
 {
+	if (!controller)
+		return;
+
 	if (auto_connect)
 		controller->connect();
 
@@ -289,21 +292,29 @@ void EmulatedController::add_controller(std::shared_ptr<ControllerBase> controll
 
 void EmulatedController::remove_controller(const std::shared_ptr<ControllerBase>& controller)
 {
-	std::scoped_lock lock(m_mutex);
-	const auto it = std::find(m_controllers.cbegin(), m_controllers.cend(), controller);
-	if (it != m_controllers.cend())
-	{
-		m_controllers.erase(it);
+	if (!controller)
+		return;
 
-		for(auto m = m_mappings.begin(); m != m_mappings.end();)
+	std::scoped_lock lock(m_mutex);
+	const auto newEnd = std::remove(m_controllers.begin(), m_controllers.end(), controller);
+	if (newEnd != m_controllers.end())
+	{
+		m_controllers.erase(newEnd, m_controllers.end());
+
+		for (auto m = m_mappings.begin(); m != m_mappings.end();)
 		{
-			if(auto mc = m->second.controller.lock())
+			if (auto mc = m->second.controller.lock())
 			{
-				if(*mc == *controller)
+				if (*mc == *controller)
 				{
 					m = m_mappings.erase(m);
 					continue;
 				}
+			}
+			else
+			{
+				m = m_mappings.erase(m);
+				continue;
 			}
 
 			++m;
@@ -315,6 +326,12 @@ void EmulatedController::clear_controllers()
 {
 	std::scoped_lock lock(m_mutex);
 	m_controllers.clear();
+}
+
+std::vector<std::shared_ptr<ControllerBase>> EmulatedController::get_controllers_snapshot() const
+{
+	std::shared_lock lock(m_mutex);
+	return m_controllers;
 }
 
 float EmulatedController::get_axis_value(uint64 mapping) const

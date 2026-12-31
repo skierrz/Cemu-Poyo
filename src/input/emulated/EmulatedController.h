@@ -73,6 +73,7 @@ public:
 	void remove_controller(const std::shared_ptr<ControllerBase>& controller);
 	void clear_controllers();
 	const std::vector<std::shared_ptr<ControllerBase>>& get_controllers() const { return m_controllers; }
+	std::vector<std::shared_ptr<ControllerBase>> get_controllers_snapshot() const;
 
 	bool is_mapping_down(uint64 mapping) const;
 	std::string get_mapping_name(uint64 mapping) const;

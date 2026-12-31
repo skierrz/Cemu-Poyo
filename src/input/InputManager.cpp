@@ -309,8 +309,11 @@ bool InputManager::save(size_t player_index, std::string_view filename)
 	// custom settings
 	emulated_controller->save(emulated_controller_node);
 
-	for (const auto& controller : emulated_controller->get_controllers())
+	const auto controllersSnapshot = emulated_controller->get_controllers_snapshot();
+	for (const auto& controller : controllersSnapshot)
 	{
+		if (!controller)
+			continue;
 		auto controller_node = emulated_controller_node.append_child("controller");
 
 		// general
@@ -355,15 +358,18 @@ bool InputManager::save(size_t player_index, std::string_view filename)
 
 		// mappings for current controller
 		auto mappings_node = controller_node.append_child("mappings");
-		for (const auto& mapping : emulated_controller->m_mappings)
 		{
-			if (!mapping.second.controller.expired() && *controller == *mapping.second.controller.lock())
+			std::shared_lock mappingLock(emulated_controller->m_mutex);
+			for (const auto& mapping : emulated_controller->m_mappings)
 			{
-				auto entry_node = mappings_node.append_child("entry");
-				entry_node.append_child("mapping").append_child(pugi::node_pcdata).set_value(
-					fmt::format("{}", mapping.first).c_str());
-				entry_node.append_child("button").append_child(pugi::node_pcdata).set_value(
-					fmt::format("{}", mapping.second.button).c_str());
+				if (const auto mapped = mapping.second.controller.lock(); mapped && *controller == *mapped)
+				{
+					auto entry_node = mappings_node.append_child("entry");
+					entry_node.append_child("mapping").append_child(pugi::node_pcdata).set_value(
+						fmt::format("{}", mapping.first).c_str());
+					entry_node.append_child("button").append_child(pugi::node_pcdata).set_value(
+						fmt::format("{}", mapping.second.button).c_str());
+				}
 			}
 		}
 	}
@@ -390,6 +396,9 @@ bool InputManager::is_gameprofile_set(size_t player_index) const
 
 EmulatedControllerPtr InputManager::set_controller(EmulatedControllerPtr controller)
 {
+	if (!controller)
+		return {};
+
 	auto prev_controller = delete_controller(controller->player_index());
 
 	// assign controllers to new emulated controller if empty
