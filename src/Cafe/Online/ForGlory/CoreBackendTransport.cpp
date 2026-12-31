@@ -1904,6 +1904,12 @@ namespace ForGloryOnline::CoreBackend
 				m_configured.store(false, std::memory_order_release);
 				m_adapter.Shutdown();
 			}
+			else
+			{
+				// Pause LoopWatch while sitting on CSS/SSS between preserved-transport rematches
+				// so RelayClient's background watchdog never logs phantom menu stall reports (#420).
+				m_adapter.DisarmLoopWatch();
+			}
 		}
 
 		void WiiuNetCoreTransport::PollNetwork()

@@ -118,8 +118,8 @@ namespace Rollback
 				(liveCause != wiiunet::StallCause::kNone)
 					? liveCause
 					: (hasMatchedLatch ? latchedCause : wiiunet::StallCause::kNone);
-			uint64_t effectiveStallMs = (liveDurationMs > 0u) ? liveDurationMs : 0u;
-			if (effectiveStallMs == 0u && hasMatchedLatch && latchedDurationMs > 0u)
+			uint64_t effectiveStallMs = liveDurationMs;
+			if (hasMatchedLatch && latchedDurationMs > effectiveStallMs)
 				effectiveStallMs = latchedDurationMs;
 			if (effectiveStallMs == 0u)
 				effectiveStallMs = fallbackDurationMs;
@@ -1464,6 +1464,7 @@ namespace Rollback
 		bool PollLoopWatchdog(uint64_t nowUs, wiiunet::LoopStallReport* outReport = nullptr) noexcept;
 		bool ConsumeLoopWatchStallLog(uint64_t nowUs, std::string& outLine) noexcept;
 		void LatchLoopWatchStallState(uint64_t nowUs) noexcept;
+		void DisarmLoopWatch() noexcept;
 
 		// Inspection & test hooks for hold_rx / PacedSleepLead / Frame-0 barrier / ping-spike hygiene.
 		size_t DeferredRxCount() const noexcept { return m_deferredRxCount; }

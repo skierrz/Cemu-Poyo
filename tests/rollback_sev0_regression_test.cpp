@@ -752,6 +752,19 @@ namespace
 		SEV0_CHECK(a0.LoopWatch().stall_report_count() >= 1u);
 		REACHED("loop_watch_stall_logged");
 
+		// Bug #420 regression: DisarmLoopWatch() pauses LoopWatch between preserved-transport
+		// rematches (no phantom CSS/SSS stall reports), and PreparePreservedTransportForFrame0()
+		// re-arms it cleanly for the next match.
+		const uint64_t reportsBeforeCssPause = a0.LoopWatch().stall_report_count();
+		a0.DisarmLoopWatch();
+		SEV0_CHECK(!a0.LoopWatch().is_armed());
+		std::string cssPauseLine;
+		SEV0_CHECK(!a0.ConsumeLoopWatchStallLog(t0 + 10'000'000ull, cssPauseLine));
+		SEV0_CHECK(a0.LoopWatch().stall_report_count() == reportsBeforeCssPause);
+		a0.PreparePreservedTransportForFrame0();
+		SEV0_CHECK(a0.LoopWatch().is_armed());
+		REACHED("bug420_loop_watch_disarm_between_matches");
+
 		a0.Shutdown();
 		a1.Shutdown();
 		SEV0_CHECK(!a0.LoopWatch().is_armed());
@@ -812,12 +825,23 @@ namespace
 			SEV0_CHECK(relayLine.find("cause=wait_or_lock_stall") != std::string::npos);
 			SEV0_CHECK(relayLine.find("stallMs=1050") != std::string::npos);
 
+			// Bug #420 regression: recovery beat arrived 1 ms ago (liveDurationMs=1) BEFORE
+			// RelayClient's 100 ms watchdog poll cleared last_cause_ back to kNone.
+			// Must preserve the latched 4830 ms stall duration instead of shrinking to stallMs=1.
+			latch.ObserveLive(11u, wiiunet::StallCause::kWaitOrLockStall, 4830u, 7721);
+			SEV0_CHECK(latch.ConsumeRelayStallLog(
+				11u, wiiunet::StallCause::kWaitOrLockStall, 1u, 7721, 4830u, relayLine));
+			SEV0_CHECK(relayLine.find("stall_report=11") != std::string::npos);
+			SEV0_CHECK(relayLine.find("stallMs=4830") != std::string::npos);
+			SEV0_CHECK(relayLine.find("stallMs=1 ") == std::string::npos &&
+			           relayLine.rfind("stallMs=1") != relayLine.size() - 9u);
+
 			// Reset clears latched state cleanly across match boundaries.
-			latch.Reset(3u);
+			latch.Reset(11u);
 			SEV0_CHECK(latch.latchedCause == wiiunet::StallCause::kNone);
 			SEV0_CHECK(latch.latchedDurationMs == 0u);
 			SEV0_CHECK(!latch.ConsumeRelayStallLog(
-				3u, wiiunet::StallCause::kNone, 0u, 0, 0u, relayLine));
+				11u, wiiunet::StallCause::kNone, 0u, 0, 0u, relayLine));
 			REACHED("v0322_loop_watch_stall_latch_verified");
 		}
 	}

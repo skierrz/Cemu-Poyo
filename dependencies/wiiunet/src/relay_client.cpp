@@ -1290,6 +1290,7 @@ struct RelayClient::Impl {
         uint64_t last_recip_punch6_us = 0;
 
         uint64_t last_direct_ka_tx_us = 0;
+        uint64_t last_unicast_relay_data_rx_us = 0;
         uint64_t local_pair_nonce = 0;
         uint64_t remote_pair_nonce = 0;
         uint64_t pairwise_direct_token = 0;
@@ -1961,6 +1962,20 @@ struct RelayClient::Impl {
     void update_routes_locked(uint64_t now_us) {
         const uint64_t direct_quiet_failover_us =
             uint64_t(std::max<uint32_t>(200u, cfg.direct_failover_quiet_ms)) * 1000ull;
+        const uint64_t direct_ka_interval_us =
+            std::min<uint64_t>(100'000ull, direct_quiet_failover_us / 3u);
+        // Peer-driven unicast-relay failover alignment (#420):
+        // A peer intentionally held on relay by RTT hysteresis still sends direct kKeepalive
+        // every <= direct_ka_interval_us (100 ms). A peer that actually failed over off direct
+        // due to an asymmetric blackhole stops direct kDirectData/kKeepalive and sends unicast
+        // kRelayData. Align to relay after ~3.5 missed keepalives instead of waiting a second
+        // full direct_failover_quiet_ms window.
+        const uint64_t peer_relay_align_quiet_us =
+            std::min<uint64_t>(direct_quiet_failover_us,
+                               std::max<uint64_t>(250'000ull, direct_ka_interval_us * 3u + 50'000ull));
+        const uint32_t post_failover_punch_delay_ms =
+            std::max<uint32_t>(std::max<uint32_t>(50u, cfg.upgrade_punch_initial_ms),
+                               cfg.direct_reupgrade_cooldown_ms);
         const bool direct_prefer_elapsed =
             (cfg.direct_prefer_ms == 0u) ||
             (now_us >= open_us && (now_us - open_us) >= uint64_t(cfg.direct_prefer_ms) * 1000ull);
@@ -1980,10 +1995,40 @@ struct RelayClient::Impl {
                 }
             }
 
-            // Fail over to warm regional relay if direct path goes completely quiet > direct_failover_quiet_ms.
+            // Fail over to warm regional relay if direct path goes silent > direct_failover_quiet_ms,
+            // or if the peer already failed over and is streaming unicast kRelayData while every
+            // ready direct family has gone silent > peer_relay_align_quiet_us.
             if (cfg.policy == RelayPolicy::kAuto && has_relay && relay_registered) {
-                if (pb.direct_ready && pb.last_direct_rx_us != 0u && now_us > pb.last_direct_rx_us &&
-                    (now_us - pb.last_direct_rx_us) > direct_quiet_failover_us) {
+                const bool fresh_unicast_relay_rx =
+                    pb.last_unicast_relay_data_rx_us != 0u &&
+                    now_us >= pb.last_unicast_relay_data_rx_us &&
+                    (now_us - pb.last_unicast_relay_data_rx_us) <= peer_relay_align_quiet_us;
+                const bool v4_peer_relayed_quiet =
+                    fresh_unicast_relay_rx &&
+                    pb.last_direct_rx_us != 0u &&
+                    pb.last_unicast_relay_data_rx_us > pb.last_direct_rx_us &&
+                    now_us > pb.last_direct_rx_us &&
+                    (now_us - pb.last_direct_rx_us) > peer_relay_align_quiet_us;
+                const bool v6_peer_relayed_quiet =
+                    fresh_unicast_relay_rx &&
+                    pb.last_direct6_rx_us != 0u &&
+                    pb.last_unicast_relay_data_rx_us > pb.last_direct6_rx_us &&
+                    now_us > pb.last_direct6_rx_us &&
+                    (now_us - pb.last_direct6_rx_us) > peer_relay_align_quiet_us;
+                const bool all_ready_direct_peer_relayed_quiet =
+                    (!pb.direct_ready || v4_peer_relayed_quiet) &&
+                    (!pb.direct6_ready || v6_peer_relayed_quiet);
+
+                const bool v4_blackout_quiet =
+                    pb.direct_ready && pb.last_direct_rx_us != 0u && now_us > pb.last_direct_rx_us &&
+                    ((now_us - pb.last_direct_rx_us) > direct_quiet_failover_us ||
+                     (all_ready_direct_peer_relayed_quiet && v4_peer_relayed_quiet));
+                const bool v6_blackout_quiet =
+                    pb.direct6_ready && pb.last_direct6_rx_us != 0u && now_us > pb.last_direct6_rx_us &&
+                    ((now_us - pb.last_direct6_rx_us) > direct_quiet_failover_us ||
+                     (all_ready_direct_peer_relayed_quiet && v6_peer_relayed_quiet));
+
+                if (v4_blackout_quiet) {
                     pb.direct_ready = false;
                     pb.seen_peer_punch_ack = false;
                     pb.direct_rx_consec = 0u;
@@ -1994,11 +2039,10 @@ struct RelayClient::Impl {
                     if (!pb.direct6_ready) {
                         pb.last_failover_to_relay_us = now_us;
                         pb.bg_punch_interval_ms = std::max<uint32_t>(50u, cfg.upgrade_punch_initial_ms);
-                        pb.next_bg_punch_us = now_us + uint64_t(pb.bg_punch_interval_ms) * 1000ull;
+                        pb.next_bg_punch_us = now_us + uint64_t(post_failover_punch_delay_ms) * 1000ull;
                     }
                 }
-                if (pb.direct6_ready && pb.last_direct6_rx_us != 0u && now_us > pb.last_direct6_rx_us &&
-                    (now_us - pb.last_direct6_rx_us) > direct_quiet_failover_us) {
+                if (v6_blackout_quiet) {
                     pb.direct6_ready = false;
                     pb.seen_peer_punch6_ack = false;
                     pb.direct6_rx_consec = 0u;
@@ -2009,7 +2053,7 @@ struct RelayClient::Impl {
                     if (!pb.direct_ready) {
                         pb.last_failover_to_relay_us = now_us;
                         pb.bg_punch_interval_ms = std::max<uint32_t>(50u, cfg.upgrade_punch_initial_ms);
-                        pb.next_bg_punch_us = now_us + uint64_t(pb.bg_punch_interval_ms) * 1000ull;
+                        pb.next_bg_punch_us = now_us + uint64_t(post_failover_punch_delay_ms) * 1000ull;
                     }
                 }
             }
@@ -2570,18 +2614,28 @@ struct RelayClient::Impl {
                 PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
                 if (pb.active) {
                     note_peer_token_mode_locked(static_cast<int>(pkt.slot), used_unique_tok, used_legacy_tok, pkt.token);
-                    qos.note_rx(now_us);
                     const uint64_t slot_tok = direct_token_for_slot_locked(static_cast<int>(pkt.slot));
                     ++stats.punch_rx_packets;
                     pb.seen_peer_punch = true;
+                    // One-way kPunch while direct_ready is already true proves only peer->local
+                    // reachability (e.g. a peer probing for re-upgrade after local->peer blackholed).
+                    // Never let it refresh last_direct_rx_us / path_state / qos and mask a dead reverse
+                    // path (#420); always reply kPunchAck so healthy bidirectional peers upgrade.
                     if (should_update_direct_addr(pb, from, now_us)) {
                         if (cgnat_ip_change) note_cgnat_ip_change_locked(static_cast<int>(pkt.slot), pb, from);
-                        pb.direct_addr = from;
-                        pb.last_direct_rx_us = now_us;
-                        qos.track_dest_v4(from);
+                        if (!pb.direct_ready || cgnat_ip_change) {
+                            pb.direct_addr = from;
+                            qos.track_dest_v4(from);
+                        }
+                        if (!pb.direct_ready) {
+                            pb.last_direct_rx_us = now_us;
+                        }
                     }
-                    pb.path_state.on_rx4(now_us);
-                    if (pb.seen_peer_punch_ack) pb.direct_ready = true;
+                    if (!pb.direct_ready) {
+                        qos.note_rx(now_us);
+                        pb.path_state.on_rx4(now_us);
+                        if (pb.seen_peer_punch_ack) pb.direct_ready = true;
+                    }
                     RelayPacket ack{};
                     ack.type = RelayMsgType::kPunchAck;
                     ack.match_id = cfg.match_id;
@@ -2825,6 +2879,9 @@ struct RelayClient::Impl {
                 }
 
                 ++stats.relay_rx_packets;
+                if (pkt.dst_slot == cfg.local_slot) {
+                    pb.last_unicast_relay_data_rx_us = now_us;
+                }
                 if (LoopWatch* lw = loop_watch.load(std::memory_order_acquire)) {
                     lw->record_net_rx(now_us);
                 }
@@ -3327,14 +3384,16 @@ struct RelayClient::Impl {
 
                 switch (pkt.type) {
                 case RelayMsgType::kPunch: {
-                    qos.note_rx(now_us);
                     ++stats.punch_rx_packets;
                     pb.seen_peer_punch6 = true;
-                    pb.direct6_addr = from6;
-                    pb.last_direct6_rx_us = now_us;
-                    pb.path_state.on_rx6(now_us);
-                    qos.track_dest_v6(from6);
-                    if (pb.seen_peer_punch6_ack) pb.direct6_ready = true;
+                    if (!pb.direct6_ready) {
+                        qos.note_rx(now_us);
+                        pb.direct6_addr = from6;
+                        pb.last_direct6_rx_us = now_us;
+                        pb.path_state.on_rx6(now_us);
+                        qos.track_dest_v6(from6);
+                        if (pb.seen_peer_punch6_ack) pb.direct6_ready = true;
+                    }
                     RelayPacket ack{};
                     ack.type = RelayMsgType::kPunchAck;
                     ack.match_id = cfg.match_id;

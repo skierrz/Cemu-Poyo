@@ -1519,6 +1519,12 @@ namespace Rollback
 		return fired;
 	}
 
+	void WiiuNetAdapter::DisarmLoopWatch() noexcept
+	{
+		m_loopWatch.disarm();
+		ResetLoopWatchLatch(0u, m_loopWatch.stall_report_count());
+	}
+
 	bool WiiuNetAdapter::ConsumeLoopWatchStallLog(uint64_t nowUs, std::string& outLine) noexcept
 	{
 		outLine.clear();
@@ -1554,7 +1560,9 @@ namespace Rollback
 		if (liveDurMs == 0u && liveCause != wiiunet::StallCause::kNone)
 		{
 			const uint64_t lastBeatUs = m_lastLoopWatchBeatUs.load(std::memory_order_acquire);
-			if (lastBeatUs != 0u && nowUs > lastBeatUs)
+			// Ignore fresh post-recovery beats (< 500 ms) so a recovery beat before RelayClient's
+			// 100 ms watchdog clears last_cause_ never overwrites the real stall duration with ~1 ms (#420).
+			if (lastBeatUs != 0u && nowUs > lastBeatUs && (nowUs - lastBeatUs) >= 500'000ull)
 				liveDurMs = (nowUs - lastBeatUs) / 1000ull;
 		}
 		const uint64_t fallbackMs = m_lastCompletedStallMs.load(std::memory_order_acquire);

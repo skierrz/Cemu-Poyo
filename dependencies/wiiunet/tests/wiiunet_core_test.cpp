@@ -4225,6 +4225,480 @@ void test_early_input_local_delay_and_judge_integrity() {
     std::printf("[PASS] test_early_input_local_delay_and_judge_integrity\n");
 }
 
+// ---------------------------------------------------------------------------
+// Test 22: Asymmetric Direct Blackhole Failover (#420)
+//   - Proves one-way peer kPunch while direct_ready is already true MUST NOT
+//     refresh last_direct_rx_us (while still replying kPunchAck).
+//   - Proves peer-driven unicast kRelayData failover alignment collapses a
+//     unidirectional direct blackhole from ~4.83s down to ~350ms past peer failover.
+//   - Proves split-route RTT hysteresis (100ms direct kKeepalive) and 3P-8P
+//     broadcast kRelayData (dst_slot=0xFF) NEVER falsely trigger failover.
+//   - Proves post-failover mid-match upgrade punches wait for
+//     direct_reupgrade_cooldown_ms so legacy peers are not poisoned either.
+// ---------------------------------------------------------------------------
+void test_bug420_asymmetric_direct_blackhole_failover() {
+    auto ipv4_be = [](uint8_t a, uint8_t b, uint8_t c, uint8_t d) -> uint32_t {
+        return htonl((uint32_t(a) << 24) | (uint32_t(b) << 16) | (uint32_t(c) << 8) | uint32_t(d));
+    };
+    auto register_and_reach_direct = [&](RelayClient& rc,
+                                        const RelayConfig& cfg,
+                                        uint32_t peer_ip_be,
+                                        uint16_t peer_port,
+                                        uint64_t t0,
+                                        uint64_t& now_out) {
+        std::vector<uint8_t> wire;
+        RelayPacket rack{};
+        rack.type = RelayMsgType::kRelayRegisterAck;
+        rack.match_id = cfg.match_id;
+        rack.slot = static_cast<uint8_t>(cfg.local_slot);
+        rack.status = 0u;
+        rack.observed_ipv4_be = ipv4_be(203, 0, 113, 50);
+        rack.observed_port = 45000u;
+        CHECK(encode_relay_packet(rack, wire));
+        rc.inject_inbound_v4_for_test(wire.data(), wire.size(), htonl(INADDR_LOOPBACK), cfg.relay_port, t0 + 10'000ull);
+        CHECK(rc.relay_registered());
+
+        RelayPacket ack{};
+        ack.type = RelayMsgType::kPunchAck;
+        ack.match_id = cfg.match_id;
+        ack.token = cfg.connect_token;
+        ack.slot = 1u;
+        ack.dst_slot = static_cast<uint8_t>(cfg.local_slot);
+        CHECK(encode_relay_packet(ack, wire));
+        rc.inject_inbound_v4_for_test(wire.data(), wire.size(), peer_ip_be, peer_port, t0 + 30'000ull);
+
+        RelayPacket data{};
+        data.type = RelayMsgType::kDirectData;
+        data.match_id = cfg.match_id;
+        data.token = cfg.connect_token;
+        data.slot = 1u;
+        data.dst_slot = static_cast<uint8_t>(cfg.local_slot);
+        data.payload = {'T', 'E', 'S', 'T', 1u, 2u, 3u, 4u};
+        CHECK(encode_relay_packet(data, wire));
+        now_out = t0 + 50'000ull;
+        rc.inject_inbound_v4_for_test(wire.data(), wire.size(), peer_ip_be, peer_port, now_out);
+        rc.poll_once(now_out);
+        CHECK(rc.peer_route(1) == RelayRouteKind::kDirectP2P);
+    };
+
+    const uint32_t peer_ip_be = ipv4_be(198, 51, 100, 21);
+    const uint16_t peer_port = 41235u;
+    const uint16_t relay_port = 43298u;
+
+    // Part A: One-way kPunch burst from a peer on relay MUST NOT reset last_direct_rx_us
+    // when direct_ready is already true, while still replying kPunchAck.
+    {
+        RelayConfig cfg{};
+        cfg.bind_host = "127.0.0.1";
+        cfg.relay_host = "127.0.0.1";
+        cfg.relay_port = relay_port;
+        cfg.match_id = 0x42000001u;
+        cfg.relay_token = 0xAAAA111122223333ull;
+        cfg.connect_token = 0xBBBB111122223333ull;
+        cfg.local_slot = 0;
+        cfg.num_players = 2;
+        cfg.policy = RelayPolicy::kAuto;
+        cfg.direct_prefer_ms = 200u;
+        cfg.punch_timeout_ms = 250u;
+        cfg.upgrade_punch_initial_ms = 500u;
+        cfg.upgrade_punch_max_ms = 10000u;
+        cfg.direct_failover_quiet_ms = 1500u;
+        cfg.direct_reupgrade_cooldown_ms = 1500u;
+        cfg.enable_upnp_natpmp = false;
+        cfg.enable_qos = false;
+        cfg.peers.push_back(RelayPeerTarget{1, "198.51.100.21", peer_port, "", 0u, "", 0u});
+
+        RelayClient rc;
+        std::string err;
+        CHECK(rc.open(cfg, err));
+        uint64_t t_last_direct = 0u;
+        register_and_reach_direct(rc, cfg, peer_ip_be, peer_port, rc.opened_at_us(), t_last_direct);
+
+        uint32_t punch_ack_replies = 0u;
+        rc.set_v4_tx_hook_for_test([&](uint32_t dst_ip, uint16_t dst_port, const uint8_t* data, size_t len) {
+            if (dst_ip != peer_ip_be || dst_port != peer_port) return;
+            RelayPacket p{};
+            if (decode_relay_packet(data, len, p) && p.type == RelayMsgType::kPunchAck) {
+                ++punch_ack_replies;
+            }
+        });
+
+        RelayPacket punch{};
+        punch.type = RelayMsgType::kPunch;
+        punch.match_id = cfg.match_id;
+        punch.token = cfg.connect_token;
+        punch.slot = 1u;
+        punch.dst_slot = 0u;
+        std::vector<uint8_t> punch_wire;
+        CHECK(encode_relay_packet(punch, punch_wire));
+
+        // Simulate peer's post-failover mid-match kPunch burst at +500ms, +1000ms, +1400ms.
+        // Without the #420 fix, each kPunch resets last_direct_rx_us and keeps rc trapped
+        // on kDirectP2P well past 1500ms (up to 3.3s+ extra freeze).
+        const uint64_t offsets_ms[] = {500u, 1000u, 1400u};
+        for (uint64_t off_ms : offsets_ms) {
+            const uint64_t t = t_last_direct + off_ms * 1000ull;
+            rc.inject_inbound_v4_for_test(punch_wire.data(), punch_wire.size(), peer_ip_be, peer_port, t);
+            rc.poll_once(t);
+            CHECK(rc.peer_route(1) == RelayRouteKind::kDirectP2P);
+        }
+        CHECK(punch_ack_replies == 3u);
+
+        // At +1550ms past last genuine direct data/keepalive, failover MUST trigger immediately!
+        rc.poll_once(t_last_direct + 1'550'000ull);
+        CHECK(rc.peer_route(1) == RelayRouteKind::kRegionalRelay);
+        CHECK(rc.stats().direct_failovers_to_relay == 1u);
+        rc.close();
+    }
+
+    // Part B: Peer-driven unicast kRelayData failover alignment collapses asymmetric blackholes
+    // to ~350ms past peer failover (instead of waiting a second full 1500ms quiet timeout).
+    {
+        RelayConfig cfg{};
+        cfg.bind_host = "127.0.0.1";
+        cfg.relay_host = "127.0.0.1";
+        cfg.relay_port = relay_port;
+        cfg.match_id = 0x42000002u;
+        cfg.relay_token = 0xAAAA444455556666ull;
+        cfg.connect_token = 0xBBBB444455556666ull;
+        cfg.local_slot = 0;
+        cfg.num_players = 2;
+        cfg.policy = RelayPolicy::kAuto;
+        cfg.direct_prefer_ms = 200u;
+        cfg.punch_timeout_ms = 250u;
+        cfg.direct_failover_quiet_ms = 1500u;
+        cfg.direct_reupgrade_cooldown_ms = 1500u;
+        cfg.enable_upnp_natpmp = false;
+        cfg.enable_qos = false;
+        cfg.peers.push_back(RelayPeerTarget{1, "198.51.100.21", peer_port, "", 0u, "", 0u});
+
+        RelayClient rc;
+        std::string err;
+        CHECK(rc.open(cfg, err));
+        uint64_t t_last_direct = 0u;
+        register_and_reach_direct(rc, cfg, peer_ip_be, peer_port, rc.opened_at_us(), t_last_direct);
+
+        RelayPacket rdata{};
+        rdata.type = RelayMsgType::kRelayData;
+        rdata.match_id = cfg.match_id;
+        rdata.token = cfg.relay_token;
+        rdata.slot = 1u;
+        rdata.dst_slot = 0u; // unicast to local slot 0
+        rdata.payload = {'T', 'E', 'S', 'T', 9u, 8u, 7u, 6u};
+        std::vector<uint8_t> rdata_wire;
+        CHECK(encode_relay_packet(rdata, rdata_wire));
+
+        // Peer fails over to relay at t_last_direct + 50ms and streams unicast kRelayData
+        // with zero kDirectData / kKeepalive.
+        for (uint64_t off_ms : {50u, 150u, 250u}) {
+            const uint64_t t = t_last_direct + off_ms * 1000ull;
+            rc.inject_inbound_v4_for_test(rdata_wire.data(), rdata_wire.size(), htonl(INADDR_LOOPBACK), relay_port, t);
+            rc.poll_once(t);
+            CHECK(rc.peer_route(1) == RelayRouteKind::kDirectP2P);
+        }
+        // Past ~350ms of direct silence while receiving fresh unicast kRelayData -> align to relay!
+        const uint64_t t_align = t_last_direct + 400'000ull;
+        rc.inject_inbound_v4_for_test(rdata_wire.data(), rdata_wire.size(), htonl(INADDR_LOOPBACK), relay_port, t_align);
+        rc.poll_once(t_align);
+        CHECK(rc.peer_route(1) == RelayRouteKind::kRegionalRelay);
+        CHECK(rc.stats().direct_failovers_to_relay == 1u);
+        rc.close();
+    }
+
+    // Part C: Split-route RTT hysteresis (unicast kRelayData + 100ms direct kKeepalive)
+    // MUST stay on kDirectP2P with ZERO false failovers.
+    {
+        RelayConfig cfg{};
+        cfg.bind_host = "127.0.0.1";
+        cfg.relay_host = "127.0.0.1";
+        cfg.relay_port = relay_port;
+        cfg.match_id = 0x42000003u;
+        cfg.relay_token = 0xAAAA777788889999ull;
+        cfg.connect_token = 0xBBBB777788889999ull;
+        cfg.local_slot = 0;
+        cfg.num_players = 2;
+        cfg.policy = RelayPolicy::kAuto;
+        cfg.direct_prefer_ms = 200u;
+        cfg.punch_timeout_ms = 250u;
+        cfg.direct_failover_quiet_ms = 1500u;
+        cfg.enable_upnp_natpmp = false;
+        cfg.enable_qos = false;
+        cfg.peers.push_back(RelayPeerTarget{1, "198.51.100.21", peer_port, "", 0u, "", 0u});
+
+        RelayClient rc;
+        std::string err;
+        CHECK(rc.open(cfg, err));
+        uint64_t t_last_direct = 0u;
+        register_and_reach_direct(rc, cfg, peer_ip_be, peer_port, rc.opened_at_us(), t_last_direct);
+
+        RelayPacket rdata{};
+        rdata.type = RelayMsgType::kRelayData;
+        rdata.match_id = cfg.match_id;
+        rdata.token = cfg.relay_token;
+        rdata.slot = 1u;
+        rdata.dst_slot = 0u;
+        rdata.payload = {'T', 'E', 'S', 'T', 1u, 1u, 1u, 1u};
+        std::vector<uint8_t> rdata_wire;
+        CHECK(encode_relay_packet(rdata, rdata_wire));
+
+        RelayPacket ka{};
+        ka.type = RelayMsgType::kKeepalive;
+        ka.match_id = cfg.match_id;
+        ka.token = cfg.connect_token;
+        ka.slot = 1u;
+        std::vector<uint8_t> ka_wire;
+        CHECK(encode_relay_packet(ka, ka_wire));
+
+        for (uint64_t step = 1u; step <= 40u; ++step) {
+            const uint64_t t = t_last_direct + step * 50'000ull; // 2,000 ms total
+            rc.inject_inbound_v4_for_test(rdata_wire.data(), rdata_wire.size(), htonl(INADDR_LOOPBACK), relay_port, t);
+            if ((step % 2u) == 0u) {
+                rc.inject_inbound_v4_for_test(ka_wire.data(), ka_wire.size(), peer_ip_be, peer_port, t);
+            }
+            rc.poll_once(t);
+            CHECK(rc.peer_route(1) == RelayRouteKind::kDirectP2P);
+        }
+        CHECK(rc.stats().direct_failovers_to_relay == 0u);
+        rc.close();
+    }
+
+    // Part D: 3P-8P broadcast kRelayData (dst_slot=0xFF) MUST NOT falsely trigger peer-relay alignment.
+    {
+        RelayConfig cfg{};
+        cfg.bind_host = "127.0.0.1";
+        cfg.relay_host = "127.0.0.1";
+        cfg.relay_port = relay_port;
+        cfg.match_id = 0x42000004u;
+        cfg.relay_token = 0xAAAACCCC00001111ull;
+        cfg.connect_token = 0xBBBBCCCC00001111ull;
+        cfg.local_slot = 0;
+        cfg.num_players = 3;
+        cfg.policy = RelayPolicy::kAuto;
+        cfg.direct_prefer_ms = 200u;
+        cfg.punch_timeout_ms = 250u;
+        cfg.direct_failover_quiet_ms = 1500u;
+        cfg.enable_upnp_natpmp = false;
+        cfg.enable_qos = false;
+        cfg.peers.push_back(RelayPeerTarget{1, "198.51.100.21", peer_port, "", 0u, "", 0u});
+        cfg.peers.push_back(RelayPeerTarget{2, "203.0.113.22", 41236u, "", 0u, "", 0u});
+
+        RelayClient rc;
+        std::string err;
+        CHECK(rc.open(cfg, err));
+        uint64_t t_last_direct = 0u;
+        register_and_reach_direct(rc, cfg, peer_ip_be, peer_port, rc.opened_at_us(), t_last_direct);
+
+        RelayPacket bcast{};
+        bcast.type = RelayMsgType::kRelayData;
+        bcast.match_id = cfg.match_id;
+        bcast.token = cfg.relay_token;
+        bcast.slot = 1u;
+        bcast.dst_slot = kRelayBroadcastSlot;
+        bcast.payload = {'T', 'E', 'S', 'T', 3u, 3u, 3u, 3u};
+        std::vector<uint8_t> bcast_wire;
+        CHECK(encode_relay_packet(bcast, bcast_wire));
+
+        for (uint64_t off_ms : {100u, 250u, 450u, 600u}) {
+            const uint64_t t = t_last_direct + off_ms * 1000ull;
+            rc.inject_inbound_v4_for_test(bcast_wire.data(), bcast_wire.size(), htonl(INADDR_LOOPBACK), relay_port, t);
+            rc.poll_once(t);
+            CHECK(rc.peer_route(1) == RelayRouteKind::kDirectP2P);
+        }
+        CHECK(rc.stats().direct_failovers_to_relay == 0u);
+        rc.close();
+    }
+
+    // Part E: Post-failover mid-match upgrade punches respect direct_reupgrade_cooldown_ms
+    // so even legacy 0.3.30/0.3.31 peers are never poisoned during cooldown.
+    {
+        RelayConfig cfg{};
+        cfg.bind_host = "127.0.0.1";
+        cfg.relay_host = "127.0.0.1";
+        cfg.relay_port = relay_port;
+        cfg.match_id = 0x42000005u;
+        cfg.relay_token = 0xAAAADDDD00002222ull;
+        cfg.connect_token = 0xBBBBDDDD00002222ull;
+        cfg.local_slot = 0;
+        cfg.num_players = 2;
+        cfg.policy = RelayPolicy::kAuto;
+        cfg.direct_prefer_ms = 200u;
+        cfg.punch_timeout_ms = 250u;
+        cfg.upgrade_punch_initial_ms = 500u;
+        cfg.upgrade_punch_max_ms = 10000u;
+        cfg.direct_failover_quiet_ms = 1500u;
+        cfg.direct_reupgrade_cooldown_ms = 1500u;
+        cfg.open_router_lead_ms = 100u;
+        cfg.enable_low_ttl_opener = true;
+        cfg.enable_upnp_natpmp = false;
+        cfg.enable_qos = false;
+        cfg.peers.push_back(RelayPeerTarget{1, "198.51.100.21", peer_port, "", 0u, "", 0u});
+
+        RelayClient rc;
+        std::string err;
+        CHECK(rc.open(cfg, err));
+        uint64_t t_last_direct = 0u;
+        register_and_reach_direct(rc, cfg, peer_ip_be, peer_port, rc.opened_at_us(), t_last_direct);
+
+        // Advance past punch_timeout_ms while keeping direct alive, then drop direct -> failover.
+        t_last_direct += 300'000ull;
+        RelayPacket data{};
+        data.type = RelayMsgType::kDirectData;
+        data.match_id = cfg.match_id;
+        data.token = cfg.connect_token;
+        data.slot = 1u;
+        data.dst_slot = 0u;
+        data.payload = {'T', 'E', 'S', 'T', 5u, 6u, 7u, 8u};
+        std::vector<uint8_t> data_wire;
+        CHECK(encode_relay_packet(data, data_wire));
+        rc.inject_inbound_v4_for_test(data_wire.data(), data_wire.size(), peer_ip_be, peer_port, t_last_direct);
+        rc.poll_once(t_last_direct);
+
+        uint32_t punches_during_cooldown = 0u;
+        uint32_t punches_after_cooldown = 0u;
+        uint64_t failover_t = t_last_direct + 1'550'000ull;
+        bool in_cooldown = true;
+        rc.set_v4_tx_hook_for_test([&](uint32_t dst_ip, uint16_t dst_port, const uint8_t* pkt_data, size_t len) {
+            if (dst_ip != peer_ip_be || dst_port != peer_port) return;
+            RelayPacket p{};
+            if (decode_relay_packet(pkt_data, len, p) && p.type == RelayMsgType::kPunch) {
+                if (in_cooldown) ++punches_during_cooldown;
+                else ++punches_after_cooldown;
+            }
+        });
+
+        rc.poll_once(failover_t);
+        CHECK(rc.peer_route(1) == RelayRouteKind::kRegionalRelay);
+
+        // Poll through [failover_t + 50ms .. failover_t + 1450ms]: ZERO kPunch during cooldown!
+        for (uint64_t off_ms = 50u; off_ms <= 1450u; off_ms += 50u) {
+            rc.poll_once(failover_t + off_ms * 1000ull);
+        }
+        CHECK(punches_during_cooldown == 0u);
+
+        // After cooldown (1500ms) + TTL=2 lead (100ms), mid-match re-upgrade kPunch resumes cleanly!
+        in_cooldown = false;
+        for (uint64_t off_ms = 1500u; off_ms <= 1800u; off_ms += 50u) {
+            rc.poll_once(failover_t + off_ms * 1000ull);
+        }
+        CHECK(punches_after_cooldown >= 1u);
+        rc.close();
+    }
+
+    // Part F: IPv6 symmetry - one-way IPv6 kPunch while direct6_ready is already true MUST NOT
+    // refresh last_direct6_rx_us, while still replying kPunchAck and failing over cleanly.
+    {
+        udp::UdpSock peer_v6 = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+        if (peer_v6 != udp::kBadSock) {
+            const int v6only = 1;
+            setsockopt(peer_v6, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+            udp::set_nonblocking(peer_v6);
+            sockaddr_in6 p6_addr{};
+            p6_addr.sin6_family = AF_INET6;
+            p6_addr.sin6_addr = in6addr_loopback;
+            if (bind(peer_v6, reinterpret_cast<const sockaddr*>(&p6_addr), sizeof(p6_addr)) == 0) {
+                udp::SockLen sl = sizeof(p6_addr);
+                getsockname(peer_v6, reinterpret_cast<sockaddr*>(&p6_addr), &sl);
+                const uint16_t p6_port = ntohs(p6_addr.sin6_port);
+
+                RelayConfig cfg{};
+                cfg.bind_host = "127.0.0.1";
+                cfg.bind_host6 = "::1";
+                cfg.relay_host = "127.0.0.1";
+                cfg.relay_port = relay_port;
+                cfg.match_id = 0x42000006u;
+                cfg.relay_token = 0xAAAAEEEE00003333ull;
+                cfg.connect_token = 0xBBBBEEEE00003333ull;
+                cfg.local_slot = 0;
+                cfg.num_players = 2;
+                cfg.policy = RelayPolicy::kAuto;
+                cfg.direct_prefer_ms = 200u;
+                cfg.punch_timeout_ms = 250u;
+                cfg.direct_failover_quiet_ms = 1500u;
+                cfg.direct_reupgrade_cooldown_ms = 1500u;
+                cfg.enable_upnp_natpmp = false;
+                cfg.enable_qos = false;
+                cfg.peers.push_back(RelayPeerTarget{1, "", 0u, "", 0u, "::1", p6_port});
+
+                RelayClient rc;
+                std::string err;
+                CHECK(rc.open(cfg, err));
+                const uint64_t t0 = rc.opened_at_us();
+                const uint16_t rc_v6_port = rc.external_bound_port6();
+                if (rc_v6_port != 0u) {
+                    sockaddr_in6 rc_v6_dst{};
+                    rc_v6_dst.sin6_family = AF_INET6;
+                    rc_v6_dst.sin6_addr = in6addr_loopback;
+                    rc_v6_dst.sin6_port = htons(rc_v6_port);
+
+                    std::vector<uint8_t> wire;
+                    RelayPacket rack{};
+                    rack.type = RelayMsgType::kRelayRegisterAck;
+                    rack.match_id = cfg.match_id;
+                    rack.slot = 0u;
+                    rack.status = 0u;
+                    rack.observed_ipv4_be = ipv4_be(203, 0, 113, 50);
+                    rack.observed_port = 45000u;
+                    CHECK(encode_relay_packet(rack, wire));
+                    rc.inject_inbound_v4_for_test(wire.data(), wire.size(), htonl(INADDR_LOOPBACK), relay_port, t0 + 10'000ull);
+                    CHECK(rc.relay_registered());
+
+                    RelayPacket ack{};
+                    ack.type = RelayMsgType::kPunchAck;
+                    ack.match_id = cfg.match_id;
+                    ack.token = cfg.connect_token;
+                    ack.slot = 1u;
+                    ack.dst_slot = 0u;
+                    CHECK(encode_relay_packet(ack, wire));
+                    sendto(peer_v6, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+                           reinterpret_cast<const sockaddr*>(&rc_v6_dst), sizeof(rc_v6_dst));
+                    const uint64_t t_direct6 = t0 + 30'000ull;
+                    rc.poll_once(t_direct6);
+                    CHECK(rc.peer_route(1) == RelayRouteKind::kDirectIPv6);
+
+                    // Send one-way IPv6 kPunch at +500ms, +1000ms, +1400ms.
+                    RelayPacket punch{};
+                    punch.type = RelayMsgType::kPunch;
+                    punch.match_id = cfg.match_id;
+                    punch.token = cfg.connect_token;
+                    punch.slot = 1u;
+                    punch.dst_slot = 0u;
+                    CHECK(encode_relay_packet(punch, wire));
+                    for (uint64_t off_ms : {500u, 1000u, 1400u}) {
+                        sendto(peer_v6, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+                               reinterpret_cast<const sockaddr*>(&rc_v6_dst), sizeof(rc_v6_dst));
+                        rc.poll_once(t_direct6 + off_ms * 1000ull);
+                        CHECK(rc.peer_route(1) == RelayRouteKind::kDirectIPv6);
+                    }
+                    // Verify rc still replied kPunchAck on IPv6.
+                    uint32_t v6_acks = 0u;
+                    uint8_t rx_buf[256]{};
+                    for (int i = 0; i < 16; ++i) {
+                        sockaddr_in6 from6{};
+                        udp::SockLen fl = sizeof(from6);
+                        const int n = static_cast<int>(recvfrom(peer_v6, reinterpret_cast<char*>(rx_buf), sizeof(rx_buf), 0,
+                                                                reinterpret_cast<sockaddr*>(&from6), &fl));
+                        if (n <= 0) break;
+                        RelayPacket rp{};
+                        if (decode_relay_packet(rx_buf, static_cast<size_t>(n), rp) && rp.type == RelayMsgType::kPunchAck) {
+                            ++v6_acks;
+                        }
+                    }
+                    CHECK(v6_acks >= 3u);
+
+                    // At +1550ms past last genuine IPv6 direct liveness, failover to relay MUST fire!
+                    rc.poll_once(t_direct6 + 1'550'000ull);
+                    CHECK(rc.peer_route(1) == RelayRouteKind::kRegionalRelay);
+                    CHECK(rc.stats().direct_failovers_to_relay == 1u);
+                }
+                rc.close();
+            }
+            udp::close_sock(peer_v6);
+        }
+    }
+
+    std::printf("[PASS] test_bug420_asymmetric_direct_blackhole_failover\n");
+}
+
 } // namespace
 
 int main() {
@@ -4249,9 +4723,10 @@ int main() {
     test_3p_slow_peer_follow_prematch_jitter_and_relay_cutover();
     test_smash4_hpad_3stage_stick_thresholds();
     test_early_input_local_delay_and_judge_integrity();
+    test_bug420_asymmetric_direct_blackhole_failover();
 
     if (g_failures == 0) {
-        std::printf("[PASS] wiiunet_core_test: all 21 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms+JpPppoeStride+VanillaDigitalClick+BrawlOnlineNatP0P1+3PSlowPeerJitterCutover+Smash4Hpad3Stage+EarlyInputDelayJudge)\n");
+        std::printf("[PASS] wiiunet_core_test: all 22 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms+JpPppoeStride+VanillaDigitalClick+BrawlOnlineNatP0P1+3PSlowPeerJitterCutover+Smash4Hpad3Stage+EarlyInputDelayJudge+Bug420AsymFailover)\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] wiiunet_core_test: %d failure(s)\n", g_failures);
