@@ -57,7 +57,8 @@ namespace Smash4Online
 		uint8_t handicapIdx = 0;   // 0..30 (synced via S4MS for handicap-enabled mods like 4xM)
 		uint8_t portColor = 0xFF;  // 0xFF=default, 0..64=opt-in mod CSS port color (synced via S4MS/S4CP)
 		uint8_t cpuLevel = 0;
-		int8_t padSlot = -1;       // 0..7 for human pads
+		int8_t padSlot = -1;       // 0..7/9..16 for human pads (9+s=HPAD GC, 2+ch=KPAD Wiimote/Nunchuk)
+		uint8_t padType = 0;       // smash4_online::PadType (0=kGcc [GC/Pro/GamePad/Classic], 3=kWiimote, 4=kNunchuk)
 		std::string nametag;       // Optional local Smash 4 custom nametag (UTF-8 up to 10 chars; empty -> native P1/P2)
 		std::string displayName;   // 4Glory online display name (rendered under percent HUD & SSS)
 		std::string connectCode;   // 4Glory online connect code (e.g. ABCD#123)
@@ -411,6 +412,27 @@ namespace Smash4Online
 	// delay_frames-aligned local VPAD hold bitmask guarantees ZL+ZR+A+START, L+R+A+START, and mixed
 	// shoulder chords trigger LRAS cleanly on the exact same simFrame as remote peers' GC wire
 	// input (zero 1..D frame early RAM mutation while rollback is active).
+	inline constexpr bool IsNativeKpadPadTypeU8(uint8_t padType) noexcept
+	{
+		return padType == 3u || padType == 4u; // PadType::kWiimote (3) or PadType::kNunchuk (4)
+	}
+
+	inline constexpr bool IsWiimoteRawLrasHeld(uint8_t kpadDevType, uint16_t kpadHold) noexcept
+	{
+		const uint8_t norm = Rollback::NormalizeKpadDevTypeForTitle(kpadDevType, false);
+		if (norm == 1u) // kWAPDevFreestyle (Wiimote + Nunchuk): Z + C + A + Plus
+		{
+			constexpr uint16_t kNunchukLras = 0x2000u | 0x4000u | 0x0800u | 0x0010u;
+			return (kpadHold & kNunchukLras) == kNunchukLras;
+		}
+		if (norm == 0u) // kWAPDevCore (Sideways Wiimote): A + B + 1 + 2 + Plus
+		{
+			constexpr uint16_t kSidewaysLras = 0x0800u | 0x0400u | 0x0200u | 0x0100u | 0x0010u;
+			return (kpadHold & kSidewaysLras) == kSidewaysLras;
+		}
+		return false;
+	}
+
 	inline constexpr bool IsSlotLrasHeld(bool slotUsesGcTransport,
 	                                     bool isLocalSlot,
 	                                     bool localPadIsPhysicalGc,
@@ -418,7 +440,10 @@ namespace Smash4Online
 	                                     uint8_t gcTriggerL,
 	                                     uint8_t gcTriggerR,
 	                                     uint32_t rollbackVpadButtons,
-	                                     uint32_t delayedLocalMappedVpadButtons) noexcept
+	                                     uint32_t delayedLocalMappedVpadButtons,
+	                                     bool hasRawKpad = false,
+	                                     uint8_t kpadDevType = 0u,
+	                                     uint16_t kpadHold = 0u) noexcept
 	{
 		if (slotUsesGcTransport)
 		{
@@ -428,6 +453,8 @@ namespace Smash4Online
 				return true;
 			return false;
 		}
+		if (hasRawKpad)
+			return IsWiimoteRawLrasHeld(kpadDevType, kpadHold);
 		return IsVpadLrasHeld(rollbackVpadButtons);
 	}
 
@@ -3403,30 +3430,187 @@ namespace Smash4Online
 	}
 
 	// Canonicalize active non-CPU human pad slots and gcSlotMask before computing S4SK:
-	// - In 4Glory mode, every active human slot sets its gcSlotMask bit and binds to HPAD GCC (9 + s).
-	// - Otherwise, GC slots bind to 9 + s and non-GC slots bind to VPAD0 (0) / KPAD (s + 1).
+	// - When NO active human slot uses native Wiimote/Nunchuk (3/4), preserves exact legacy
+	//   padSlot assignment (GC -> 9+s, non-GC slot 0 -> VPAD0 (0), non-GC s>0 -> s+1 KPAD ch s-1).
+	// - When ANY active human slot uses native Wiimote/Nunchuk (3/4), native slots (3/4) and
+	//   coexisting non-GC Pro slots (s>0 when !isForGloryMode) share a single sequential
+	//   non-colliding KPAD channel allocator (padSlot 2..8, up to Wii U's 7-channel hardware
+	//   limit; 8th slot falls back cleanly to HPAD 9+s) so native KPAD and Pro never collide on ch 0.
+	// - In 4Glory mode, all remaining human slots (GC/Pro/GamePad/Classic) bind to HPAD GCC (9 + s).
 	inline void CanonicalizeHumanPadSlotsForMatch(MatchSetup& setup, bool isForGloryMode, uint8_t& gcSlotMaskInOut) noexcept
 	{
+		bool hasAnyNativeKpad = false;
+		for (int s = 0; s < 8; ++s)
+		{
+			const auto& p = setup.players[s];
+			if (p.active && !p.isCpu && IsNativeKpadPadTypeU8(p.padType))
+			{
+				hasAnyNativeKpad = true;
+				break;
+			}
+		}
+
+		uint8_t nextKpadCh = 0u;
 		for (int s = 0; s < 8; ++s)
 		{
 			auto& p = setup.players[s];
 			if (!p.active || p.isCpu)
 				continue;
+			if (IsNativeKpadPadTypeU8(p.padType))
+			{
+				if (nextKpadCh < 7u)
+				{
+					gcSlotMaskInOut &= static_cast<uint8_t>(~(1u << s));
+					p.padSlot = static_cast<int8_t>(2 + nextKpadCh);
+					++nextKpadCh;
+					continue;
+				}
+				// Hardware limit: max 7 KPAD channels (0..6); 8th slot falls back cleanly to HPAD.
+				p.padType = 0u;
+				gcSlotMaskInOut |= static_cast<uint8_t>(1u << s);
+				p.padSlot = static_cast<int8_t>(9 + s);
+				continue;
+			}
 			if (isForGloryMode)
 				gcSlotMaskInOut |= static_cast<uint8_t>(1u << s);
 			if ((gcSlotMaskInOut & (1u << s)) != 0u)
+			{
 				p.padSlot = static_cast<int8_t>(9 + s);
+			}
+			else if (s == 0)
+			{
+				p.padSlot = 0;
+			}
+			else if (!hasAnyNativeKpad)
+			{
+				p.padSlot = static_cast<int8_t>(s + 1);
+			}
+			else if (nextKpadCh < 7u)
+			{
+				p.padType = 2u; // PadType::kPro (legacy virtual URCC on non-colliding KPAD channel)
+				p.padSlot = static_cast<int8_t>(2 + nextKpadCh);
+				++nextKpadCh;
+			}
 			else
-				p.padSlot = (s == 0) ? 0 : static_cast<int8_t>(s + 1);
+			{
+				p.padType = 0u;
+				gcSlotMaskInOut |= static_cast<uint8_t>(1u << s);
+				p.padSlot = static_cast<int8_t>(9 + s);
+			}
 		}
 	}
 
+	inline std::array<uint8_t, 8> ExtractSlotPadTypesFromSetup(const MatchSetup& setup) noexcept
+	{
+		std::array<uint8_t, 8> padTypes{};
+		for (size_t s = 0u; s < 8u; ++s)
+		{
+			const auto& p = setup.players[s];
+			if (p.active && !p.isCpu)
+				padTypes[s] = p.padType;
+		}
+		return padTypes;
+	}
+
+	inline void PublishRollbackSlotPadTypesFromSetup(const MatchSetup& setup) noexcept
+	{
+		uint8_t activeHumanMask = 0u;
+		std::array<uint8_t, 8> padTypes{};
+		for (size_t s = 0u; s < 8u; ++s)
+		{
+			const auto& p = setup.players[s];
+			if (p.active && !p.isCpu)
+			{
+				activeHumanMask |= static_cast<uint8_t>(1u << s);
+				padTypes[s] = p.padType;
+			}
+		}
+		Rollback::SetActiveRollbackSlotPadTypes(activeHumanMask, padTypes);
+	}
+
+	// Deterministic Frame-0 guest KPAD canonicalization helper (USA v304 cross_f.rpx):
+	// Seals 0x10575700 + ch*0x24 (connected=+0x01, 11-frame warmup=+0x08, battery=+0x20),
+	// 0x105757FC + ch*4 (last decoded KPADStatus_t* = 0), and inner PadKpad object fields
+	// (+0x00/+0x04/+0x7C/+0x87/+0x89/+0x90/+0x94/+0x98/+0xA0..0xFA0) while preserving all
+	// PadBase/PadKpad vtable pointers (+0x08..+0x7B, +0x8C). Returns active virtual channel mask.
+	inline uint8_t CanonicalizeGuestKpadStateBuffers(
+		const MatchSetup& setup,
+		uint8_t* kpadStateTable252,
+		uint8_t* kpadLastDecodedPtrs28,
+		const std::array<uint8_t*, 7>& padKpadObjects) noexcept
+	{
+		auto putBe32 = [](uint8_t* dst, uint32_t v) noexcept {
+			dst[0] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+			dst[1] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+			dst[2] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+			dst[3] = static_cast<uint8_t>(v & 0xFFu);
+		};
+
+		std::array<bool, 7> chActive{};
+		std::array<uint32_t, 7> chKind{ 3u, 3u, 3u, 3u, 3u, 3u, 3u };
+		uint8_t activeVirtualChMask = 0u;
+		for (size_t s = 0u; s < 8u; ++s)
+		{
+			const auto& p = setup.players[s];
+			if (!p.active || p.isCpu)
+				continue;
+			if (p.padSlot < 2 || p.padSlot > 8)
+				continue;
+			const size_t ch = static_cast<size_t>(p.padSlot - 2);
+			chActive[ch] = true;
+			activeVirtualChMask |= static_cast<uint8_t>(1u << ch);
+			if (p.padType == 3u)
+				chKind[ch] = 3u; // Sideways Wiimote
+			else if (p.padType == 4u)
+				chKind[ch] = 4u; // Wiimote + Nunchuk
+			else
+				chKind[ch] = 6u; // Legacy Pro (URCC)
+		}
+
+		// Pure HPAD/GC matches do not use virtual KPAD channels; leave guest KPAD state
+		// untouched so host Pro/Classic/Wiimote controllers stay connected across CSS return.
+		if (activeVirtualChMask == 0u)
+			return 0u;
+
+		for (size_t ch = 0u; ch < 7u; ++ch)
+		{
+			if (kpadStateTable252 != nullptr)
+			{
+				uint8_t* ent = kpadStateTable252 + ch * 0x24u;
+				std::memset(ent, 0, 0x24u);
+				ent[0x00u] = 1u; // allowConnect (initialized by PadKpad startup)
+				ent[0x01u] = chActive[ch] ? 1u : 0u; // connected
+				putBe32(ent + 0x08u, chActive[ch] ? 0x0Bu : 0u); // warmupCounter (11 = ready on Frame 0)
+				ent[0x20u] = 4u; // WPADBatteryLevel::FULL (0x03371338 / 0x03371390)
+			}
+			if (kpadLastDecodedPtrs28 != nullptr)
+			{
+				putBe32(kpadLastDecodedPtrs28 + ch * 4u, 0u);
+			}
+			if (uint8_t* pk = padKpadObjects[ch]; pk != nullptr)
+			{
+				putBe32(pk + 0x00u, 0u);          // buttons
+				putBe32(pk + 0x04u, 0u);          // prevButtons
+				putBe32(pk + 0x7Cu, chKind[ch]);  // PadKpad::kind (3=Sideways, 4=Nunchuk, 6=Pro)
+				pk[0x87u] = 0u;                   // validSampleFlag
+				pk[0x89u] = 1u;                   // sidewaysDpadRotate (ctor default at 0x033710C4)
+				putBe32(pk + 0x90u, 0u);          // readCount
+				putBe32(pk + 0x94u, 0xFFFFFFFFu); // sampleIdx = -1
+				putBe32(pk + 0x98u, 0u);          // batteryPollCounter (0..600 -> WPADGetInfoAsync)
+				std::memset(pk + 0xA0u, 0, 0xF00u); // 16 x 0xF0B KPADStatus_t ring
+			}
+		}
+		return activeVirtualChMask;
+	}
+
 	// Canonical retail Smash 4 USA v304 (0x1014F2C0) default 60-byte KeyConfig slices:
-	//   GC      [0x00..0x0B]: L, R, Z, DUp, DSide, DDown, A, B, CStick, Y, X, TapJump (ABSmash = kc[0x3B] bit 6)
-	//   Pro     [0x21..0x2D]: L, R, ZL, ZR, DUp, DSide, DDown, A, B, RStick, X, Y, TapJump (ABSmash = kc[0x3B] bit 4)
-	//   Classic [0x2E..0x3A]: ZL, L, R, ZR, DUp, DSide, DDown, A, B, RStick, X, Y, TapJump
-	// Verified directly against USA v304 cross_f.rpx 0x1014F2C0, PadGc::update (0x03458730),
-	// BattleMapper::GC (0x030B76E8), VPAD decode (0x03370AA0), and BattleMapper::VPAD/Pro (0x030B7330).
+	//   GC            [0x00..0x0B]: L, R, Z, DUp, DSide, DDown, A, B, CStick, Y, X, TapJump (ABSmash = kc[0x3B] bit 6)
+	//   Sideways Wii  [0x0C..0x13]: 1, 2, 1+2, A, B, A+B, D-Up, Minus (0x030B7B58)
+	//   Nunchuk       [0x14..0x20]: 1, 2, 1+2, A, B, A+B, Z, C, DUp, DSide, DDown, ShakeSmash, TapJump (ABSmash = bit 5)
+	//   Pro/GP/Classic[0x21..0x2D]: L, R, ZL, ZR, DUp, DSide, DDown, A, B, RStick, X, Y, TapJump (ABSmash = bit 4; 0x030B7330)
+	//   3DS/Aux       [0x2E..0x3A]: ZL, L, R, ZR, DUp, DSide, DDown, A, B, RStick, X, Y, TapJump (ABSmash = bit 7; 0x030B6F7C)
+	// Verified directly against USA v304 cross_f.rpx 0x1014F2C0, BattleMapper dispatch (0x030B8F60),
+	// PadGc::update (0x03458730), BattleMapper::GC (0x030B76E8), and BattleMapper::VPAD/Pro/Classic (0x030B7330).
 	inline constexpr std::array<uint8_t, 12> kDefaultSmash4KeyConfigGcSlice = {
 		0x03u, 0x03u, 0x04u, 0x0Au, 0x0Bu, 0x0Cu, 0x00u, 0x01u, 0x05u, 0x02u, 0x02u, 0x01u
 	};
@@ -3679,10 +3863,13 @@ namespace Smash4Online
 
 	inline bool ResolveLocalKeyConfigForNetplay(std::array<uint8_t, 60>& kcInOut,
 	                                            bool isForGloryMode,
-	                                            LocalPadSource activeSrc) noexcept
+	                                            LocalPadSource activeSrc,
+	                                            uint8_t localPadType = 0u) noexcept
 	{
-		if (!isForGloryMode)
+		if (!isForGloryMode || IsNativeKpadPadTypeU8(localPadType))
 		{
+			// Native Sideways Wiimote and Wiimote + Nunchuk slots run directly on PadKpad
+			// and read kc[0x0C..0x13] / kc[0x14..0x20] + kc[0x3B] bit 5 natively without GC projection.
 			Rollback::ResetActiveMappedShoulderRouting();
 			return false;
 		}
@@ -3702,11 +3889,24 @@ namespace Smash4Online
 	// GamePad/Pro=0x1000, Classic/Aux=0x0800) for the local player's active controller source.
 	inline constexpr bool IsActiveTagRumbleMutedForSource(bool hasActiveTag,
 	                                                      uint32_t rumbleMask,
-	                                                      LocalPadSource activeSrc) noexcept
+	                                                      LocalPadSource activeSrc,
+	                                                      uint8_t kpadDevType = 31u) noexcept
 	{
 		if (!hasActiveTag)
 			return false;
-		const uint32_t bit = (activeSrc == LocalPadSource::GameCube) ? 0x00008000u : 0x00001000u;
+		uint32_t bit = 0x00001000u;
+		if (activeSrc == LocalPadSource::GameCube)
+		{
+			bit = 0x00008000u;
+		}
+		else if (activeSrc == LocalPadSource::Kpad)
+		{
+			const uint8_t norm = Rollback::NormalizeKpadDevTypeForTitle(kpadDevType, false);
+			if (norm == 0u)      bit = 0x00004000u; // Sideways Wiimote
+			else if (norm == 1u) bit = 0x00002000u; // Wiimote + Nunchuk
+			else if (norm == 2u) bit = 0x00000800u; // Classic Controller
+			else                 bit = 0x00001000u; // Pro Controller (URCC)
+		}
 		return (rumbleMask & bit) == 0u;
 	}
 
@@ -3720,7 +3920,8 @@ namespace Smash4Online
 	                                                        bool inPracticeQueue,
 	                                                        bool hasActiveTag,
 	                                                        uint32_t rumbleMask,
-	                                                        LocalPadSource activeSrc) noexcept
+	                                                        LocalPadSource activeSrc,
+	                                                        uint8_t kpadDevType = 31u) noexcept
 	{
 		const bool onlineActive =
 			onlineMode || inOnlineStageStrike || inPracticeQueue ||
@@ -3729,7 +3930,7 @@ namespace Smash4Online
 			state == State::LaunchingMatch || state == State::InMatchRollback;
 		if (!onlineActive)
 			return false;
-		return IsActiveTagRumbleMutedForSource(hasActiveTag, rumbleMask, activeSrc);
+		return IsActiveTagRumbleMutedForSource(hasActiveTag, rumbleMask, activeSrc, kpadDevType);
 	}
 
 	bool IsActiveTagRumbleMutedForCurrentPad() noexcept;
@@ -6413,6 +6614,8 @@ namespace Smash4Online
 			mixU8((handicapMode == 2u && maxHandicapPct > 0u) ? p.handicapIdx : 0u);
 			mixU8(p.isCpu ? 1u : 0u);
 			mixU8(static_cast<uint8_t>(p.padSlot));
+			if (IsNativeKpadPadTypeU8(p.padType))
+				mixU8(p.padType);
 			mixU8(p.hasKeyConfig ? 1u : 0u);
 			mixU32(p.hasKeyConfig ? ComputeCrc32Ieee(p.keyConfig.data(), p.keyConfig.size()) : 0u);
 			if (p.fighterId >= 1u && p.fighterId <= 3u)
@@ -10964,6 +11167,8 @@ namespace Smash4Online
 			return Rollback::MappedShoulderRouting{};
 		}
 		const auto& lp = setup.players[static_cast<size_t>(localMatchSlot)];
+		if (IsNativeKpadPadTypeU8(lp.padType))
+			return Rollback::MappedShoulderRouting{};
 		if (!lp.hasKeyConfig)
 			return Rollback::MappedShoulderRouting{};
 		std::array<uint8_t, 60> kcCopy = lp.keyConfig;

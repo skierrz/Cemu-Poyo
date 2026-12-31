@@ -347,13 +347,15 @@ namespace ForGloryOnline::CoreBackend::Detail
 		                       uint64_t connectToken,
 		                       uint8_t gcSlotMask,
 		                       GameplayPortReservation* portRes,
-		                       std::string* errOut);
+		                       std::string* errOut,
+		                       const std::array<uint8_t, 8>* slotPadTypes = nullptr);
 
 		bool ConfigureFromHandover(const BrawlOnlineCore::MatchHandover& ho,
 		                           const std::array<uint8_t, 32>& manifestSha256,
 		                           uint8_t gcSlotMask,
 		                           GameplayPortReservation* portRes,
-		                           std::string* errOut);
+		                           std::string* errOut,
+		                           const std::array<uint8_t, 8>* slotPadTypes = nullptr);
 
 		bool ConnectPreMatch(uint64_t timeoutMs);
 		void DisconnectHandover(bool sendDisconnectBurst = true) noexcept;
@@ -363,7 +365,13 @@ namespace ForGloryOnline::CoreBackend::Detail
 		void SetGuestMemReader(GuestMemReadFn reader) noexcept;
 		void SetLocalGcPortResolver(LocalGcPortResolverFn resolver) noexcept;
 		void SetLocalGcPort(uint32_t port) noexcept;
-		bool ResetForNextMatch(uint32_t nextMatchIndex, uint64_t nextMatchSeed, bool isSaltyRunback);
+		bool ResetForNextMatch(uint32_t nextMatchIndex,
+		                       uint64_t nextMatchSeed,
+		                       bool isSaltyRunback,
+		                       const std::array<uint8_t, 8>* nextSlotPadTypes = nullptr,
+		                       std::optional<uint8_t> nextGcSlotMask = std::nullopt);
+		std::array<uint8_t, 8> ConfiguredSlotPadTypes() const noexcept;
+		uint8_t ConfiguredGcSlotMask() const noexcept;
 		bool SendSetupAction(uint8_t actionKind, uint8_t targetSlot, std::span<const uint8_t> payload, uint32_t matchIndex);
 		size_t DrainSetupActions(std::vector<smash4_online::ReceivedSetupAction>& out);
 		// Precondition: caller already holds Detail::g_mtx (never re-acquires Detail::g_mtx).

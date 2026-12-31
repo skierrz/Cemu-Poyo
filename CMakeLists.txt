@@ -519,6 +519,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		${CMAKE_CURRENT_SOURCE_DIR}/src
 	)
 	target_link_libraries(CemuRollbackHighRttRegressionTest PRIVATE
+		smash4_online::core
 		wiiunet::rollback_core
 		wiiunet::transport
 		wiiunet::smash4_compat
@@ -529,6 +530,32 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 	endif()
 	add_test(NAME CemuRollbackHighRttRegression COMMAND CemuRollbackHighRttRegressionTest)
 	set_tests_properties(CemuRollbackHighRttRegression PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
+
+	add_executable(CemuWiimoteNativeInputTest
+		tests/wiimote_native_input_test.cpp
+		$<TARGET_OBJECTS:CemuTestCoreBackendObj>
+	)
+	target_compile_definitions(CemuWiimoteNativeInputTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_include_directories(CemuWiimoteNativeInputTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuWiimoteNativeInputTest PRIVATE
+		smash4_online::all
+		wiiunet::rollback_core
+		wiiunet::transport
+		wiiunet::smash4_compat
+		brawlonline::picojson
+		brawlonline::monocypher
+		ws2_32
+		winhttp
+		bcrypt
+		advapi32
+	)
+	if(MSVC)
+		set_property(TARGET CemuWiimoteNativeInputTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuWiimoteNativeInput COMMAND CemuWiimoteNativeInputTest)
+	set_tests_properties(CemuWiimoteNativeInput PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
 
 	add_executable(CemuForGloryChatUiTest
 		tests/forglory_online_chat_ui_test.cpp

@@ -1,7 +1,11 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #include "Cafe/Online/Smash4/Smash4AudioRollback.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
+#include "Cafe/OS/libs/padscore/padscore.h"
+#include "Cafe/Rollback/RollbackHarness.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
+#include "input/InputManager.h"
+#include "input/emulated/WPADController.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
@@ -797,6 +801,122 @@ namespace Smash4Online::Detail
 		(void)ForGloryOnline::Extensions::InjectGuestMiiManagerSlots(
 			miiAct, miiFids, miiHas, miiRecs, setup.allowCustomMiiSize);
 #endif
+		// 5. Seal guest 0x10575700 KPAD warm-up/connected state, PadKpad+0x98, and padscore virtual latches
+		//    identically across all peers before Frame 0 so mixed GC/Wiimote/Nunchuk matches never desync.
+		CanonicalizeGuestKpadStateForMatch(setup);
+	}
+
+	uint8_t DetectActiveLocalNativeKpadPadType(uint8_t* outNormalizedWpadDevType) noexcept
+	{
+		if (outNormalizedWpadDevType)
+			*outNormalizedWpadDevType = static_cast<uint8_t>(kWAPDevURCC);
+		const auto activeSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
+		if (activeSrc != LocalPadSource::Kpad)
+			return 0u;
+		const uint32_t activeCh = std::min<uint32_t>(
+			GetActiveLocalKpadChannel(),
+			static_cast<uint32_t>(InputManager::kMaxWPADControllers - 1));
+		uint8_t rawDevType = static_cast<uint8_t>(kWAPDevURCC);
+		bool found = false;
+		if (RollbackHarness::IsVirtualControllerActive())
+		{
+			uint8_t vDevType = static_cast<uint8_t>(kWAPDevURCC);
+			bool vConn = false;
+			uint32_t vSeq = 0u;
+			if (RollbackHarness::GetVirtualControllerHub().TryGetVirtualKpadInfo(
+			        static_cast<int32_t>(activeCh), vDevType, vConn, vSeq) && vConn)
+			{
+				rawDevType = vDevType;
+				found = true;
+			}
+		}
+		if (!found)
+		{
+			auto& im = InputManager::instance();
+			if (const auto ctrl = im.get_wpad_controller(activeCh))
+			{
+				rawDevType = static_cast<uint8_t>(ctrl->get_device_type());
+				found = true;
+			}
+			else
+			{
+				for (size_t ch = 0u; ch < InputManager::kMaxWPADControllers; ++ch)
+				{
+					if (const auto fallback = im.get_wpad_controller(ch))
+					{
+						rawDevType = static_cast<uint8_t>(fallback->get_device_type());
+						found = true;
+						break;
+					}
+				}
+			}
+		}
+		const uint8_t norm = Rollback::NormalizeKpadDevTypeForTitle(rawDevType, false);
+		if (outNormalizedWpadDevType)
+			*outNormalizedWpadDevType = norm;
+		if (norm == static_cast<uint8_t>(kWAPDevCore))
+			return 3u; // smash4_online::PadType::kWiimote
+		if (norm == static_cast<uint8_t>(kWAPDevFreestyle))
+			return 4u; // smash4_online::PadType::kNunchuk
+		return 0u;     // Classic / Pro run losslessly via HPAD crossplay
+	}
+
+	void CanonicalizeGuestKpadStateForMatch(const MatchSetup& setup) noexcept
+	{
+		PublishRollbackSlotPadTypesFromSetup(setup);
+		// Skip guest KPAD state mutation on pure HPAD/GC matches so host Pro/Classic/Wiimote
+		// controllers keep their existing CSS connection state untouched (0% interference).
+		bool anyKpadSlot = false;
+		for (size_t s = 0u; s < 8u; ++s)
+		{
+			const auto& p = setup.players[s];
+			if (p.active && !p.isCpu && p.padSlot >= 2 && p.padSlot <= 8)
+			{
+				anyKpadSlot = true;
+				break;
+			}
+		}
+		if (!anyKpadSlot)
+			return;
+
+		constexpr uint32_t kVaKpadStateTable = 0x10575700u;
+		constexpr uint32_t kKpadStateTableBytes = 7u * 0x24u;
+		constexpr uint32_t kVaKpadLastDecodedPtrs = 0x105757FCu;
+		constexpr uint32_t kKpadLastDecodedBytes = 7u * 4u;
+		constexpr uint32_t kVaPadManagerKpadTable = 0x10575824u; // 0x1057581C + 2*4 (slots 2..8 = KPAD 0..6)
+		constexpr uint32_t kPadKpadObjSize = 0xFA0u;
+
+		uint8_t* stateTablePtr = nullptr;
+		if (IsGuestWritable(kVaKpadStateTable, kKpadStateTableBytes))
+		{
+			stateTablePtr = memory_getPointerFromVirtualOffset(kVaKpadStateTable);
+			Rollback::EnsureWritable(stateTablePtr, kKpadStateTableBytes);
+		}
+		uint8_t* lastDecodedPtr = nullptr;
+		if (IsGuestWritable(kVaKpadLastDecodedPtrs, kKpadLastDecodedBytes))
+		{
+			lastDecodedPtr = memory_getPointerFromVirtualOffset(kVaKpadLastDecodedPtrs);
+			Rollback::EnsureWritable(lastDecodedPtr, kKpadLastDecodedBytes);
+		}
+		std::array<uint8_t*, 7> padKpadPtrs{};
+		if (memory_isAddressRangeAccessible(kVaPadManagerKpadTable, 7u * 4u))
+		{
+			for (uint32_t ch = 0u; ch < 7u; ++ch)
+			{
+				const uint32_t wrapperPtr = ReadBE32(kVaPadManagerKpadTable + ch * 4u);
+				if (wrapperPtr < 0x10000000u || !memory_isAddressRangeAccessible(wrapperPtr + 0x08u, 4u))
+					continue;
+				const uint32_t innerPtr = ReadBE32(wrapperPtr + 0x08u);
+				if (innerPtr < 0x10000000u || !IsGuestWritable(innerPtr, kPadKpadObjSize))
+					continue;
+				uint8_t* pk = memory_getPointerFromVirtualOffset(innerPtr);
+				Rollback::EnsureWritable(pk, kPadKpadObjSize);
+				padKpadPtrs[ch] = pk;
+			}
+		}
+		const uint8_t activeVirtualChMask =
+			CanonicalizeGuestKpadStateBuffers(setup, stateTablePtr, lastDecodedPtr, padKpadPtrs);
+		padscore::CanonicalizeVirtualKpadStateForMatchStart(activeVirtualChMask);
 	}
 
 	// Patch post-build MatchPlayerSetup[8] nametags, resolved costumes, and PRNG inside LaunchMelee.
@@ -939,6 +1059,8 @@ namespace Smash4Online::Detail
 		}
 		// Re-seed Master PRNG right before MeleeScene consumes it in BattleScene::InitMatchAndSeed
 		Smash4Online::ReseedMatchPrngNow();
+		// Re-seal guest 0x10575700 KPAD state right before BattleScene Frame 0 in case BuildMatchFromCSS ran ticks.
+		CanonicalizeGuestKpadStateForMatch(setup);
 		// MatchSetup base is 0x10470D30 (sub_02FFFF4C): +0x60=timeFrames, +0x64=stocks
 		cemuLog_log(LogType::Force, "[Smash4Online] MatchSetup post-build: stocks={} timeFrames={} teamBattle={} ruleMode={} mode={} bits0=0x{:08x} bits1=0x{:08x} teamW={} teams=[{},{},{},{}]",
 			ReadBE32(0x10470D94u), ReadBE32(0x10470D90u), setup.teamBattle ? 1 : 0,
@@ -1368,7 +1490,8 @@ namespace Smash4Online::Detail
 		if (projectForNetplay && hasKcOut && !testOverride)
 		{
 			const auto activeSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
-			(void)ResolveLocalKeyConfigForNetplay(kcOut, IsForGloryMode(), activeSrc);
+			const uint8_t localPadType = DetectActiveLocalNativeKpadPadType();
+			(void)ResolveLocalKeyConfigForNetplay(kcOut, IsForGloryMode(), activeSrc, localPadType);
 		}
 	}
 
@@ -1925,11 +2048,31 @@ namespace Smash4Online::Detail
 				dst.keyConfig = liveKc;
 			}
 			if (p.isBot)
+			{
 				dst.padSlot = -1;
-			else if (IsForGloryMode() || (p.isLocal && localIsGc))
+				dst.padType = 0u;
+			}
+			else if (p.isLocal)
+			{
+				const uint8_t localPt = DetectActiveLocalNativeKpadPadType();
+				dst.padType = localPt;
+				if (IsNativeKpadPadTypeU8(localPt))
+					dst.padSlot = 2;
+				else if (IsForGloryMode() || localIsGc)
+					dst.padSlot = static_cast<int8_t>(9 + p.slot);
+				else
+					dst.padSlot = (p.slot == 0) ? 0 : static_cast<int8_t>(p.slot + 1);
+			}
+			else if (IsForGloryMode())
+			{
+				dst.padType = 0u;
 				dst.padSlot = static_cast<int8_t>(9 + p.slot);
+			}
 			else
+			{
+				dst.padType = 0u;
 				dst.padSlot = (p.slot == 0) ? 0 : static_cast<int8_t>(p.slot + 1); // 0=VPAD0, 2..4=KPAD0..2
+			}
 			dst.displayName = !p.displayName.empty() ? p.displayName : p.connectCode;
 			dst.connectCode = p.connectCode;
 			// Leave overhead nametag empty ("") so Smash 4 natively renders P1/P2/P3/P4 unless
@@ -2640,6 +2783,8 @@ namespace Smash4Online
 		const State curState = g_state.load(std::memory_order_acquire);
 		const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
 		const auto activeSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
+		uint8_t normKpadDev = static_cast<uint8_t>(kWAPDevURCC);
+		(void)DetectActiveLocalNativeKpadPadType(&normKpadDev);
 		return ShouldApplyLocalTagHostRumbleMute(
 			onlineMode,
 			inStageStrike,
@@ -2647,7 +2792,8 @@ namespace Smash4Online
 			inPractice,
 			/*hasActiveTag=*/true,
 			mask,
-			activeSrc);
+			activeSrc,
+			normKpadDev);
 	}
 
 

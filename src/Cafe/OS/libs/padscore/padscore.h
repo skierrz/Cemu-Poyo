@@ -8,6 +8,8 @@ namespace padscore
 	void start();
 	COSModule* GetModule();
 	bool IsGuestWpadChannelConnected(uint32_t channel) noexcept;
+	void CanonicalizeVirtualKpadStateForMatchStart(uint8_t activeVirtualChannelMask) noexcept;
+	void OnVirtualRollbackKpadEnded() noexcept;
 }
 
 constexpr int kWPADMaxControllers = 4;

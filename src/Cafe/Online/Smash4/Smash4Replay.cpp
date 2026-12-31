@@ -18,6 +18,7 @@
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#include "smash4_online/kpad_codec.h"
 #include "smash4_online/mii_sync.h"
 #include "smash4_online/nametag_filter.h"
 #include "smash4_online/replay_format.h"
@@ -33,9 +34,9 @@ namespace Smash4Online
 		{
 			std::memset(out, 0, 64);
 			out[0] = 'S';
-			out[1] = isGc ? 1u : 0u;
 			if (isGc)
 			{
+				out[1] = 1u;
 				std::memcpy(out + 2, &gc.buttons, sizeof(gc.buttons));
 				out[4] = gc.stickX;
 				out[5] = gc.stickY;
@@ -44,8 +45,27 @@ namespace Smash4Online
 				out[8] = gc.triggerL;
 				out[9] = gc.triggerR;
 			}
+#if defined(ENABLE_4GLORY_PLUGIN)
+			else if (vp.hasRawKpad)
+			{
+				const bool isNunchuk = smash4_online::is_kpad_nunchuk_dev_type(vp.kpadDevType);
+				out[1] = isNunchuk ? 3u : 2u;
+				smash4_online::Smash4Kpad kpad{};
+				kpad.wpad_hold = vp.kpadHold;
+				kpad.fs_sx = smash4_online::quantize_kpad_fs_stick(vp.kpadFsStickX);
+				kpad.fs_sy = smash4_online::quantize_kpad_fs_stick(vp.kpadFsStickY);
+				kpad.acc_speed_q8 = smash4_online::quantize_kpad_acc_speed(vp.kpadAccSpeed);
+				kpad.acc_x_q7 = smash4_online::quantize_kpad_acc_axis(vp.kpadAccX);
+				kpad.acc_y_q7 = smash4_online::quantize_kpad_acc_axis(vp.kpadAccY);
+				kpad.acc_vert_x_q7 = smash4_online::quantize_kpad_acc_vert_x(vp.kpadAccVertX);
+				smash4_online::canonicalize_smash4_kpad(
+					kpad, isNunchuk ? smash4_online::PadType::kNunchuk : smash4_online::PadType::kWiimote);
+				smash4_online::pack_smash4_kpad(kpad, out + 2);
+			}
+#endif
 			else
 			{
+				out[1] = 0u;
 				std::memcpy(out + 2, &vp.buttons, sizeof(vp.buttons));
 				std::memcpy(out + 6, &vp.lx, sizeof(float));
 				std::memcpy(out + 10, &vp.ly, sizeof(float));
@@ -63,7 +83,8 @@ namespace Smash4Online
 			isGcOut = false;
 			if (in[0] != 'S')
 				return;
-			isGcOut = (in[1] != 0u);
+			const uint8_t tag = in[1];
+			isGcOut = (tag == 1u);
 			if (isGcOut)
 			{
 				std::memcpy(&gcOut.buttons, in + 2, sizeof(gcOut.buttons));
@@ -74,6 +95,26 @@ namespace Smash4Online
 				gcOut.triggerL = in[8];
 				gcOut.triggerR = in[9];
 			}
+#if defined(ENABLE_4GLORY_PLUGIN)
+			else if (tag == 2u || tag == 3u)
+			{
+				const bool isNunchuk = (tag == 3u);
+				smash4_online::Smash4Kpad kpad = smash4_online::unpack_smash4_kpad(in + 2);
+				smash4_online::canonicalize_smash4_kpad(
+					kpad, isNunchuk ? smash4_online::PadType::kNunchuk : smash4_online::PadType::kWiimote);
+				vpOut.hasRawKpad = true;
+				vpOut.kpadDevType = isNunchuk ? smash4_online::kWpadDevFreestyle : smash4_online::kWpadDevCore;
+				vpOut.kpadHold = kpad.wpad_hold;
+				vpOut.kpadFsStickX = smash4_online::dequantize_kpad_fs_stick(kpad.fs_sx);
+				vpOut.kpadFsStickY = smash4_online::dequantize_kpad_fs_stick(kpad.fs_sy);
+				vpOut.kpadAccSpeed = smash4_online::dequantize_kpad_acc_speed(kpad.acc_speed_q8);
+				vpOut.kpadAccX = smash4_online::dequantize_kpad_acc_axis(kpad.acc_x_q7);
+				vpOut.kpadAccY = smash4_online::dequantize_kpad_acc_axis(kpad.acc_y_q7);
+				vpOut.kpadAccVertX = smash4_online::dequantize_kpad_acc_vert_x(kpad.acc_vert_x_q7);
+				vpOut.lx = vpOut.kpadFsStickX;
+				vpOut.ly = vpOut.kpadFsStickY;
+			}
+#endif
 			else
 			{
 				auto sanitizeAxis = [](float v) noexcept -> float {
@@ -299,6 +340,7 @@ namespace Smash4Online
 					p.handicapIdx = static_cast<uint8_t>(safeInt(pnum("handicapIdx", 0.0), 0, static_cast<int>(kMaxRetailHandicapIdx), 0));
 					p.cpuLevel = static_cast<uint8_t>(safeInt(pnum("cpuLevel", 0.0), 0, 9, 0));
 					p.padSlot = static_cast<int8_t>(safeInt(pnum("padSlot", -1.0), -1, 16, -1));
+					p.padType = static_cast<uint8_t>(safeInt(pnum("padType", 0.0), 0, 4, 0));
 					if (auto pit = po.find("nametag"); pit != po.end() && pit->second.is<std::string>())
 					{
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -465,6 +507,8 @@ namespace Smash4Online
 				po["handicapIdx"] = picojson::value(static_cast<double>(p.handicapIdx));
 				po["cpuLevel"] = picojson::value(static_cast<double>(p.cpuLevel));
 				po["padSlot"] = picojson::value(static_cast<double>(p.padSlot));
+				if (IsNativeKpadPadTypeU8(p.padType))
+					po["padType"] = picojson::value(static_cast<double>(p.padType));
 				po["nametag"] = picojson::value(p.nametag);
 				if (!p.displayName.empty())
 					po["displayName"] = picojson::value(p.displayName);
@@ -874,6 +918,9 @@ namespace Smash4Online
 								p.fighterId = static_cast<uint8_t>(mp.fighter_id & 0xFFu);
 								p.costumeId = mp.costume_id;
 								p.teamId = (mp.team_id == smash4_online::kMatchTeamNone) ? 0u : mp.team_id;
+								p.padType = smash4_online::is_native_kpad_pad_type(mp.pad_type)
+									? static_cast<uint8_t>(mp.pad_type)
+									: 0u;
 								if (mp.name_len > 0u)
 								{
 									p.nametag = smash4_online::filter_synced_custom_nametag(
@@ -949,6 +996,7 @@ namespace Smash4Online
 						}
 					}
 				}
+				CanonicalizeHumanPadSlotsForMatch(setup, /*isForGloryMode=*/false, gcMask);
 
 				opts.netplayMode = static_cast<uint8_t>(parsed.meta.netplay_mode);
 				opts.modLabel = parsed.meta.mod_label;
@@ -986,6 +1034,25 @@ namespace Smash4Online
 							gc.cStickY = static_cast<uint8_t>(std::clamp(128 + static_cast<int>(pad.cy), 0, 255));
 							gc.triggerL = pad.tl;
 							gc.triggerR = pad.tr;
+						}
+						else if (IsNativeKpadPadTypeU8(setup.players[phys].padType))
+						{
+							auto& vp = pf.inputs[phys];
+							vp = {};
+							const auto pt = static_cast<smash4_online::PadType>(setup.players[phys].padType);
+							smash4_online::Smash4Kpad kpad = smash4_online::replay_pad_to_smash4_kpad(pad);
+							smash4_online::canonicalize_smash4_kpad(kpad, pt);
+							vp.hasRawKpad = true;
+							vp.kpadDevType = smash4_online::kpad_dev_type_for_pad_type(pt);
+							vp.kpadHold = kpad.wpad_hold;
+							vp.kpadFsStickX = smash4_online::dequantize_kpad_fs_stick(kpad.fs_sx);
+							vp.kpadFsStickY = smash4_online::dequantize_kpad_fs_stick(kpad.fs_sy);
+							vp.kpadAccSpeed = smash4_online::dequantize_kpad_acc_speed(kpad.acc_speed_q8);
+							vp.kpadAccX = smash4_online::dequantize_kpad_acc_axis(kpad.acc_x_q7);
+							vp.kpadAccY = smash4_online::dequantize_kpad_acc_axis(kpad.acc_y_q7);
+							vp.kpadAccVertX = smash4_online::dequantize_kpad_acc_vert_x(kpad.acc_vert_x_q7);
+							vp.lx = vp.kpadFsStickX;
+							vp.ly = vp.kpadFsStickY;
 						}
 						else
 						{
@@ -1053,6 +1120,7 @@ namespace Smash4Online
 			g_activeReplaySimVersion.store(replaySimVersion, std::memory_order_release);
 			g_activeReplayFormatVersion.store(replayFormatVersion, std::memory_order_release);
 			g_gcSlotMask.store(gcMask, std::memory_order_release);
+			PublishRollbackSlotPadTypesFromSetup(setup);
 			const uint32_t totalFrames = static_cast<uint32_t>(playFrames.size());
 			const size_t digestCount = opts.syncDigests.size();
 			Rollback::SetReplayPlayback(true, portsMask, gcMask, std::move(playFrames), std::move(opts));

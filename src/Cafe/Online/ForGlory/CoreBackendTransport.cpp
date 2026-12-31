@@ -1,6 +1,7 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
 #include "Cafe/Online/ForGlory/CoreBackendNatTraversal.h"
 #include "Cafe/Online/ForGlory/SubframeSelfTestInjector.h"
+#include "Cafe/Rollback/RollbackInputPolicy.h"
 
 #include <algorithm>
 #include <chrono>
@@ -438,7 +439,8 @@ namespace ForGloryOnline::CoreBackend
 		                                             uint64_t connectToken,
 		                                             uint8_t gcSlotMask,
 		                                             GameplayPortReservation* portRes,
-		                                             std::string* errOut)
+		                                             std::string* errOut,
+		                                             const std::array<uint8_t, 8>* slotPadTypes)
 		{
 			StopAsyncConnectForReconfigure();
 			std::lock_guard lk(m_mtx);
@@ -459,6 +461,16 @@ namespace ForGloryOnline::CoreBackend
 			m_lastLiveRouteForSummary.clear();
 			m_cfg.maxRollback = std::clamp<int>(plan.max_rollback, 1, 12);
 			m_cfg.gcMode = (gcSlotMask != 0u);
+			m_activeSlotMask = static_cast<uint8_t>((1u << m_cfg.numPlayers) - 1u);
+			if (slotPadTypes != nullptr)
+			{
+				m_cfg.slotPadTypes = *slotPadTypes;
+				Rollback::SetActiveRollbackSlotPadTypes(m_activeSlotMask, m_cfg.slotPadTypes);
+			}
+			else
+			{
+				m_cfg.slotPadTypes = Rollback::GetActiveRollbackSlotPadTypes();
+			}
 			m_cfg.disconnectTimeoutUs = 7'000'000ull;
 			m_cfg.localSessionSeed = plan.session_seed;
 			m_cfg.explicitSessionSeed = (plan.session_seed != 0u);
@@ -475,7 +487,6 @@ namespace ForGloryOnline::CoreBackend
 			m_connectAttemptStartMs = 0ull;
 			m_directConnectSucceededMask = 0u;
 			m_connectOutcomeRecorded = false;
-			m_activeSlotMask = static_cast<uint8_t>((1u << m_cfg.numPlayers) - 1u);
 			m_gcSlotMask = gcSlotMask;
 			const int envGcPort = ReadEnvLocalGcPortOverride();
 			m_envGcPortOverride.store(envGcPort, std::memory_order_release);
@@ -1013,7 +1024,8 @@ namespace ForGloryOnline::CoreBackend
 		                                                 const std::array<uint8_t, 32>& manifestSha256,
 		                                                 uint8_t gcSlotMask,
 		                                                 GameplayPortReservation* portRes,
-		                                                 std::string* errOut)
+		                                                 std::string* errOut,
+		                                                 const std::array<uint8_t, 8>* slotPadTypes)
 		{
 			smash4_online::MatchHandoverPlan plan{};
 			plan.match_id = (ho.relayRoomId != 0u)
@@ -1063,7 +1075,8 @@ namespace ForGloryOnline::CoreBackend
 				if (!bk.host.empty() && bk.port != 0u)
 					plan.backup_relays.push_back(smash4_online::HandoverBackupRelay{bk.host, bk.port});
 			}
-			const bool ok = ConfigureFromPlan(plan, ho.relayExpiryS, ho.connectToken, gcSlotMask, portRes, errOut);
+			const bool ok = ConfigureFromPlan(
+				plan, ho.relayExpiryS, ho.connectToken, gcSlotMask, portRes, errOut, slotPadTypes);
 			if (ok)
 			{
 				std::lock_guard lk(m_mtx);
@@ -1732,12 +1745,18 @@ namespace ForGloryOnline::CoreBackend
 			}
 		}
 
-		bool WiiuNetCoreTransport::ResetForNextMatch(uint32_t nextMatchIndex, uint64_t nextMatchSeed, bool isSaltyRunback)
+		bool WiiuNetCoreTransport::ResetForNextMatch(uint32_t nextMatchIndex,
+		                                             uint64_t nextMatchSeed,
+		                                             bool isSaltyRunback,
+		                                             const std::array<uint8_t, 8>* nextSlotPadTypes,
+		                                             std::optional<uint8_t> nextGcSlotMask)
 		{
 			m_savedFrame0 = false;
 			m_summaryLoggedForMatch.store(false, std::memory_order_release);
 			m_everSwitchedToDirect.store(false, std::memory_order_release);
 			ResetChecksumRing();
+			std::array<uint8_t, 8> refreshedPadTypes{};
+			uint8_t refreshedGcMask = 0u;
 			{
 				std::lock_guard lk(m_mtx);
 				m_matchBaselineRelayRxPackets = m_adapter.RelayStats().relay_rx_packets;
@@ -1765,10 +1784,49 @@ namespace ForGloryOnline::CoreBackend
 						m_delayPolicy.mode, m_delayPolicy.profile, m_delayPolicy.fixedFrames,
 						est.effectiveRttMs, est.effectiveJitterMs, m_lastMmDefaultDelay, m_cfg.numPlayers);
 				}
+				if (nextSlotPadTypes != nullptr)
+				{
+					m_cfg.slotPadTypes = *nextSlotPadTypes;
+					Rollback::SetActiveRollbackSlotPadTypes(m_activeSlotMask, m_cfg.slotPadTypes);
+				}
+				else if (Rollback::GetActiveRollbackKpadHumanMask() != 0u)
+				{
+					m_cfg.slotPadTypes = Rollback::GetActiveRollbackSlotPadTypes();
+				}
+				if (nextGcSlotMask.has_value())
+				{
+					m_gcSlotMask = *nextGcSlotMask;
+				}
+				else if (nextSlotPadTypes != nullptr || Rollback::GetActiveRollbackKpadHumanMask() != 0u)
+				{
+					uint8_t derivedGcMask = 0u;
+					for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
+					{
+						if (!Rollback::IsNativeKpadPadType(m_cfg.slotPadTypes[static_cast<size_t>(s)]))
+							derivedGcMask |= static_cast<uint8_t>(1u << s);
+					}
+					m_gcSlotMask = derivedGcMask;
+				}
+				m_cfg.gcMode = (m_gcSlotMask != 0u);
+				refreshedPadTypes = m_cfg.slotPadTypes;
+				refreshedGcMask = m_gcSlotMask;
 				(void)m_adapter.UpdateLocalDelayBeforeStart(m_cfg.localDelay);
 				m_autoDelayAppliedForMatch = (est.effectiveRttMs > 0.0f);
 			}
-			return m_adapter.ResetForNextMatchPreserveTransport(nextMatchIndex, nextMatchSeed, isSaltyRunback);
+			return m_adapter.ResetForNextMatchPreserveTransport(
+				nextMatchIndex, nextMatchSeed, isSaltyRunback, &refreshedPadTypes, refreshedGcMask);
+		}
+
+		std::array<uint8_t, 8> WiiuNetCoreTransport::ConfiguredSlotPadTypes() const noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			return m_cfg.slotPadTypes;
+		}
+
+		uint8_t WiiuNetCoreTransport::ConfiguredGcSlotMask() const noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			return m_gcSlotMask;
 		}
 
 		bool WiiuNetCoreTransport::SendSetupAction(uint8_t actionKind, uint8_t targetSlot,
@@ -3008,7 +3066,8 @@ namespace ForGloryOnline::CoreBackend
 
 	bool ConfigureWiiuNetHandover(const BrawlOnlineCore::MatchHandover& handover,
 	                              uint8_t gcSlotMask,
-	                              std::string* errOut)
+	                              std::string* errOut,
+	                              const std::array<uint8_t, 8>* slotPadTypes)
 	{
 		std::lock_guard lk(Detail::g_mtx);
 		if (Detail::g_hasStoredHandoverPlan && Detail::g_hasStoredAssignment && !handover.matchId.empty())
@@ -3024,11 +3083,12 @@ namespace ForGloryOnline::CoreBackend
 					Detail::g_storedAssignment.connect_token,
 					gcSlotMask,
 					&Detail::g_portRes,
-					errOut);
+					errOut,
+					slotPadTypes);
 			}
 		}
 		return Detail::g_transport.ConfigureFromHandover(
-			handover, Detail::g_activeManifestSha256, gcSlotMask, &Detail::g_portRes, errOut);
+			handover, Detail::g_activeManifestSha256, gcSlotMask, &Detail::g_portRes, errOut, slotPadTypes);
 	}
 
 	bool ConnectHandoverPreMatch(uint64_t timeoutMs)
@@ -3065,9 +3125,14 @@ namespace ForGloryOnline::CoreBackend
 		return Detail::g_netHost.drain_setup_actions(out);
 	}
 
-	bool ResetWiiuNetForNextMatch(uint32_t nextMatchIndex, uint64_t nextMatchSeed, bool isSaltyRunback)
+	bool ResetWiiuNetForNextMatch(uint32_t nextMatchIndex,
+	                              uint64_t nextMatchSeed,
+	                              bool isSaltyRunback,
+	                              const std::array<uint8_t, 8>* nextSlotPadTypes,
+	                              std::optional<uint8_t> nextGcSlotMask)
 	{
-		return Detail::g_transport.ResetForNextMatch(nextMatchIndex, nextMatchSeed, isSaltyRunback);
+		return Detail::g_transport.ResetForNextMatch(
+			nextMatchIndex, nextMatchSeed, isSaltyRunback, nextSlotPadTypes, nextGcSlotMask);
 	}
 
 	void DisconnectWiiuNetHandover() noexcept

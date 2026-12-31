@@ -33,7 +33,7 @@ std::vector<WiimoteDevicePtr> HidapiWiimote::get_devices() {
     for (auto it = device_enumeration; it != nullptr; it = it->next){
         if (it->product_id != WIIMOTE_PRODUCT_ID && it->product_id != WIIMOTE_MP_PRODUCT_ID)
             continue;
-        if (std::wcscmp(it->product_string, PRO_CONTROLLER_NAME) == 0)
+        if (it->product_string != nullptr && std::wcscmp(it->product_string, PRO_CONTROLLER_NAME) == 0)
             continue;
         auto dev = SDL_hid_open_path(it->path);
         if (!dev){

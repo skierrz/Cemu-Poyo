@@ -5,6 +5,7 @@
 #include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
+#include "smash4_online/kpad_codec.h"
 #include "smash4_online/mii_sync.h"
 #include "smash4_online/nametag_filter.h"
 #include "smash4_online/replay_format.h"
@@ -363,6 +364,7 @@ namespace Smash4Spectate
 			uint8_t activeGcMask = 0u;
 			uint8_t denseSlotCount = 0u;
 			std::array<uint8_t, 8> denseToGuestSlot{ 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u };
+			std::array<smash4_online::PadType, 8> activeSlotPadTypes{};
 			std::array<wiiunet::smash4::Smash4Pad, 8> activeRawPads{};
 			std::array<GameCube::PadStatus, 8> activeGcPads{};
 			std::array<uint32_t, 8> prevVpadHold{};
@@ -417,6 +419,7 @@ namespace Smash4Spectate
 		void ArmDenseSlotMapLocked(const smash4_online::MatchSetupPacket& s4ms) noexcept
 		{
 			g_sp.denseSlotCount = 0u;
+			g_sp.activeSlotPadTypes.fill(smash4_online::PadType::kGcc);
 			g_sp.prevVpadHold.fill(0u);
 			g_sp.activeVpadHold.fill(0u);
 			g_sp.activeVpadTrig.fill(0u);
@@ -425,7 +428,10 @@ namespace Smash4Spectate
 			for (const auto& mp : s4ms.players)
 			{
 				if (mp.slot < 8u && g_sp.denseSlotCount < 8u)
+				{
 					g_sp.denseToGuestSlot[g_sp.denseSlotCount++] = mp.slot;
+					g_sp.activeSlotPadTypes[mp.slot] = mp.pad_type;
+				}
 			}
 		}
 
@@ -1813,14 +1819,20 @@ namespace Smash4Spectate
 					smash4_online::decode_nametag_utf16be(mp.nametag_utf16be, mp.name_len));
 			}
 			// Honor true recorded pad_type matching Smash4MatchSetup.cpp (GC -> HPAD 9+slot,
-			// non-GC Pro/GamePad -> VPAD 0 for slot 0 or KPAD slot+1 for slots 1..7).
-			if (mp.pad_type == smash4_online::PadType::kGcc)
+			// native Wiimote/Nunchuk -> packed KPAD 2+ch, legacy Pro/GamePad -> VPAD 0 / KPAD slot+1).
+			if (smash4_online::is_native_kpad_pad_type(mp.pad_type))
 			{
+				dst.padType = static_cast<uint8_t>(mp.pad_type);
+			}
+			else if (mp.pad_type == smash4_online::PadType::kGcc)
+			{
+				dst.padType = 0u;
 				dst.padSlot = static_cast<int8_t>(9 + mp.slot);
 				outGcMask |= static_cast<uint8_t>(1u << mp.slot);
 			}
 			else
 			{
+				dst.padType = 0u;
 				dst.padSlot = (mp.slot == 0u) ? 0 : static_cast<int8_t>(mp.slot + 1u);
 			}
 			if (mp.has_s4cp)
@@ -1830,6 +1842,7 @@ namespace Smash4Spectate
 				smash4_online::sanitize_key_config(dst.keyConfig, allowModKeyConfig);
 			}
 		}
+		Smash4Online::CanonicalizeHumanPadSlotsForMatch(outSetup, /*isForGloryMode=*/false, outGcMask);
 
 		// Optional metadata enrichment (displayName, connectCode, nametag, miis[]) from S4SH meta_json.
 		if (hasMetaObj)
@@ -2357,6 +2370,7 @@ namespace Smash4Spectate
 		if (needLaunch)
 		{
 			Smash4Online::Detail::g_gcSlotMask.store(launchGcMask, std::memory_order_release);
+			Smash4Online::PublishRollbackSlotPadTypesFromSetup(launchSetup);
 			Rollback::SpectatePlaybackSource spSource{};
 			spSource.tryGetGcInput = [](int32_t port, GameCube::PadStatus& out) noexcept -> bool {
 				return (port >= 0 && port < 8) && TryGetActiveGcInput(static_cast<uint32_t>(port), out);
@@ -2370,6 +2384,24 @@ namespace Smash4Spectate
 					return false;
 				const auto& p = g_sp.activeRawPads[static_cast<size_t>(slot)];
 				out = {};
+				const auto slotPt = g_sp.activeSlotPadTypes[static_cast<size_t>(slot)];
+				if (smash4_online::is_native_kpad_pad_type(slotPt))
+				{
+					smash4_online::Smash4Kpad kpad = smash4_online::replay_pad_to_smash4_kpad(p);
+					smash4_online::canonicalize_smash4_kpad(kpad, slotPt);
+					out.hasRawKpad = true;
+					out.kpadDevType = smash4_online::kpad_dev_type_for_pad_type(slotPt);
+					out.kpadHold = kpad.wpad_hold;
+					out.kpadFsStickX = smash4_online::dequantize_kpad_fs_stick(kpad.fs_sx);
+					out.kpadFsStickY = smash4_online::dequantize_kpad_fs_stick(kpad.fs_sy);
+					out.kpadAccSpeed = smash4_online::dequantize_kpad_acc_speed(kpad.acc_speed_q8);
+					out.kpadAccX = smash4_online::dequantize_kpad_acc_axis(kpad.acc_x_q7);
+					out.kpadAccY = smash4_online::dequantize_kpad_acc_axis(kpad.acc_y_q7);
+					out.kpadAccVertX = smash4_online::dequantize_kpad_acc_vert_x(kpad.acc_vert_x_q7);
+					out.lx = out.kpadFsStickX;
+					out.ly = out.kpadFsStickY;
+					return true;
+				}
 				out.buttons = g_sp.activeVpadHold[static_cast<size_t>(slot)];
 				out.lx = std::clamp(static_cast<float>(p.sx) / static_cast<float>(wiiunet::smash4::kStickMax), -1.0f, 1.0f);
 				out.ly = std::clamp(static_cast<float>(p.sy) / static_cast<float>(wiiunet::smash4::kStickMax), -1.0f, 1.0f);

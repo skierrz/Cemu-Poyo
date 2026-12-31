@@ -2,6 +2,7 @@
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "smash4_online/guest_layout.h"
+#include "smash4_online/kpad_codec.h"
 #include "smash4_online/mii_sync.h"
 #include "smash4_online/plugins/mod_ruleset_plugin.h"
 
@@ -181,7 +182,15 @@ namespace ForGloryOnline::CoreBackend
 				outPad = {};
 				if (raw[0] != static_cast<uint8_t>('S'))
 					return;
-				if (raw[1] != 0u)
+				if (raw[1] == 2u || raw[1] == 3u)
+				{
+					const auto pt = (raw[1] == 3u) ? smash4_online::PadType::kNunchuk : smash4_online::PadType::kWiimote;
+					smash4_online::Smash4Kpad kpad = smash4_online::unpack_smash4_kpad(raw.data() + 2);
+					smash4_online::canonicalize_smash4_kpad(kpad, pt);
+					outPad = smash4_online::smash4_kpad_to_replay_pad(kpad);
+					return;
+				}
+				if (raw[1] == 1u)
 				{
 					uint16_t gcButtons = 0u;
 					std::memcpy(&gcButtons, raw.data() + 2, sizeof(gcButtons));
@@ -705,9 +714,15 @@ namespace ForGloryOnline::CoreBackend
 
 						smash4_online::MatchPlayerSetup mp{};
 						mp.slot = static_cast<uint8_t>(slot);
-						mp.pad_type = ((gcMask & (1u << slot)) != 0u)
-							? smash4_online::PadType::kGcc
-							: smash4_online::PadType::kGamePad;
+						const int rawPadType = Detail::SafeJsonInt(pnum("padType", 0.0), 0, 4, 0);
+						if (rawPadType == static_cast<int>(smash4_online::PadType::kWiimote))
+							mp.pad_type = smash4_online::PadType::kWiimote;
+						else if (rawPadType == static_cast<int>(smash4_online::PadType::kNunchuk))
+							mp.pad_type = smash4_online::PadType::kNunchuk;
+						else
+							mp.pad_type = ((gcMask & (1u << slot)) != 0u)
+								? smash4_online::PadType::kGcc
+								: smash4_online::PadType::kGamePad;
 						mp.fighter_id = static_cast<uint16_t>(std::clamp(pnum("fighterId", 4.0), 0.0, 65535.0));
 						mp.costume_id = static_cast<uint8_t>(std::clamp(pnum("costumeId", 0.0), 0.0, 255.0));
 						mp.team_id = teamBattle
@@ -1058,12 +1073,18 @@ namespace ForGloryOnline::CoreBackend
 			: static_cast<uint8_t>((1u << numPlayers) - 1u);
 
 		uint8_t gcMask = 0u;
+		std::array<smash4_online::PadType, wiiunet::kMaxPlayers> slotPadTypes{};
+		slotPadTypes.fill(smash4_online::PadType::kGcc);
 		if (parsed.meta.has_match_setup)
 		{
 			for (const auto& mp : parsed.meta.match_setup.players)
 			{
-				if (mp.slot < wiiunet::kMaxPlayers && mp.pad_type == smash4_online::PadType::kGcc)
-					gcMask |= static_cast<uint8_t>(1u << mp.slot);
+				if (mp.slot < wiiunet::kMaxPlayers)
+				{
+					slotPadTypes[mp.slot] = mp.pad_type;
+					if (mp.pad_type == smash4_online::PadType::kGcc)
+						gcMask |= static_cast<uint8_t>(1u << mp.slot);
+				}
 			}
 		}
 		else
@@ -1209,6 +1230,8 @@ namespace ForGloryOnline::CoreBackend
 				po["handicapIdx"] = picojson::value(static_cast<double>(handicapIdx));
 				po["cpuLevel"] = picojson::value(0.0);
 				po["padSlot"] = picojson::value(active ? static_cast<double>(isGcSlot ? (9 + s) : s) : -1.0);
+				if (smash4_online::is_native_kpad_pad_type(slotPadTypes[s]))
+					po["padType"] = picojson::value(static_cast<double>(static_cast<uint8_t>(slotPadTypes[s])));
 				po["nametag"] = picojson::value(nametag);
 				if (!displayName.empty())
 					po["displayName"] = picojson::value(displayName);
@@ -1261,9 +1284,9 @@ namespace ForGloryOnline::CoreBackend
 				const auto& pad = fr.slots[d].pad;
 				const bool isGc = (gcMask & (1u << phys)) != 0u;
 				dst.padSlots[phys][0] = static_cast<uint8_t>('S');
-				dst.padSlots[phys][1] = isGc ? 1u : 0u;
 				if (isGc)
 				{
+					dst.padSlots[phys][1] = 1u;
 					const uint16_t btns = pad.buttons;
 					std::memcpy(dst.padSlots[phys].data() + 2, &btns, sizeof(btns));
 					dst.padSlots[phys][4] = static_cast<uint8_t>(std::clamp(128 + static_cast<int>(pad.sx), 0, 255));
@@ -1273,8 +1296,17 @@ namespace ForGloryOnline::CoreBackend
 					dst.padSlots[phys][8] = pad.tl;
 					dst.padSlots[phys][9] = pad.tr;
 				}
+				else if (smash4_online::is_native_kpad_pad_type(slotPadTypes[phys]))
+				{
+					const auto pt = slotPadTypes[phys];
+					dst.padSlots[phys][1] = (pt == smash4_online::PadType::kNunchuk) ? 3u : 2u;
+					smash4_online::Smash4Kpad kpad = smash4_online::replay_pad_to_smash4_kpad(pad);
+					smash4_online::canonicalize_smash4_kpad(kpad, pt);
+					smash4_online::pack_smash4_kpad(kpad, dst.padSlots[phys].data() + 2);
+				}
 				else
 				{
+					dst.padSlots[phys][1] = 0u;
 					const uint32_t vpBtns = Detail::MapSmash4HpadToVpadButtons(pad.buttons);
 					const float lx = std::clamp(static_cast<float>(pad.sx) / static_cast<float>(wiiunet::smash4::kStickMax), -1.0f, 1.0f);
 					const float ly = std::clamp(static_cast<float>(pad.sy) / static_cast<float>(wiiunet::smash4::kStickMax), -1.0f, 1.0f);

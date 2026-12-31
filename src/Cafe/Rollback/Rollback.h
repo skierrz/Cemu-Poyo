@@ -248,6 +248,16 @@ namespace Rollback
 		bool hasRawGC = false;
 		GameCube::PadStatus rawGC{};
 		uint32_t rawMappedVpadButtons = 0u;
+		// Native Wii Remote (kWAPDevCore=0) & Wiimote + Nunchuk (kWAPDevFreestyle=1) rollback payload.
+		bool hasRawKpad = false;
+		uint8_t kpadDevType = 0u;
+		uint16_t kpadHold = 0u;
+		float kpadFsStickX = 0.0f;
+		float kpadFsStickY = 0.0f;
+		float kpadAccSpeed = 0.0f;
+		float kpadAccX = 0.0f;
+		float kpadAccY = 0.0f;
+		float kpadAccVertX = 0.0f;
 	};
 	bool TryGetRollbackInput(int32_t channel, PadInput& out);
 	bool TryGetRollbackGCInput(int32_t port, GameCube::PadStatus& out);
@@ -559,6 +569,7 @@ namespace padscore
 {
 	void Rollback_CaptureState(std::vector<uint8_t>& out);
 	void Rollback_RestoreState(const std::vector<uint8_t>& in);
+	void OnVirtualRollbackKpadEnded() noexcept;
 }
 
 namespace nsyshid

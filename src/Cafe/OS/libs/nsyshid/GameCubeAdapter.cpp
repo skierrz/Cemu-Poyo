@@ -471,7 +471,8 @@ namespace nsyshid
 				const InputAPI::Type api = dev->api();
 				if (api == InputAPI::SDLController ||
 				    api == InputAPI::XInput ||
-				    api == InputAPI::DirectInput)
+				    api == InputAPI::DirectInput ||
+				    api == InputAPI::Wiimote)
 				{
 					anyDisconnectedReconnectable = true;
 				}
@@ -491,7 +492,8 @@ namespace nsyshid
 						const InputAPI::Type api = dev->api();
 						if (api == InputAPI::SDLController ||
 						    api == InputAPI::XInput ||
-						    api == InputAPI::DirectInput)
+						    api == InputAPI::DirectInput ||
+						    api == InputAPI::Wiimote)
 						{
 							if (dev->connect() && dev->is_connected())
 								return true;

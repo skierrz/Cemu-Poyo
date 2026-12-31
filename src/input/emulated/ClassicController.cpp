@@ -1,6 +1,7 @@
 #include "input/emulated/ClassicController.h"
 
 #include "input/api/Controller.h"
+#include "input/api/Wiimote/WiimoteMessages.h"
 #ifdef HAS_SDL
 #include "input/api/SDL/SDLController.h"
 #endif
@@ -278,6 +279,41 @@ bool ClassicController::set_default_mapping(const std::shared_ptr<ControllerBase
 			{kButtonId_StickR_Right, kRotationXP},
 		};
 		
+		break;
+	}
+	case InputAPI::Wiimote:
+	{
+		mapping =
+		{
+			{kButtonId_A, kHighestWiimote + kClassicButton_A},
+			{kButtonId_B, kHighestWiimote + kClassicButton_B},
+			{kButtonId_X, kHighestWiimote + kClassicButton_X},
+			{kButtonId_Y, kHighestWiimote + kClassicButton_Y},
+
+			{kButtonId_L, kHighestWiimote + kClassicButton_L},
+			{kButtonId_R, kHighestWiimote + kClassicButton_R},
+			{kButtonId_ZL, kHighestWiimote + kClassicButton_ZL},
+			{kButtonId_ZR, kHighestWiimote + kClassicButton_ZR},
+
+			{kButtonId_Plus, kHighestWiimote + kClassicButton_Plus},
+			{kButtonId_Minus, kHighestWiimote + kClassicButton_Minus},
+			{kButtonId_Home, kHighestWiimote + kClassicButton_Home},
+
+			{kButtonId_Up, kHighestWiimote + kClassicButton_Up},
+			{kButtonId_Down, kHighestWiimote + kClassicButton_Down},
+			{kButtonId_Left, kHighestWiimote + kClassicButton_Left},
+			{kButtonId_Right, kHighestWiimote + kClassicButton_Right},
+
+			{kButtonId_StickL_Up, kAxisYP},
+			{kButtonId_StickL_Down, kAxisYN},
+			{kButtonId_StickL_Left, kAxisXN},
+			{kButtonId_StickL_Right, kAxisXP},
+
+			{kButtonId_StickR_Up, kRotationYP},
+			{kButtonId_StickR_Down, kRotationYN},
+			{kButtonId_StickR_Left, kRotationXN},
+			{kButtonId_StickR_Right, kRotationXP},
+		};
 		break;
 	}
 	}

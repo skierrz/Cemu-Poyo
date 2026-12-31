@@ -870,6 +870,7 @@ namespace Smash4Online::Detail
 		uint8_t fighterId = 0xFFu;
 		uint8_t costumeId = 0u;
 		uint8_t portColor = 0xFFu;
+		uint8_t padType = 0u;
 		bool hasHandicap = false;
 		bool handicapLocked = false;
 		uint8_t handicapIdx = 0u;
@@ -1117,6 +1118,8 @@ namespace Smash4Online::Detail
 	                                  bool* customFightersOut = nullptr) noexcept;
 	void InjectPreBuildMatchSetup(const MatchSetup& setup) noexcept;
 	void ApplyPostBuildMatchSetup(const MatchSetup& setup) noexcept;
+	void CanonicalizeGuestKpadStateForMatch(const MatchSetup& setup) noexcept;
+	uint8_t DetectActiveLocalNativeKpadPadType(uint8_t* outNormalizedWpadDevType = nullptr) noexcept;
 	bool ReadLocalCssKeyConfig(std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out) noexcept;
 	bool ReadLocalCssKeyConfigForSlot(int localSlot, uint8_t& idxOut, std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out) noexcept;
 	bool IsSaveDataNameTagTableLoaded() noexcept;
@@ -1452,7 +1455,10 @@ namespace Smash4Online::Detail
 #endif
 
 	// ---- Smash4PeerTransport.cpp ----
-	std::optional<std::string> ConfigureGameplayNetForActiveEngine(const BrawlOnlineCore::MatchHandover& ho, uint8_t gcMask);
+	std::optional<std::string> ConfigureGameplayNetForActiveEngine(
+		const BrawlOnlineCore::MatchHandover& ho,
+		uint8_t gcMask,
+		const std::array<uint8_t, 8>* slotPadTypes = nullptr);
 
 	// ---- Smash4Replay.cpp ----
 	std::string SerializeMatchSetupJson(const MatchSetup& s, uint8_t gcMask, const RoomRulesConfig* roomRules = nullptr);
