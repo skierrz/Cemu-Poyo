@@ -491,20 +491,25 @@ namespace
 	{
 		using PH = cafe::host::PresentHold;
 
-		// (a) Default-ON Auto policy (-1 -> 8 ms online BrawlOnline parity), explicit opt-out (0 / env=0),
-		//     and zero-overhead bypasses (menu, FIFO, nullPresent).
+		// (a) Safe opt-in default policy (0 and legacy v0.3.32 -1 -> OFF by default on VSync=0
+		//     monitors; explicit positive caps 1..8 and explicit env CEMU_PRESENT_HOLD_MS=auto|4|8
+		//     enable adaptive <= 8 ms hold), plus zero-overhead bypasses (menu, FIFO, nullPresent).
 		{
 			const auto pAuto = PH::resolve_cemu_opt_in_policy(true, false, false, -1, nullptr);
 			const auto pAutoEnv = PH::resolve_cemu_opt_in_policy(true, false, false, 0, "auto");
 			const auto pDef = PH::resolve_cemu_opt_in_policy(true, false, false, 0, nullptr);
-			const auto pMenu = PH::resolve_cemu_opt_in_policy(false, false, false, -1, nullptr);
-			const auto pFifo = PH::resolve_cemu_opt_in_policy(true, false, true, -1, nullptr);
-			const auto pNull = PH::resolve_cemu_opt_in_policy(true, true, false, -1, nullptr);
-			const auto pOff = PH::resolve_cemu_opt_in_policy(true, false, false, -1, "off");
-			const auto pZeroEnv = PH::resolve_cemu_opt_in_policy(true, false, false, -1, "0");
-			UX_CHECK(pAuto.enabled && pAuto.cap_ns == PH::kMaxHoldNs);
+			const auto pCap4 = PH::resolve_cemu_opt_in_policy(true, false, false, 4, nullptr);
+			const auto pCap8 = PH::resolve_cemu_opt_in_policy(true, false, false, 8, nullptr);
+			const auto pMenu = PH::resolve_cemu_opt_in_policy(false, false, false, 8, "auto");
+			const auto pFifo = PH::resolve_cemu_opt_in_policy(true, false, true, 8, "auto");
+			const auto pNull = PH::resolve_cemu_opt_in_policy(true, true, false, 8, "auto");
+			const auto pOff = PH::resolve_cemu_opt_in_policy(true, false, false, 8, "off");
+			const auto pZeroEnv = PH::resolve_cemu_opt_in_policy(true, false, false, 8, "0");
+			UX_CHECK(!pAuto.enabled && pAuto.cap_ns == 0);
 			UX_CHECK(pAutoEnv.enabled && pAutoEnv.cap_ns == PH::kMaxHoldNs);
 			UX_CHECK(!pDef.enabled && pDef.cap_ns == 0);
+			UX_CHECK(pCap4.enabled && pCap4.cap_ns == PH::kBalancedHoldNs);
+			UX_CHECK(pCap8.enabled && pCap8.cap_ns == PH::kMaxHoldNs);
 			UX_CHECK(!pMenu.enabled && pMenu.cap_ns == 0);
 			UX_CHECK(!pFifo.enabled && pFifo.cap_ns == 0);
 			UX_CHECK(!pNull.enabled && pNull.cap_ns == 0);
@@ -658,21 +663,73 @@ namespace
 				dStall, dStall + 45'000'000LL, smoothed, primed, 1u, PH::kMaxHoldNs);
 			UX_CHECK(sStall == 0);
 			UX_CHECK(seqHold.p95_render_ns() == 8'000'000LL);
+
+			// (f2) Negative elapsed_ns (future frame_due_ns from cross-thread overwrite or clock skew)
+			//      MUST return strictly 0 ns sleep instead of clamping slack to 15.68 ms and slamming +8 ms!
+			const int64_t dFuture = baseDue + 28LL * PH::kStallRejectNs;
+			const int64_t nowBeforeDue = dFuture - 10'000'000LL; // -10 ms elapsed
+			UX_CHECK(seqHold.compute_present_hold_sleep_ns(
+				dFuture, nowBeforeDue, smoothed, PH::kMaxHoldNs) == 0);
+			const int64_t sNeg = seqHold.compute_and_record_present_hold_sleep_ns(
+				dFuture, nowBeforeDue, smoothed, primed, 1u, PH::kMaxHoldNs);
+			UX_CHECK(sNeg == 0);
+
+			// (f3) BrawlOnline PresentStats.cpp:712 real CPU throttle slack clamp:
+			//      When the CPU thread had 0 throttle slack (slow PC, rollback overrun, catch-up),
+			//      PresentHold MUST hold strictly 0 ms even when budget slack looks ample; when
+			//      CPU slack is bounded (e.g. 2 ms), hold is clamped strictly <= 2 ms.
+			const int64_t dZeroSlack = baseDue + 29LL * PH::kStallRejectNs;
+			UX_CHECK(seqHold.compute_present_hold_sleep_ns(
+				dZeroSlack, dZeroSlack + 4'000'000LL, 8'000'000LL, PH::kMaxHoldNs,
+				PH::kStallRejectNs, /*cpu_throttle_slack_ns=*/0LL) == 0);
+			const int64_t sBoundedSlack = seqHold.compute_present_hold_sleep_ns(
+				dZeroSlack, dZeroSlack + 4'000'000LL, 8'000'000LL, PH::kMaxHoldNs,
+				PH::kStallRejectNs, /*cpu_throttle_slack_ns=*/2'000'000LL);
+			UX_CHECK(sBoundedSlack == 2'000'000LL);
 		}
 
-		// (g) Legacy <PresentHoldMs> -> <OnlinePresentHoldMs> config migration:
-		//     - Existing 0.3.6..0.3.31 users have legacy <PresentHoldMs>0</PresentHoldMs> -> Auto (-1).
-		//     - Explicit positive legacy cap (4, 120) -> preserved/clamped (4, 8).
-		//     - Explicit <OnlinePresentHoldMs>0</OnlinePresentHoldMs> -> stays 0 (explicit Off).
-		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(false, -1, 0) == PH::kConfigAutoPreset);
-		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(false, -1, -5) == PH::kConfigAutoPreset);
-		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(false, -1, 4) == 4);
-		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(false, -1, 120) == 8);
+		// (f4) Per-presented-frame FIFO due-time & CPU-slack queue isolation + live GPU swap guard:
+		//      PPCThread overwriting SetCurrentFrameDueNs(D_{N+1}) on an early prepaid wake MUST
+		//      NEVER corrupt Frame N's popped due timestamp or CPU throttle slack on LatteThread.
+		{
+			Rollback::PresentedFrameTimingQueue q;
+			const int64_t dueN = 100'000'000'000LL;
+			const int64_t dueN1 = dueN + 16'683'333LL;
+			q.Push(dueN, 9'500'000LL);
+			Rollback::SetCurrentFrameDueNs(dueN1); // Simulates early prepaid wake for Frame N+1
+			Rollback::PresentedFrameTiming popped{};
+			UX_CHECK(q.Pop(popped));
+			UX_CHECK(popped.frameDueNs == dueN);
+			UX_CHECK(popped.cpuThrottleSlackNs == 9'500'000LL);
+			UX_CHECK(q.Size() == 0u);
+			UX_CHECK(!q.Pop(popped));
+			Rollback::SetCurrentFrameDueNs(0LL);
+
+			// Live netplay RestoreToFrame MUST NEVER abort committed live Frame N-1 GPU draws/swaps!
+			UX_CHECK(!Rollback::ShouldAbortPendingGpuDrawsOnRestore(/*isLiveNetSession=*/true));
+			UX_CHECK(Rollback::ShouldAbortPendingGpuDrawsOnRestore(/*isLiveNetSession=*/false));
+
+			// Lock-free live GPU swap pending lifecycle.
+			Rollback::ResetLiveFrameGpuSwapTracking();
+			UX_CHECK(!Rollback::HasPendingLiveFrameGpuSwap());
+			Rollback::MarkLiveFrameGpuSwapped();
+			UX_CHECK(Rollback::HasPendingLiveFrameGpuSwap());
+			Rollback::NotifyLattePublishedLiveFrame();
+			UX_CHECK(!Rollback::HasPendingLiveFrameGpuSwap());
+		}
+
+		// (g) Legacy <PresentHoldMs> / v0.3.32 <OnlinePresentHoldMs>-1 -> safe opt-in Off (0) migration:
+		//     - Absent / 0 / v0.3.32 auto-written -1 -> 0 (Off, safe default on VSync=0 displays).
+		//     - Explicit positive user cap (1..8, or legacy >8 clamped to 8) -> preserved!
+		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(false, 0, 0) == 0);
+		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(false, -1, -5) == 0);
+		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(false, 0, 4) == 4);
+		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(false, 0, 120) == 8);
 		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(true, 0, 0) == 0);
-		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(true, -1, 0) == PH::kConfigAutoPreset);
+		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(true, -1, 0) == 0);
 		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(true, 6, 0) == 6);
 		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(true, 99, 0) == 8);
-		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(true, -99, 0) == PH::kConfigAutoPreset);
+		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(true, -99, 0) == 0);
 
 		std::printf("[OK] TestAdaptivePresentHoldPacingAndBackoff\n");
 	}

@@ -2332,6 +2332,11 @@ namespace ForGloryOnline::CoreBackend
 			return m_adapter.HasPendingPrepaidLiveWait();
 		}
 
+		int64_t WiiuNetCoreTransport::LastPaceThrottleSlackNs() const noexcept
+		{
+			return m_adapter.LastPaceThrottleSlackNs();
+		}
+
 		bool WiiuNetCoreTransport::ShouldCaptureDeferredLocalInputNow(uint64_t* outTargetFrame) const noexcept
 		{
 			return m_adapter.ShouldCaptureDeferredLocalInputNow(Rollback::WiiuNetAdapter::NowUs(), outTargetFrame);

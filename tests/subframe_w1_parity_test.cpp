@@ -2622,7 +2622,10 @@ namespace
 			W1_CHECK(BrawlOnline::ShouldBridgeConsumeInputDelayIpc(/*modsRoomActive=*/true, /*forGloryActive=*/false));
 
 			// Prepaid rollback wake-lead policy:
-			// - 2P immediately prepays whenever pendingRollbackFrames > 0 and remUs > 500 us (no wasted sleep slack!).
+			// - 2P immediately prepays once LatteThread finished publishing live Frame N-1
+			//   (!prevLiveGpuSwapPending) whenever pendingRollbackFrames > 0 and remUs > 500 us.
+			// - While LatteThread is STILL drawing live Frame N-1 (prevLiveGpuSwapPending == true),
+			//   2P waits until remUs <= leadUs so Frame N-1 renders cleanly with zero dropped swap.
 			// - 3P-8P accounts for fixed restore + burst EMA up to 15.5 ms while surviving hostile floats.
 			{
 				uint64_t leadUs = 0ull;
@@ -2632,6 +2635,20 @@ namespace
 				W1_CHECK(leadUs == 14500ull);
 				W1_CHECK(Rollback::ResolvePrepaidRollbackWakeUs(2, 6, 800ull, 1500.0, 14.0, leadUs));
 				W1_CHECK(leadUs == 800ull);
+
+				// 2P while Frame N-1 GPU swap is still pending on LatteThread: defer when remUs > leadUs,
+				// wake promptly once remUs <= leadUs OR once LatteThread finishes (prevLiveGpuSwapPending=false).
+				W1_CHECK(!Rollback::ResolvePrepaidRollbackWakeUs(2, 1, 12000ull, 1500.0, 2.0, leadUs, /*prevLiveGpuSwapPending=*/true));
+				W1_CHECK(leadUs == 4000ull);
+				W1_CHECK(Rollback::ResolvePrepaidRollbackWakeUs(2, 1, 4000ull, 1500.0, 2.0, leadUs, /*prevLiveGpuSwapPending=*/true));
+				W1_CHECK(Rollback::ResolvePrepaidRollbackWakeUs(2, 1, 12000ull, 1500.0, 2.0, leadUs, /*prevLiveGpuSwapPending=*/false));
+
+				// InputManager::update_thread() cadence policy: 125 Hz (8 ms) normal / 62.5 Hz (16 ms) idle,
+				// reserving 1000 Hz high-res kernel timer strictly for opt-in self-test hooks.
+				W1_CHECK(InputPollCadence::ResolveUpdateThreadPeriodUs(/*hasSelfTestHook=*/false, /*hasActivePad=*/true) == 8000ull);
+				W1_CHECK(InputPollCadence::ResolveUpdateThreadPeriodUs(/*hasSelfTestHook=*/false, /*hasActivePad=*/false) == 16000ull);
+				W1_CHECK(InputPollCadence::ResolveUpdateThreadPeriodUs(/*hasSelfTestHook=*/true, /*hasActivePad=*/true) == 1000ull);
+				W1_CHECK(InputPollCadence::ResolveUpdateThreadPeriodUs(/*hasSelfTestHook=*/true, /*hasActivePad=*/false) == 1000ull);
 
 				// 4P: 1f rollback with low burst waits briefly while > 5ms slack remains,
 				// but 4f rollback or high emaBurstMs (12ms -> 13.5ms lead) wakes early!

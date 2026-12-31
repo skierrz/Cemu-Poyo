@@ -731,6 +731,8 @@ void LatteRenderTarget_itHLESwapScanBuffer()
 		Rollback::IsSpectatePlaybackActive(),
 		Smash4Spectate::ShouldSkipPresentForCatchup());
 	g_renderer->SwapBuffers(presentFrame, presentFrame);
+	if (presentFrame && Rollback::IsActive())
+		Rollback::NotifyLattePublishedLiveFrame();
 
 	catchOpenGLError();
 	performanceMonitor.gpuTime_frameTime.beginMeasuring();

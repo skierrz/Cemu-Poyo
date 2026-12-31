@@ -42,8 +42,21 @@ enum class InputPollTimerMode : uint8_t
 struct InputPollCadence
 {
 	static constexpr uint64_t kDefaultPeriodUs = 1000ull;
+	static constexpr uint64_t kNormalUpdatePeriodUs = 8000ull;  // 125 Hz (2x faster than 60 Hz VPAD rumble queue)
+	static constexpr uint64_t kIdleUpdatePeriodUs = 16000ull;   // 62.5 Hz when no pads configured
 	static constexpr uint64_t kDefaultIdleBackoffUs = 4000ull;
 	static constexpr uint32_t kDefaultIdlePerBusy = 3u;
+
+	// InputManager::update_thread() only drives 60 Hz VPAD rumble queue ticks plus the opt-in
+	// 1000 Hz subframe self-test hook (real online 1000 Hz mapped polling lives in
+	// RollbackNet::m_mappedSampler). Use 1000 Hz high-res pacing ONLY when the self-test hook
+	// is armed so normal gameplay avoids 1000 Hz kernel timer wakeups and m_mutex contention.
+	static constexpr uint64_t ResolveUpdateThreadPeriodUs(bool hasSelfTestHook, bool hasActivePad) noexcept
+	{
+		if (hasSelfTestHook)
+			return kDefaultPeriodUs;
+		return hasActivePad ? kNormalUpdatePeriodUs : kIdleUpdatePeriodUs;
+	}
 
 	uint64_t nextDueUs = 0ull;
 	uint64_t earliestUs = 0ull;

@@ -189,8 +189,7 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 	const bool hasOnlinePresentHold = graphic.get("OnlinePresentHoldMs").valid();
 	present_hold_ms = cafe::host::PresentHold::resolve_config_preset_with_legacy_migration(
 		hasOnlinePresentHold,
-		hasOnlinePresentHold ? graphic.get("OnlinePresentHoldMs", cafe::host::PresentHold::kConfigAutoPreset)
-		                     : cafe::host::PresentHold::kConfigAutoPreset,
+		hasOnlinePresentHold ? graphic.get("OnlinePresentHoldMs", 0) : 0,
 		graphic.get("PresentHoldMs", 0));
 	overrideAppGammaPreference = graphic.get("OverrideAppGammaPreference", false);
 	overrideGammaValue = graphic.get("OverrideGammaValue", 2.2f);

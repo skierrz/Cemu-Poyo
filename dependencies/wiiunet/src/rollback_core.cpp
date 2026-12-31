@@ -1067,7 +1067,7 @@ void RollbackSession::reset(const SessionConfig& cfg) noexcept {
     last_tick_network_us_ = 0;
     last_step_stalled_ = false;
     last_hard_sync_frame_ = -1;
-    last_discrete_eval_frame_ = -1;
+    last_discrete_eval_frame_ = 120;
     last_discrete_catchup_frame_ = -100;
     discrete_catchup_remaining_ = 0;
     tx_seq_ = 0;
@@ -1618,6 +1618,59 @@ bool RollbackSession::submit_local_input(const InputBlob& pad, uint64_t now_us) 
             const float local_adv = effective_local_advantage(remote, now_us);
             const float remote_adv = static_cast<float>(remote.last_remote_adv_q8) / 256.0f;
             remote.advantage.push((local_adv - remote_adv) * 0.5f);
+        }
+
+        // Track sustained, NON-CLOSING live rollback-wall pressure (report #440/#441/#442):
+        // - Requires active live RX packets (never triggers during network blackouts).
+        // - Requires smoothed EMA lead > +2.25f AND unconfirmed_gap >= max_rollback/2 (4 of 8).
+        // - Every 30 frames before engagement, checks whether the lagging peer is already closing
+        //   the gap on its own (e.g. via discrete_catchup after a 250ms lag spike): if smoothed
+        //   ahead shrank by >= 0.35f or unconfirmed_gap shrank by >= 1, reset pressure so transient
+        //   spikes stay strictly inside <= +83 us/f (-0.5%). Only when a peer stays pinned &
+        //   non-closing for >= 60 frames (1.0s, e.g. VSync-locked peer after an OS hitch) does the
+        //   gentle wall-guard engage.
+        const int32_t wall_gap_threshold = std::max<int32_t>(3, cfg_.max_rollback - 4);
+        const int32_t unconfirmed_gap =
+            (remote.last_confirmed_frame >= 0) ? (current_frame_ - remote.last_confirmed_frame) : 0;
+        const float cur_ahead = remote.advantage.average();
+        const bool live_wall_pressure =
+            (current_frame_ > 120) &&
+            !last_step_stalled_ &&
+            (remote.last_rx_us != 0u) && rx_recent &&
+            (remote.advantage.count >= 8u) &&
+            (cur_ahead > 2.25f) &&
+            (unconfirmed_gap >= wall_gap_threshold);
+        if (live_wall_pressure) {
+            if (remote.wall_ref_frame < 0) {
+                remote.wall_ref_frame = current_frame_;
+                remote.wall_ref_gap = unconfirmed_gap;
+                remote.wall_ref_ahead = cur_ahead;
+            }
+            bool peer_closing = false;
+            if ((current_frame_ - remote.wall_ref_frame) >= 30) {
+                const bool gap_shrunk = (unconfirmed_gap <= remote.wall_ref_gap - 1);
+                const bool ahead_shrunk = (cur_ahead <= remote.wall_ref_ahead - 0.35f);
+                // Only treat as peer-closing BEFORE the wall-guard itself has engaged (< 60f);
+                // once engaged, the wall-guard itself is what shrinks the gap until below threshold.
+                if (remote.wall_pressure_frames < 60u && (gap_shrunk || ahead_shrunk)) {
+                    peer_closing = true;
+                }
+                remote.wall_ref_frame = current_frame_;
+                remote.wall_ref_gap = unconfirmed_gap;
+                remote.wall_ref_ahead = cur_ahead;
+            }
+            if (peer_closing) {
+                remote.wall_pressure_frames = 0u;
+            } else if (remote.wall_pressure_frames < 600u) {
+                ++remote.wall_pressure_frames;
+            }
+        } else {
+            remote.wall_ref_frame = -1;
+            if (remote.wall_pressure_frames >= 3u) {
+                remote.wall_pressure_frames -= 3u;
+            } else {
+                remote.wall_pressure_frames = 0u;
+            }
         }
     }
 
@@ -3100,9 +3153,39 @@ int32_t RollbackSession::recommended_pace_delta_us() const noexcept {
 
     if (ahead > pos_deadband) {
         // Clean links converge crystal clock skew tightly (< 0.15f); jittery links use
-        // BrawlOnline's gentle 3-frame window slope. Hard-capped at +83 us/f (-0.5%).
+        // BrawlOnline's gentle 3-frame window slope. Normal play stays strictly <= +83 us/f (-0.5%).
         const float gain = (worst_jitter_frames > 0.45f) ? (kSteadyMaxSlowUs / 3.0f) : 800.0f;
-        const float us = std::clamp((ahead - pos_deadband) * gain, 0.0f, kSteadyMaxSlowUs);
+        float us = std::clamp((ahead - pos_deadband) * gain, 0.0f, kSteadyMaxSlowUs);
+
+        // Sustained non-closing live rollback-wall escape valve (report #440/#441/#442):
+        // When a peer is actively sending packets (NOT a blackout) and is NOT closing the gap on
+        // its own (e.g. VSync-locked 60 Hz peer after an OS hitch), yet smoothed EMA lead stays
+        // pinned > +2.25f AND unconfirmed_gap stays >= max_rollback/2 (4 of 8) for >= 60 frames
+        // (1.0s), smoothly glide up to +417 us/f (-2.5%, 58.45 FPS = 0.975x, strictly above the
+        // 0.970x audio slow-pace threshold -> zero audio pitch drop and zero slow-mo feel),
+        // shedding dangerous +4.0f wall lead 5x faster so jitter spikes stop causing hard stalls.
+        constexpr uint16_t kWallPressureMinFrames = 60u;
+        constexpr float kWallGuardAheadFloor = 2.25f;
+        constexpr float kWallGuardMaxSlowUs = 417.0f; // -2.5% (58.45 FPS, strictly > 0.97x audio gate)
+        if (ahead > kWallGuardAheadFloor) {
+            const int32_t wall_gap_threshold = std::max<int32_t>(3, cfg_.max_rollback - 4);
+            int32_t worst_pressured_gap = 0;
+            for (int i = 0; i < cfg_.num_players; ++i) {
+                if (i == cfg_.local_slot) continue;
+                const PeerState& p = storage_->peers[static_cast<size_t>(i)];
+                if (!p.active || p.disconnected || p.wall_pressure_frames < kWallPressureMinFrames) continue;
+                if (p.last_confirmed_frame < 0) continue;
+                const int32_t gap = current_frame_ - p.last_confirmed_frame;
+                if (gap >= wall_gap_threshold) {
+                    worst_pressured_gap = std::max(worst_pressured_gap, gap);
+                }
+            }
+            if (worst_pressured_gap >= wall_gap_threshold) {
+                const float frac = std::clamp((ahead - kWallGuardAheadFloor) / 1.0f, 0.0f, 1.0f);
+                const float wall_us = kSteadyMaxSlowUs + frac * (kWallGuardMaxSlowUs - kSteadyMaxSlowUs);
+                us = std::max(us, wall_us);
+            }
+        }
         return static_cast<int32_t>(std::lround(us));
     }
     if (ahead < -neg_deadband && !last_step_stalled_) {
@@ -3153,13 +3236,13 @@ bool RollbackSession::consume_discrete_catchup_frame() noexcept {
     }
 
     // BrawlOnline UpdateTimeSync parity (GameplaySession.cpp:7649-7682):
-    // Arm a bounded catch-up batch (1..3 frames) only at TIME_SYNC_INTERVAL (30f = 500 ms),
-    // with a jitter-aware trigger threshold so Wi-Fi jitter spikes never trigger delay+catch-up hops.
+    // Arm a bounded catch-up batch (1..3 frames) on the TIME_SYNC_INTERVAL (30f = 500 ms)
+    // cadence using elapsed-frame spacing rather than exact modulo so a stall or prepaid
+    // re-entry on a multiple of 30 never skips a 500 ms catch-up window.
     constexpr int32_t kTimeSyncInterval = 30;
     constexpr int32_t kAdvanceEvery = 5;
     if (discrete_catchup_remaining_ <= 0 &&
-        (current_frame_ % kTimeSyncInterval) == 0 &&
-        current_frame_ != last_discrete_eval_frame_) {
+        (last_discrete_eval_frame_ < 0 || (current_frame_ - last_discrete_eval_frame_) >= kTimeSyncInterval)) {
         last_discrete_eval_frame_ = current_frame_;
         float worst_jitter_frames = 0.0f;
         for (int i = 0; i < cfg_.num_players; ++i) {

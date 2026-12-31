@@ -1,19 +1,19 @@
 #pragma once
 
-// Adaptive online presentation hold controller for smooth frame cadence (BrawlOnline parity).
+// Opt-in adaptive online presentation hold controller for smooth frame cadence (BrawlOnline parity).
 //
-// Cemu-Poyo policy (Default-ON online Auto = adaptive <= 8 ms, clean opt-out):
-// - Auto (-1, default) enables adaptive <= 8 ms hold during live paced online rollback
-//   matches (Rollback::IsActive()), matching BrawlOnline's PresentHoldUntil (HOLD_MAX_MS = 8,
-//   HOLD_MIN_SAMPLES = 20, HOLD_STALL_MS = 16.683 ms, low-spec slack backoff -> 0 ms).
-// - Explicit opt-out via config OnlinePresentHoldMs=0 or env CEMU_PRESENT_HOLD_MS=0|off|false.
-// - Explicit cap presets via config OnlinePresentHoldMs=1..8 or env CEMU_PRESENT_HOLD_MS=4|8|auto.
-// - Legacy PresentHoldMs=0 (unconditionally written by 0.3.6..0.3.31) migrates automatically to
-//   Auto (-1) on first load while preserving any explicit legacy positive cap (1..8).
+// Cemu-Poyo policy (Safe opt-in default OFF = 0 ms; clean opt-in via config 1..8 ms or env):
+// - Default OFF (0 ms) on VSync=0 monitors so raw lowest-latency presentation has zero extra
+//   vkQueueSubmit / m_queueSubmitMutex overhead or display latency by default.
+// - Explicit opt-in via config OnlinePresentHoldMs=1..8 (4 = Balanced, 8 = Smooth) or env
+//   CEMU_PRESENT_HOLD_MS=auto|on|4|8. Explicit opt-out via OnlinePresentHoldMs=0 or env=0|off|false.
+// - Legacy PresentHoldMs=0 and v0.3.32 auto-written OnlinePresentHoldMs=-1 both resolve to
+//   safe Off (0 ms) while preserving any explicit user-chosen positive cap (1..8).
 // - Auto-bypasses in menus, offline play, unpaced benchmarks, nullPresent mode, and
 //   whenever the active Vulkan swapchain uses VK_PRESENT_MODE_FIFO_KHR.
 // - Runs exclusively on vkPresentThread after waiting for the current frame's GPU
-//   completion fence, with zero impact on PPC/Rollback determinism or IsLocalFrameOwnLateUs.
+//   completion fence, with per-frame due-time + CPU throttle slack attribution (BrawlOnline
+//   PresentStats::PresentHoldUntil parity) and strict negative-elapsed rejection.
 
 #include <algorithm>
 #include <array>
@@ -96,23 +96,23 @@ public:
         return static_cast<int64_t>(std::llround(clamped_ns));
     }
 
-    // Migrates legacy <PresentHoldMs> (0.3.6..0.3.31 defaulted to 0 and wrote it unconditionally)
-    // when <OnlinePresentHoldMs> is not yet present in settings.xml:
-    //   - has_v2 == true: clamp v2_value to [-1, 8] (preserves explicit 0=Off, -1=Auto, 1..8=cap).
+    // Migrates legacy <PresentHoldMs> and v0.3.32 auto-written <OnlinePresentHoldMs>-1</OnlinePresentHoldMs>
+    // cleanly to safe opt-in Off (0 ms) while preserving any explicit positive user cap (1..8):
+    //   - has_v2 == true && v2_value > 0: clamp v2_value to [1, 8].
+    //   - has_v2 == true && v2_value <= 0 (0 or v0.3.32 auto -1): return 0 (Off).
     //   - has_v2 == false && legacy_value > 0: clamp legacy_value to [1, 8].
-    //   - has_v2 == false && legacy_value <= 0: migrate legacy 0/absent to kConfigAutoPreset (-1).
+    //   - has_v2 == false && legacy_value <= 0: return 0 (Off).
     static constexpr int resolve_config_preset_with_legacy_migration(
         bool has_v2, int v2_value, int legacy_value) noexcept {
         if (has_v2) {
-            return std::clamp(v2_value, kConfigAutoPreset, 8);
+            return (v2_value > 0) ? std::clamp(v2_value, 1, 8) : 0;
         }
-        return (legacy_value > 0) ? std::clamp(legacy_value, 1, 8) : kConfigAutoPreset;
+        return (legacy_value > 0) ? std::clamp(legacy_value, 1, 8) : 0;
     }
 
-    // Resolves Cemu-Poyo online presentation hold policy:
-    //   - config_preset_ms < 0 (kConfigAutoPreset = -1, default): ON online (<= 8 ms adaptive).
-    //   - config_preset_ms == 0: explicit Off (0 ms).
-    //   - config_preset_ms in 1..8: explicit cap ms (e.g. 4 = Balanced, 8 = Smooth).
+    // Resolves Cemu-Poyo opt-in online presentation hold policy (safe OFF by default):
+    //   - config_preset_ms <= 0 (0 = Off, or v0.3.32 auto -1): OFF unless env explicitly opts in.
+    //   - config_preset_ms in 1..8: explicit opt-in cap ms (e.g. 4 = Balanced, 8 = Smooth).
     //   - Env override: CEMU_PRESENT_HOLD_MS=0|off|false|auto|on|4|8.
     static PresentHoldPolicy resolve_cemu_opt_in_policy(
         bool rollback_active,
@@ -126,8 +126,6 @@ public:
         int64_t cap_ns = 0;
         if (env_override != nullptr && env_override[0] != '\0') {
             cap_ns = parse_cap_ms_to_ns(env_override, kMaxHoldNs);
-        } else if (config_preset_ms < 0) {
-            cap_ns = kMaxHoldNs;
         } else if (config_preset_ms > 0) {
             const int clamped_ms = std::clamp(config_preset_ms, 0, 8);
             cap_ns = static_cast<int64_t>(clamped_ms) * 1000000LL;
@@ -225,34 +223,44 @@ public:
 
     // BrawlOnline PresentStats::PresentHoldUntil equivalent:
     // Computes the safe additional sleep duration (in ns) for a frame arriving at `now_ns`
-    // after `frame_due_ns`, clamped strictly to <= min(cap_ns, 8 ms) AND available budget slack
-    // so low-spec GPUs (e.g. Intel Iris) automatically back off to 0 ms and never miss 60 Hz vblank.
+    // after `frame_due_ns`, strictly rejecting negative elapsed_ns (future due anchor), and
+    // clamping to <= min(cap_ns, 8 ms, budget_slack, cpu_throttle_slack_ns) so low-spec GPUs
+    // and frames without CPU throttle slack automatically back off to 0 ms.
     int64_t compute_present_hold_sleep_ns(int64_t frame_due_ns,
                                           int64_t now_ns,
                                           int64_t smoothed_deadline_offset_ns,
                                           int64_t cap_ns,
-                                          int64_t frame_budget_ns = kStallRejectNs) const noexcept {
+                                          int64_t frame_budget_ns = kStallRejectNs,
+                                          int64_t cpu_throttle_slack_ns = kMaxHoldNs) const noexcept {
         if (!online_ || cap_ns <= 0 || !is_warmed_up() || frame_due_ns <= 0) return 0;
         const int64_t elapsed_ns = now_ns - frame_due_ns;
+        if (elapsed_ns < 0) return 0;
         const int64_t desired_sleep_ns = (frame_due_ns + smoothed_deadline_offset_ns) - now_ns;
-        const int64_t slack_ns = available_cpu_slack_ns(elapsed_ns, frame_budget_ns);
-        return clamp_hold_to_slack_ns(desired_sleep_ns, cap_ns, slack_ns);
+        const int64_t budget_slack_ns = available_cpu_slack_ns(elapsed_ns, frame_budget_ns);
+        const int64_t effective_slack_ns = std::min(budget_slack_ns, std::max<int64_t>(0LL, cpu_throttle_slack_ns));
+        return clamp_hold_to_slack_ns(desired_sleep_ns, cap_ns, effective_slack_ns);
     }
 
     // BrawlOnline PresentStats.cpp:708-717 exact sample order:
     // Computes the hold sleep for the arriving frame strictly against the PRIOR rolling window
     // (preventing a frame from self-biasing its own hold target), then records `now_ns - frame_due_ns`.
+    // Rejects negative elapsed_ns cleanly without sleeping or poisoning the rolling window.
     int64_t compute_and_record_present_hold_sleep_ns(int64_t frame_due_ns,
                                                      int64_t now_ns,
                                                      int64_t& io_smoothed_deadline_offset_ns,
                                                      bool& io_hold_primed,
                                                      size_t queue_depth,
                                                      int64_t cap_ns,
-                                                     int64_t frame_budget_ns = kStallRejectNs) noexcept {
+                                                     int64_t frame_budget_ns = kStallRejectNs,
+                                                     int64_t cpu_throttle_slack_ns = kMaxHoldNs) noexcept {
         if (!online_ || cap_ns <= 0 || frame_due_ns <= 0) {
             return 0;
         }
         const int64_t elapsed_ns = now_ns - frame_due_ns;
+        if (elapsed_ns < 0) {
+            io_smoothed_deadline_offset_ns = decay_smoothed_hold_on_pause_ns(io_smoothed_deadline_offset_ns);
+            return 0;
+        }
         int64_t sleep_ns = 0;
         if (!consume_backlog_pause(queue_depth) && is_warmed_up()) {
             io_smoothed_deadline_offset_ns = slew_smoothed_hold_ns(
@@ -262,7 +270,7 @@ public:
                 !io_hold_primed);
             io_hold_primed = true;
             sleep_ns = compute_present_hold_sleep_ns(
-                frame_due_ns, now_ns, io_smoothed_deadline_offset_ns, cap_ns, frame_budget_ns);
+                frame_due_ns, now_ns, io_smoothed_deadline_offset_ns, cap_ns, frame_budget_ns, cpu_throttle_slack_ns);
         } else {
             io_smoothed_deadline_offset_ns = decay_smoothed_hold_on_pause_ns(io_smoothed_deadline_offset_ns);
         }

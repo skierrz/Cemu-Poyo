@@ -3,6 +3,7 @@
 #include "input/api/GameCube/GCPadStatus.h"
 #include "Cafe/Rollback/RollbackPerfTelemetry.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -10,6 +11,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -126,7 +128,7 @@ namespace Rollback
 	void ShutdownAll();
 	void NotifyHostAudioTransitionFade();
 
-	// Monotonic steady-clock anchor for opt-in Vulkan PresentHold pacing.
+	// Monotonic steady-clock anchor for subframe input sampling.
 	inline std::atomic<int64_t>& CurrentFrameDueNsStorage() noexcept
 	{
 		static std::atomic<int64_t> s_currentFrameDueNs{0};
@@ -148,6 +150,144 @@ namespace Rollback
 	inline int64_t GetCurrentFrameDueNs() noexcept
 	{
 		return CurrentFrameDueNsStorage().load(std::memory_order_acquire);
+	}
+
+	// Per-presented-frame timing entry passed in strict FIFO order from PPCThread (when a live
+	// non-resim frame flushes GX2SwapScanBuffers) to LatteThread (VulkanRenderer::PublishOffscreenSlot).
+	// Eliminates the cross-thread CurrentFrameDueNs overwrite race where Frame N+1's early prepaid
+	// wake previously corrupted Frame N's PresentHold anchor with a future timestamp, and carries
+	// real CPU throttle sleep slack matching BrawlOnline PresentStats::CopyDecision.
+	struct PresentedFrameTiming
+	{
+		int64_t frameDueNs = 0;
+		int64_t cpuThrottleSlackNs = 0;
+	};
+
+	class PresentedFrameTimingQueue
+	{
+	public:
+		static constexpr size_t kCapacity = 16u;
+
+		void Push(int64_t frameDueNs, int64_t cpuThrottleSlackNs) noexcept
+		{
+			std::lock_guard<std::mutex> lk(m_mtx);
+			if (m_count >= kCapacity)
+			{
+				m_head = (m_head + 1u) % kCapacity;
+				--m_count;
+			}
+			const size_t tail = (m_head + m_count) % kCapacity;
+			m_ring[tail] = PresentedFrameTiming{ frameDueNs, std::max<int64_t>(0LL, cpuThrottleSlackNs) };
+			++m_count;
+		}
+
+		bool Pop(PresentedFrameTiming& out) noexcept
+		{
+			std::lock_guard<std::mutex> lk(m_mtx);
+			if (m_count == 0u)
+			{
+				out = PresentedFrameTiming{};
+				return false;
+			}
+			out = m_ring[m_head];
+			m_head = (m_head + 1u) % kCapacity;
+			--m_count;
+			return true;
+		}
+
+		void Reset() noexcept
+		{
+			std::lock_guard<std::mutex> lk(m_mtx);
+			m_head = 0u;
+			m_count = 0u;
+		}
+
+		size_t Size() const noexcept
+		{
+			std::lock_guard<std::mutex> lk(m_mtx);
+			return m_count;
+		}
+
+	private:
+		mutable std::mutex m_mtx;
+		std::array<PresentedFrameTiming, kCapacity> m_ring{};
+		size_t m_head = 0u;
+		size_t m_count = 0u;
+	};
+
+	inline PresentedFrameTimingQueue& PresentedFrameTimingQueueInstance() noexcept
+	{
+		static PresentedFrameTimingQueue s_queue;
+		return s_queue;
+	}
+
+	inline void PushPresentedFrameTiming(int64_t frameDueNs, int64_t cpuThrottleSlackNs) noexcept
+	{
+		PresentedFrameTimingQueueInstance().Push(frameDueNs, cpuThrottleSlackNs);
+	}
+
+	inline bool PopPresentedFrameTiming(PresentedFrameTiming& out) noexcept
+	{
+		return PresentedFrameTimingQueueInstance().Pop(out);
+	}
+
+	inline void ResetPresentedFrameTimings() noexcept
+	{
+		PresentedFrameTimingQueueInstance().Reset();
+	}
+
+	// Lock-free tracking of whether LatteThread has finished publishing the most recently
+	// submitted live (non-resim) frame's swap. Allows PacedSleepLead to avoid triggering a
+	// prepaid rollback while LatteThread is still actively drawing Frame N-1.
+	struct LiveGpuSwapTracking
+	{
+		std::atomic<uint64_t> submittedSeq{ 0u };
+		std::atomic<uint64_t> publishedSeq{ 0u };
+	};
+
+	inline LiveGpuSwapTracking& LiveGpuSwapTrackingInstance() noexcept
+	{
+		static LiveGpuSwapTracking s_tracking;
+		return s_tracking;
+	}
+
+	inline void MarkLiveFrameGpuSwapped() noexcept
+	{
+		LiveGpuSwapTrackingInstance().submittedSeq.fetch_add(1u, std::memory_order_release);
+	}
+
+	inline void NotifyLattePublishedLiveFrame() noexcept
+	{
+		auto& tr = LiveGpuSwapTrackingInstance();
+		const uint64_t target = tr.submittedSeq.load(std::memory_order_acquire);
+		uint64_t cur = tr.publishedSeq.load(std::memory_order_relaxed);
+		while (cur < target &&
+		       !tr.publishedSeq.compare_exchange_weak(cur, target, std::memory_order_release, std::memory_order_relaxed))
+		{
+		}
+	}
+
+	inline bool HasPendingLiveFrameGpuSwap() noexcept
+	{
+		const auto& tr = LiveGpuSwapTrackingInstance();
+		return tr.publishedSeq.load(std::memory_order_acquire) <
+		       tr.submittedSeq.load(std::memory_order_acquire);
+	}
+
+	inline void ResetLiveFrameGpuSwapTracking() noexcept
+	{
+		auto& tr = LiveGpuSwapTrackingInstance();
+		const uint64_t target = tr.submittedSeq.load(std::memory_order_acquire);
+		tr.publishedSeq.store(target, std::memory_order_release);
+	}
+
+	// Policy predicate: during a live paced online netplay match, RestoreToFrame() MUST NOT
+	// abort in-flight GPU draws/swaps of the already-committed live frame N-1 (aborting
+	// IT_HLE_TRIGGER_SCANBUFFER_SWAP drops 1-in-3 frames during prepaid rollbacks -> 30fps chop).
+	// Unpaced offline fuzz/test/seek paths may still abort abandoned draws immediately.
+	inline constexpr bool ShouldAbortPendingGpuDrawsOnRestore(bool isLiveNetSession) noexcept
+	{
+		return !isLiveNetSession;
 	}
 
 	// ---- Gameplay-Only Rollback (Layer A: BaseSnapshot + per-match engage/disengage) ----

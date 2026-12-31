@@ -733,6 +733,10 @@ private:
         uint64_t last_ping_tx_us = 0;
         uint64_t last_input_tx_us = 0;
         uint64_t last_adv_ack_tx_us = 0;
+        uint16_t wall_pressure_frames = 0;
+        int32_t wall_ref_frame = -1;
+        int32_t wall_ref_gap = 0;
+        float wall_ref_ahead = 0.0f;
 
         int32_t rx_loss_highest_frame = -1;
         int32_t rx_loss_scored_frame = -1;

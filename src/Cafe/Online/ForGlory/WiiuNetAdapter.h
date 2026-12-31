@@ -1141,9 +1141,11 @@ namespace Rollback
 
 	// Decides whether PaceAndSampleSubframe should pre-pay a pending rollback immediately.
 	// - In 2P matches (numPlayers <= 2), there is only one remote peer and wiiunet applies
-	//   redundant frame bundles atomically per packet, so sleeping away sleep slack before
-	//   starting a multi-frame resim has zero cross-peer coalescing benefit and causes avoidable
-	//   prepaid overruns: start immediately whenever remUs > 500 us.
+	//   redundant frame bundles atomically per packet. Once LatteThread has finished publishing
+	//   live Frame N-1 (!prevLiveGpuSwapPending), start immediately whenever remUs > 500 us to
+	//   use 100% of remaining sleep slack. While LatteThread is STILL drawing live Frame N-1
+	//   (prevLiveGpuSwapPending == true), wait until remUs <= leadUs so Frame N-1 finishes and
+	//   presents cleanly with zero GPU drain spin and extra packet coalescing.
 	// - In 3P-8P matches, account for both fixed restore + per-frame resim cost and measured
 	//   emaBurstMs (up to 15.5 ms) so multi-frame resims finish before the live frame deadline
 	//   while keeping brief coalescing slack on small 1-frame rollbacks.
@@ -1152,12 +1154,13 @@ namespace Rollback
 	                                         uint64_t remUs,
 	                                         double emaResimUs,
 	                                         double emaBurstMs,
-	                                         uint64_t& outWakeLeadUs) noexcept
+	                                         uint64_t& outWakeLeadUs,
+	                                         bool prevLiveGpuSwapPending = false) noexcept
 	{
 		outWakeLeadUs = 0ull;
 		if (pendingRollbackFrames <= 0 || remUs <= 500ull)
 			return false;
-		if (numPlayers <= 2)
+		if (numPlayers <= 2 && !prevLiveGpuSwapPending)
 		{
 			outWakeLeadUs = remUs;
 			return true;
@@ -1760,6 +1763,7 @@ namespace Rollback
 		bool IsEarlyHookArmed() const noexcept { return m_earlyHookArmed.load(std::memory_order_acquire); }
 		bool IsPrepaidRollbackPending() const noexcept { return m_prepaidRollbackPending.load(std::memory_order_acquire); }
 		bool HasPendingPrepaidLiveWait() const noexcept { return m_prepaidResimActive && m_pendingLiveDueUs > 0u; }
+		int64_t LastPaceThrottleSlackNs() const noexcept { return static_cast<int64_t>(m_lastPaceThrottleSlackUs) * 1000LL; }
 		void ArmDeferredLocalInput(uint64_t targetFrame, uint64_t dueUs) noexcept;
 		bool IsDeferredLocalInputArmed() const noexcept { return m_deferredLocal.armed; }
 		bool HasCapturedDeferredLocalInput() const noexcept { return m_deferredLocal.armed && m_deferredLocal.captured; }
@@ -2043,6 +2047,7 @@ namespace Rollback
 
 		uint64_t m_nextFrameWallUs = 0u;
 		uint64_t m_lastLiveFrameStartUs = 0u;
+		uint64_t m_lastPaceThrottleSlackUs = 0u;
 		uint64_t m_prevFrameNominalPeriodUs = 16683ull;
 		bool m_prevFrameHadSchedule = false;
 		bool m_prevFrameRollbackOrStall = false;

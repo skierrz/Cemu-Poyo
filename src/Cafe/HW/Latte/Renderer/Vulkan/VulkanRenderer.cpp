@@ -2527,6 +2527,7 @@ struct VulkanRenderer::DecoupledPresentState
 		bool hasRenderFence = false;
 		bool renderFenceInFlight = false;
 		int64_t frameDueNs = 0;
+		int64_t cpuThrottleSlackNs = 0;
 	};
 
 	VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
@@ -2583,6 +2584,7 @@ struct VulkanRenderer::DecoupledPresentState
 		s.hasRenderFence = false;
 		s.renderFenceInFlight = false;
 		s.frameDueNs = 0;
+		s.cpuThrottleSlackNs = 0;
 	}
 
 	bool CreateSlot(VulkanRenderer& renderer, Slot& s, VkExtent2D ext)
@@ -2675,6 +2677,7 @@ struct VulkanRenderer::DecoupledPresentState
 		s.hasRenderFence = false;
 		s.renderFenceInFlight = false;
 		s.frameDueNs = 0;
+		s.cpuThrottleSlackNs = 0;
 		return true;
 	}
 };
@@ -2910,20 +2913,28 @@ void VulkanRenderer::PublishOffscreenSlot()
 	const size_t currentFrameCmdBufferID = GetCurrentCommandBufferId();
 	SubmitCommandBuffer();
 
-	// When PresentHold is active during live rollback, record a per-slot GPU completion
+	// Always pop the per-presented-frame timing entry in strict FIFO order while rollback is
+	// active so Frame N always receives Frame N's exact due timestamp and CPU throttle slack
+	// (never corrupted by PPCThread writing Frame N+1's future due time on an early prepaid wake).
+	const bool rollbackActiveNow = Rollback::IsActive();
+	Rollback::PresentedFrameTiming poppedTiming{};
+	const bool hasPoppedTiming = rollbackActiveNow && Rollback::PopPresentedFrameTiming(poppedTiming);
+
+	// When opt-in PresentHold is active during live rollback, record a per-slot GPU completion
 	// fence (0-submit fence signal happens-after the SubmitCommandBuffer above) so
 	// vkPresentThread measures true current-frame GPU completion without blocking LatteThread
 	// or touching LatteThread-owned command buffer sync state. Zero overhead when OFF/bypassed.
 	bool slotFenceArmed = false;
 	int64_t slotFrameDueNs = 0;
+	int64_t slotCpuSlackNs = 0;
 	if (!st.nullPresent && slot.renderDoneFence != VK_NULL_HANDLE && m_mainSwapchainInfo)
 	{
 		const auto phPol = cafe::host::PresentHold::resolve_live_cemu_policy(
-			Rollback::IsActive(),
+			rollbackActiveNow,
 			false,
 			m_mainSwapchainInfo->m_presentMode == VK_PRESENT_MODE_FIFO_KHR,
 			GetConfig().present_hold_ms.GetValue());
-		if (phPol.enabled)
+		if (phPol.enabled && hasPoppedTiming && poppedTiming.frameDueNs > 0)
 		{
 			// Non-blocking readiness check: never stall LatteThread and never violate
 			// VUID-vkResetFences-pFences-01123 by resetting an unsignaled in-flight fence.
@@ -2946,7 +2957,8 @@ void VulkanRenderer::PublishOffscreenSlot()
 				{
 					slot.renderFenceInFlight = true;
 					slotFenceArmed = true;
-					slotFrameDueNs = Rollback::GetCurrentFrameDueNs();
+					slotFrameDueNs = poppedTiming.frameDueNs;
+					slotCpuSlackNs = poppedTiming.cpuThrottleSlackNs;
 				}
 			}
 		}
@@ -2961,6 +2973,7 @@ void VulkanRenderer::PublishOffscreenSlot()
 		slot.hasDefinedImage = false;
 		slot.hasRenderFence = slotFenceArmed;
 		slot.frameDueNs = slotFrameDueNs;
+		slot.cpuThrottleSlackNs = slotCpuSlackNs;
 		st.latestSlot = st.drawingSlot;
 		st.latestReadyAtomic.store(st.latestSlot != -1, std::memory_order_release);
 		st.drawingSlot = -1;
@@ -3078,6 +3091,7 @@ void VulkanRenderer::DecoupledPresentThreadLoop()
 		VkExtent2D srcExtent{};
 		VkFence srcRenderFence = VK_NULL_HANDLE;
 		int64_t srcFrameDueNs = 0;
+		int64_t srcCpuSlackNs = 0;
 		uint64_t curPublishedSeq = 0;
 		{
 			std::unique_lock<std::mutex> lock(st.stateMutex);
@@ -3095,6 +3109,7 @@ void VulkanRenderer::DecoupledPresentThreadLoop()
 				? st.slots[st.presentingSlot].renderDoneFence
 				: VK_NULL_HANDLE;
 			srcFrameDueNs = st.slots[st.presentingSlot].frameDueNs;
+			srcCpuSlackNs = st.slots[st.presentingSlot].cpuThrottleSlackNs;
 		}
 		const uint64_t skippedDelta = (prevPresentedSeq > 0 && curPublishedSeq > prevPresentedSeq)
 			? (curPublishedSeq - prevPresentedSeq)
@@ -3163,7 +3178,9 @@ void VulkanRenderer::DecoupledPresentThreadLoop()
 					smoothedHoldNs,
 					holdPrimed,
 					qDepth,
-					phPol.cap_ns);
+					phPol.cap_ns,
+					cafe::host::PresentHold::kStallRejectNs,
+					srcCpuSlackNs);
 				if (sleepNs > 0)
 				{
 					const int64_t wakeNs = nowNs + sleepNs;

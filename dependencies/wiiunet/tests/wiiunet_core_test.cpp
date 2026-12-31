@@ -6072,6 +6072,202 @@ void test_v0331_nat_p1_cgnat_qos_and_warm_standby() {
     std::printf("[PASS] test_v0331_nat_p1_cgnat_qos_and_warm_standby\n");
 }
 
+void test_v0332_wall_pressure_escape_and_catchup_window() {
+    auto make_pad = [](int32_t f, int slot) -> InputBlob {
+        InputBlob b{};
+        b.data[0] = static_cast<uint8_t>((f * 5 + slot * 13) & 0xFF);
+        b.data[1] = static_cast<uint8_t>(((f >> 1) ^ (slot * 29)) & 0xFF);
+        return b;
+    };
+
+    // Part A: Sustained rollback-wall pressure escape valve (report #440/#441/#442 regression).
+    // 2P match (40ms RTT, delay=1, max_rollback=8) where P1 suffers a 95ms (~5.7f) OS hitch at
+    // frame 160 and is locked to 59.94 Hz (e.g. VSync=1, cannot run >60 FPS discrete catch-up).
+    // P0 MUST engage the gentle wall-guard ramp (> +83 us/f and strictly <= +417 us/f = -2.5%,
+    // keeping speed > 0.975x so zero audio slow-pace pitch drop and zero peer_follow frames),
+    // shedding its dangerous +4.0f wall lead quickly so subsequent 25ms jitter causes 0 stalls!
+    {
+        constexpr uint64_t kBaseUs = 16683ull;
+        std::array<RollbackSession, 2> sess;
+        for (int i = 0; i < 2; ++i) {
+            SessionConfig sc{};
+            sc.session_id = 0x03330001u;
+            sc.num_players = 2;
+            sc.local_slot = i;
+            sc.local_delay = 1;
+            sc.max_rollback = 8;
+            sc.input_size = 8;
+            sc.enable_time_sync = true;
+            sc.enable_peer_follow = true;
+            sc.disconnect_timeout_us = 10'000'000ull;
+            sess[static_cast<size_t>(i)].reset(sc);
+        }
+
+        struct Pkt {
+            uint64_t at;
+            int from;
+            int to;
+            uint16_t len;
+            std::array<uint8_t, kMaxDatagramBytes> data{};
+        };
+        std::vector<Pkt> q;
+        uint32_t rng = 0x3320BEEFu;
+        auto next_u32 = [&]() {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            return rng;
+        };
+        auto flush = [&](int src, uint64_t now) {
+            sess[static_cast<size_t>(src)].drain_outgoing([&](int dst, const uint8_t* data, size_t len) {
+                uint64_t ow = 20'000ull; // 40ms RTT
+                // Inject 25ms jitter after t=6.5s (3.5s after P1's hitch) to test stall wall margin!
+                if (now >= 6'500'000ull && now <= 9'500'000ull) {
+                    ow += (next_u32() % 25'000ull);
+                }
+                Pkt p{};
+                p.at = now + ow;
+                p.from = src;
+                p.to = dst;
+                p.len = static_cast<uint16_t>(len);
+                std::memcpy(p.data.data(), data, len);
+                q.push_back(p);
+            });
+        };
+        auto deliver = [&](int dst, uint64_t now) {
+            size_t wr = 0u;
+            for (size_t i = 0u; i < q.size(); ++i) {
+                if (q[i].to == dst && q[i].at <= now) {
+                    sess[static_cast<size_t>(dst)].on_packet_received(
+                        std::span<const uint8_t>(q[i].data.data(), q[i].len), now, q[i].from);
+                } else {
+                    if (wr != i) q[wr] = q[i];
+                    ++wr;
+                }
+            }
+            q.resize(wr);
+        };
+
+        for (uint64_t t = 0ull; t <= 450'000ull; t += 5'000ull) {
+            for (int i = 0; i < 2; ++i) {
+                deliver(i, t);
+                sess[static_cast<size_t>(i)].tick_network(t);
+                flush(i, t);
+            }
+        }
+
+        uint64_t next_due[2] = {500'000ull, 500'000ull};
+        bool injected_hitch = false;
+        int32_t max_p0_delta = 0;
+        uint64_t p0_stalls_during_jitter = 0u;
+        float p0_ahead_at_6_5s = 99.0f;
+        bool captured_6_5s = false;
+
+        for (uint64_t now = 500'000ull; now <= 10'000'000ull; now += 1'000ull) {
+            for (int i = 0; i < 2; ++i) {
+                deliver(i, now);
+                sess[static_cast<size_t>(i)].tick_network(now);
+                flush(i, now);
+                if (now >= next_due[i]) {
+                    auto& s = sess[static_cast<size_t>(i)];
+                    const int32_t cf = s.current_frame();
+                    s.submit_local_input(make_pad(cf, i), now);
+                    flush(i, now);
+                    const StepPlan plan = s.plan_step(now, true);
+                    flush(i, now);
+                    if (!plan.stalled && !plan.need_rollback) {
+                        s.note_local_frame_timing(false, now);
+                    }
+                    if (i == 0 && !captured_6_5s && now >= 7'500'000ull) {
+                        captured_6_5s = true;
+                        p0_ahead_at_6_5s = s.frames_ahead();
+                    }
+                    if (plan.stalled) {
+                        if (i == 0 && now >= 6'500'000ull) ++p0_stalls_during_jitter;
+                        next_due[i] = now + 2'000ull;
+                    } else if (i == 1 && !injected_hitch && cf >= 160) {
+                        injected_hitch = true;
+                        next_due[i] = now + 95'000ull; // 95ms (~5.7f) hitch on VSync-locked P1
+                    } else {
+                        const int hard_stall = s.recommended_hard_sync_stall_frames();
+                        const int32_t dp = s.recommended_pace_delta_us();
+                        if (i == 0 && cf > 120) {
+                            max_p0_delta = std::max(max_p0_delta, dp);
+                        }
+                        if (hard_stall > 0) {
+                            next_due[i] = now + kBaseUs * static_cast<uint64_t>(1 + hard_stall);
+                        } else if (i == 1) {
+                            // Simulate VSync=1 (60 Hz floor): P1 cannot run faster than kBaseUs!
+                            next_due[i] = now + kBaseUs;
+                        } else {
+                            next_due[i] = now + static_cast<uint64_t>(std::max<int64_t>(1000ll, static_cast<int64_t>(kBaseUs) + dp));
+                        }
+                    }
+                }
+            }
+        }
+        std::printf("  [v0332-wall-guard] maxP0Delta=%d aheadAt7.5s=%.2f jitterStalls=%llu\n",
+                    max_p0_delta, static_cast<double>(p0_ahead_at_6_5s),
+                    static_cast<unsigned long long>(p0_stalls_during_jitter));
+        // Gentle wall-guard MUST engage (> 83 us/f) yet stay strictly <= +417 us/f (-2.5%, zero pitch drop).
+        CHECK(max_p0_delta > 83);
+        CHECK(max_p0_delta <= 417);
+        // After P1's 95ms (~5.7f) hitch, P0 MUST shed lead down to the ~2.25f wall-guard floor
+        // (vs staying saturated at 4.00f on v0.3.32) with 0 stalls under subsequent 25ms jitter.
+        CHECK(p0_ahead_at_6_5s <= 2.35f);
+        CHECK(p0_stalls_during_jitter == 0u);
+        CHECK(!sess[0].following_peer());
+        CHECK(!sess[0].desync_info().detected && !sess[1].desync_info().detected);
+    }
+
+    // Part B: consume_discrete_catchup_frame() must NOT miss its 30-frame evaluation window
+    // when an exact multiple of 30 (e.g. frame 150) is skipped by a stall or prepaid re-entry.
+    {
+        SessionConfig sc{};
+        sc.session_id = 0x03330002u;
+        sc.num_players = 2;
+        sc.local_slot = 0;
+        sc.local_delay = 2;
+        sc.max_rollback = 8;
+        sc.input_size = 8;
+        sc.enable_time_sync = true;
+        sc.enable_peer_follow = true;
+        sc.disconnect_timeout_us = 0;
+        RollbackSession s(sc);
+
+        for (int f = 0; f <= 151; ++f) {
+            const uint64_t now = 1'000'000ull + static_cast<uint64_t>(f) * 16683ull;
+            s.submit_local_input(make_pad(f, 0), now);
+            WirePacket in{};
+            in.type = PacketType::kInput;
+            in.session_id = sc.session_id;
+            in.sender_slot = 1;
+            in.peer_behind_known = true;
+            in.peer_behind = false;
+            in.latest_frame = (f >= 125) ? (f + 4) : f;
+            in.ack_frame = f;
+            in.remote_adv_q8 = (f >= 125) ? static_cast<int16_t>(5 * 256) : 0;
+            in.input_count = (f >= 125) ? 5u : 1u;
+            for (int j = 0; j < static_cast<int>(in.input_count); ++j) {
+                in.inputs[static_cast<size_t>(j)] = make_pad(in.latest_frame - static_cast<int>(in.input_count) + 1 + j, 1);
+            }
+            std::array<uint8_t, kMaxDatagramBytes> buf{};
+            size_t len = 0u;
+            CHECK(encode_wire_packet(in, buf, len, 8));
+            s.on_packet_received(std::span<const uint8_t>(buf.data(), len), now, 1);
+            (void)s.plan_step(now, true);
+            s.drain_outgoing([](int, const uint8_t*, size_t) {});
+        }
+        // Notice we intentionally did NOT call consume_discrete_catchup_frame() at frame 150!
+        // At frame 152 (not % 30 == 0), ahead < -2.0f MUST still arm & fire immediately.
+        CHECK(s.current_frame() == 152);
+        CHECK(s.frames_ahead() < -2.0f);
+        CHECK(s.consume_discrete_catchup_frame());
+    }
+
+    std::printf("[PASS] test_v0332_wall_pressure_escape_and_catchup_window\n");
+}
+
 int main() {
     test_zero_alloc_hot_path();
     test_smash4_9b_parity_and_spring_return();
@@ -6099,9 +6295,10 @@ int main() {
     test_mid_game_live_delay_switching_2p_and_4p();
     test_paced_asymmetric_live_delay_switch_and_hitch_recovery();
     test_v0331_nat_p1_cgnat_qos_and_warm_standby();
+    test_v0332_wall_pressure_escape_and_catchup_window();
 
     if (g_failures == 0) {
-        std::printf("[PASS] wiiunet_core_test: all 26 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms+JpPppoeStride+VanillaDigitalClick+BrawlOnlineNatP0P1+3PSlowPeerJitterCutover+Smash4Hpad3Stage+EarlyInputDelayJudge+Bug420AsymFailover+Bug421LagPacing+LiveDelay2P4P+AsymDelayHitchRecovery)\n");
+        std::printf("[PASS] wiiunet_core_test: all 27 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms+JpPppoeStride+VanillaDigitalClick+BrawlOnlineNatP0P1+3PSlowPeerJitterCutover+Smash4Hpad3Stage+EarlyInputDelayJudge+Bug420AsymFailover+Bug421LagPacing+LiveDelay2P4P+AsymDelayHitchRecovery+V0332WallGuardCatchup)\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] wiiunet_core_test: %d failure(s)\n", g_failures);

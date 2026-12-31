@@ -1213,6 +1213,7 @@ namespace Rollback
 			m_emaResimUs = 1500.0;
 			m_nextFrameWallUs = nowUs;
 			m_lastLiveFrameStartUs = nowUs;
+			m_lastPaceThrottleSlackUs = 0u;
 			m_prevFrameNominalPeriodUs = m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683ull;
 			m_prevFrameHadSchedule = false;
 			m_prevFrameRollbackOrStall = false;
@@ -2290,6 +2291,7 @@ namespace Rollback
 			m_prevFrameHadSchedule = false;
 			m_holdRxActive = false;
 			m_deferredLocal.Clear();
+			m_lastPaceThrottleSlackUs = 0u;
 			PollNetwork(NowUs(), /*holdRx=*/false);
 			Rollback::SetCurrentFrameDueNs(0LL);
 			return;
@@ -2365,6 +2367,8 @@ namespace Rollback
 			m_prevFrameRollbackOrStall = ShouldExcludePrepaidFromOwnLate(rec.overran, executedPrepaidFrames);
 			m_liveFrameInheritedOverrun = false;
 			m_holdRxActive = false;
+			if (rec.overran)
+				m_lastPaceThrottleSlackUs = 0u;
 			allowPrepaidRollback = !isDisconnected && !rec.overran &&
 			                       !m_deferredLocal.captured && (m_prepaidFlushesThisFrame < 2u);
 		}
@@ -2375,6 +2379,7 @@ namespace Rollback
 			// so slow PCs set local_behind_ + fps_hint and peers engage smooth peer_follow.
 			m_prepaidFlushesThisFrame = 0u;
 			m_deferredLocal.Clear();
+			m_lastPaceThrottleSlackUs = 0u;
 			const uint64_t nowEntryUs = NowUs();
 			int hardStallFrames = 0;
 			bool discreteCatchup = false;
@@ -2447,6 +2452,7 @@ namespace Rollback
 					PollNetwork(now, /*holdRx=*/false);
 				m_nextFrameWallUs = now;
 				m_lastLiveFrameStartUs = now;
+				m_lastPaceThrottleSlackUs = 0u;
 				m_prevFrameHadSchedule = false;
 				m_prevFrameRollbackOrStall = true;
 				m_liveFrameInheritedOverrun = false;
@@ -2516,15 +2522,17 @@ namespace Rollback
 					}
 
 					// PacedSleepLead: pre-pay pending rollback restore + resims inside the frame
-					// sleep slack instead of spiking the live frame deadline. In 2P matches there
-					// is no second remote peer to coalesce with, so trigger immediately to use
-					// 100% of available sleep slack; in 3P-8P use burst-aware lead up to 15.5 ms.
+					// sleep slack instead of spiking the live frame deadline. In 2P matches once
+					// LatteThread has finished publishing live Frame N-1, trigger immediately to
+					// use 100% of remaining sleep slack; while Frame N-1 is still drawing (or in
+					// 3P-8P), use burst-aware lead up to 15.5 ms so Frame N-1 renders cleanly.
 					if (allowPrepaidRollback && !m_holdRxActive && remUs > 500ull)
 					{
 						const int32_t pendingRb = m_session.pending_rollback_frames();
+						const bool prevGpuSwapPending = Rollback::HasPendingLiveFrameGpuSwap();
 						uint64_t leadUs = 0ull;
 						if (ResolvePrepaidRollbackWakeUs(
-						        m_cfg.numPlayers, pendingRb, remUs, m_emaResimUs, m_emaBurstMs, leadUs))
+						        m_cfg.numPlayers, pendingRb, remUs, m_emaResimUs, m_emaBurstMs, leadUs, prevGpuSwapPending))
 						{
 							++m_prepaidFlushesThisFrame;
 							m_prepaidRollbackPending.store(true, std::memory_order_release);
@@ -2572,6 +2580,9 @@ namespace Rollback
 					HighResPacingTimer::kDefaultPacingSpinTailUs,
 					&m_stopRequested);
 			}
+			const uint64_t afterWaitUs = NowUs();
+			if (afterWaitUs > waitNow)
+				m_lastPaceThrottleSlackUs += (afterWaitUs - waitNow);
 		}
 		{
 			std::lock_guard ioLk(m_ioMtx);
@@ -3182,6 +3193,7 @@ namespace Rollback
 			m_perf.Reset();
 			m_nextFrameWallUs = nowUs;
 			m_lastLiveFrameStartUs = nowUs;
+			m_lastPaceThrottleSlackUs = 0u;
 			m_prevFrameNominalPeriodUs = m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683ull;
 			m_prevFrameHadSchedule = false;
 			m_prevFrameRollbackOrStall = false;
@@ -3634,6 +3646,7 @@ namespace Rollback
 			std::lock_guard ioLk(m_ioMtx);
 			m_nextFrameWallUs = nowUs;
 			m_lastLiveFrameStartUs = nowUs;
+			m_lastPaceThrottleSlackUs = 0u;
 			m_prevFrameNominalPeriodUs = m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683ull;
 			m_prevFrameHadSchedule = false;
 			m_prevFrameRollbackOrStall = false;

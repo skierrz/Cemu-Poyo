@@ -856,7 +856,12 @@ std::optional<glm::ivec2> InputManager::get_right_down_mouse_info(bool* is_pad)
 void InputManager::update_thread()
 {
 	SetThreadName("Input_update");
-	InputPollPacer pacer{};
+	// Default to standard waitable timer (125 Hz / 8 ms) so normal gameplay avoids 1000 Hz
+	// high-resolution kernel timer overhead and InputManager::m_mutex contention. Switch
+	// lazily to 1000 Hz CREATE_WAITABLE_TIMER_HIGH_RESOLUTION only when opt-in self-test
+	// hook is armed (real online 1000 Hz mapped polling runs on RollbackNet::m_mappedSampler).
+	bool highResModeActive = (g_inputManagerSelfTestPollHook.load(std::memory_order_acquire) != nullptr);
+	InputPollPacer pacer(highResModeActive ? InputPollTimerMode::Auto : InputPollTimerMode::ForceStandardWaitable);
 	{
 		std::lock_guard pacerLk(m_update_pacer_mtx);
 		m_update_pacer = &pacer;
@@ -874,10 +879,22 @@ void InputManager::update_thread()
 	} pacerGuard{ this };
 
 	InputPollCadence cadence{};
-	cadence.Reset(InputPollPacer::SteadyNowUs());
+	const uint64_t initPeriodUs = InputPollCadence::ResolveUpdateThreadPeriodUs(highResModeActive, /*hasActivePad=*/true);
+	cadence.Reset(InputPollPacer::SteadyNowUs(), initPeriodUs, InputPollCadence::kDefaultIdlePerBusy,
+	              highResModeActive ? InputPollCadence::kDefaultIdleBackoffUs : InputPollCadence::kIdleUpdatePeriodUs);
 	while (!m_update_thread_shutdown.load(std::memory_order::acquire))
 	{
+		const auto selfTestHook = g_inputManagerSelfTestPollHook.load(std::memory_order_acquire);
+		const bool wantHighRes = (selfTestHook != nullptr);
 		const uint64_t startUs = InputPollPacer::SteadyNowUs();
+		if (wantHighRes != highResModeActive) [[unlikely]]
+		{
+			highResModeActive = wantHighRes;
+			pacer.Reconfigure(highResModeActive ? InputPollTimerMode::Auto : InputPollTimerMode::ForceStandardWaitable);
+			const uint64_t newPeriodUs = InputPollCadence::ResolveUpdateThreadPeriodUs(highResModeActive, /*hasActivePad=*/true);
+			cadence.Reset(startUs, newPeriodUs, InputPollCadence::kDefaultIdlePerBusy,
+			              highResModeActive ? InputPollCadence::kDefaultIdleBackoffUs : InputPollCadence::kIdleUpdatePeriodUs);
+		}
 		cadence.OnPollStart(startUs);
 
 		bool hadActivePad = false;
@@ -902,7 +919,7 @@ void InputManager::update_thread()
 			}
 		}
 
-		if (const auto selfTestHook = g_inputManagerSelfTestPollHook.load(std::memory_order_acquire)) [[unlikely]]
+		if (selfTestHook) [[unlikely]]
 		{
 			if (selfTestHook(startUs))
 				hadActivePad = true;

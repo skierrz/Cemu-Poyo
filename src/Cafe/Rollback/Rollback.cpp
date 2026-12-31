@@ -471,6 +471,8 @@ namespace Rollback
 		std::atomic<bool> g_boundaryShuttingDown{ false };
 		uint64_t g_harnessStepFrames = 0;
 		uint64_t g_prevRenderedHostMarker = 0;
+		int64_t g_activeLiveFrameDueNs = 0LL;
+		int64_t g_activeLiveCpuThrottleSlackNs = 0LL;
 
 		CowTracker g_cow;
 		BaseRamSnapshot g_baseRam;
@@ -1340,7 +1342,7 @@ namespace Rollback
 			}
 		}
 
-		bool RestoreToFrame(uint64_t targetSimFrame, int32_t& coreIndexOut, bool liveCleanHint = true)
+		bool RestoreToFrame(uint64_t targetSimFrame, int32_t& coreIndexOut, bool liveCleanHint = true, bool abortPendingDraws = true)
 		{
 			if (g_history.empty())
 				return false;
@@ -1357,16 +1359,20 @@ namespace Rollback
 				return false;
 
 			// Ensure async GPU execution is fully idle before rewinding guest RAM.
-			// Abort remaining unexecuted draws/present of the abandoned frame so LatteThread drains immediately.
+			// During live paced online netplay (abortPendingDraws == false), let LatteThread
+			// finish drawing & swapping the already-committed live frame N-1 instead of aborting
+			// IT_HLE_TRIGGER_SCANBUFFER_SWAP mid-flight (which drops 1-in-3 frames during prepaid
+			// rollbacks). Unpaced offline fuzz/test/seek paths may still abort abandoned draws.
 			// If a GPU->guest-RAM write occurred before or during the drain (e.g. occlusion query / readback),
 			// it may have mutated an already-hot page after the latest snapshot without triggering a CoW fault,
 			// so force a full hot-page restore instead of the liveClean fast path.
 			const bool gpuWroteBeforeDrain = TCL::Rollback_ConsumeFrameHasGpuGuestWrite();
 			const uint64_t tgpu0 = NowNs();
-			TCL::Rollback_WaitGpuIdle(true);
+			TCL::Rollback_WaitGpuIdle(abortPendingDraws);
 			const double preRestoreGpuMs = static_cast<double>(NowNs() - tgpu0) / 1e6;
 			const bool gpuWroteDuringDrain = TCL::Rollback_ConsumeFrameHasGpuGuestWrite();
 			g_prevRenderedHostMarker = 0;
+			ResetLiveFrameGpuSwapTracking();
 
 			// Quiesce any in-flight host IOSU async IPC and advance snapshot epoch so late
 			// pre-restore replies cannot write into rewound guest RAM or trip IPCDriver asserts.
@@ -2367,6 +2373,10 @@ namespace Rollback
 		g_lastMatchRamHashAtomic.store(0, std::memory_order_release);
 		ResetNonGcPadMonotonicHistory();
 		SetCurrentFrameDueNs(0LL);
+		ResetPresentedFrameTimings();
+		ResetLiveFrameGpuSwapTracking();
+		g_activeLiveFrameDueNs = 0LL;
+		g_activeLiveCpuThrottleSlackNs = 0LL;
 		ResetDelayedLocalMappedVpadHold();
 		nsyshid::GameCubeAdapterDevice::StopAllHostRumble();
 		if (auto c = InputManager::instance().get_vpad_controller(0))
@@ -2677,6 +2687,10 @@ namespace Rollback
 		g_net.StopSession(preserveTransport);
 		ResetNonGcPadMonotonicHistory();
 		SetCurrentFrameDueNs(0LL);
+		ResetPresentedFrameTimings();
+		ResetLiveFrameGpuSwapTracking();
+		g_activeLiveFrameDueNs = 0LL;
+		g_activeLiveCpuThrottleSlackNs = 0LL;
 		ResetDelayedLocalMappedVpadHold();
 		nsyshid::GameCubeAdapterDevice::StopAllHostRumble();
 		if (auto c = InputManager::instance().get_vpad_controller(0))
@@ -4271,6 +4285,15 @@ namespace Rollback
 					boundaryEnterNs, completedCowSaveNs, completedWasResim, burstContinuing, presentedWallNs);
 			}
 
+			// Publish Frame N's exact due anchor & CPU throttle slack into the FIFO queue BEFORE
+			// PaceAndSampleSubframe() updates g_currentFrameDueNs for Frame N+1, and mark Frame N's
+			// live GPU swap pending until LatteThread completes SwapBuffers().
+			if (g_hasActiveNetOp && !completedWasResim)
+			{
+				PushPresentedFrameTiming(g_activeLiveFrameDueNs, g_activeLiveCpuThrottleSlackNs);
+				MarkLiveFrameGpuSwapped();
+			}
+
 			// Continue executing remaining ops in the current GekkoNet/WiiuNet rollback burst, if any.
 			if (g_netOpCursor + 1 < g_netOps.size())
 			{
@@ -4307,6 +4330,11 @@ namespace Rollback
 						NotifyHostAudioRollbackBurst(depth);
 					else
 						NotifyHostAudioDiscontinuity(depth);
+				}
+				if (!stillResim)
+				{
+					g_activeLiveFrameDueNs = GetCurrentFrameDueNs();
+					g_activeLiveCpuThrottleSlackNs = g_net.LastPaceThrottleSlackNs();
 				}
 				OnlinePlugin::OnRollbackFrameBegin(g_activeNetOp.frame, stillResim);
 				return;
@@ -4362,7 +4390,11 @@ namespace Rollback
 			auto onLoad = [&](int32_t frame) -> bool {
 				didLoad = true;
 				const uint64_t tLoad0 = perfArmedNow ? NowNs() : 0ull;
-				const bool ok = RestoreToFrame(static_cast<uint64_t>(static_cast<int64_t>(frame)), coreIndex, true);
+				const bool ok = RestoreToFrame(
+					static_cast<uint64_t>(static_cast<int64_t>(frame)),
+					coreIndex,
+					true,
+					ShouldAbortPendingGpuDrawsOnRestore(/*isLiveNetSession=*/true));
 				if (ok && tLoad0 != 0ull)
 					g_matchPerf.RecordRollbackRestore(NowNs() - tLoad0);
 				return ok;
@@ -4447,6 +4479,11 @@ namespace Rollback
 						NotifyHostAudioRollbackBurst(depth);
 					else
 						NotifyHostAudioDiscontinuity(depth);
+				}
+				if (!isResim)
+				{
+					g_activeLiveFrameDueNs = GetCurrentFrameDueNs();
+					g_activeLiveCpuThrottleSlackNs = g_net.LastPaceThrottleSlackNs();
 				}
 				OnlinePlugin::OnRollbackFrameBegin(g_activeNetOp.frame, isResim);
 			}
