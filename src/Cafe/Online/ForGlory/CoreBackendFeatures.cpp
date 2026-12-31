@@ -3283,8 +3283,11 @@ namespace ForGloryOnline::CoreBackend
 		std::vector<std::pair<std::string, std::string>> headers;
 		{
 			std::lock_guard lk(Detail::g_mtx);
-			if (!Detail::g_initialized || Detail::g_officialRulesetsFetchInFlight)
+			if (!Detail::g_initialized || Detail::g_offlineOnlyLaunch || Detail::g_trainingModpackLaunch ||
+			    ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess() || Detail::g_officialRulesetsFetchInFlight)
+			{
 				return;
+			}
 			const std::string baseUrl = Detail::ResolveRankedApiBaseUrlLocked();
 			if (baseUrl.empty())
 				return;
@@ -3373,8 +3376,11 @@ namespace ForGloryOnline::CoreBackend
 		std::vector<std::pair<std::string, std::string>> headers;
 		{
 			std::lock_guard lk(Detail::g_mtx);
-			if (!Detail::g_initialized || Detail::g_serverStatusFetchInFlight)
+			if (!Detail::g_initialized || Detail::g_offlineOnlyLaunch || Detail::g_trainingModpackLaunch ||
+			    ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess() || Detail::g_serverStatusFetchInFlight)
+			{
 				return;
+			}
 			const uint64_t nowMs = Detail::MonotonicNowMs();
 			if (!force && Detail::g_serverStatusPollClock.fetchedMs != 0u &&
 			    nowMs >= Detail::g_serverStatusPollClock.fetchedMs &&

@@ -607,6 +607,11 @@ namespace ForGloryOnline::CoreBackend
 			g_lastIpcPollMs = now;
 			PollInputDelayIpcLocked(force);
 			PollMusicOffIpcLocked(force);
+			if (g_offlineOnlyLaunch || g_trainingModpackLaunch ||
+			    ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+			{
+				return;
+			}
 			(void)g_searchGames.reload_if_due(now);
 
 			std::error_code ec;

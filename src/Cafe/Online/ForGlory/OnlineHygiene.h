@@ -3038,13 +3038,47 @@ namespace ForGloryOnline::Hygiene
 		return raw != nullptr && raw[0] != '\0' && !IsExplicitlyFalseEnvValue(raw);
 	}
 
+	inline constexpr bool IsTrainingModpackLaunchEnv(
+		bool cliTrainingModpack,
+		const char* envTrainingModpack) noexcept
+	{
+		return cliTrainingModpack || IsTruthyEnvValue(envTrainingModpack);
+	}
+
+	inline std::atomic<bool>& TrainingModpackCliFlagStorage() noexcept
+	{
+		static std::atomic<bool> flag{ false };
+		return flag;
+	}
+
+	inline void SetTrainingModpackCliFlag(bool enabled) noexcept
+	{
+		TrainingModpackCliFlagStorage().store(enabled, std::memory_order_release);
+	}
+
+	inline bool IsTrainingModpackCliFlagSet() noexcept
+	{
+		return TrainingModpackCliFlagStorage().load(std::memory_order_acquire);
+	}
+
+	inline bool IsTrainingModpackActiveFromProcess() noexcept
+	{
+		return IsTrainingModpackLaunchEnv(
+			IsTrainingModpackCliFlagSet(),
+			std::getenv("FORGLORY_OFFLINE_TRAINING_MODPACK"));
+	}
+
 	inline constexpr bool ShouldPinOnlineConsoleLanguageToEnglish(
 		bool isForGloryEnabled,
 		bool isReplayOrSpectate,
 		const char* envForGloryOnline,
 		const char* envForGloryMatchmaking,
-		const char* envForGloryBootToOnline) noexcept
+		const char* envForGloryBootToOnline,
+		bool cliTrainingModpack = false,
+		const char* envTrainingModpack = nullptr) noexcept
 	{
+		if (IsTrainingModpackLaunchEnv(cliTrainingModpack, envTrainingModpack))
+			return false;
 		if (!isForGloryEnabled)
 			return false;
 		if (isReplayOrSpectate)
@@ -3057,8 +3091,12 @@ namespace ForGloryOnline::Hygiene
 		return true;
 	}
 
-	// True when the launcher or user explicitly launched Cemu in strict offline-only mode
-	// (FORGLORY_ONLINE=0 with matchmaking and boot-to-online disabled and not replay/spectate).
+	// True when launched in fail-closed offline-only mode:
+	//   1. Highest precedence: --training-modpack CLI flag or truthy FORGLORY_OFFLINE_TRAINING_MODPACK
+	//      UNCONDITIONALLY forces offline-only regardless of FORGLORY_ONLINE, FORGLORY_MATCHMAKING,
+	//      FORGLORY_BOOT_TO_ONLINE, FORGLORY_ACCOUNT_TOKEN, FORGLORY_MODE, or replay/spectate flags.
+	//   2. Standard offline launch: FORGLORY_ONLINE=0 with matchmaking and boot-to-online disabled
+	//      and not replay/spectate.
 	// In this mode local Smash 4 modes, Mii Trophy FFL fallback, SaveUnlock, SoundSettings,
 	// and OfflineInputDelay stay fully functional while ZERO outbound MM/NAT/HTTP/Chat network
 	// services start.
@@ -3066,8 +3104,12 @@ namespace ForGloryOnline::Hygiene
 		bool isReplayOrSpectate,
 		const char* envForGloryOnline,
 		const char* envForGloryMatchmaking,
-		const char* envForGloryBootToOnline) noexcept
+		const char* envForGloryBootToOnline,
+		bool cliTrainingModpack = false,
+		const char* envTrainingModpack = nullptr) noexcept
 	{
+		if (IsTrainingModpackLaunchEnv(cliTrainingModpack, envTrainingModpack))
+			return true;
 		if (isReplayOrSpectate)
 			return false;
 		if (!IsExplicitlyFalseEnvValue(envForGloryOnline))

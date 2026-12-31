@@ -142,6 +142,7 @@ std::optional<int> LaunchSettings::HandleCommandline(const std::vector<std::wstr
 		("log-file", po::wvalue<std::wstring>(), "Write Cemu log output to a custom file path")
 		("4glory", po::value<bool>()->implicit_value(true), "Enable 4Glory Smash 4 Online plugin (modular Smash4 + libs/smash4_online + libwiiunet)")
 		("4glory-config", po::wvalue<std::wstring>(), "Optional JSON configuration path for 4Glory Smash 4 Online mode")
+		("training-modpack", po::value<bool>()->implicit_value(true), "Launch in fail-closed offline-only Sm4sh Training Modpack mode (disables all online, rollback, replay, and spectate features)")
 		("gc-trigger-fix", po::value<std::string>()->implicit_value("1"), "GameCube trigger fix mode for non-Vanilla mods (1, 0, auto, stock)")
 		("no-gc-trigger-fix", po::value<bool>()->implicit_value(true), "Disable host GameCube trigger fix")
 		("replay", po::wvalue<std::wstring>(), "Path to a .sm4rep replay file to play back directly")
@@ -382,6 +383,11 @@ std::optional<int> LaunchSettings::HandleCommandline(const std::vector<std::wstr
 			s_log_file = tmp;
 		}
 
+		s_training_modpack_mode = false;
+		if (vm.count("training-modpack"))
+			s_training_modpack_mode = vm["training-modpack"].as<bool>();
+		ForGloryOnline::Hygiene::SetTrainingModpackCliFlag(s_training_modpack_mode);
+
 		if (vm.count("4glory"))
 			s_forglory_mode = vm["4glory"].as<bool>();
 		if (vm.count("4glory-config"))
@@ -475,6 +481,19 @@ std::optional<int> LaunchSettings::HandleCommandline(const std::vector<std::wstr
 		else if (auto envSpectate = GetEnvPath("FORGLORY_SPECTATE", "SM4SHNET_SPECTATE"))
 		{
 			s_spectate_file = std::move(envSpectate);
+		}
+
+		// Fail-closed isolation: --training-modpack or FORGLORY_OFFLINE_TRAINING_MODPACK=1
+		// strips conflicting online, matchmaking, rollback, replay, and spectate CLI/env state.
+		if (IsTrainingModpackLaunch())
+		{
+			s_replay_file.reset();
+			s_spectate_file.reset();
+			s_mods_room_json.reset();
+			s_machine_session_json.reset();
+			s_rollback_netplay = false;
+			s_mm_host.reset();
+			s_mm_port.reset();
 		}
 
 		if (vm.count("convert-wua"))
@@ -583,13 +602,31 @@ std::optional<int> LaunchSettings::HandleCommandline(const std::vector<std::wstr
 	
 }
 
+bool LaunchSettings::RollbackNetplayEnabled()
+{
+	if (IsTrainingModpackLaunch())
+		return false;
+	return s_rollback_netplay;
+}
+
 bool LaunchSettings::HasBrawlOnlineRollbackMode()
 {
+	if (IsTrainingModpackLaunch())
+		return false;
 	return s_rollback_netplay || s_mods_room_json.has_value() || s_machine_session_json.has_value();
+}
+
+bool LaunchSettings::IsTrainingModpackLaunch()
+{
+	return ForGloryOnline::Hygiene::IsTrainingModpackLaunchEnv(
+		s_training_modpack_mode,
+		std::getenv("FORGLORY_OFFLINE_TRAINING_MODPACK"));
 }
 
 bool LaunchSettings::IsForGloryEnabled()
 {
+	if (IsTrainingModpackLaunch())
+		return true;
 	if (s_forglory_mode || s_replay_file.has_value() || s_spectate_file.has_value())
 		return true;
 	const char* envOnline = std::getenv("FORGLORY_ONLINE");
@@ -607,7 +644,9 @@ bool LaunchSettings::IsForGloryOfflineOnlyLaunch()
 		s_replay_file.has_value() || s_spectate_file.has_value(),
 		std::getenv("FORGLORY_ONLINE"),
 		std::getenv("FORGLORY_MATCHMAKING"),
-		std::getenv("FORGLORY_BOOT_TO_ONLINE"));
+		std::getenv("FORGLORY_BOOT_TO_ONLINE"),
+		s_training_modpack_mode,
+		std::getenv("FORGLORY_OFFLINE_TRAINING_MODPACK"));
 }
 
 bool LaunchSettings::ShouldPinOnlineConsoleLanguage()
@@ -617,21 +656,43 @@ bool LaunchSettings::ShouldPinOnlineConsoleLanguage()
 		s_replay_file.has_value() || s_spectate_file.has_value(),
 		std::getenv("FORGLORY_ONLINE"),
 		std::getenv("FORGLORY_MATCHMAKING"),
-		std::getenv("FORGLORY_BOOT_TO_ONLINE"));
+		std::getenv("FORGLORY_BOOT_TO_ONLINE"),
+		s_training_modpack_mode,
+		std::getenv("FORGLORY_OFFLINE_TRAINING_MODPACK"));
+}
+
+std::optional<fs::path> LaunchSettings::GetReplayFile()
+{
+	if (IsTrainingModpackLaunch())
+		return std::nullopt;
+	return s_replay_file;
+}
+
+std::optional<fs::path> LaunchSettings::GetSpectateFile()
+{
+	if (IsTrainingModpackLaunch())
+		return std::nullopt;
+	return s_spectate_file;
 }
 
 std::optional<bool> LaunchSettings::GetExplicitReplayRecordingEnabled()
 {
+	if (IsTrainingModpackLaunch())
+		return false;
 	return ParseOptionalEnvFlag("FORGLORY_ENABLE_REPLAYS", "SM4SHNET_ENABLE_REPLAYS");
 }
 
 bool LaunchSettings::IsReplayRecordingEnabled()
 {
+	if (IsTrainingModpackLaunch())
+		return false;
 	return GetExplicitReplayRecordingEnabled().value_or(true);
 }
 
 bool LaunchSettings::IsStreamGamesEnabled()
 {
+	if (IsTrainingModpackLaunch())
+		return false;
 	return ParseEnvFlag("FORGLORY_STREAM_GAMES", "SM4SHNET_STREAM_GAMES", false);
 }
 

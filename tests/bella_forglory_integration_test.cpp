@@ -25857,7 +25857,7 @@ int main()
 		//   4) SetMultiModSearchOnlyThis(true) atomically persists onlyThis:true & suppresses alt_manifests
 		//   5) join-room.json paired:true sets launcherDirectPaired & suppresses alt_manifests on paired requeue
 		//   6) Non-DLC Ranked fail-closed rejection while Non-DLC Unranked multi-mod succeeds
-		std::printf("[111/111] TestMultiModQueuePlayInAndPairedSuppression...\n");
+		std::printf("[111/112] TestMultiModQueuePlayInAndPairedSuppression...\n");
 		std::fflush(stdout);
 		{
 			const fs::path tmpDir = fs::temp_directory_path() / "cemu_bella_forglory_mmq_111";
@@ -26044,7 +26044,211 @@ int main()
 			fs::remove_all(tmpDir, ec);
 			std::printf("  [PASS] Suite 111: Multi-Mod Queueing (search-games.json, alt_manifests, PlayIn -> switchTo, onlyThis, paired:true suppression, Non-DLC Ranked gate)\n");
 		}
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 111 SUITES PASSED\n");
+
+		// Suite 112 (Sm4sh Training Modpack Track A - Fail-Closed Isolation):
+		// 1) --training-modpack CLI flag or FORGLORY_OFFLINE_TRAINING_MODPACK=1 unconditionally
+		//    forces IsExplicitOfflineOnlyLaunchEnv() == true and disables console language pin
+		//    even when conflicting online/replay/spectate flags are set.
+		// 2) Main Menu Online click gate triggers BlockTrainingModpack with the native Training Mode
+		//    offline-only PopupManager text while preserving normal offline & online flows.
+		// 3) CoreBackend::Init in training-modpack mode (via CLI flag OR env var, even with
+		//    FORGLORY_ONLINE=1, FORGLORY_MATCHMAKING=1, FORGLORY_BOOT_TO_ONLINE=1,
+		//    FORGLORY_ACCOUNT_TOKEN, FORGLORY_MODE, FORGLORY_ENABLE_REPLAYS=1, FORGLORY_STREAM_GAMES=1)
+		//    opens zero MM sockets, blocks StartSearch/RoomCreate/RoomJoin, skips async HTTP fetches,
+		//    disables replay recording, and forces rectangle taunt-shield & wiiunet backend OFF.
+		std::printf("[112/112] TestTrainingModpackFailClosedIsolation...\n");
+		std::fflush(stdout);
+		{
+			using namespace ForGloryOnline::Hygiene;
+			using namespace Smash4Online;
+
+			// 1) Pure env/CLI precedence helpers (highest fail-closed precedence)
+			BFG_CHECK(IsTrainingModpackLaunchEnv(true, nullptr));
+			BFG_CHECK(IsTrainingModpackLaunchEnv(true, "0"));
+			BFG_CHECK(IsTrainingModpackLaunchEnv(false, "1"));
+			BFG_CHECK(IsTrainingModpackLaunchEnv(false, "true"));
+			BFG_CHECK(!IsTrainingModpackLaunchEnv(false, nullptr));
+			BFG_CHECK(!IsTrainingModpackLaunchEnv(false, "0"));
+			BFG_CHECK(!IsTrainingModpackLaunchEnv(false, "false"));
+			BFG_CHECK(!IsTrainingModpackLaunchEnv(false, "off"));
+
+			// Training modpack overrides ALL conflicting online/matchmaking/boot/replay/spectate inputs
+			BFG_CHECK(IsExplicitOfflineOnlyLaunchEnv(
+				/*isReplayOrSpectate=*/true, "1", "1", "1",
+				/*cliTrainingModpack=*/true, /*envTrainingModpack=*/nullptr));
+			BFG_CHECK(IsExplicitOfflineOnlyLaunchEnv(
+				/*isReplayOrSpectate=*/true, "1", "1", "1",
+				/*cliTrainingModpack=*/false, /*envTrainingModpack=*/"1"));
+			BFG_CHECK(IsExplicitOfflineOnlyLaunchEnv(
+				/*isReplayOrSpectate=*/false, nullptr, "1", "1",
+				/*cliTrainingModpack=*/false, /*envTrainingModpack=*/"true"));
+
+			// Normal offline & online modes stay untouched when training modpack is off
+			BFG_CHECK(IsExplicitOfflineOnlyLaunchEnv(false, "0", "0", "0", false, "0"));
+			BFG_CHECK(!IsExplicitOfflineOnlyLaunchEnv(false, "1", "1", "1", false, "0"));
+			BFG_CHECK(!IsExplicitOfflineOnlyLaunchEnv(true, "0", "0", "0", false, nullptr));
+
+			// Console language English pin is unconditionally disabled in training-modpack mode
+			BFG_CHECK(!ShouldPinOnlineConsoleLanguageToEnglish(true, true, "1", "1", "1", true, nullptr));
+			BFG_CHECK(!ShouldPinOnlineConsoleLanguageToEnglish(true, false, "1", "1", "1", false, "1"));
+			// Preserved in normal online mode
+			BFG_CHECK(ShouldPinOnlineConsoleLanguageToEnglish(true, false, "1", "1", "1", false, "0"));
+			BFG_CHECK(!ShouldPinOnlineConsoleLanguageToEnglish(true, false, "0", "0", "0", false, "0"));
+
+			// 2) Main Menu Online click guard & native PopupManager copy
+			BFG_CHECK(ResolveMainMenuOnlineClickGate(kVtblMenuViewMain, 1u, true, true) ==
+				MainMenuOnlineClickGate::BlockTrainingModpack);
+			BFG_CHECK(ResolveMainMenuOnlineClickGate(kVtblMenuViewMain, 1u, false, true) ==
+				MainMenuOnlineClickGate::BlockTrainingModpack);
+			BFG_CHECK(ResolveMainMenuOnlineClickGate(kVtblMenuViewMain, 1u, true, false) ==
+				MainMenuOnlineClickGate::BlockOfflineOnly);
+			BFG_CHECK(ResolveMainMenuOnlineClickGate(kVtblMenuViewMain, 1u, false, false) ==
+				MainMenuOnlineClickGate::AllowNormalFlow);
+			// Non-Online buttons on Main Menu (Smash, Vault, Games & More, etc.) stay untouched
+			BFG_CHECK(ResolveMainMenuOnlineClickGate(kVtblMenuViewMain, 0u, true, true) ==
+				MainMenuOnlineClickGate::AllowNormalFlow);
+			BFG_CHECK(ResolveMainMenuOnlineClickGate(kVtblMenuViewMain, 2u, true, true) ==
+				MainMenuOnlineClickGate::AllowNormalFlow);
+			// Non-MainMenu views stay untouched
+			BFG_CHECK(ResolveMainMenuOnlineClickGate(0x1010F20Cu, 1u, true, true) ==
+				MainMenuOnlineClickGate::AllowNormalFlow);
+
+			const std::string tmPopup = ResolveOfflineMainMenuOnlineNoticeText(/*trainingModpackLaunch=*/true);
+			BFG_CHECK(tmPopup.find("Training Mode (Offline Only)") != std::string::npos);
+			BFG_CHECK(tmPopup.find("Sm4sh Training Modpack is offline-only and cannot connect online. Launch 4Glory normally to play online.") != std::string::npos);
+			const std::string offPopup = ResolveOfflineMainMenuOnlineNoticeText(/*trainingModpackLaunch=*/false);
+			BFG_CHECK(offPopup.find("Launched in Offline Mode.") != std::string::npos);
+
+			// 3) Live CoreBackend + WiiuNetAdapter fail-closed isolation under hostile online env vars
+			struct ScopedTrainingEnvGuard
+			{
+				bool prevCli = false;
+				std::vector<std::pair<std::string, std::optional<std::string>>> saved;
+				ScopedTrainingEnvGuard()
+				{
+					prevCli = IsTrainingModpackCliFlagSet();
+					const char* keys[] = {
+						"FORGLORY_OFFLINE_TRAINING_MODPACK",
+						"FORGLORY_ONLINE",
+						"FORGLORY_MATCHMAKING",
+						"FORGLORY_BOOT_TO_ONLINE",
+						"FORGLORY_ACCOUNT_TOKEN",
+						"FORGLORY_MODE",
+						"FORGLORY_ENABLE_REPLAYS",
+						"FORGLORY_STREAM_GAMES",
+						"FORGLORY_RECTANGLE_PPLUS_TAUNT_SHIELD",
+					};
+					for (const char* k : keys)
+					{
+						const char* cur = std::getenv(k);
+						saved.emplace_back(k, cur ? std::optional<std::string>(cur) : std::nullopt);
+					}
+				}
+				~ScopedTrainingEnvGuard()
+				{
+					SetTrainingModpackCliFlag(prevCli);
+					for (const auto& [k, v] : saved)
+					{
+#if defined(_WIN32)
+						_putenv_s(k.c_str(), v.has_value() ? v->c_str() : "");
+#else
+						if (v.has_value()) setenv(k.c_str(), v->c_str(), 1);
+						else unsetenv(k.c_str());
+#endif
+					}
+				}
+				static void SetEnv(const char* k, const char* v)
+				{
+#if defined(_WIN32)
+					_putenv_s(k, v ? v : "");
+#else
+					if (v && v[0]) setenv(k, v, 1);
+					else unsetenv(k);
+#endif
+				}
+			};
+
+			const std::filesystem::path tmDir = std::filesystem::temp_directory_path() / "forglory_tm_iso_test";
+			std::error_code tmEc;
+			std::filesystem::remove_all(tmDir, tmEc);
+			std::filesystem::create_directories(tmDir, tmEc);
+
+			for (const bool viaCli : { true, false })
+			{
+				ScopedTrainingEnvGuard guard;
+				ScopedTrainingEnvGuard::SetEnv("FORGLORY_ONLINE", "1");
+				ScopedTrainingEnvGuard::SetEnv("FORGLORY_MATCHMAKING", "1");
+				ScopedTrainingEnvGuard::SetEnv("FORGLORY_BOOT_TO_ONLINE", "1");
+				ScopedTrainingEnvGuard::SetEnv("FORGLORY_ACCOUNT_TOKEN", "acc_secret_token_should_never_connect");
+				ScopedTrainingEnvGuard::SetEnv("FORGLORY_MODE", "smash4-xplay");
+				ScopedTrainingEnvGuard::SetEnv("FORGLORY_ENABLE_REPLAYS", "1");
+				ScopedTrainingEnvGuard::SetEnv("FORGLORY_STREAM_GAMES", "1");
+				ScopedTrainingEnvGuard::SetEnv("FORGLORY_RECTANGLE_PPLUS_TAUNT_SHIELD", "1");
+				if (viaCli)
+				{
+					ScopedTrainingEnvGuard::SetEnv("FORGLORY_OFFLINE_TRAINING_MODPACK", "0");
+					SetTrainingModpackCliFlag(true);
+				}
+				else
+				{
+					SetTrainingModpackCliFlag(false);
+					ScopedTrainingEnvGuard::SetEnv("FORGLORY_OFFLINE_TRAINING_MODPACK", "1");
+				}
+
+				// Rectangle taunt-shield and wiiunet backend MUST fail closed OFF in training modpack mode
+				BFG_CHECK(!Rollback::GetLocalRectanglePplusTauntShield());
+				BFG_CHECK(!Rollback::UseWiiuNetBackend());
+
+				const uint64_t mmTxBefore = ForGloryOnline::CoreBackend::GetMmPacketsSent();
+				ForGloryOnline::CoreBackend::Init(
+					tmDir.string(), "127.0.0.1", 43199u, "http://127.0.0.1:43198");
+				BFG_CHECK(ForGloryOnline::CoreBackend::IsOfflineOnlyLaunch());
+				BFG_CHECK(ForGloryOnline::CoreBackend::IsTrainingModpackLaunch());
+				BFG_CHECK(ForGloryOnline::CoreBackend::GetMmPacketsSent() == mmTxBefore);
+				BFG_CHECK(!ForGloryOnline::CoreBackend::IsOfficialRulesetsFetchInFlightForTest());
+
+				// Online actions MUST all refuse cleanly with zero sockets opened
+				BFG_CHECK(!ForGloryOnline::CoreBackend::StartSearch(BrawlOnlineCore::SearchMode::Unranked, ""));
+				BFG_CHECK(!ForGloryOnline::CoreBackend::RoomCreate(/*isPublic=*/false, /*teams=*/false));
+				std::string joinErr;
+				BFG_CHECK(!ForGloryOnline::CoreBackend::RoomJoin("ABCD", &joinErr));
+				BFG_CHECK(!joinErr.empty());
+				ForGloryOnline::CoreBackend::RefreshOfficialRulesetsAsync(/*force=*/true);
+				BFG_CHECK(!ForGloryOnline::CoreBackend::IsOfficialRulesetsFetchInFlightForTest());
+				BFG_CHECK(ForGloryOnline::CoreBackend::GetMmPacketsSent() == mmTxBefore);
+
+				// Replay recording MUST stay disabled even when FORGLORY_ENABLE_REPLAYS=1
+				BrawlOnlineCore::ReplaySessionMeta rmeta{};
+				rmeta.matchId = "tm-should-not-record";
+				rmeta.gameNumber = 1u;
+				rmeta.infoJson = "{}";
+				rmeta.setupJson = "{}";
+				rmeta.listed = false;
+				BFG_CHECK(!ForGloryOnline::CoreBackend::ReplayBeginGame(rmeta));
+
+				ForGloryOnline::CoreBackend::Shutdown();
+			}
+
+			// Verify normal online CoreBackend::Init stays unaffected when training modpack is off
+			{
+				ScopedTrainingEnvGuard guard;
+				SetTrainingModpackCliFlag(false);
+				ScopedTrainingEnvGuard::SetEnv("FORGLORY_OFFLINE_TRAINING_MODPACK", "0");
+				ScopedTrainingEnvGuard::SetEnv("FORGLORY_ONLINE", "1");
+				ScopedTrainingEnvGuard::SetEnv("FORGLORY_MATCHMAKING", "1");
+				ScopedTrainingEnvGuard::SetEnv("FORGLORY_BOOT_TO_ONLINE", "0");
+
+				ForGloryOnline::CoreBackend::Init(
+					tmDir.string(), "127.0.0.1", 43199u, "http://127.0.0.1:43198");
+				BFG_CHECK(!ForGloryOnline::CoreBackend::IsOfflineOnlyLaunch());
+				BFG_CHECK(!ForGloryOnline::CoreBackend::IsTrainingModpackLaunch());
+				ForGloryOnline::CoreBackend::Shutdown();
+			}
+
+			std::filesystem::remove_all(tmDir, tmEc);
+			std::printf("  [PASS] Suite 112: Sm4sh Training Modpack Track A Fail-Closed Isolation\n");
+		}
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 112 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

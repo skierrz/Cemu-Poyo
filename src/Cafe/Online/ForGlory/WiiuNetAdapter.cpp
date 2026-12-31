@@ -1,4 +1,5 @@
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "smash4_online/kpad_codec.h"
 #include "wiiunet/crc32.h"
@@ -392,6 +393,8 @@ namespace Rollback
 
 	bool GetLocalRectanglePplusTauntShield() noexcept
 	{
+		if (ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+			return false;
 		uint8_t v = g_localRectanglePplusTauntShield.load(std::memory_order_acquire);
 		if (v == 0xFFu)
 		{
@@ -405,6 +408,8 @@ namespace Rollback
 
 	bool UseWiiuNetBackend() noexcept
 	{
+		if (ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+			return false;
 		const char* env = std::getenv("CEMU_ROLLBACK_BACKEND");
 		if (env && env[0])
 		{

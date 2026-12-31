@@ -1628,6 +1628,11 @@ namespace ForGloryOnline::CoreBackend
 		                                 const smash4_online::MatchSetupPacket* setupOpt,
 		                                 const std::string& metaJson)
 		{
+			if (g_offlineOnlyLaunch || g_trainingModpackLaunch ||
+			    ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+			{
+				return;
+			}
 			SpectateMatchMeta meta{};
 			meta.matchId = matchId;
 			meta.gameNumber = game;

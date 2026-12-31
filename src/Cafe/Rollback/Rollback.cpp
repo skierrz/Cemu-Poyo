@@ -2166,6 +2166,8 @@ namespace Rollback
 
 	bool CaptureBaseSnapshot(int32_t coreIndex)
 	{
+		if (LaunchSettings::IsTrainingModpackLaunch())
+			return false;
 		NotifyHostAudioTransitionFade();
 		const uint64_t t0 = NowNs();
 		// Freeze virtual clock and async host VSync/AX timers BEFORE draining GPU and copying RAM/HLE,

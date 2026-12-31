@@ -53,24 +53,25 @@ public:
 	static bool UseDevServer() { return s_use_dev_server; }
 	static std::optional<int> GetInputDelay() { return s_input_delay; }
 	static std::optional<int> GetResimOptLevel() { return s_resim_opt_level; }
-	static bool RollbackNetplayEnabled() { return s_rollback_netplay; }
+	static bool RollbackNetplayEnabled();
 	static bool BootToCssEnabled() { return s_boot_to_css; }
 	static bool CompetitiveRulesEnabled() { return s_competitive_rules; }
 	static bool MuteAudioEnabled() { return s_mute_audio; }
 	static std::optional<fs::path> GetLogFile() { return s_log_file; }
 	static bool HasBrawlOnlineRollbackMode();
+	static bool IsTrainingModpackLaunch();
 	static bool IsForGloryEnabled();
 	static bool IsForGloryOfflineOnlyLaunch();
 	static bool ShouldPinOnlineConsoleLanguage();
 	static std::optional<fs::path> GetForGloryConfigPath() { return s_forglory_config; }
 	static std::optional<std::string> GetGcTriggerFixMode() { return s_gc_trigger_fix_mode; }
 	static bool IsGcTriggerStockEmulationRequested() { return s_gc_trigger_stock_emulation; }
-	static std::optional<fs::path> GetReplayFile() { return s_replay_file; }
+	static std::optional<fs::path> GetReplayFile();
 	static std::optional<fs::path> GetReplayDir() { return s_replay_dir; }
 	static std::optional<uint32> GetReplayStartFrame() { return s_replay_start_frame; }
 	static std::optional<uint32> GetReplayEndFrame() { return s_replay_end_frame; }
 	static bool ReplayExitOnEndEnabled() { return s_replay_exit_on_end; }
-	static std::optional<fs::path> GetSpectateFile() { return s_spectate_file; }
+	static std::optional<fs::path> GetSpectateFile();
 	static std::optional<bool> GetExplicitReplayRecordingEnabled();
 	static bool IsReplayRecordingEnabled();
 	static bool IsStreamGamesEnabled();
@@ -99,6 +100,7 @@ private:
 	inline static bool s_mute_audio = false;
 	inline static std::optional<fs::path> s_log_file{};
 	inline static bool s_forglory_mode = false;
+	inline static bool s_training_modpack_mode = false;
 	inline static std::optional<fs::path> s_forglory_config{};
 	inline static std::optional<std::string> s_gc_trigger_fix_mode{};
 	inline static bool s_gc_trigger_stock_emulation = false;
