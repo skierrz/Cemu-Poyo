@@ -8,6 +8,7 @@
 #include "Cafe/OS/libs/coreinit/coreinit_IPC.h"
 #include "Cafe/Online/ForGlory/SlowPeerNotice.h"
 #include "Cafe/Online/Smash4/Smash4AudioRollbackCore.h"
+#include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
 
 #include <algorithm>
@@ -5532,6 +5533,123 @@ void TestBgmStreamIsolationSetVolFadeAndLoopWrapGuard()
 	std::printf("  [PASS] 0.3.33 StreamFsClient isolation, SetVolFade/SetVol2 rollback safety & BgmPlayer loopCount guard\n");
 }
 
+// Regression test for Bug #430: Replay and Live Spectate playback must bypass
+// AudioLatencyRing::UpdateAutoSlowPaceLocked() automatic starvation pitch-drop when
+// host playback dips to ~50 FPS (e.g. laptop screen-recording), cleanly clear on exit,
+// and leave unrelated local offline play unchanged.
+void TestReplayAndSpectate50FpsNoAutoSlowPitchDrop()
+{
+	constexpr uint32_t kRate = 48000;
+	constexpr uint32_t kChannels = 2;
+	constexpr uint32_t kBlockFrames = 576; // 12 ms per AX group
+	constexpr uint32_t kPullFrames = 480;  // 10 ms WASAPI callback
+	constexpr uint32_t kDelayBlocks = 2;   // 24 ms target
+	constexpr uint32_t kCapacityBlocks = 64;
+	constexpr double kStepMs = 0.25;
+	constexpr double k50FpsRatio = 50.0 / 60.0; // ~0.8333x (screen-recording dip)
+
+	std::vector<int16_t> blockBuf(kBlockFrames * kChannels);
+	std::vector<int16_t> pullBuf(kPullFrames * kChannels);
+	auto makeToneBlock = [&](uint64_t blkIdx) {
+		const double freq = 440.0;
+		for (uint32_t i = 0; i < kBlockFrames; ++i)
+		{
+			const double t = static_cast<double>(blkIdx * kBlockFrames + i) / static_cast<double>(kRate);
+			const int16_t s = static_cast<int16_t>(std::lrint(12000.0 * std::sin(2.0 * 3.14159265358979323846 * freq * t)));
+			blockBuf[i * kChannels] = s;
+			blockBuf[i * kChannels + 1] = s;
+		}
+	};
+
+	// 1. Exhaustive 8-state truth table for Rollback::ShouldBypassHostAudioAutoSlowPace.
+	CHECK(!Rollback::ShouldBypassHostAudioAutoSlowPace(false, false, false)); // Local offline play
+	CHECK(Rollback::ShouldBypassHostAudioAutoSlowPace(true, false, false));   // Netplay
+	CHECK(Rollback::ShouldBypassHostAudioAutoSlowPace(false, true, false));   // Replay playback
+	CHECK(Rollback::ShouldBypassHostAudioAutoSlowPace(false, false, true));   // Live Spectate playback
+	CHECK(Rollback::ShouldBypassHostAudioAutoSlowPace(false, true, true));
+	CHECK(Rollback::ShouldBypassHostAudioAutoSlowPace(true, true, false));
+	CHECK(Rollback::ShouldBypassHostAudioAutoSlowPace(true, false, true));
+	CHECK(Rollback::ShouldBypassHostAudioAutoSlowPace(true, true, true));
+	REACHED("replay_spectate_audio_bypass_truth_table");
+
+	auto run50FpsWindow = [&](AudioLatencyRing& ring, double durationMs,
+	                          bool& anySlowOut, double& minRateOut) {
+		uint64_t blk = 0;
+		for (int i = 0; i < 2; ++i)
+		{
+			makeToneBlock(blk++);
+			ring.PushBlock(blockBuf.data(), kDelayBlocks);
+		}
+		double nextPushMs = 12.0 / k50FpsRatio;
+		double nextPullMs = 10.0;
+		anySlowOut = false;
+		minRateOut = 2.0;
+		for (double now = 0.0; now <= durationMs; now += kStepMs)
+		{
+			while (now >= nextPushMs)
+			{
+				nextPushMs += 12.0 / k50FpsRatio;
+				makeToneBlock(blk++);
+				ring.PushBlock(blockBuf.data(), kDelayBlocks);
+			}
+			while (now >= nextPullMs)
+			{
+				nextPullMs += 10.0;
+				ring.Pull(pullBuf.data(), kPullFrames, kDelayBlocks);
+				if (ring.IsSlowPaceActive())
+					anySlowOut = true;
+				minRateOut = std::min(minRateOut, ring.GetSkewRate());
+			}
+		}
+	};
+
+	// 2. Replay playback at 50 FPS: bypass active -> zero auto-slow pitch-drop.
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		const bool bypass = Rollback::ShouldBypassHostAudioAutoSlowPace(false, true, false);
+		CHECK(bypass);
+		ring.SetOnlineRollbackMode(bypass);
+		CHECK(ring.IsOnlineRollbackMode());
+		bool anySlow = false;
+		double minRate = 2.0;
+		run50FpsWindow(ring, 5000.0, anySlow, minRate);
+		CHECK(!anySlow);
+		CHECK(!ring.IsSlowPaceActive());
+		CHECK(minRate >= 1.0 - AudioLatencyRing::kMaxRateShift - 1e-6);
+
+		// Clean exit from Replay clears bypass so unrelated local offline play still auto-paces.
+		ring.SetOnlineRollbackMode(Rollback::ShouldBypassHostAudioAutoSlowPace(false, false, false));
+		CHECK(!ring.IsOnlineRollbackMode());
+		bool offlineSlow = false;
+		double offlineMinRate = 2.0;
+		run50FpsWindow(ring, 5000.0, offlineSlow, offlineMinRate);
+		CHECK(offlineSlow);
+		CHECK(offlineMinRate < 0.92);
+		REACHED("replay_50fps_no_pitch_drop_and_clean_exit");
+	}
+
+	// 3. Live Spectate playback at 50 FPS: bypass active -> zero auto-slow pitch-drop,
+	//    and clean exit clears bypass.
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		const bool bypass = Rollback::ShouldBypassHostAudioAutoSlowPace(false, false, true);
+		CHECK(bypass);
+		ring.SetOnlineRollbackMode(bypass);
+		CHECK(ring.IsOnlineRollbackMode());
+		bool anySlow = false;
+		double minRate = 2.0;
+		run50FpsWindow(ring, 5000.0, anySlow, minRate);
+		CHECK(!anySlow);
+		CHECK(!ring.IsSlowPaceActive());
+		CHECK(minRate >= 1.0 - AudioLatencyRing::kMaxRateShift - 1e-6);
+		ring.SetOnlineRollbackMode(Rollback::ShouldBypassHostAudioAutoSlowPace(false, false, false));
+		CHECK(!ring.IsOnlineRollbackMode());
+		REACHED("spectate_50fps_no_pitch_drop_and_clean_exit");
+	}
+
+	std::printf("  [PASS] #430 Replay & Live Spectate 50 FPS bypasses auto-slow pitch-drop and restores offline behavior on exit\n");
+}
+
 } // namespace
 
 int main()
@@ -5563,6 +5681,7 @@ int main()
 	TestMidMatchBgmPauseCancelAndSpeculativePlayRollback();
 	TestSuddenDeathBankUnloadRollbackAndBgmFixes();
 	TestBgmStreamIsolationSetVolFadeAndLoopWrapGuard();
+	TestReplayAndSpectate50FpsNoAutoSlowPitchDrop();
 
 	// Verify all required deep-path REACHED() counters fired
 	const char* requiredTags[] = {
@@ -5657,6 +5776,9 @@ int main()
 		"bgm_stream_fsclient_redirect_fail_closed",
 		"bgm_stream_setvol_fade_rollback_safe",
 		"bgm_loop_wraparound_rollback_guarded",
+		"replay_spectate_audio_bypass_truth_table",
+		"replay_50fps_no_pitch_drop_and_clean_exit",
+		"spectate_50fps_no_pitch_drop_and_clean_exit",
 	};
 	for (const char* tag : requiredTags)
 	{

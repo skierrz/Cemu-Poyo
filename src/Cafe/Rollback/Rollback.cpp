@@ -2405,7 +2405,16 @@ namespace Rollback
 
 	bool EngageGameplayMatchRollback(int32_t coreIndex, bool startNetSession)
 	{
-		SyncHostAudioOnlineRollbackMode(startNetSession);
+		bool isReplayStart = false;
+		if (!startNetSession)
+		{
+			std::lock_guard lk(g_replayPlayMtx);
+			isReplayStart = g_replayPlaybackActive;
+		}
+		const bool isSpectateStart = !startNetSession &&
+			g_spectatePlaybackActiveAtomic.load(std::memory_order_acquire);
+		SyncHostAudioOnlineRollbackMode(
+			ShouldBypassHostAudioAutoSlowPace(startNetSession, isReplayStart, isSpectateStart));
 		SyncHostAudioSlowPaceRate(1.0);
 		NotifyHostAudioTransitionFade();
 		TCL::Rollback_WaitGpuIdle();
@@ -2443,14 +2452,6 @@ namespace Rollback
 			g_audioClockPacer.Disarm();
 		}
 
-		bool isReplayStart = false;
-		if (!startNetSession)
-		{
-			std::lock_guard lk(g_replayPlayMtx);
-			isReplayStart = g_replayPlaybackActive;
-		}
-		const bool isSpectateStart = !startNetSession &&
-			g_spectatePlaybackActiveAtomic.load(std::memory_order_acquire);
 		if (!isReplayStart && !isSpectateStart)
 		{
 			size_t cowPages = 0;
@@ -2799,6 +2800,11 @@ namespace Rollback
 		return true;
 	}
 
+	bool IsHostAudioAutoSlowPaceBypassed() noexcept
+	{
+		return g_lastAudioOnlineRollbackMode.load(std::memory_order_acquire);
+	}
+
 	bool IsParallelCore2AudioActive() noexcept
 	{
 		return g_parallelCore2AudioActive.load(std::memory_order_acquire);
@@ -2917,6 +2923,10 @@ namespace Rollback
 		{
 			ClearActiveRollbackSlotPadTypes();
 			padscore::OnVirtualRollbackKpadEnded();
+			const bool netActive = g_net.IsConnected() && g_sessionRunning.load(std::memory_order_acquire);
+			const bool spectateActive = g_spectatePlaybackActiveAtomic.load(std::memory_order_acquire);
+			SyncHostAudioOnlineRollbackMode(
+				ShouldBypassHostAudioAutoSlowPace(netActive, /*isReplayPlayback=*/false, spectateActive));
 			ResetReplayHostAudioMute();
 			g_replayKeyframes.Shutdown();
 			LatteAsyncCommands_requestResetLastTvFrame();
@@ -2956,6 +2966,16 @@ namespace Rollback
 			g_resimulating.store(false, std::memory_order_release);
 			ClearActiveRollbackSlotPadTypes();
 			padscore::OnVirtualRollbackKpadEnded();
+			try
+			{
+				const bool netActive = g_net.IsConnected() && g_sessionRunning.load(std::memory_order_acquire);
+				const bool replayActive = g_replayPlaybackActiveAtomic.load(std::memory_order_acquire);
+				SyncHostAudioOnlineRollbackMode(
+					ShouldBypassHostAudioAutoSlowPace(netActive, replayActive, /*isSpectatePlayback=*/false));
+			}
+			catch (...)
+			{
+			}
 		}
 	}
 
@@ -4121,6 +4141,7 @@ namespace Rollback
 
 				if (doCleanExit)
 				{
+					SyncHostAudioOnlineRollbackMode(false);
 					ResetReplayHostAudioMute();
 					LatteAsyncCommands_requestResetLastTvFrame();
 					g_resimulating.store(false, std::memory_order_release);
@@ -4128,6 +4149,7 @@ namespace Rollback
 				}
 				if (doReturnToCss)
 				{
+					SyncHostAudioOnlineRollbackMode(false);
 					ResetReplayHostAudioMute();
 					LatteAsyncCommands_requestResetLastTvFrame();
 					g_resimulating.store(false, std::memory_order_release);

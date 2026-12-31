@@ -954,19 +954,28 @@ namespace Smash4Online::Detail
 			WriteU8(mpBase + 0x26u, 120u); // default keyconfig idx so sub_030195F8 never dereferences stale local SaveData before HookSetSlotKeyConfig
 			{
 				const EffectiveHandicapPolicy hcPol = GetActiveOnlineHandicapPolicy();
-				const uint8_t handicapMode = hcPol.handicapMode;
-				const uint16_t maxHandicapPct = hcPol.maxHandicapPct;
-				const uint16_t curDmg = ReadBE16(mpBase + 0x32u);
-				uint16_t safeDmg = 0u;
-				if (handicapMode == 2u && maxHandicapPct > 0u)
+				if (IsGuestWritable(mpBase, kMatchPlayerSetupStride))
 				{
-#if defined(ENABLE_4GLORY_PLUGIN)
-					safeDmg = smash4_online::guest_layout::clamp_handicap_damage(curDmg, maxHandicapPct);
-#else
-					safeDmg = (curDmg > maxHandicapPct) ? maxHandicapPct : curDmg;
-#endif
+					uint8_t* mpPtr = memory_getPointerFromVirtualOffset(mpBase);
+					Rollback::EnsureWritable(mpPtr, kMatchPlayerSetupStride);
+					(void)CanonicalizePostBuildMatchPlayerHandicapDamage(
+						mpPtr, kMatchPlayerSetupStride, hcPol.handicapMode, hcPol.maxHandicapPct);
 				}
-				WriteBE16(mpBase + 0x32u, safeDmg);
+				else
+				{
+					const uint16_t curDmg = ReadBE16(mpBase + 0x32u);
+					uint16_t safeDmg = 0u;
+					if (hcPol.handicapMode == 2u && hcPol.maxHandicapPct > 0u)
+					{
+#if defined(ENABLE_4GLORY_PLUGIN)
+						safeDmg = smash4_online::guest_layout::clamp_handicap_damage(curDmg, hcPol.maxHandicapPct);
+#else
+						safeDmg = (curDmg > hcPol.maxHandicapPct) ? hcPol.maxHandicapPct : curDmg;
+#endif
+					}
+					WriteBE16(mpBase + 0x32u, safeDmg);
+					WriteBE16(mpBase + 0x36u, safeDmg);
+				}
 			}
 			WriteUtf16BeNametag(mpBase, p.nametag);
 
