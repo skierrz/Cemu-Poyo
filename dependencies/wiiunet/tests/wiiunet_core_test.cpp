@@ -6196,12 +6196,14 @@ void test_v0332_wall_pressure_escape_and_catchup_window() {
                             max_p0_delta = std::max(max_p0_delta, dp);
                         }
                         if (hard_stall > 0) {
-                            next_due[i] = now + kBaseUs * static_cast<uint64_t>(1 + hard_stall);
+                            next_due[i] += kBaseUs * static_cast<uint64_t>(1 + hard_stall);
                         } else if (i == 1) {
                             // Simulate VSync=1 (60 Hz floor): P1 cannot run faster than kBaseUs!
-                            next_due[i] = now + kBaseUs;
+                            next_due[i] += kBaseUs;
                         } else {
-                            next_due[i] = now + static_cast<uint64_t>(std::max<int64_t>(1000ll, static_cast<int64_t>(kBaseUs) + dp));
+                            // Cumulative sub-ms frame pacing matching real WiiuNetAdapter::PaceAndSampleSubframe
+                            // (avoid discarding sub-millisecond dp into a 1ms loop quantization floor).
+                            next_due[i] += static_cast<uint64_t>(std::max<int64_t>(1000ll, static_cast<int64_t>(kBaseUs) + dp));
                         }
                     }
                 }
