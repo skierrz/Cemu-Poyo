@@ -2923,9 +2923,13 @@ namespace
 				break;
 			std::this_thread::sleep_for(std::chrono::milliseconds(2));
 		}
-		const int32_t pendingRbTarget = t0.PendingRollbackTargetFrame();
-		SEV0_CHECK(t0.ConfirmedFrame() >= 5);
+		const Rollback::CachedSessionFrames rbSnap = t0.SessionFrameSnapshot();
+		const int32_t pendingRbTarget = rbSnap.pendingRollbackTargetFrame;
+		SEV0_CHECK(rbSnap.confirmedFrame >= 5);
+		SEV0_CHECK(t0.ConfirmedFrame() == rbSnap.confirmedFrame);
+		SEV0_CHECK(t0.PendingRollbackTargetFrame() == pendingRbTarget);
 		SEV0_CHECK(pendingRbTarget == 4);
+		SEV0_CHECK(Rollback::ComputeSafeChecksumFlushCeiling(5, rbSnap) == 3);
 
 		// 5. RED-BEFORE-FIX / GREEN-AFTER-FIX:
 		//    Calling FlushConfirmedChecksums(5, nowUs) while rollback to frame 4 is pending
@@ -2956,6 +2960,89 @@ namespace
 		t1.Shutdown();
 		std::printf("[OK] TestV0336FlushConfirmedChecksumsPendingRollbackGuard\n");
 	}
+
+	// Verify packed single-atomic (confirmed, pendingRollbackTarget) pair round-trip,
+	// INV-S3.6 ComputeSafeChecksumFlushCeiling bounds, and tear-free concurrent snapshots.
+	void TestV0337AtomicSessionFramePairAndSafeCeiling()
+	{
+		// 1. Exact round-trip across negative sentinels, zero, normal frames, and int32 limits.
+		const std::pair<int32_t, int32_t> cases[] = {
+			{ -1, -1 },
+			{ 0, -1 },
+			{ 360, -1 },
+			{ 360, 359 },
+			{ 360, 0 },
+			{ -1, 0 },
+			{ std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max() },
+			{ std::numeric_limits<int32_t>::max(), std::numeric_limits<int32_t>::min() },
+		};
+		for (const auto& [confirmed, pendingRb] : cases)
+		{
+			const uint64_t packed = Rollback::PackSessionFramePair(confirmed, pendingRb);
+			const Rollback::CachedSessionFrames unpacked = Rollback::UnpackSessionFramePair(packed);
+			SEV0_CHECK(unpacked.confirmedFrame == confirmed);
+			SEV0_CHECK(unpacked.pendingRollbackTargetFrame == pendingRb);
+		}
+		REACHED("v0337_session_frame_pair_pack_roundtrip");
+
+		// 2. INV-S3.6 safe checksum flush ceiling across every edge case.
+		SEV0_CHECK(Rollback::ComputeSafeChecksumFlushCeiling(-1, { 10, -1 }) == -1);
+		SEV0_CHECK(Rollback::ComputeSafeChecksumFlushCeiling(10, { -1, -1 }) == -1);
+		SEV0_CHECK(Rollback::ComputeSafeChecksumFlushCeiling(10, { 8, -1 }) == 8);
+		SEV0_CHECK(Rollback::ComputeSafeChecksumFlushCeiling(6, { 8, -1 }) == 6);
+		SEV0_CHECK(Rollback::ComputeSafeChecksumFlushCeiling(10, { 10, 4 }) == 3);
+		SEV0_CHECK(Rollback::ComputeSafeChecksumFlushCeiling(10, { 2, 4 }) == 2);
+		SEV0_CHECK(Rollback::ComputeSafeChecksumFlushCeiling(10, { 10, 0 }) == -1);
+		SEV0_CHECK(Rollback::ComputeSafeChecksumFlushCeiling(360, { 360, 360 }) == 359);
+		REACHED("v0337_safe_checksum_ceiling_invariants");
+
+		// 3. Concurrent tear-resistance stress: writer atomically publishes transitions where
+		//    even frames have no pending rollback (confirmed = f, pendingRb = -1) and odd frames
+		//    advance confirmed AND arm pendingRb = f in the SAME atomic release store.
+		//    A reader doing a single acquire load must NEVER observe an odd confirmed frame paired
+		//    with pendingRb == -1 (the torn read possible with 2 separate atomics).
+		std::atomic<uint64_t> packedCell{ Rollback::PackSessionFramePair(-1, -1) };
+		std::atomic<bool> stopReader{ false };
+		std::atomic<uint64_t> tornReads{ 0u };
+		std::atomic<uint64_t> samplesChecked{ 0u };
+
+		std::thread reader([&]() {
+			while (!stopReader.load(std::memory_order_acquire))
+			{
+				const Rollback::CachedSessionFrames snap =
+					Rollback::UnpackSessionFramePair(packedCell.load(std::memory_order_acquire));
+				samplesChecked.fetch_add(1u, std::memory_order_relaxed);
+				if (snap.confirmedFrame >= 0 && (snap.confirmedFrame & 1) == 1)
+				{
+					if (snap.pendingRollbackTargetFrame != snap.confirmedFrame)
+						tornReads.fetch_add(1u, std::memory_order_relaxed);
+					const int32_t ceiling = Rollback::ComputeSafeChecksumFlushCeiling(snap.confirmedFrame, snap);
+					if (ceiling >= snap.confirmedFrame)
+						tornReads.fetch_add(1u, std::memory_order_relaxed);
+				}
+				else if (snap.confirmedFrame >= 0 && (snap.confirmedFrame & 1) == 0)
+				{
+					if (snap.pendingRollbackTargetFrame != -1)
+						tornReads.fetch_add(1u, std::memory_order_relaxed);
+				}
+			}
+		});
+
+		for (int32_t step = 0; step < 200000; ++step)
+		{
+			const int32_t pendingRb = ((step & 1) == 1) ? step : -1;
+			packedCell.store(Rollback::PackSessionFramePair(step, pendingRb), std::memory_order_release);
+		}
+		stopReader.store(true, std::memory_order_release);
+		reader.join();
+
+		SEV0_CHECK(tornReads.load(std::memory_order_acquire) == 0u);
+		SEV0_CHECK(samplesChecked.load(std::memory_order_acquire) > 0u);
+		REACHED("v0337_session_frame_pair_zero_torn_reads");
+		std::printf("[OK] TestV0337AtomicSessionFramePairAndSafeCeiling (samples=%llu torn=%llu)\n",
+			static_cast<unsigned long long>(samplesChecked.load()),
+			static_cast<unsigned long long>(tornReads.load()));
+	}
 }
 
 int main()
@@ -2978,6 +3065,7 @@ int main()
 	TestV0330SpectatorChatAndNonRoomS4rmGuards();
 	TestV0333StuckSecondaryPadRisingEdgeAndJsonNestingGuards();
 	TestV0336FlushConfirmedChecksumsPendingRollbackGuard();
+	TestV0337AtomicSessionFramePairAndSafeCeiling();
 
 	// Deep-path reachability gate: ensure every critical fix path actually executed!
 	static constexpr const char* kRequiredTags[] = {
@@ -3044,6 +3132,9 @@ int main()
 		"v0333_all_picojson_parse_sites_depth_guarded",
 		"v0336_flush_confirmed_checksums_capped_below_pending_rb",
 		"v0336_flush_confirmed_checksums_resumes_after_rollback",
+		"v0337_session_frame_pair_pack_roundtrip",
+		"v0337_safe_checksum_ceiling_invariants",
+		"v0337_session_frame_pair_zero_torn_reads",
 	};
 	for (const char* tag : kRequiredTags)
 	{

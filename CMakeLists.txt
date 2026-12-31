@@ -1154,6 +1154,24 @@ if(CEMU_BUILD_TESTS)
 		ZLIB::ZLIB
 	)
 	add_test(NAME CemuRplUnloadEarlyShutdown COMMAND CemuRplUnloadEarlyShutdownTest)
+
+	add_executable(CemuH264NonVclDecodeTest
+		tests/h264_non_vcl_decode_test.cpp
+		src/Cafe/OS/libs/h264_avc/H264DecBackendAVC.cpp
+		src/util/highresolutiontimer/HighResolutionTimer.cpp
+	)
+	if(MSVC)
+		set_property(TARGET CemuH264NonVclDecodeTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	target_precompile_headers(CemuH264NonVclDecodeTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/Common/precompiled.h")
+	target_include_directories(CemuH264NonVclDecodeTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuH264NonVclDecodeTest PRIVATE
+		CemuCommon
+		ih264d
+	)
+	add_test(NAME CemuH264NonVclDecode COMMAND CemuH264NonVclDecodeTest)
 endif()
 
 if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)

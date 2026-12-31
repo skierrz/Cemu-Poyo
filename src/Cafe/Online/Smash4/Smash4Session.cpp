@@ -6587,10 +6587,56 @@ namespace Smash4Online
 					UpdateOnlineCssMsbtOverrides();
 					return;
 				}
+				auto abortPreMatchOnPracticeExitFail = [&](const char* stageTag, bool needsCharPickFlag, bool needsStrikeFlag) {
+					cemuLog_log(LogType::Force,
+						"[Smash4Online] exitPracticeToCss failed before {} handoff (matchId={}, needsCharPick={}, needsStrike={}) - aborting cleanly with beforeStageSelect=true",
+						stageTag, ho.matchId, needsCharPickFlag ? 1 : 0, needsStrikeFlag ? 1 : 0);
+					Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
+					{
+						std::lock_guard lk(g_mtx);
+						ClearMatchSessionHandoverStateLocked();
+						SetTransientCssErrorLocked("Could not exit Waiting Room - match cancelled", 5);
+					}
+					CloseS4cpSocket();
+					CloseS4ssSocket();
+					g_inOnlineStageStrike.store(false, std::memory_order_release);
+					g_pendingEnterStageSelect.store(false, std::memory_order_release);
+					g_sssAnyonePicksActive.store(false, std::memory_order_release);
+					g_sssLifecycle.store(SssSceneLifecycle::Inactive, std::memory_order_release);
+#if defined(ENABLE_4GLORY_PLUGIN)
+					if (IsForGloryMode())
+						ForGloryOnline::CoreBackend::SetLocalHandshakeAppBlob(nullptr, 0u);
+#endif
+					BrawlOnlineCore::StageSetupEnd();
+					BrawlOnlineCore::NotifyMatchSessionEnded();
+					ClearPostSetRankedChatAndLeave(/*leaveServerGroup=*/true);
+					TransitionPhase(MatchLifecyclePhase::CssInteractive);
+					UpdateOnlineCssMsbtOverrides();
+				};
 				if (pm == PreMatchOutcome::PendingPingCheck)
 				{
 					if (practiceActiveOrStaged)
-						exitPracticeToCss(coreIndex, ShouldPreservePreMatchTransportOnPracticeExit(/*matchPreMatchSucceeded=*/true, /*manualPracticeCancel=*/false));
+					{
+						const bool preservePreMatch = ShouldPreservePreMatchTransportOnPracticeExit(/*matchPreMatchSucceeded=*/true, /*manualPracticeCancel=*/false);
+						if (!exitPracticeToCss(coreIndex, preservePreMatch))
+						{
+							{
+								std::lock_guard lk(g_mtx);
+								g_pingCheckActive = false;
+								g_pingCheckMyAnswer = 0u;
+								g_pingCheckPeerAnswer = 0u;
+								g_pingCheckHandover = {};
+								g_pingCheckSetup = {};
+								if (g_codePrompt == CodePromptKind::RankedPingPopup)
+								{
+									g_codePrompt = CodePromptKind::None;
+									g_codePromptError.clear();
+								}
+							}
+							BumpFilterSnapEpoch();
+							abortPreMatchOnPracticeExitFail("pending_ping_check", /*needsCharPickFlag=*/false, /*needsStrikeFlag=*/false);
+						}
+					}
 					return;
 				}
 				if (practiceActiveOrStaged)
@@ -6604,32 +6650,6 @@ namespace Smash4Online
 					const bool needsStrike = ShouldEnterStageSelectForMode(ho.mode, wasRoomMode, roomStageChoiceNow, skipStageStrike);
 					const bool preservePreMatch = ShouldPreservePreMatchTransportOnPracticeExit(/*matchPreMatchSucceeded=*/true, /*manualPracticeCancel=*/false);
 					const bool canReenterSss = g_hasBuildMatchFromCss && g_hasStateStackReplaceTop;
-					auto abortPreMatchOnPracticeExitFail = [&]() {
-						cemuLog_log(LogType::Force,
-							"[Smash4Online] exitPracticeToCss failed before pre-match handoff (matchId={}, needsCharPick={}, needsStrike={}) - aborting cleanly with beforeStageSelect=true",
-							ho.matchId, needsCharPick ? 1 : 0, needsStrike ? 1 : 0);
-						Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
-						{
-							std::lock_guard lk(g_mtx);
-							ClearMatchSessionHandoverStateLocked();
-							SetTransientCssErrorLocked("Could not exit Waiting Room - match cancelled", 5);
-						}
-						CloseS4cpSocket();
-						CloseS4ssSocket();
-						g_inOnlineStageStrike.store(false, std::memory_order_release);
-						g_pendingEnterStageSelect.store(false, std::memory_order_release);
-						g_sssAnyonePicksActive.store(false, std::memory_order_release);
-						g_sssLifecycle.store(SssSceneLifecycle::Inactive, std::memory_order_release);
-#if defined(ENABLE_4GLORY_PLUGIN)
-						if (IsForGloryMode())
-							ForGloryOnline::CoreBackend::SetLocalHandshakeAppBlob(nullptr, 0u);
-#endif
-						BrawlOnlineCore::StageSetupEnd();
-						BrawlOnlineCore::NotifyMatchSessionEnded();
-						ClearPostSetRankedChatAndLeave(/*leaveServerGroup=*/true);
-						TransitionPhase(MatchLifecyclePhase::CssInteractive);
-						UpdateOnlineCssMsbtOverrides();
-					};
 					if (needsCharPick || (needsStrike && canReenterSss))
 					{
 						const bool exitedPractice = exitPracticeToCss(coreIndex, preservePreMatch);
@@ -6637,7 +6657,7 @@ namespace Smash4Online
 							exitedPractice, needsCharPick, needsStrike, canReenterSss);
 						if (action == PracticeExitPreMatchAction::AbortPreMatch)
 						{
-							abortPreMatchOnPracticeExitFail();
+							abortPreMatchOnPracticeExitFail("pre_match", needsCharPick, needsStrike);
 							return;
 						}
 						if (action == PracticeExitPreMatchAction::ReenterStageSelectAfterCss)

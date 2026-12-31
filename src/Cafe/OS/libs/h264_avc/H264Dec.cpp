@@ -465,7 +465,8 @@ namespace H264
 				break;
 			// todo - output all frames in a single callback?
 			H264DoFrameOutputCallback(ctx, decodeResult);
-			ctx->decoderState.numFramesInFlight--;
+			if (ctx->decoderState.numFramesInFlight > 0)
+				ctx->decoderState.numFramesInFlight--;
 		}
 		cemu_assert_debug(ctx->decoderState.numFramesInFlight == 0); // no frames should be in flight anymore. Exact behavior is not well understood but we may have to output dummy frames if necessary
 		_ReleaseDecoderSession(session);
@@ -569,6 +570,12 @@ namespace H264
 
 	void H264DoFrameOutputCallback(H264Context* ctx, H264DecoderBackend::DecodeResult& decodeResult)
 	{
+		if (!decodeResult.hasFrame)
+		{
+			cemuLog_log(LogType::H264, "H264: Skipping frame output callback for non-frame access unit (timestamp {})", (double)decodeResult.timestamp);
+			return;
+		}
+
 		sint32 outputFrameCount = 1;
 
 		cemu_assert(outputFrameCount < 8);
@@ -668,13 +675,14 @@ namespace H264
 			ctx->decoderState.numFramesInFlight--;
 			while(true)
 			{
+				H264DecoderBackend::DecodeResult decodeResult;
+				if( session->GetFrameOutputIfReady(decodeResult) )
+				{
+					H264DoFrameOutputCallback(ctx, decodeResult);
+					break;
+				}
 				coreinit::OSEvent& evt = session->GetFrameOutputEvent();
 				coreinit::OSWaitEvent(&evt);
-				H264DecoderBackend::DecodeResult decodeResult;
-				if( !session->GetFrameOutputIfReady(decodeResult) )
-					continue;
-				H264DoFrameOutputCallback(ctx, decodeResult);
-				break;
 			}
 		}
 		_ReleaseDecoderSession(session);

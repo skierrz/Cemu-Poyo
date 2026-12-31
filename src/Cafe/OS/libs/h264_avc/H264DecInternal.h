@@ -184,6 +184,18 @@ namespace H264
 			return *m_flushEvt;
 		}
 
+		size_t UsedSliceCount()
+		{
+			std::unique_lock _l(m_decodeQueueMtx);
+			size_t count = 0;
+			for (const auto& slice : m_decodedSliceArray)
+			{
+				if (slice.isUsed)
+					++count;
+			}
+			return count;
+		}
+
 	  protected:
 		DecodedSlice& GetFreeDecodedSliceEntry()
 		{

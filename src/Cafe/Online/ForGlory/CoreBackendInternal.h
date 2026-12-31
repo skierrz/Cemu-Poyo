@@ -386,6 +386,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		uint16_t BoundPort() const noexcept;
 		bool LastMatchSucceededOnDirect() const noexcept;
 		Rollback::WiiuNetConfig LastConfiguredConfigForTest() const noexcept;
+		Rollback::CachedSessionFrames SessionFrameSnapshot() const noexcept { return m_adapter.SessionFrameSnapshot(); }
 		int32_t PendingRollbackTargetFrame() const noexcept { return m_adapter.PendingRollbackTargetFrame(); }
 		int32_t LastSubmittedChecksumFrameForTest() const noexcept { return m_lastSubmittedChecksumFrame; }
 		void FlushConfirmedChecksumsForTest(int32_t maxSafeFrame, uint64_t nowUs) noexcept { FlushConfirmedChecksums(maxSafeFrame, nowUs); }
