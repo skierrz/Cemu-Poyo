@@ -51,6 +51,7 @@ namespace fs = std::filesystem;
 #include "smash4_online/save_unlock_plugin.h"
 #include "smash4_online/smash4_theme.h"
 #include "smash4_online/wave1_policy.h"
+#include "wiiunet/relay_client.h"
 #include "wiiunet/smash4/crossplay_digest.h"
 #include "wiiunet/smash4/session_seed.h"
 #include "wiiunet/udp_socket.h"
@@ -24414,10 +24415,181 @@ int main()
 		std::printf("[101/102] TestV0331FourXmDevRoomHandicapModKeyAndFreePlay...\n");
 		std::fflush(stdout);
 		TestV0331FourXmDevRoomHandicapModKeyAndFreePlay();
-		std::printf("[102/102] TestV0332Bug419RoomJoinRulesLobbySyncAndLiveCss...\n");
+		std::printf("[102/103] TestV0332Bug419RoomJoinRulesLobbySyncAndLiveCss...\n");
 		std::fflush(stdout);
 		TestV0332Bug419RoomJoinRulesLobbySyncAndLiveCss();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 102 SUITES PASSED\n");
+		std::printf("[103/103] TestV0332RelayOnlyLrasAbortDisconnectAndFrame0Ready...\n");
+		std::fflush(stdout);
+		// Live 2P relay-only (empty m_cfg.peers!) proof: SendGameSetupAction (Frame0Ready + LrasAbort)
+		// and Shutdown(sendDisconnectBurst=true) MUST deliver to remote peer over SM4R relay (< 500 ms,
+		// zero 7s disconnect-timeout stall).
+		{
+			wiiunet::udp::ensure_wsa();
+			wiiunet::udp::UdpSock relaySock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(relaySock != wiiunet::udp::kBadSock);
+			wiiunet::udp::set_nonblocking(relaySock);
+			sockaddr_in raddr{};
+			raddr.sin_family = AF_INET;
+			raddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			raddr.sin_port = 0;
+			BFG_CHECK(::bind(relaySock, reinterpret_cast<const sockaddr*>(&raddr), sizeof(raddr)) == 0);
+			wiiunet::udp::SockLen rlen = sizeof(raddr);
+			BFG_CHECK(::getsockname(relaySock, reinterpret_cast<sockaddr*>(&raddr), &rlen) == 0);
+			const uint16_t relayPort = ntohs(raddr.sin_port);
+
+			std::atomic<bool> stopRelay{ false };
+			std::thread relayThread([&] {
+				std::array<sockaddr_in, 2> slotAddrs{};
+				std::array<bool, 2> slotKnown{ false, false };
+				uint8_t rx[1500]{};
+				while (!stopRelay.load(std::memory_order_acquire))
+				{
+					sockaddr_in from{};
+					wiiunet::udp::SockLen fl = sizeof(from);
+					const int n = ::recvfrom(relaySock, reinterpret_cast<char*>(rx), sizeof(rx), 0,
+					                         reinterpret_cast<sockaddr*>(&from), &fl);
+					if (n <= 0)
+					{
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+						continue;
+					}
+					wiiunet::RelayPacket pkt{};
+					if (!wiiunet::decode_relay_packet(rx, static_cast<size_t>(n), pkt))
+						continue;
+					if (pkt.type == wiiunet::RelayMsgType::kRelayRegister && pkt.slot < 2u)
+					{
+						slotAddrs[pkt.slot] = from;
+						slotKnown[pkt.slot] = true;
+						wiiunet::RelayPacket ack{};
+						ack.type = wiiunet::RelayMsgType::kRelayRegisterAck;
+						ack.match_id = pkt.match_id;
+						ack.token = pkt.token;
+						ack.slot = pkt.slot;
+						ack.status = 0u;
+						ack.observed_ipv4_be = from.sin_addr.s_addr;
+						ack.observed_port = ntohs(from.sin_port);
+						std::vector<uint8_t> out;
+						if (wiiunet::encode_relay_packet(ack, out))
+						{
+							(void)::sendto(relaySock, reinterpret_cast<const char*>(out.data()),
+							               static_cast<int>(out.size()), 0,
+							               reinterpret_cast<const sockaddr*>(&from), fl);
+						}
+					}
+					else if (pkt.type == wiiunet::RelayMsgType::kRelayData && pkt.slot < 2u)
+					{
+						slotAddrs[pkt.slot] = from;
+						slotKnown[pkt.slot] = true;
+						const uint8_t dst = (pkt.dst_slot < 2u) ? pkt.dst_slot : static_cast<uint8_t>(1u - pkt.slot);
+						if (slotKnown[dst])
+						{
+							(void)::sendto(relaySock, reinterpret_cast<const char*>(rx), n, 0,
+							               reinterpret_cast<const sockaddr*>(&slotAddrs[dst]),
+							               static_cast<wiiunet::udp::SockLen>(sizeof(sockaddr_in)));
+						}
+					}
+				}
+			});
+
+			Rollback::WiiuNetAdapter a0, a1;
+			Rollback::WiiuNetConfig c0{}, c1{};
+			c0.mode = c1.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+			c0.sessionId = c1.sessionId = 0x52454C41u;
+			c0.numPlayers = c1.numPlayers = 2;
+			c0.localSlot = 0;
+			c1.localSlot = 1;
+			c0.localDelay = c1.localDelay = 2;
+			c0.maxRollback = c1.maxRollback = 8;
+			c0.disconnectTimeoutUs = 7'000'000ull;
+			c1.disconnectTimeoutUs = 7'000'000ull;
+			c0.bindHost = c1.bindHost = "127.0.0.1";
+			c0.listenPort = c1.listenPort = 0u;
+			c0.relayHost = c1.relayHost = "127.0.0.1";
+			c0.relayPort = c1.relayPort = relayPort;
+			c0.relayRoomId = c1.relayRoomId = c0.sessionId;
+			c0.relayToken = c1.relayToken = 0x1122334455667788ull;
+			c0.connectToken = c1.connectToken = 0x8877665544332211ull;
+			c0.handshakeTimeoutMs = c1.handshakeTimeoutMs = 5000u;
+			c0.relayOnly = c1.relayOnly = true;
+			// Intentionally leave c0.peers & c1.peers EMPTY (exact CoreBackendTransport::ConfigureFromPlan relayOnly state!)
+			BFG_CHECK(c0.peers.empty() && c1.peers.empty());
+
+			std::string e0, e1;
+			std::atomic<bool> ok0{ false }, ok1{ false };
+			std::thread t0([&] { ok0.store(a0.Start(c0, e0), std::memory_order_release); });
+			std::thread t1([&] { ok1.store(a1.Start(c1, e1), std::memory_order_release); });
+			t0.join();
+			t1.join();
+			BFG_CHECK(ok0.load() && ok1.load());
+			BFG_CHECK(a0.RelayActive() && a1.RelayActive());
+
+			// 1) Generic room/setup action (e.g. Salty Runback 0x14) MUST deliver over relay-only.
+			const std::array<uint8_t, 4> runbackPayload{ 0xDEu, 0xADu, 0xBEu, 0xEFu };
+			BFG_CHECK(a0.SendGameSetupAction(
+				0x14u, 0xFFu,
+				std::span<const uint8_t>(runbackPayload.data(), runbackPayload.size()),
+				0u, Rollback::WiiuNetAdapter::NowUs()));
+			bool gotRunback = false;
+			for (int iter = 0; iter < 100 && !gotRunback; ++iter)
+			{
+				a1.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+				std::vector<Rollback::ReceivedSetupAction> acts;
+				a1.DrainReceivedSetupActions(acts);
+				for (const auto& act : acts)
+				{
+					if (act.actionKind == 0x14u && act.fromSlot == 0u && act.payloadLen == 4u &&
+					    act.payload[0] == 0xDEu && act.payload[3] == 0xEFu)
+					{
+						gotRunback = true;
+						break;
+					}
+				}
+				if (!gotRunback)
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			BFG_CHECK(gotRunback);
+
+			// 2) Send 3x kSetupActionLrasAbort + explicit SendDisconnectBurst + Shutdown in relayOnly mode.
+			Rollback::ResetLastWiiuNetDesyncDiagnostics();
+			std::array<uint8_t, Rollback::kLrasAbortWireBytes> lrasWire{};
+			BFG_CHECK(Rollback::EncodeLrasAbortWire(430, 0u, lrasWire));
+			for (int b = 0; b < 3; ++b)
+			{
+				BFG_CHECK(a0.SendGameSetupAction(
+					Rollback::kSetupActionLrasAbort, 0xFFu,
+					std::span<const uint8_t>(lrasWire.data(), lrasWire.size()),
+					0u, Rollback::WiiuNetAdapter::NowUs()));
+			}
+			const size_t sentDisc = a0.SendDisconnectBurst(3u);
+			BFG_CHECK(sentDisc == 3u);
+			a0.Shutdown(/*sendDisconnectBurst=*/true);
+
+			int32_t gotFrame = -1;
+			int32_t gotSlot = -1;
+			bool gotLras = false;
+			bool gotDisc = false;
+			const auto tStart = std::chrono::steady_clock::now();
+			for (int iter = 0; iter < 100; ++iter)
+			{
+				a1.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+				gotLras = Rollback::GetLastWiiuNetRemoteLrasAbort(gotFrame, gotSlot);
+				gotDisc = a1.IsDisconnected();
+				if (gotLras && gotDisc)
+					break;
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now() - tStart).count();
+			BFG_CHECK(gotLras && gotFrame == 430 && gotSlot == 0);
+			BFG_CHECK(gotDisc && elapsedMs < 500);
+
+			a1.Shutdown(/*sendDisconnectBurst=*/false);
+			Rollback::ResetLastWiiuNetDesyncDiagnostics();
+			stopRelay.store(true, std::memory_order_release);
+			relayThread.join();
+			wiiunet::udp::close_sock(relaySock);
+		}
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 103 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

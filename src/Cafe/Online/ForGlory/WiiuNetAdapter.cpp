@@ -1073,6 +1073,7 @@ namespace Rollback
 			m_pendingLivePaceDeltaUs = 0;
 			m_prepaidResimStartUs = 0u;
 			m_prepaidResimFrames = 0u;
+			m_prepaidFlushesThisFrame = 0u;
 			m_deferredLocal.Clear();
 			m_lastLiveSubmitUs = 0u;
 			m_lastLiveFrameBoundaryUs = 0u;
@@ -1282,15 +1283,16 @@ namespace Rollback
 			size_t len = 0u;
 			if (!wiiunet::encode_wire_packet(disc, buf, len, InputSizeBytes()))
 				break;
-			for (const auto& ep : m_cfg.peers)
+			const int numP = std::clamp(m_cfg.numPlayers, 0, wiiunet::kMaxPlayers);
+			for (int slot = 0; slot < numP; ++slot)
 			{
-				if (ep.slot >= 0 && ep.slot != m_cfg.localSlot)
-				{
-					m_transport.send_to_slot(ep.slot, buf.data(), len, nowUs, /*bypass_impairment=*/true);
+				if (slot == m_cfg.localSlot)
+					continue;
+				if (m_transport.send_to_slot(slot, buf.data(), len, nowUs, /*bypass_impairment=*/true))
 					++sentTotal;
-				}
 			}
 		}
+		m_transport.flush_outgoing(nowUs);
 		return sentTotal;
 	}
 
@@ -1348,6 +1350,7 @@ namespace Rollback
 			m_pendingLivePaceDeltaUs = 0;
 			m_prepaidResimStartUs = 0u;
 			m_prepaidResimFrames = 0u;
+			m_prepaidFlushesThisFrame = 0u;
 			m_deferredLocal.Clear();
 			m_lastLiveSubmitUs = 0u;
 			m_lastLiveFrameBoundaryUs = 0u;
@@ -2180,7 +2183,7 @@ namespace Rollback
 					m_emaResimUs = std::clamp(m_emaResimUs * 0.8 + perFrameUs * 0.2, 200.0, 8000.0);
 					const double burstMs = static_cast<double>(resimBurstUs) / 1000.0;
 					if (std::isfinite(burstMs) && burstMs > 0.0)
-						m_emaBurstMs = std::clamp(m_emaBurstMs * 0.85 + burstMs * 0.15, 2.0, 12.0);
+						m_emaBurstMs = std::clamp(m_emaBurstMs * 0.85 + burstMs * 0.15, 2.0, 15.5);
 				}
 			}
 			int32_t livePaceDeltaUs = 0;
@@ -2227,12 +2230,15 @@ namespace Rollback
 			m_prevFrameRollbackOrStall = ShouldExcludePrepaidFromOwnLate(rec.overran, executedPrepaidFrames);
 			m_liveFrameInheritedOverrun = false;
 			m_holdRxActive = false;
+			allowPrepaidRollback = !isDisconnected && !rec.overran &&
+			                       !m_deferredLocal.captured && (m_prepaidFlushesThisFrame < 2u);
 		}
 		else
 		{
 			// BrawlOnline-parity own-late tracking (LATE_MS = 2.0ms): measure whether the
 			// just-finished live frame missed its pacing deadline without a rollback/stall,
 			// so slow PCs set local_behind_ + fps_hint and peers engage smooth peer_follow.
+			m_prepaidFlushesThisFrame = 0u;
 			m_deferredLocal.Clear();
 			const uint64_t nowEntryUs = NowUs();
 			int hardStallFrames = 0;
@@ -2374,30 +2380,30 @@ namespace Rollback
 						}
 					}
 
-					// PacedSleepLead: wake early by `pendingRb * emaResimUs + 1 ms` before hold_rx
-					// engages so StepSession() pre-pays snapshot restore + resims via FlushPendingRollback()
-					// inside the frame sleep slack instead of spiking the live frame deadline.
-					if (allowPrepaidRollback && !m_holdRxActive && remUs > 1200ull)
+					// PacedSleepLead: pre-pay pending rollback restore + resims inside the frame
+					// sleep slack instead of spiking the live frame deadline. In 2P matches there
+					// is no second remote peer to coalesce with, so trigger immediately to use
+					// 100% of available sleep slack; in 3P-8P use burst-aware lead up to 15.5 ms.
+					if (allowPrepaidRollback && !m_holdRxActive && remUs > 500ull)
 					{
 						const int32_t pendingRb = m_session.pending_rollback_frames();
-						if (pendingRb > 0)
+						uint64_t leadUs = 0ull;
+						if (ResolvePrepaidRollbackWakeUs(
+						        m_cfg.numPlayers, pendingRb, remUs, m_emaResimUs, m_emaBurstMs, leadUs))
 						{
-							const uint64_t leadUs = ComputePacedSleepLeadUs(pendingRb, m_emaResimUs);
-							if (remUs <= leadUs)
-							{
-								m_prepaidRollbackPending.store(true, std::memory_order_release);
-								m_pendingLiveDueUs = m_nextFrameWallUs;
-								m_pendingLivePeriodUs = periodUs;
-								m_pendingLivePaceDeltaUs = scheduledPaceDeltaUs;
-								ArmDeferredLocalInput(
-									static_cast<uint64_t>(std::max<int32_t>(0, nextInputFrame)),
-									m_pendingLiveDueUs);
-								triggerPrepaid = true;
-							}
-							else if (m_nextFrameWallUs > leadUs)
-							{
-								wakeTargetUs = std::min<uint64_t>(wakeTargetUs, m_nextFrameWallUs - leadUs);
-							}
+							++m_prepaidFlushesThisFrame;
+							m_prepaidRollbackPending.store(true, std::memory_order_release);
+							m_pendingLiveDueUs = m_nextFrameWallUs;
+							m_pendingLivePeriodUs = periodUs;
+							m_pendingLivePaceDeltaUs = scheduledPaceDeltaUs;
+							ArmDeferredLocalInput(
+								static_cast<uint64_t>(std::max<int32_t>(0, nextInputFrame)),
+								m_pendingLiveDueUs);
+							triggerPrepaid = true;
+						}
+						else if (leadUs > 0ull && m_nextFrameWallUs > leadUs)
+						{
+							wakeTargetUs = std::min<uint64_t>(wakeTargetUs, m_nextFrameWallUs - leadUs);
 						}
 					}
 				}
@@ -2474,6 +2480,7 @@ namespace Rollback
 			m_prepaidResimActive = false;
 			m_prepaidResimStartUs = 0u;
 			m_prepaidResimFrames = 0u;
+			m_prepaidFlushesThisFrame = 0u;
 			m_pendingLiveDueUs = 0u;
 		}
 		m_deferredLocal.Clear();
@@ -2816,6 +2823,7 @@ namespace Rollback
 			m_prepaidResimActive = false;
 			m_prepaidResimStartUs = 0u;
 			m_prepaidResimFrames = 0u;
+			m_prepaidFlushesThisFrame = 0u;
 			m_pendingLiveDueUs = 0u;
 			m_deferredLocal.Clear();
 			return false;
@@ -2839,6 +2847,7 @@ namespace Rollback
 			m_prepaidResimActive = true;
 			m_prepaidResimStartUs = 0u;
 			m_prepaidResimFrames = 0u;
+			m_prepaidFlushesThisFrame = 0u;
 			return false;
 		}
 		m_prepaidResimActive = false;
@@ -2984,6 +2993,7 @@ namespace Rollback
 			m_pendingLivePaceDeltaUs = 0;
 			m_prepaidResimStartUs = 0u;
 			m_prepaidResimFrames = 0u;
+			m_prepaidFlushesThisFrame = 0u;
 			m_deferredLocal.Clear();
 			m_lastLiveSubmitUs = 0u;
 			m_lastLiveFrameBoundaryUs = 0u;
@@ -3306,13 +3316,13 @@ namespace Rollback
 			return false;
 
 		bool sentAny = false;
-		for (const auto& ep : m_cfg.peers)
+		const int numP = std::clamp(m_cfg.numPlayers, 0, wiiunet::kMaxPlayers);
+		for (int slot = 0; slot < numP; ++slot)
 		{
-			if (ep.slot >= 0 && ep.slot != m_cfg.localSlot)
-			{
-				if (m_transport.send_to_slot(ep.slot, buf.data(), outLen, nowUs))
-					sentAny = true;
-			}
+			if (slot == m_cfg.localSlot)
+				continue;
+			if (m_transport.send_to_slot(slot, buf.data(), outLen, nowUs))
+				sentAny = true;
 		}
 		m_transport.flush_outgoing(nowUs);
 		return sentAny;
@@ -3353,13 +3363,13 @@ namespace Rollback
 		if (!wiiunet::encode_wire_packet(wp, buf, outLen, InputSizeBytes()))
 			return false;
 		bool sentAny = false;
-		for (const auto& ep : m_cfg.peers)
+		const int numP = std::clamp(m_cfg.numPlayers, 0, wiiunet::kMaxPlayers);
+		for (int slot = 0; slot < numP; ++slot)
 		{
-			if (ep.slot >= 0 && ep.slot != m_cfg.localSlot)
-			{
-				if (m_transport.send_to_slot(ep.slot, buf.data(), outLen, nowUs, true))
-					sentAny = true;
-			}
+			if (slot == m_cfg.localSlot)
+				continue;
+			if (m_transport.send_to_slot(slot, buf.data(), outLen, nowUs, true))
+				sentAny = true;
 		}
 		m_transport.flush_outgoing(nowUs);
 		return sentAny;
@@ -3455,6 +3465,9 @@ namespace Rollback
 			m_holdRxActive = false;
 			m_prepaidRollbackPending.store(false, std::memory_order_release);
 			m_prepaidResimActive = false;
+			m_prepaidResimStartUs = 0u;
+			m_prepaidResimFrames = 0u;
+			m_prepaidFlushesThisFrame = 0u;
 			m_pendingLiveDueUs = 0u;
 			m_pendingLivePeriodUs = m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683ull;
 			m_pendingLivePaceDeltaUs = 0;

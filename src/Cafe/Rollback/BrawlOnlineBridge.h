@@ -95,6 +95,14 @@ namespace BrawlOnline
 	// Parse --mods-room / PPR_MODS_ROOM JSON (if present) into a ModsRoomConfig.
 	bool ParseModsRoomConfig(ModsRoomConfig& out, std::string* errorOut = nullptr);
 
+	// Returns true iff the legacy BrawlOnline --mods-room ENet bridge owns
+	// <OnlineDir>/input-delay.json. Strictly false whenever 4Glory backend is active
+	// or no legacy --mods-room session is active (prevents racing CoreBackendIpc).
+	inline constexpr bool ShouldBridgeConsumeInputDelayIpc(bool modsRoomActive, bool forGloryActive) noexcept
+	{
+		return modsRoomActive && !forGloryActive;
+	}
+
 	// Lifecycle: starts user.json watcher, optional ENet mm client & mods-request/mods-room handoff thread.
 	void Start();
 	void Shutdown();

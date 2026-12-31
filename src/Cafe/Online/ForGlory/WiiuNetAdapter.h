@@ -1098,6 +1098,44 @@ namespace Rollback
 		return std::clamp<uint64_t>(static_cast<uint64_t>(std::llround(raw)), 1500ull, 12000ull);
 	}
 
+	// Decides whether PaceAndSampleSubframe should pre-pay a pending rollback immediately.
+	// - In 2P matches (numPlayers <= 2), there is only one remote peer and wiiunet applies
+	//   redundant frame bundles atomically per packet, so sleeping away sleep slack before
+	//   starting a multi-frame resim has zero cross-peer coalescing benefit and causes avoidable
+	//   prepaid overruns: start immediately whenever remUs > 500 us.
+	// - In 3P-8P matches, account for both fixed restore + per-frame resim cost and measured
+	//   emaBurstMs (up to 15.5 ms) so multi-frame resims finish before the live frame deadline
+	//   while keeping brief coalescing slack on small 1-frame rollbacks.
+	inline bool ResolvePrepaidRollbackWakeUs(int numPlayers,
+	                                         int32_t pendingRollbackFrames,
+	                                         uint64_t remUs,
+	                                         double emaResimUs,
+	                                         double emaBurstMs,
+	                                         uint64_t& outWakeLeadUs) noexcept
+	{
+		outWakeLeadUs = 0ull;
+		if (pendingRollbackFrames <= 0 || remUs <= 500ull)
+			return false;
+		if (numPlayers <= 2)
+		{
+			outWakeLeadUs = remUs;
+			return true;
+		}
+		const double safeEma = (std::isfinite(emaResimUs) && emaResimUs > 0.0)
+			? std::clamp(emaResimUs, 100.0, 8000.0)
+			: 1500.0;
+		const double modelUs = static_cast<double>(pendingRollbackFrames) * safeEma + 2500.0;
+		const double burstUs = (std::isfinite(emaBurstMs) && emaBurstMs > 0.0)
+			? (std::clamp(emaBurstMs, 2.0, 15.5) * 1000.0 + 1500.0)
+			: 0.0;
+		const double raw = std::max(modelUs, burstUs);
+		const uint64_t leadUs = (!std::isfinite(raw) || raw <= 0.0)
+			? 2500ull
+			: std::clamp<uint64_t>(static_cast<uint64_t>(std::llround(raw)), 2500ull, 15500ull);
+		outWakeLeadUs = leadUs;
+		return remUs <= leadUs;
+	}
+
 	inline uint64_t ClampDeferredLiveDueUs(uint64_t nowUs, uint64_t pendingLiveDueUs) noexcept
 	{
 		if (pendingLiveDueUs <= nowUs)
@@ -1867,6 +1905,7 @@ namespace Rollback
 		int32_t m_pendingLivePaceDeltaUs = 0;
 		uint64_t m_prepaidResimStartUs = 0u;
 		uint32_t m_prepaidResimFrames = 0u;
+		uint8_t m_prepaidFlushesThisFrame = 0u;
 		DeferredLocalInputState m_deferredLocal{};
 		uint64_t m_lastLiveSubmitUs = 0u;
 		uint64_t m_lastLiveFrameBoundaryUs = 0u;

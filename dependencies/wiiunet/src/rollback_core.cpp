@@ -3179,6 +3179,19 @@ bool RollbackSession::consume_discrete_catchup_frame() noexcept {
     if (discrete_catchup_remaining_ > 0 && (current_frame_ - last_discrete_catchup_frame_) >= kAdvanceEvery) {
         last_discrete_catchup_frame_ = current_frame_;
         --discrete_catchup_remaining_;
+        // Credit the immediate ~0.75-frame wall-clock jump (skipping sleep slack on a ~4 ms
+        // live frame) into last_local_adv and AdvantageWindow so 1-RTT delayed remote_adv
+        // feedback and slow alpha=0.10 EMA lag do not arm redundant catch-up batches.
+        constexpr float kCatchupAdvCredit = 0.75f;
+        for (int i = 0; i < cfg_.num_players; ++i) {
+            if (i == cfg_.local_slot) continue;
+            PeerState& p = storage_->peers[static_cast<size_t>(i)];
+            if (!p.active || p.disconnected) continue;
+            if (p.has_local_adv) {
+                p.last_local_adv += kCatchupAdvCredit;
+            }
+            p.advantage.shift(kCatchupAdvCredit);
+        }
         return true;
     }
     return false;

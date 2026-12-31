@@ -335,38 +335,106 @@ namespace ForGloryOnline::CoreBackend
 			(void)AtomicWriteFileBytes(finalPath, serialized);
 		}
 
+		enum class IpcClaimStatus : uint8_t
+		{
+			NotFound = 0,
+			RetryLater,
+			Ok,
+			Empty,
+			TooLarge,
+		};
+
+		// Shared Windows-safe IPC file claim & read helper used by input-delay.json, music-off.json,
+		// and join-room.json pollers:
+		//   1) Never deletes ipcPath when rename fails (transient Windows sharing / AV / os.replace lock).
+		//   2) If opening consumedPath fails on transient handle contention (e.g. FILE_SHARE_DELETE),
+		//      immediately restores consumedPath -> ipcPath (if no newer file replaced it) and returns
+		//      RetryLater so the next worker poll retries without blocking under g_mtx or dropping commands.
+		//   3) Removes consumedPath strictly AFTER bytes have been read cleanly.
+		IpcClaimStatus ClaimAndReadIpcFileLocked(const std::filesystem::path& ipcPath,
+		                                         std::string_view consumedPrefix,
+		                                         size_t maxBytes,
+		                                         std::string& outRaw)
+		{
+			outRaw.clear();
+			std::error_code ec;
+			if (!std::filesystem::is_regular_file(ipcPath, ec) || ec)
+				return IpcClaimStatus::NotFound;
+
+			++g_ipcPollCounter;
+			const std::filesystem::path consumedPath =
+				ipcPath.parent_path() / (std::string(consumedPrefix) + ".consumed." + std::to_string(g_ipcPollCounter));
+			std::filesystem::rename(ipcPath, consumedPath, ec);
+			if (ec)
+				return IpcClaimStatus::RetryLater;
+
+			bool readOk = false;
+			{
+				std::ifstream in(consumedPath, std::ios::in | std::ios::binary);
+				if (in.is_open())
+				{
+					std::ostringstream ss;
+					ss << in.rdbuf();
+					if (!in.bad())
+					{
+						outRaw = ss.str();
+						readOk = true;
+					}
+				}
+			}
+
+			if (!readOk)
+			{
+				std::error_code existsEc;
+				const bool newerExists = std::filesystem::exists(ipcPath, existsEc) && !existsEc;
+				if (!newerExists)
+				{
+					std::error_code restoreEc;
+					std::filesystem::rename(consumedPath, ipcPath, restoreEc);
+				}
+				else
+				{
+					std::error_code rmEc;
+					std::filesystem::remove(consumedPath, rmEc);
+				}
+				return IpcClaimStatus::RetryLater;
+			}
+
+			std::filesystem::remove(consumedPath, ec);
+			if (outRaw.empty())
+				return IpcClaimStatus::Empty;
+			if (outRaw.size() > maxBytes)
+			{
+				outRaw.clear();
+				return IpcClaimStatus::TooLarge;
+			}
+			return IpcClaimStatus::Ok;
+		}
+
 		void PollInputDelayIpcLocked(bool force)
 		{
 			(void)force;
 			if (g_onlineDir.empty())
 				return;
-			std::error_code ec;
 			const std::filesystem::path ipcPath = g_onlineDir / "input-delay.json";
-			if (!std::filesystem::exists(ipcPath, ec) || ec)
-				return;
-			++g_ipcPollCounter;
-			const std::filesystem::path consumedPath =
-				g_onlineDir / ("input-delay.json.consumed." + std::to_string(g_ipcPollCounter));
-			std::filesystem::rename(ipcPath, consumedPath, ec);
-			const std::filesystem::path readPath = ec ? ipcPath : consumedPath;
 			std::string raw;
-			{
-				std::ifstream in(readPath, std::ios::in | std::ios::binary);
-				if (in.is_open())
-				{
-					std::ostringstream ss;
-					ss << in.rdbuf();
-					raw = ss.str();
-				}
-			}
-			std::filesystem::remove(readPath, ec);
-			if (raw.empty() || raw.size() > 8192u)
+			const IpcClaimStatus claim = ClaimAndReadIpcFileLocked(ipcPath, "input-delay.json", 8192u, raw);
+			if (claim == IpcClaimStatus::NotFound || claim == IpcClaimStatus::RetryLater)
 				return;
+			if (claim != IpcClaimStatus::Ok)
+			{
+				EmitLog(std::string("[ForGlory:IPC] rejected input-delay.json (") +
+					(claim == IpcClaimStatus::Empty ? "empty payload" : "payload exceeds 8192 B") + ")");
+				return;
+			}
 
 			picojson::value rootVal;
 			if (!Hygiene::ValidateJsonNestingDepth(raw) ||
 			    !picojson::parse(rootVal, raw).empty() || !rootVal.is<picojson::object>())
+			{
+				EmitLog("[ForGlory:IPC] rejected input-delay.json (malformed json)");
 				return;
+			}
 			const auto& obj = rootVal.get<picojson::object>();
 			auto getVal = [&](const char* k) -> const picojson::value* {
 				const auto it = obj.find(k);
@@ -379,6 +447,7 @@ namespace ForGloryOnline::CoreBackend
 			    !id || !id->is<std::string>() || id->get<std::string>().empty() ||
 			    id->get<std::string>().size() > 100u)
 			{
+				EmitLog("[ForGlory:IPC] rejected input-delay.json (invalid version or id)");
 				return;
 			}
 
@@ -413,11 +482,17 @@ namespace ForGloryOnline::CoreBackend
 					badType = true;
 			}
 			if (badType)
+			{
+				EmitLog("[ForGlory:IPC] rejected input-delay.json (invalid field type)");
 				return;
+			}
 
 			const auto dec = ParseInputDelayIpcValues(rawOnline, rawOffline, rawMatchOffline);
 			if (!dec.valid)
+			{
+				EmitLog("[ForGlory:IPC] rejected input-delay.json (values out of range or missing)");
 				return;
+			}
 
 			const std::string& reqId = id->get<std::string>();
 			if (reqId == g_lastDelayIpcReqId)
@@ -450,29 +525,23 @@ namespace ForGloryOnline::CoreBackend
 			(void)force;
 			if (g_onlineDir.empty())
 				return;
-			std::error_code ec;
 			const std::filesystem::path ipcPath = g_onlineDir / "music-off.json";
-			if (!std::filesystem::exists(ipcPath, ec) || ec)
-				return;
-			++g_ipcPollCounter;
-			const std::filesystem::path consumedPath =
-				g_onlineDir / ("music-off.json.consumed." + std::to_string(g_ipcPollCounter));
-			std::filesystem::rename(ipcPath, consumedPath, ec);
-			const std::filesystem::path readPath = ec ? ipcPath : consumedPath;
 			std::string raw;
+			const IpcClaimStatus claim = ClaimAndReadIpcFileLocked(ipcPath, "music-off.json", 8192u, raw);
+			if (claim == IpcClaimStatus::NotFound || claim == IpcClaimStatus::RetryLater)
+				return;
+			if (claim != IpcClaimStatus::Ok)
 			{
-				std::ifstream in(readPath, std::ios::in | std::ios::binary);
-				if (in.is_open())
-				{
-					std::ostringstream ss;
-					ss << in.rdbuf();
-					raw = ss.str();
-				}
+				EmitLog(std::string("[ForGlory:IPC] rejected music-off.json (") +
+					(claim == IpcClaimStatus::Empty ? "empty payload" : "payload exceeds 8192 B") + ")");
+				return;
 			}
-			std::filesystem::remove(readPath, ec);
 			smash4_online::plugins::MusicOffIpcPayload parsed{};
 			if (!smash4_online::plugins::parse_music_off_ipc_json(raw, parsed))
+			{
+				EmitLog("[ForGlory:IPC] rejected music-off.json (malformed payload)");
 				return;
+			}
 			if (parsed.id == g_lastMusicOffIpcReqId)
 				return;
 			g_lastMusicOffIpcReqId = parsed.id;
@@ -503,27 +572,22 @@ namespace ForGloryOnline::CoreBackend
 					return;
 			}
 
-			++g_ipcPollCounter;
-			const std::filesystem::path consumedPath =
-				g_onlineDir / ((isLegacy ? "room-request.json.consumed." : "join-room.json.consumed.") + std::to_string(g_ipcPollCounter));
-			std::filesystem::rename(ipcPath, consumedPath, ec);
-			if (ec)
-				return;
-
 			std::string payload;
+			const IpcClaimStatus claim = ClaimAndReadIpcFileLocked(
+				ipcPath,
+				isLegacy ? "room-request.json" : "join-room.json",
+				32768u,
+				payload);
+			if (claim != IpcClaimStatus::Ok)
 			{
-				std::ifstream f(consumedPath, std::ios::in | std::ios::binary);
-				if (f.is_open())
+				if (claim == IpcClaimStatus::Empty || claim == IpcClaimStatus::TooLarge)
 				{
-					std::ostringstream ss;
-					ss << f.rdbuf();
-					payload = ss.str();
+					EmitLog(std::string("[ForGlory:IPC] rejected ") +
+						(isLegacy ? "room-request.json" : "join-room.json") + " (" +
+						(claim == IpcClaimStatus::Empty ? "empty payload" : "payload exceeds 32768 B") + ")");
 				}
-			}
-			std::filesystem::remove(consumedPath, ec);
-
-			if (payload.empty() || payload.size() > 32768u)
 				return;
+			}
 
 			picojson::value root;
 			if (!Hygiene::ValidateJsonNestingDepth(payload) ||

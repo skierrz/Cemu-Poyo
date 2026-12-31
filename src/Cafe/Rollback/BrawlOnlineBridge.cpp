@@ -1,6 +1,9 @@
 #include "Cafe/Rollback/BrawlOnlineBridge.h"
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#endif
 #include "Cafe/OS/libs/gx2/GX2_Event.h"
 #include "Cafe/CafeSystem.h"
 #include "Cemu/Logging/CemuLogging.h"
@@ -437,47 +440,62 @@ namespace BrawlOnline
 
 		void PollLauncherFiles()
 		{
-			const fs::path dir = GetOnlineDir();
-			std::error_code ec;
-
-			// 1. Live input-delay handoff (<OnlineDir>/input-delay.json)
-			const fs::path delayPath = dir / "input-delay.json";
-			if (fs::exists(delayPath, ec))
-			{
-				std::string text;
-				const bool ok = ReadWholeFile(delayPath, kMaxRequestFileBytes, text);
-				fs::remove(delayPath, ec);
-				picojson::value v;
-				if (ok && picojson::parse(v, text).empty() && v.is<picojson::object>())
-				{
-					const auto& o = v.get<picojson::object>();
-					const std::string id = JsonStr(o, "id", 100);
-					const int delay = static_cast<int>(JsonNum(o, "delay", -1));
-					if (delay >= 0 && delay <= 9)
-					{
-						{
-							std::lock_guard lk(g_s.mtx);
-							if (id.empty() || id != g_s.lastDelayReqId)
-							{
-								g_s.lastDelayReqId = id;
-								g_s.cfg.delay = delay;
-								PushLogLocked(fmt::format("Launcher set input delay to {}f", delay));
-							}
-						}
-						Rollback::NotifyBrawlOnlineInputDelay(delay);
-					}
-				}
-			}
-
-			// 2. Room commands (<OnlineDir>/mods-request.json)
 			bool active = false;
 			{
 				std::lock_guard lk(g_s.mtx);
 				active = g_s.cfg.active;
 			}
+			bool forGloryActive = LaunchSettings::IsForGloryEnabled();
+#if defined(ENABLE_4GLORY_PLUGIN)
+			forGloryActive = forGloryActive || ForGloryOnline::CoreBackend::IsActive();
+#endif
 			if (!active)
 				return;
 
+			const fs::path dir = GetOnlineDir();
+			std::error_code ec;
+
+			// 1. Legacy BrawlOnline --mods-room input-delay handoff (<OnlineDir>/input-delay.json).
+			// Strictly skipped when 4Glory backend is active (CoreBackendIpc owns input-delay.json).
+			if (ShouldBridgeConsumeInputDelayIpc(active, forGloryActive))
+			{
+				const fs::path delayPath = dir / "input-delay.json";
+				if (fs::exists(delayPath, ec) && !ec)
+				{
+					std::string text;
+					if (ReadWholeFile(delayPath, kMaxRequestFileBytes, text))
+					{
+						picojson::value v;
+						if (picojson::parse(v, text).empty() && v.is<picojson::object>())
+						{
+							const auto& o = v.get<picojson::object>();
+							// Only consume legacy BrawlOnline {"delay": N} payloads; never delete
+							// 4Glory {"inputDelay": N} payloads or unreadable transient files.
+							if (o.count("delay") != 0u)
+							{
+								fs::remove(delayPath, ec);
+								const std::string id = JsonStr(o, "id", 100);
+								const int delay = static_cast<int>(JsonNum(o, "delay", -1));
+								if (delay >= 0 && delay <= 9)
+								{
+									{
+										std::lock_guard lk(g_s.mtx);
+										if (id.empty() || id != g_s.lastDelayReqId)
+										{
+											g_s.lastDelayReqId = id;
+											g_s.cfg.delay = delay;
+											PushLogLocked(fmt::format("Launcher set input delay to {}f", delay));
+										}
+									}
+									Rollback::NotifyBrawlOnlineInputDelay(delay);
+								}
+							}
+						}
+					}
+				}
+			}
+
+			// 2. Room commands (<OnlineDir>/mods-request.json)
 			const fs::path reqPath = dir / "mods-request.json";
 			if (fs::exists(reqPath, ec))
 			{

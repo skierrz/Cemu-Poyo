@@ -16,11 +16,22 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+namespace fs = std::filesystem;
+#include "Cafe/Rollback/BrawlOnlineBridge.h"
 #include <fstream>
 #include <limits>
 #include <string>
 #include <thread>
 #include <vector>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace
 {
@@ -2493,6 +2504,161 @@ namespace
 
 		std::printf("[OK] TestGateB_ShutdownSummaryFlushAndSelfTestMappedKpad\n");
 	}
+
+	// Gate B v2 regression: transient Windows sharing lock on online/input-delay.json or
+	// online/music-off.json MUST retry on the next poll instead of silently deleting the file.
+	void TestGateB2_WindowsLockedIpcRetryNoSilentDrop()
+	{
+		namespace fs = std::filesystem;
+		const fs::path tmpDir = fs::temp_directory_path() / "forglory_gateb2_locked_ipc_test";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+
+		{
+			std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+			const fs::path prevOnlineDir = ForGloryOnline::CoreBackend::Detail::g_onlineDir;
+			const std::string prevDelayReqId = ForGloryOnline::CoreBackend::Detail::g_lastDelayIpcReqId;
+			const std::string prevMusicReqId = ForGloryOnline::CoreBackend::Detail::g_lastMusicOffIpcReqId;
+			const auto prevOnPol = ForGloryOnline::CoreBackend::Detail::g_transport.ActiveDelayPolicy();
+			const auto prevOffPol = ForGloryOnline::CoreBackend::Detail::g_offlineDelayPolicy;
+			const auto prevLastOn = ForGloryOnline::CoreBackend::Detail::g_lastOnlineDelayFrames;
+
+			ForGloryOnline::CoreBackend::Detail::g_onlineDir = tmpDir;
+			ForGloryOnline::CoreBackend::Detail::g_lastDelayIpcReqId.clear();
+			ForGloryOnline::CoreBackend::Detail::g_lastMusicOffIpcReqId.clear();
+
+			ForGloryOnline::DelayPolicyConfig initPol{};
+			initPol.mode = ForGloryOnline::DelayMode::Fixed;
+			initPol.fixedFrames = 2;
+			ForGloryOnline::CoreBackend::Detail::g_transport.ConfigureDelayPolicy(initPol);
+
+			const fs::path delayPath = tmpDir / "input-delay.json";
+			{
+				std::ofstream out(delayPath, std::ios::binary | std::ios::trunc);
+				out << R"({"version":1,"id":"req-locked-retry-3f","inputDelay":3})";
+			}
+
+#if defined(_WIN32)
+			// Hold an exclusive handle (dwShareMode = 0) simulating a transient AV/writer lock.
+			HANDLE hLock = ::CreateFileW(
+				delayPath.c_str(),
+				GENERIC_READ,
+				0u, // no share -> rename & ifstream open fail with ERROR_SHARING_VIOLATION
+				nullptr,
+				OPEN_EXISTING,
+				FILE_ATTRIBUTE_NORMAL,
+				nullptr);
+			W1_CHECK(hLock != INVALID_HANDLE_VALUE);
+			ForGloryOnline::CoreBackend::Detail::PollInputDelayIpcLocked(true);
+			// File MUST remain intact for retry (never deleted while unreadable/unrenamable).
+			W1_CHECK(fs::exists(delayPath, ec));
+			W1_CHECK(ForGloryOnline::CoreBackend::Detail::g_transport.ActiveDelayPolicy().fixedFrames == 2);
+			::CloseHandle(hLock);
+
+			// Also test FILE_SHARE_DELETE only: rename succeeds, then ifstream open fails ->
+			// claimed file MUST be restored back to input-delay.json and retried cleanly!
+			HANDLE hDelOnly = ::CreateFileW(
+				delayPath.c_str(),
+				GENERIC_READ,
+				FILE_SHARE_DELETE,
+				nullptr,
+				OPEN_EXISTING,
+				FILE_ATTRIBUTE_NORMAL,
+				nullptr);
+			W1_CHECK(hDelOnly != INVALID_HANDLE_VALUE);
+			ForGloryOnline::CoreBackend::Detail::PollInputDelayIpcLocked(true);
+			W1_CHECK(fs::exists(delayPath, ec));
+			W1_CHECK(ForGloryOnline::CoreBackend::Detail::g_transport.ActiveDelayPolicy().fixedFrames == 2);
+			::CloseHandle(hDelOnly);
+#endif
+			// Once unlocked, next poll MUST claim, apply Fixed 3f, remove file, and record reqId in game-status.json.
+			ForGloryOnline::CoreBackend::Detail::PollInputDelayIpcLocked(true);
+			W1_CHECK(!fs::exists(delayPath, ec));
+			W1_CHECK(ForGloryOnline::CoreBackend::Detail::g_transport.ActiveDelayPolicy().mode == ForGloryOnline::DelayMode::Fixed);
+			W1_CHECK(ForGloryOnline::CoreBackend::Detail::g_transport.ActiveDelayPolicy().fixedFrames == 3);
+			W1_CHECK(ForGloryOnline::CoreBackend::Detail::g_lastDelayIpcReqId == "req-locked-retry-3f");
+			{
+				std::ifstream in(tmpDir / "game-status.json", std::ios::binary);
+				std::string statusJson((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+				W1_CHECK(statusJson.find("\"req-locked-retry-3f\"") != std::string::npos);
+			}
+
+			// Repeat transient lock retry check for music-off.json!
+			const fs::path musicPath = tmpDir / "music-off.json";
+			{
+				std::ofstream out(musicPath, std::ios::binary | std::ios::trunc);
+				out << R"({"version":1,"id":"req-music-locked-1","musicOff":true})";
+			}
+#if defined(_WIN32)
+			HANDLE hMusicLock = ::CreateFileW(
+				musicPath.c_str(), GENERIC_READ, 0u, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			W1_CHECK(hMusicLock != INVALID_HANDLE_VALUE);
+			ForGloryOnline::CoreBackend::Detail::PollMusicOffIpcLocked(true);
+			W1_CHECK(fs::exists(musicPath, ec));
+			W1_CHECK(ForGloryOnline::CoreBackend::Detail::g_lastMusicOffIpcReqId.empty());
+			::CloseHandle(hMusicLock);
+#endif
+			ForGloryOnline::CoreBackend::Detail::PollMusicOffIpcLocked(true);
+			W1_CHECK(!fs::exists(musicPath, ec));
+			W1_CHECK(ForGloryOnline::CoreBackend::Detail::g_lastMusicOffIpcReqId == "req-music-locked-1");
+
+			// Malformed input-delay.json MUST be removed cleanly without altering active delay policy.
+			{
+				std::ofstream out(delayPath, std::ios::binary | std::ios::trunc);
+				out << R"({"version":1,"id":"req-malformed-1","badKey":99})";
+			}
+			ForGloryOnline::CoreBackend::Detail::PollInputDelayIpcLocked(true);
+			W1_CHECK(!fs::exists(delayPath, ec));
+			W1_CHECK(ForGloryOnline::CoreBackend::Detail::g_transport.ActiveDelayPolicy().fixedFrames == 3);
+			W1_CHECK(ForGloryOnline::CoreBackend::Detail::g_lastDelayIpcReqId == "req-locked-retry-3f");
+
+			// Legacy BrawlOnlineBridge MUST NEVER consume input-delay.json unless legacy --mods-room
+			// is active AND 4Glory CoreBackend is inactive!
+			W1_CHECK(!BrawlOnline::ShouldBridgeConsumeInputDelayIpc(/*modsRoomActive=*/false, /*forGloryActive=*/false));
+			W1_CHECK(!BrawlOnline::ShouldBridgeConsumeInputDelayIpc(/*modsRoomActive=*/false, /*forGloryActive=*/true));
+			W1_CHECK(!BrawlOnline::ShouldBridgeConsumeInputDelayIpc(/*modsRoomActive=*/true, /*forGloryActive=*/true));
+			W1_CHECK(BrawlOnline::ShouldBridgeConsumeInputDelayIpc(/*modsRoomActive=*/true, /*forGloryActive=*/false));
+
+			// Prepaid rollback wake-lead policy:
+			// - 2P immediately prepays whenever pendingRollbackFrames > 0 and remUs > 500 us (no wasted sleep slack!).
+			// - 3P-8P accounts for fixed restore + burst EMA up to 15.5 ms while surviving hostile floats.
+			{
+				uint64_t leadUs = 0ull;
+				W1_CHECK(!Rollback::ResolvePrepaidRollbackWakeUs(2, 0, 14000ull, 1500.0, 5.0, leadUs));
+				W1_CHECK(!Rollback::ResolvePrepaidRollbackWakeUs(2, 3, 500ull, 1500.0, 5.0, leadUs));
+				W1_CHECK(Rollback::ResolvePrepaidRollbackWakeUs(2, 3, 14500ull, 1500.0, 12.0, leadUs));
+				W1_CHECK(leadUs == 14500ull);
+				W1_CHECK(Rollback::ResolvePrepaidRollbackWakeUs(2, 6, 800ull, 1500.0, 14.0, leadUs));
+				W1_CHECK(leadUs == 800ull);
+
+				// 4P: 1f rollback with low burst waits briefly while > 5ms slack remains,
+				// but 4f rollback or high emaBurstMs (12ms -> 13.5ms lead) wakes early!
+				W1_CHECK(!Rollback::ResolvePrepaidRollbackWakeUs(4, 1, 14000ull, 1500.0, 2.0, leadUs));
+				W1_CHECK(leadUs == 4000ull);
+				W1_CHECK(Rollback::ResolvePrepaidRollbackWakeUs(4, 4, 13000ull, 1500.0, 12.0, leadUs));
+				W1_CHECK(leadUs == 13500ull);
+
+				// Hostile floats must never produce NaN/0/overflow.
+				const double kNan = std::numeric_limits<double>::quiet_NaN();
+				const double kInf = std::numeric_limits<double>::infinity();
+				W1_CHECK(Rollback::ResolvePrepaidRollbackWakeUs(4, 3, 6000ull, kNan, kInf, leadUs));
+				W1_CHECK(leadUs >= 2500ull && leadUs <= 15500ull);
+				W1_CHECK(Rollback::ResolvePrepaidRollbackWakeUs(4, 3, 6000ull, -kInf, -5.0, leadUs));
+				W1_CHECK(leadUs >= 2500ull && leadUs <= 15500ull);
+			}
+
+			ForGloryOnline::CoreBackend::Detail::g_onlineDir = prevOnlineDir;
+			ForGloryOnline::CoreBackend::Detail::g_lastDelayIpcReqId = prevDelayReqId;
+			ForGloryOnline::CoreBackend::Detail::g_lastMusicOffIpcReqId = prevMusicReqId;
+			ForGloryOnline::CoreBackend::Detail::g_transport.ConfigureDelayPolicy(prevOnPol);
+			ForGloryOnline::CoreBackend::Detail::g_offlineDelayPolicy = prevOffPol;
+			ForGloryOnline::CoreBackend::Detail::g_lastOnlineDelayFrames = prevLastOn;
+		}
+
+		fs::remove_all(tmpDir, ec);
+		std::printf("[OK] TestGateB2_WindowsLockedIpcRetryNoSilentDrop\n");
+	}
 } // namespace
 
 int main()
@@ -2513,6 +2679,7 @@ int main()
 	TestW3_1_LiveDelayAndPiggybackHoldRxParity();
 	TestSubframeGcAndMappedSelfTestInjectorAndTapAuditor();
 	TestGateB_ShutdownSummaryFlushAndSelfTestMappedKpad();
+	TestGateB2_WindowsLockedIpcRetryNoSilentDrop();
 
 	if (g_failures > 0)
 	{

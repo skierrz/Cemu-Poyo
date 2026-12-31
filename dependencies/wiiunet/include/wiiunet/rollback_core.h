@@ -16,6 +16,7 @@
 #include "wiiunet/wire_io.h"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -653,6 +654,22 @@ private:
                 }
                 const float alpha = high_jitter_steady ? 0.08f : 0.10f;
                 ema = ema * (1.0f - alpha) + target * alpha;
+            }
+        }
+
+        void shift(float delta) noexcept {
+            if (count == 0 || !std::isfinite(delta) || delta == 0.0f) return;
+            auto clamp4 = [](float v) noexcept -> float {
+                return (v < -4.0f) ? -4.0f : ((v > 4.0f) ? 4.0f : v);
+            };
+            ema = clamp4(ema + delta);
+            const size_t n_samp = (count < kSize) ? count : kSize;
+            for (size_t i = 0; i < n_samp; ++i) {
+                samples[i] = clamp4(samples[i] + delta);
+            }
+            const size_t n_rec = (count < kMedianTap) ? count : kMedianTap;
+            for (size_t i = 0; i < n_rec; ++i) {
+                recent[i] = clamp4(recent[i] + delta);
             }
         }
 
