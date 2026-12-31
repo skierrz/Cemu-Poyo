@@ -6083,9 +6083,10 @@ void test_v0332_wall_pressure_escape_and_catchup_window() {
     // Part A: Sustained rollback-wall pressure escape valve (report #440/#441/#442 regression).
     // 2P match (40ms RTT, delay=1, max_rollback=8) where P1 suffers a 95ms (~5.7f) OS hitch at
     // frame 160 and is locked to 59.94 Hz (e.g. VSync=1, cannot run >60 FPS discrete catch-up).
-    // P0 MUST engage the gentle wall-guard ramp (> +83 us/f and strictly <= +417 us/f = -2.5%,
-    // keeping speed > 0.975x so zero audio slow-pace pitch drop and zero peer_follow frames),
-    // shedding its dangerous +4.0f wall lead quickly so subsequent 25ms jitter causes 0 stalls!
+    // P0 MUST engage the gentle wall-guard ramp (> +83 us/f and strictly <= +250 us/f = -1.5%,
+    // keeping speed >= 0.985x so zero audio slow-pace pitch drop, zero reprime clicks, and zero
+    // peer_follow frames), shedding its dangerous +4.0f wall lead quickly so subsequent 25ms
+    // jitter causes 0 stalls!
     {
         constexpr uint64_t kBaseUs = 16683ull;
         std::array<RollbackSession, 2> sess;
@@ -6209,9 +6210,9 @@ void test_v0332_wall_pressure_escape_and_catchup_window() {
         std::printf("  [v0332-wall-guard] maxP0Delta=%d aheadAt7.5s=%.2f jitterStalls=%llu\n",
                     max_p0_delta, static_cast<double>(p0_ahead_at_6_5s),
                     static_cast<unsigned long long>(p0_stalls_during_jitter));
-        // Gentle wall-guard MUST engage (> 83 us/f) yet stay strictly <= +417 us/f (-2.5%, zero pitch drop).
+        // Gentle wall-guard MUST engage (> 83 us/f) yet stay strictly <= +250 us/f (-1.5%, zero pitch drop/reprime clicks).
         CHECK(max_p0_delta > 83);
-        CHECK(max_p0_delta <= 417);
+        CHECK(max_p0_delta <= 250);
         // After P1's 95ms (~5.7f) hitch, P0 MUST shed lead down to the ~2.25f wall-guard floor
         // (vs staying saturated at 4.00f on v0.3.32) with 0 stalls under subsequent 25ms jitter.
         CHECK(p0_ahead_at_6_5s <= 2.35f);

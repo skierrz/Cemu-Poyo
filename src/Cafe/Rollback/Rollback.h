@@ -281,6 +281,17 @@ namespace Rollback
 		tr.publishedSeq.store(target, std::memory_order_release);
 	}
 
+	// Must be called on PPCThread at live (non-resim) frame BEGIN, strictly BEFORE guest
+	// executes GX2SwapScanBuffers() for that frame. Guarantees that even on fast GPUs where
+	// LatteThread finishes SwapBuffers() before PPCThread reaches saveFrameSlotImpl(),
+	// PopPresentedFrameTiming() pops the exact current frame entry (zero +1 FIFO shift) and
+	// NotifyLattePublishedLiveFrame() advances publishedSeq == submittedSeq (zero false pending).
+	inline void BeginLiveNetPresentedFrame(int64_t frameDueNs, int64_t cpuThrottleSlackNs) noexcept
+	{
+		PushPresentedFrameTiming(frameDueNs, cpuThrottleSlackNs);
+		MarkLiveFrameGpuSwapped();
+	}
+
 	// Policy predicate: during a live paced online netplay match, RestoreToFrame() MUST NOT
 	// abort in-flight GPU draws/swaps of the already-committed live frame N-1 (aborting
 	// IT_HLE_TRIGGER_SCANBUFFER_SWAP drops 1-in-3 frames during prepaid rollbacks -> 30fps chop).

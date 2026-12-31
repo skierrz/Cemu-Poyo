@@ -4307,15 +4307,6 @@ namespace Rollback
 					boundaryEnterNs, completedCowSaveNs, completedWasResim, burstContinuing, presentedWallNs);
 			}
 
-			// Publish Frame N's exact due anchor & CPU throttle slack into the FIFO queue BEFORE
-			// PaceAndSampleSubframe() updates g_currentFrameDueNs for Frame N+1, and mark Frame N's
-			// live GPU swap pending until LatteThread completes SwapBuffers().
-			if (g_hasActiveNetOp && !completedWasResim)
-			{
-				PushPresentedFrameTiming(g_activeLiveFrameDueNs, g_activeLiveCpuThrottleSlackNs);
-				MarkLiveFrameGpuSwapped();
-			}
-
 			// Continue executing remaining ops in the current GekkoNet/WiiuNet rollback burst, if any.
 			if (g_netOpCursor + 1 < g_netOps.size())
 			{
@@ -4357,6 +4348,7 @@ namespace Rollback
 				{
 					g_activeLiveFrameDueNs = GetCurrentFrameDueNs();
 					g_activeLiveCpuThrottleSlackNs = g_net.LastPaceThrottleSlackNs();
+					BeginLiveNetPresentedFrame(g_activeLiveFrameDueNs, g_activeLiveCpuThrottleSlackNs);
 				}
 				OnlinePlugin::OnRollbackFrameBegin(g_activeNetOp.frame, stillResim);
 				return;
@@ -4506,6 +4498,7 @@ namespace Rollback
 				{
 					g_activeLiveFrameDueNs = GetCurrentFrameDueNs();
 					g_activeLiveCpuThrottleSlackNs = g_net.LastPaceThrottleSlackNs();
+					BeginLiveNetPresentedFrame(g_activeLiveFrameDueNs, g_activeLiveCpuThrottleSlackNs);
 				}
 				OnlinePlugin::OnRollbackFrameBegin(g_activeNetOp.frame, isResim);
 			}
@@ -4517,6 +4510,8 @@ namespace Rollback
 				g_netOps.clear();
 				g_netOpCursor = 0;
 				g_resimulating.store(false, std::memory_order_release);
+				ResetPresentedFrameTimings();
+				ResetLiveFrameGpuSwapTracking();
 			}
 			return;
 		}

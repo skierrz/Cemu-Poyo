@@ -3161,12 +3161,13 @@ int32_t RollbackSession::recommended_pace_delta_us() const noexcept {
         // When a peer is actively sending packets (NOT a blackout) and is NOT closing the gap on
         // its own (e.g. VSync-locked 60 Hz peer after an OS hitch), yet smoothed EMA lead stays
         // pinned > +2.25f AND unconfirmed_gap stays >= max_rollback/2 (4 of 8) for >= 60 frames
-        // (1.0s), smoothly glide up to +417 us/f (-2.5%, 58.45 FPS = 0.975x, strictly above the
-        // 0.970x audio slow-pace threshold -> zero audio pitch drop and zero slow-mo feel),
-        // shedding dangerous +4.0f wall lead 5x faster so jitter spikes stop causing hard stalls.
+        // (1.0s), smoothly glide up to +250 us/f (-1.5%, 59.05 FPS = 0.985x, strictly above the
+        // 0.970x audio slow-pace threshold and keeping net audio ring drain <= 10 ms/s vs
+        // AudioLatencyRing's -0.5% clamp -> zero audio pitch drop and zero reprime clicks),
+        // shedding dangerous +4.0f wall lead 3x faster so jitter spikes stop causing hard stalls.
         constexpr uint16_t kWallPressureMinFrames = 60u;
         constexpr float kWallGuardAheadFloor = 2.25f;
-        constexpr float kWallGuardMaxSlowUs = 417.0f; // -2.5% (58.45 FPS, strictly > 0.97x audio gate)
+        constexpr float kWallGuardMaxSlowUs = 250.0f; // -1.5% (59.05 FPS, zero pitch drop & zero audio reprime clicks)
         if (ahead > kWallGuardAheadFloor) {
             const int32_t wall_gap_threshold = std::max<int32_t>(3, cfg_.max_rollback - 4);
             int32_t worst_pressured_gap = 0;

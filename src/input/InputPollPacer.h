@@ -148,9 +148,12 @@ public:
 
 	void Reconfigure(InputPollTimerMode mode) noexcept
 	{
+		if (m_canceled.load(std::memory_order_acquire))
+			return;
 		CloseHandles();
-		m_canceled.store(false, std::memory_order_release);
 		InitHandles(mode);
+		if (m_canceled.load(std::memory_order_acquire))
+			Cancel();
 	}
 
 	InputPollTimerMode Mode() const noexcept { return m_mode; }

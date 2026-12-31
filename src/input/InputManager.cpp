@@ -899,7 +899,12 @@ void InputManager::update_thread()
 		if (wantHighRes != highResModeActive) [[unlikely]]
 		{
 			highResModeActive = wantHighRes;
-			pacer.Reconfigure(highResModeActive ? InputPollTimerMode::Auto : InputPollTimerMode::ForceStandardWaitable);
+			{
+				std::lock_guard pacerLk(m_update_pacer_mtx);
+				if (m_update_thread_shutdown.load(std::memory_order::acquire))
+					break;
+				pacer.Reconfigure(highResModeActive ? InputPollTimerMode::Auto : InputPollTimerMode::ForceStandardWaitable);
+			}
 			const uint64_t newPeriodUs = InputPollCadence::ResolveUpdateThreadPeriodUs(highResModeActive, /*hasActivePad=*/true);
 			cadence.Reset(startUs, newPeriodUs, InputPollCadence::kDefaultIdlePerBusy,
 			              highResModeActive ? InputPollCadence::kDefaultIdleBackoffUs : InputPollCadence::kIdleUpdatePeriodUs);

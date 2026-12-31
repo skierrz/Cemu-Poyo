@@ -731,6 +731,53 @@ namespace
 		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(true, 99, 0) == 8);
 		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(true, -99, 0) == 0);
 
+		// 11. Fast-GPU ordering regression: BeginLiveNetPresentedFrame() at live-frame begin
+		//     (strictly before guest GX2SwapScanBuffers) guarantees that when LatteThread
+		//     finishes swapping BEFORE PPCThread reaches saveFrameSlotImpl(), the FIFO never
+		//     shifts +1 frame behind or saturates, and HasPendingLiveFrameGpuSwap() returns false.
+		{
+			Rollback::ResetPresentedFrameTimings();
+			Rollback::ResetLiveFrameGpuSwapTracking();
+			for (int i = 0; i < 64; ++i)
+			{
+				const int64_t dueNs = 5'000'000'000LL + static_cast<int64_t>(i) * 16'683'333LL;
+				const int64_t slackNs = 4'200'000LL + static_cast<int64_t>(i) * 1'000LL;
+				// PPCThread starts live frame i before guest GX2SwapScanBuffers
+				Rollback::BeginLiveNetPresentedFrame(dueNs, slackNs);
+				UX_CHECK(Rollback::HasPendingLiveFrameGpuSwap());
+				// Fast GPU: LatteThread completes SwapBuffers() BEFORE PPCThread finishes saveFrameSlotImpl()
+				Rollback::PresentedFrameTiming popped{};
+				UX_CHECK(Rollback::PopPresentedFrameTiming(popped));
+				UX_CHECK(popped.frameDueNs == dueNs);
+				UX_CHECK(popped.cpuThrottleSlackNs == slackNs);
+				Rollback::NotifyLattePublishedLiveFrame();
+				// PPCThread enters PaceAndSampleSubframe(): zero stale FIFO entries, zero false pending!
+				UX_CHECK(!Rollback::HasPendingLiveFrameGpuSwap());
+				UX_CHECK(Rollback::PresentedFrameTimingQueueInstance().Size() == 0u);
+			}
+			// Slow GPU: LatteThread has NOT finished frame N when PPCThread checks pending swap
+			Rollback::BeginLiveNetPresentedFrame(9'000'000'000LL, 3'000'000LL);
+			UX_CHECK(Rollback::HasPendingLiveFrameGpuSwap());
+			Rollback::PresentedFrameTiming slowPop{};
+			UX_CHECK(Rollback::PopPresentedFrameTiming(slowPop));
+			UX_CHECK(slowPop.frameDueNs == 9'000'000'000LL);
+			Rollback::NotifyLattePublishedLiveFrame();
+			UX_CHECK(!Rollback::HasPendingLiveFrameGpuSwap());
+			Rollback::ResetPresentedFrameTimings();
+			Rollback::ResetLiveFrameGpuSwapTracking();
+		}
+
+		// 12. InputPollPacer::Reconfigure() MUST preserve shutdown Cancel() state and never
+		//     reset m_canceled=false or block WaitUntilSteadyUs() after Cancel().
+		{
+			InputPollPacer pacer(InputPollTimerMode::ForceStandardWaitable);
+			pacer.Cancel();
+			pacer.Reconfigure(InputPollTimerMode::Auto);
+			std::atomic<bool> shutdownFlag{ false };
+			const uint64_t farFutureUs = InputPollPacer::SteadyNowUs() + 5'000'000ull;
+			UX_CHECK(!pacer.WaitUntilSteadyUs(farFutureUs, &shutdownFlag));
+		}
+
 		std::printf("[OK] TestAdaptivePresentHoldPacingAndBackoff\n");
 	}
 } // namespace
