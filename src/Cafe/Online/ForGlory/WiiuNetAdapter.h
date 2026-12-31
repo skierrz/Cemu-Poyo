@@ -596,17 +596,44 @@ namespace Rollback
 		return requestedMatchIndex;
 	}
 
+	// BrawlOnline / Slippi online timeout parity (refs/brawlonline.net Timeouts.h):
+	// - In-match silence: the session halts `input_delay + 7 + 1` frames after the last remote
+	//   input and disconnects on the 421st consecutive halted frame ((delay + 429) * 16683us,
+	//   7191ms at default delay 2).
+	// - Pre-Frame-0 never-heard grace: 20s before dropping a peer that never reached Frame 0
+	//   (explicit peer kDisconnect still aborts in < 1 ms).
+	inline constexpr int kPeerSilenceRollbackMaxFrames = 7;
+	inline constexpr int kPeerSilenceStallDisconnectFrames = 60 * 7 + 1;
+	inline constexpr uint32_t kPeerSilenceFrameUs = 16683u;
+	inline constexpr uint32_t kPeerNeverHeardTimeoutMs = 20'000u;
+	inline constexpr uint64_t kPeerNeverHeardTimeoutUs =
+		static_cast<uint64_t>(kPeerNeverHeardTimeoutMs) * 1000ull;
+
+	inline constexpr uint32_t PeerSilenceTimeoutMs(int inputDelay) noexcept
+	{
+		const int clampedDelay = (inputDelay < 0) ? 0 : inputDelay;
+		const int frames = clampedDelay + kPeerSilenceRollbackMaxFrames + 1 +
+		                   kPeerSilenceStallDisconnectFrames;
+		return static_cast<uint32_t>((static_cast<uint64_t>(frames) * kPeerSilenceFrameUs + 999ull) / 1000ull);
+	}
+	static_assert(PeerSilenceTimeoutMs(2) == 7191u);
+
+	inline constexpr uint64_t PeerSilenceTimeoutUs(int inputDelay) noexcept
+	{
+		return static_cast<uint64_t>(PeerSilenceTimeoutMs(inputDelay)) * 1000ull;
+	}
+
 	// Computes the Frame-0 ready barrier timeout in microseconds: preserves short custom
-	// test timeouts (< 5s), while widening production timeouts to >= 15s so asymmetric
-	// cold-shader / slow-HDD BattleScene loads do not time out prematurely at Frame 0.
-	// Explicit peer kDisconnect still aborts the barrier immediately in < 1 ms.
+	// test timeouts (< 5s), while widening production timeouts to >= PEER_NEVER_HEARD_TIMEOUT_MS
+	// (20s) so asymmetric cold-shader / slow-HDD BattleScene loads do not time out prematurely
+	// at Frame 0. Explicit peer kDisconnect still aborts the barrier immediately in < 1 ms.
 	inline constexpr uint64_t ComputeFrame0BarrierTimeoutUs(uint64_t disconnectTimeoutUs) noexcept
 	{
 		if (disconnectTimeoutUs == 0u)
-			return 15'000'000ull;
+			return kPeerNeverHeardTimeoutUs;
 		if (disconnectTimeoutUs < 5'000'000ull)
 			return disconnectTimeoutUs;
-		return (disconnectTimeoutUs > 15'000'000ull) ? disconnectTimeoutUs : 15'000'000ull;
+		return (disconnectTimeoutUs > kPeerNeverHeardTimeoutUs) ? disconnectTimeoutUs : kPeerNeverHeardTimeoutUs;
 	}
 
 	struct DesyncDigestV2Summary

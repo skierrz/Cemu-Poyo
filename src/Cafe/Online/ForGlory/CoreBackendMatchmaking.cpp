@@ -414,7 +414,6 @@ namespace ForGloryOnline::CoreBackend
 		bool g_roomMatchStartRequested = false;
 		uint64_t g_roomMatchStartRequestedAtMs = 0u;
 		RoomLobbySyncState g_roomLobbySync{};
-
 		struct RoomRulesLobbySyncState
 		{
 			uint32_t localPublishedSeq = 0u;
@@ -447,6 +446,7 @@ namespace ForGloryOnline::CoreBackend
 			}
 		};
 		RoomRulesLobbySyncState g_roomRulesSync{};
+		RoomRejoinState g_roomRejoin{};
 		bool g_chatConfigDirty = false;
 		uint8_t g_lastRoomPlayerCount = 0u;
 		uint16_t g_sharedMmGameplayPort = 0u;
@@ -1851,6 +1851,7 @@ namespace ForGloryOnline::CoreBackend
 			if (g_userIdentity.uid_str != prevUid)
 			{
 				ResetRankedEloStateLocked();
+				g_roomRejoin.Clear();
 			}
 
 			if (g_initialized)
@@ -1860,6 +1861,7 @@ namespace ForGloryOnline::CoreBackend
 					(g_userIdentity.uid_str != prevUid || g_userIdentity.effective_player_tag() != prevTag);
 				if (endpointChanged)
 				{
+					g_roomRejoin.Clear();
 					if (g_mmHost == "127.0.0.1" || g_mmHost == "::1" || g_mmHost == "localhost")
 						g_region = "local";
 					(void)g_mmSock.ConfigureEndpoint(g_mmHost, g_mmPort);
@@ -2689,6 +2691,18 @@ namespace ForGloryOnline::CoreBackend
 					RoomRosterPacket roster{};
 					if (DecodeRoomRoster(rxBuf.data(), len, roster))
 					{
+						const bool isDirectRoom =
+							(g_searchMode == BrawlOnlineCore::SearchMode::Direct && !g_activeDirectCode.empty());
+						// Do NOT disarm 60s auto-rejoin grace on a stray RoomRoster while
+						// MatchmakingClient has not yet confirmed membership (room_current_players == 0):
+						// let RoomReply(kOk) confirm the rejoin cleanly.
+						const bool rosterCanConfirmRejoin =
+							!g_roomRejoin.rejoining || (g_mmClient.room_current_players() > 0u);
+						if (!isDirectRoom && !roster.roomCode.empty() && rosterCanConfirmRejoin &&
+						    (g_room.inRoom || g_roomRejoin.IsArmedFor(roster.roomCode)))
+						{
+							g_roomRejoin.OnConfirmedRoomActivity(roster.roomCode, MonotonicNowMs());
+						}
 						if (ApplyRoomRosterLocked(roster))
 						{
 							EmitLog("SM4M RoomRoster(code=" + roster.roomCode +
@@ -2810,6 +2824,25 @@ namespace ForGloryOnline::CoreBackend
 						g_searchAckWatchdog.OnAckReceived();
 						if (decoded.status == smash4_online::MatchmakingError::kProtocolError)
 							noteUpdateOrMaintenanceIfMatched(decoded.detail);
+						const bool isDirectReply =
+							(g_searchMode == BrawlOnlineCore::SearchMode::Direct && !g_activeDirectCode.empty());
+						if (decoded.status == smash4_online::MatchmakingError::kOk && !isDirectReply)
+						{
+							const std::string confirmedCode =
+								!decoded.room_code.empty() ? decoded.room_code : g_room.code;
+							if (!confirmedCode.empty())
+								g_roomRejoin.OnConfirmedRoomActivity(confirmedCode, MonotonicNowMs());
+						}
+						else if (decoded.status != smash4_online::MatchmakingError::kOk &&
+						         decoded.status != smash4_online::MatchmakingError::kNotEnoughPlayers &&
+						         decoded.status != smash4_online::MatchmakingError::kNotRoomHost &&
+						         !(g_mmClient.room_current_players() > 0u &&
+						           decoded.status == smash4_online::MatchmakingError::kInvalidRequest))
+						{
+							// Terminal server reply (RoomNotFound / Removed by host / RoomFull /
+							// ManifestMismatch / Auth / ProtocolError): never keep auto-rejoining.
+							g_roomRejoin.Clear();
+						}
 						if (decoded.status == smash4_online::MatchmakingError::kOk &&
 						    decoded.current_players > 0u &&
 						    g_hasRoomRosterSnapshot &&
@@ -2819,7 +2852,7 @@ namespace ForGloryOnline::CoreBackend
 							g_roomReplyCountNewerThanRoster = true;
 						}
 						if (decoded.status == smash4_online::MatchmakingError::kOk &&
-						    !(g_searchMode == BrawlOnlineCore::SearchMode::Direct && !g_activeDirectCode.empty()) &&
+						    !isDirectReply &&
 						    g_room.inRoom && !g_room.isHost && g_mmClient.room_max_players() >= 2u)
 						{
 							const uint8_t mmMaxP = std::clamp<uint8_t>(
@@ -2847,14 +2880,19 @@ namespace ForGloryOnline::CoreBackend
 							if (slotOpenChanged && g_initialized)
 								WriteGameStatusLocked(true);
 						}
-						EmitLog("SM4M RoomReply(status=" + std::string(smash4_online::matchmaking_error_name(decoded.status)) +
-							", code=" + decoded.room_code + ", players=" + std::to_string(decoded.current_players) +
-							"/" + std::to_string(decoded.max_players) +
-							(decoded.detail.empty() ? std::string{} : (", detail=" + decoded.detail)) + ")");
+						if (decoded.detail != "room sync")
+						{
+							EmitLog("SM4M RoomReply(status=" + std::string(smash4_online::matchmaking_error_name(decoded.status)) +
+								", code=" + decoded.room_code + ", players=" + std::to_string(decoded.current_players) +
+								"/" + std::to_string(decoded.max_players) +
+								(decoded.detail.empty() ? std::string{} : (", detail=" + decoded.detail)) + ")");
+						}
 					}
 					else if (decoded.type == smash4_online::MmMsgType::kMatchFound)
 					{
 						g_searchAckWatchdog.OnAckReceived();
+						if (g_roomRejoin.IsArmed())
+							g_roomRejoin.OnMatchEntered();
 						EmitLog("SM4M MatchFound(matchId=" + std::to_string(decoded.match.match_id) +
 							", slot=" + std::to_string(decoded.match.local_slot) +
 							"/" + std::to_string(decoded.match.num_players) + ")");
@@ -2862,6 +2900,7 @@ namespace ForGloryOnline::CoreBackend
 					else if (decoded.type == smash4_online::MmMsgType::kError)
 					{
 						g_searchAckWatchdog.OnAckReceived();
+						g_roomRejoin.Clear();
 						g_lastSearchError = g_mmClient.last_error_notice();
 						if (decoded.status == smash4_online::MatchmakingError::kProtocolError)
 						{
@@ -2981,12 +3020,28 @@ namespace ForGloryOnline::CoreBackend
 				{
 					// Gate kInRoom slot sync strictly on a confirmed RoomReply (room_current_players() > 0u).
 					// While unconfirmed, preserve joining = !isHost and NEVER overwrite localSlot, isHost, or slots[0].
-					g_room.joining = !g_room.isHost;
-					// Retransmit unconfirmed RoomCreate / RoomJoin every 1000ms so a single dropped
-					// UDP datagram cannot strand a player outside the lobby forever.
-					if (g_room.inRoom && !g_room.code.empty() && g_mmSock.IsOpen())
+					g_room.joining = !g_room.isHost || g_roomRejoin.rejoining;
+					const uint64_t nowMs = MonotonicNowMs();
+					if (!g_roomRejoin.rejoining &&
+					    g_roomLobbySync.pendingOp == RoomLobbySyncState::PendingOp::Join &&
+					    g_roomRejoin.IsArmedFor(g_room.code) &&
+					    g_roomLobbySync.unconfirmedSinceMs > 0u &&
+					    nowMs >= g_roomLobbySync.unconfirmedSinceMs &&
+					    (nowMs - g_roomLobbySync.unconfirmedSinceMs) >= g_roomRejoin.pendingJoinTimeoutMs)
 					{
-						const uint64_t nowMs = MonotonicNowMs();
+						if (g_roomRejoin.BeginRejoin(nowMs))
+						{
+							g_room.joining = true;
+							g_room.error = false;
+							g_room.statusText = "Reconnecting to room " + g_roomRejoin.rejoinRoomCode + "...";
+							EmitLog("SM4M room join unconfirmed for " + g_roomRejoin.rejoinRoomCode +
+								" -> switching to exponential backoff auto-rejoin");
+						}
+					}
+					// Retransmit unconfirmed initial RoomCreate / RoomJoin every 1000ms while not in
+					// exponential-backoff auto-rejoin so a single dropped UDP datagram cannot strand a player.
+					if (!g_roomRejoin.rejoining && g_room.inRoom && !g_room.code.empty() && g_mmSock.IsOpen())
+					{
 						if (g_roomLobbySync.unconfirmedTxMs == 0u)
 						{
 							g_roomLobbySync.unconfirmedTxMs = nowMs;
@@ -3447,6 +3502,31 @@ namespace ForGloryOnline::CoreBackend
 						}
 					}
 				}
+				// Lobby heartbeat liveness watchdog: probe quiet connections via authenticated
+				// RoomMemberState(wantsRoster=true) and arm 1s..32s auto-rejoin on mm timeout.
+				if (!isDirectRoom && roomConfirmed && g_room.inRoom && !g_room.joining &&
+				    !g_handoverConsumed && g_mmSock.IsOpen())
+				{
+					const uint64_t livenessNowMs = MonotonicNowMs();
+					if (g_roomRejoin.lastServerRxMs == 0u && !g_room.code.empty())
+						g_roomRejoin.OnConfirmedRoomActivity(g_room.code, livenessNowMs);
+					const auto liveAct = g_roomRejoin.TickLobbyLiveness(livenessNowMs);
+					if (liveAct == RoomRejoinState::LivenessAction::SendProbe)
+					{
+						if (g_room.localSlot >= 0)
+							SendRoomMemberStateLocked(/*wantsRoster=*/true, /*force=*/true);
+					}
+					else if (liveAct == RoomRejoinState::LivenessAction::BeginRejoin)
+					{
+						g_roomMatchStartRequested = false;
+						g_roomLobbySync.Reset();
+						g_room.joining = true;
+						g_room.error = false;
+						g_room.statusText = "Reconnecting to room " + g_roomRejoin.rejoinRoomCode + "...";
+						EmitLog("SM4M room heartbeat timed out for " + g_roomRejoin.rejoinRoomCode +
+							" -> starting auto-rejoin (60s grace)");
+					}
+				}
 			}
 			else if (mmSt == smash4_online::MatchmakingState::kMatchFound && g_mmClient.has_match_assignment())
 			{
@@ -3550,6 +3630,7 @@ namespace ForGloryOnline::CoreBackend
 				g_roomMatchStartRequested = false;
 				g_roomLobbySync.Reset();
 				g_ipcAutoStartRoomHost = false;
+				g_roomRejoin.Clear();
 				if (g_room.inRoom || g_room.joining)
 				{
 					g_room.joining = false;
@@ -3557,6 +3638,71 @@ namespace ForGloryOnline::CoreBackend
 					g_room.error = true;
 					g_room.code.clear();
 					g_room.statusText = g_lastSearchError;
+				}
+			}
+
+			// 4b. Drive BrawlOnline-parity room auto-rejoin (1s..32s exponential backoff capped
+			// within the 60s server away grace window) after mm restart or transient connection drop.
+			if (g_roomRejoin.rejoining && !g_handoverConsumed)
+			{
+				const uint64_t rejoinNowMs = MonotonicNowMs();
+				const auto rAct = g_roomRejoin.TickRejoinAttempt(rejoinNowMs);
+				if (rAct == RoomRejoinState::RejoinAction::Join ||
+				    rAct == RoomRejoinState::RejoinAction::RebindAndJoin)
+				{
+					const bool doRebind = (rAct == RoomRejoinState::RejoinAction::RebindAndJoin);
+					if (doRebind)
+					{
+						NatTraversal::GlobalNatTraversal().UnmapUdpPort();
+						g_mmSock.Close();
+						(void)g_mmSock.EnsureOpen();
+						NatTraversal::GlobalNatTraversal().EnsureProbe6Active(0u, g_mmSock.LocalPort());
+					}
+					else if (!g_mmSock.IsOpen())
+					{
+						(void)g_mmSock.EnsureOpen();
+					}
+					// Reset last seen roster_seq so a restarted server starting from a lower
+					// sequence is never dropped as stale by ApplyRoomRosterLocked.
+					g_lastRoomRosterSeq = 0u;
+					g_lastRoomRosterCode.clear();
+					g_hasRoomRosterSnapshot = false;
+					const std::string targetCode = g_roomRejoin.rejoinRoomCode;
+					g_mmClient.reset();
+					ConfigureMmClientLocked();
+					std::string rejoinErr;
+					if (g_mmClient.join_room(targetCode, &rejoinErr))
+					{
+						g_room.inRoom = true;
+						g_room.joining = true;
+						g_room.error = false;
+						g_room.code = targetCode;
+						g_room.statusText = "Reconnecting to room " + targetCode + "...";
+						auto rejoinOut = g_mmClient.poll_outbound_datagrams();
+						for (auto& dgram : rejoinOut)
+						{
+							(void)StampRoomRosterFlagOnOutboundSm4m(dgram);
+							(void)g_mmSock.SendDatagram(dgram.data(), dgram.size());
+						}
+						EmitLog("SM4M auto-rejoin attempt #" + std::to_string(g_roomRejoin.attempts) +
+							" for room " + targetCode +
+							(doRebind ? (" (rebound UDP port=" + std::to_string(g_mmSock.LocalPort()) + ")") : ""));
+					}
+				}
+				else if (rAct == RoomRejoinState::RejoinAction::GraceExpired)
+				{
+					g_mmClient.reset();
+					g_roomLobbySync.Reset();
+					g_roomMatchStartRequested = false;
+					g_ipcAutoStartRoomHost = false;
+					g_room.inRoom = false;
+					g_room.joining = false;
+					g_room.error = true;
+					g_room.code.clear();
+					g_room.statusText = "Lost connection to room";
+					g_lastSearchError = g_room.statusText;
+					EmitLog("SM4M room auto-rejoin expired after grace window -> disconnected cleanly");
+					WriteGameStatusLocked(true);
 				}
 			}
 		}
@@ -4156,6 +4302,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::PublishNetplayNetworkLeaf({});
 		Detail::g_lastRoomPlayerCount = 0u;
 		Detail::ResetRoomRosterStateLocked();
+		Detail::g_roomRejoin.Clear();
 		Detail::g_portRes.Release();
 		Detail::g_netHost.disconnect_handover();
 		NatTraversal::GlobalNatTraversal().Shutdown();
@@ -4367,6 +4514,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_activeDirectCode.clear();
 		Detail::g_ipcAutoStartRoomHost = false;
 		Detail::g_roomMatchStartRequested = false;
+		Detail::g_roomRejoin.Clear();
 		Detail::g_room.inRoom = false;
 		Detail::g_room.joining = false;
 		Detail::g_room.code.clear();
@@ -4523,6 +4671,7 @@ namespace ForGloryOnline::CoreBackend
 			Detail::g_directAutoCreatePending = false;
 			Detail::g_roomMatchStartRequested = false;
 			Detail::g_ipcAutoStartRoomHost = false;
+			Detail::g_roomRejoin.Clear();
 			Detail::g_handoverConsumed = false;
 			Detail::g_hasStoredAssignment = false;
 			Detail::g_hasStoredHandoverPlan = false;
@@ -4600,6 +4749,8 @@ namespace ForGloryOnline::CoreBackend
 				Detail::g_directAutoCreatePending = false;
 				Detail::g_roomMatchStartRequested = false;
 				Detail::g_ipcAutoStartRoomHost = false;
+				if (!Detail::g_roomRejoin.IsArmedFor(norm))
+					Detail::g_roomRejoin.Clear();
 				Detail::g_handoverConsumed = false;
 				Detail::g_hasStoredAssignment = false;
 				Detail::g_hasStoredHandoverPlan = false;
@@ -4652,6 +4803,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_lastRoomPlayerCount = 0u;
 		Detail::ResetRoomRosterStateLocked();
 		Detail::g_roomRulesSync.ResetAll();
+		Detail::g_roomRejoin.Clear();
 		Detail::g_directAutoCreatePending = false;
 		Detail::g_activeDirectCode.clear();
 		Detail::g_mmTimingState.ClearLastRouterOpenerUsLocked();
@@ -5343,6 +5495,7 @@ namespace ForGloryOnline::CoreBackend
 				if (!Detail::g_mmClient.join_room(prevRoomCode, &rejoinErr))
 				{
 					Detail::EmitLog("Post-match room rejoin failed for " + prevRoomCode + ": " + rejoinErr);
+					Detail::g_roomRejoin.Clear();
 					Detail::g_room.inRoom = false;
 					Detail::g_room.joining = false;
 					Detail::g_room.error = true;
@@ -5359,6 +5512,7 @@ namespace ForGloryOnline::CoreBackend
 		}
 		else
 		{
+			Detail::g_roomRejoin.Clear();
 			Detail::g_room.inRoom = false;
 			Detail::g_room.joining = false;
 			Detail::g_room.code.clear();

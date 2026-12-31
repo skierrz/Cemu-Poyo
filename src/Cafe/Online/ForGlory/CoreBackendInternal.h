@@ -672,6 +672,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		bool lastSentWatching = false;
 		uint8_t lastSentMaxPlayers = 0u;
 		uint64_t unconfirmedTxMs = 0u;
+		uint64_t unconfirmedSinceMs = 0u;
 		uint64_t readyReconcileTxMs = 0u;
 
 		void Reset() noexcept
@@ -682,6 +683,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 			lastSentWatching = false;
 			lastSentMaxPlayers = 0u;
 			unconfirmedTxMs = 0u;
+			unconfirmedSinceMs = 0u;
 			readyReconcileTxMs = 0u;
 		}
 
@@ -689,12 +691,166 @@ namespace ForGloryOnline::CoreBackend::Detail
 		{
 			pendingOp = op;
 			unconfirmedTxMs = nowMs;
+			unconfirmedSinceMs = nowMs;
 		}
 
 		void OnConfirmed() noexcept
 		{
 			pendingOp = PendingOp::None;
 			unconfirmedTxMs = 0u;
+			unconfirmedSinceMs = 0u;
+		}
+	};
+
+	// BrawlOnline-parity client room auto-rejoin state machine:
+	// Persists `rejoinRoomCode` while confirmed in a room (cleared on explicit RoomLeave,
+	// Kick, RoomClosed, CancelSearch, Shutdown, or account change). On transient mm heartbeat
+	// silence (e.g. 4glory-mm deploy/restart or brief WiFi drop), retries RoomJoin with 1s..32s
+	// exponential backoff capped strictly within the server's 60s away grace window.
+	struct RoomRejoinState
+	{
+		static constexpr uint64_t kDefaultLivenessProbeAfterMs = 8'000ull;
+		static constexpr uint64_t kDefaultLivenessProbeRetryMs = 3'000ull;
+		static constexpr uint64_t kDefaultHeartbeatTimeoutMs = 15'000ull;
+		static constexpr uint64_t kDefaultPendingJoinTimeoutMs = 5'000ull;
+		static constexpr uint64_t kDefaultGraceWindowMs = 60'000ull;
+		static constexpr uint64_t kDefaultBackoffBaseMs = 1'000ull;
+		static constexpr uint64_t kDefaultBackoffMaxMs = 32'000ull;
+
+		enum class LivenessAction : uint8_t
+		{
+			None = 0,
+			SendProbe = 1,
+			BeginRejoin = 2,
+		};
+
+		enum class RejoinAction : uint8_t
+		{
+			None = 0,
+			Join = 1,
+			RebindAndJoin = 2,
+			GraceExpired = 3,
+		};
+
+		std::string rejoinRoomCode;
+		uint64_t lastServerRxMs = 0u;
+		uint64_t lastProbeTxMs = 0u;
+		bool rejoining = false;
+		uint32_t attempts = 0u;
+		uint64_t nextAttemptMs = 0u;
+		uint64_t graceDeadlineMs = 0u;
+
+		uint64_t probeAfterMs = kDefaultLivenessProbeAfterMs;
+		uint64_t probeRetryMs = kDefaultLivenessProbeRetryMs;
+		uint64_t heartbeatTimeoutMs = kDefaultHeartbeatTimeoutMs;
+		uint64_t pendingJoinTimeoutMs = kDefaultPendingJoinTimeoutMs;
+		uint64_t graceWindowMs = kDefaultGraceWindowMs;
+		uint64_t backoffBaseMs = kDefaultBackoffBaseMs;
+		uint64_t backoffMaxMs = kDefaultBackoffMaxMs;
+
+		static constexpr uint64_t ComputeBackoffDelayMs(
+			uint32_t attempt,
+			uint64_t baseMs = kDefaultBackoffBaseMs,
+			uint64_t maxMs = kDefaultBackoffMaxMs) noexcept
+		{
+			const uint32_t shift = (attempt > 5u) ? 5u : attempt;
+			const uint64_t scaled = baseMs << shift;
+			return (scaled > maxMs) ? maxMs : scaled;
+		}
+
+		bool IsArmed() const noexcept { return !rejoinRoomCode.empty(); }
+
+		bool IsArmedFor(std::string_view code) const noexcept
+		{
+			return !rejoinRoomCode.empty() && rejoinRoomCode == code;
+		}
+
+		void OnConfirmedRoomActivity(std::string_view code, uint64_t nowMs)
+		{
+			if (!code.empty())
+				rejoinRoomCode.assign(code.data(), code.size());
+			lastServerRxMs = nowMs;
+			lastProbeTxMs = 0u;
+			rejoining = false;
+			attempts = 0u;
+			nextAttemptMs = 0u;
+			graceDeadlineMs = 0u;
+		}
+
+		void OnMatchEntered() noexcept
+		{
+			// Keep rejoinRoomCode armed across gameplay while suspending lobby liveness probes.
+			lastServerRxMs = 0u;
+			lastProbeTxMs = 0u;
+			rejoining = false;
+			attempts = 0u;
+			nextAttemptMs = 0u;
+			graceDeadlineMs = 0u;
+		}
+
+		void Clear() noexcept
+		{
+			rejoinRoomCode.clear();
+			lastServerRxMs = 0u;
+			lastProbeTxMs = 0u;
+			rejoining = false;
+			attempts = 0u;
+			nextAttemptMs = 0u;
+			graceDeadlineMs = 0u;
+		}
+
+		bool BeginRejoin(uint64_t nowMs) noexcept
+		{
+			if (rejoinRoomCode.empty())
+				return false;
+			if (rejoining)
+				return true;
+			rejoining = true;
+			attempts = 0u;
+			nextAttemptMs = nowMs;
+			graceDeadlineMs = nowMs + graceWindowMs;
+			lastProbeTxMs = 0u;
+			return true;
+		}
+
+		LivenessAction TickLobbyLiveness(uint64_t nowMs) noexcept
+		{
+			if (rejoinRoomCode.empty() || rejoining || lastServerRxMs == 0u || nowMs < lastServerRxMs)
+				return LivenessAction::None;
+			const uint64_t silentMs = nowMs - lastServerRxMs;
+			if (silentMs >= heartbeatTimeoutMs)
+			{
+				(void)BeginRejoin(nowMs);
+				return LivenessAction::BeginRejoin;
+			}
+			if (silentMs >= probeAfterMs)
+			{
+				if (lastProbeTxMs == 0u || (nowMs >= lastProbeTxMs && (nowMs - lastProbeTxMs) >= probeRetryMs))
+				{
+					lastProbeTxMs = nowMs;
+					return LivenessAction::SendProbe;
+				}
+			}
+			return LivenessAction::None;
+		}
+
+		RejoinAction TickRejoinAttempt(uint64_t nowMs) noexcept
+		{
+			if (!rejoining || rejoinRoomCode.empty())
+				return RejoinAction::None;
+			if (nowMs >= graceDeadlineMs)
+			{
+				Clear();
+				return RejoinAction::GraceExpired;
+			}
+			if (nowMs < nextAttemptMs)
+				return RejoinAction::None;
+			const bool rebind = (attempts >= 1u);
+			const uint64_t delayMs = ComputeBackoffDelayMs(attempts, backoffBaseMs, backoffMaxMs);
+			++attempts;
+			const uint64_t nextCandidate = nowMs + delayMs;
+			nextAttemptMs = (nextCandidate > graceDeadlineMs) ? graceDeadlineMs : nextCandidate;
+			return rebind ? RejoinAction::RebindAndJoin : RejoinAction::Join;
 		}
 	};
 
@@ -734,6 +890,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 
 	extern bool g_roomMatchStartRequested;
 	extern RoomLobbySyncState g_roomLobbySync;
+	extern RoomRejoinState g_roomRejoin;
 	extern bool g_chatConfigDirty;
 	extern uint8_t g_lastRoomPlayerCount;
 	extern bool g_ipcAutoStartRoomHost;
@@ -741,6 +898,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern uint64_t g_roomCreatedAtMs;
 	extern uint64_t g_lastRoomStartTryMs;
 	extern bool g_hasRoomRosterSnapshot;
+	extern uint32_t g_lastRoomRosterSeq;
 	extern std::string g_lastRoomRosterCode;
 	extern bool g_roomReplyCountNewerThanRoster;
 	extern uint64_t g_lastRoomRosterCatchupReqMs;

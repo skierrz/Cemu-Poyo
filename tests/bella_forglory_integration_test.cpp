@@ -23612,13 +23612,19 @@ namespace
 			BFG_CHECK(!ShouldPreserveDirectRouteOnDeadPeerFailover("", RelayRouteKind::kRegionalRelay, 0u));
 		}
 
-		// 4) Frame-0 ready barrier timeout protects slow-load PCs (>= 15s) while keeping short test timeouts intact.
+		// 4) Frame-0 ready barrier timeout aligns with BrawlOnline PEER_NEVER_HEARD_TIMEOUT_MS (20s)
+		//    while keeping short test timeouts (< 5s) intact.
 		{
-			BFG_CHECK(Rollback::ComputeFrame0BarrierTimeoutUs(0u) == 15'000'000ull);
-			BFG_CHECK(Rollback::ComputeFrame0BarrierTimeoutUs(7'000'000ull) == 15'000'000ull);
-			BFG_CHECK(Rollback::ComputeFrame0BarrierTimeoutUs(20'000'000ull) == 20'000'000ull);
+			BFG_CHECK(Rollback::PeerSilenceTimeoutMs(0) == 7158u);
+			BFG_CHECK(Rollback::PeerSilenceTimeoutMs(2) == 7191u);
+			BFG_CHECK(Rollback::PeerSilenceTimeoutUs(2) == 7'191'000ull);
+			BFG_CHECK(Rollback::kPeerNeverHeardTimeoutMs == 20'000u);
+			BFG_CHECK(Rollback::ComputeFrame0BarrierTimeoutUs(0u) == 20'000'000ull);
+			BFG_CHECK(Rollback::ComputeFrame0BarrierTimeoutUs(7'000'000ull) == 20'000'000ull);
+			BFG_CHECK(Rollback::ComputeFrame0BarrierTimeoutUs(7'191'000ull) == 20'000'000ull);
+			BFG_CHECK(Rollback::ComputeFrame0BarrierTimeoutUs(25'000'000ull) == 25'000'000ull);
 			BFG_CHECK(Rollback::ComputeFrame0BarrierTimeoutUs(1'500'000ull) == 1'500'000ull);
-			BFG_CHECK(Rollback::ComputeFrame0BarrierTimeoutUs(5'000'000ull) == 15'000'000ull);
+			BFG_CHECK(Rollback::ComputeFrame0BarrierTimeoutUs(5'000'000ull) == 20'000'000ull);
 		}
 
 		std::printf("  [PASS] Suite 100: 0.3.31 Practice Transport Preservation, Synced LRAS Wire, Route Attribution & Frame-0 Barrier\n");
@@ -24210,6 +24216,316 @@ namespace
 		fs::remove_all(tmpDir, ec);
 
 		std::printf("  [PASS] Suite 99: 0.3.31 Post-Set Ranked Chat Grace Window & Zero Cross-Opponent Leak (#361)\n");
+
+	void TestRoomAutoRejoinBackoffAndTimeoutParity()
+	{
+		using ForGloryOnline::CoreBackend::Detail::RoomRejoinState;
+
+		// 1. Pure RoomRejoinState unit proof: 1s..32s exponential backoff, 60s grace cap,
+		//    lobby liveness probe -> timeout -> rejoin, explicit clear cancellation.
+		{
+			BFG_CHECK(RoomRejoinState::ComputeBackoffDelayMs(0u) == 1'000ull);
+			BFG_CHECK(RoomRejoinState::ComputeBackoffDelayMs(1u) == 2'000ull);
+			BFG_CHECK(RoomRejoinState::ComputeBackoffDelayMs(2u) == 4'000ull);
+			BFG_CHECK(RoomRejoinState::ComputeBackoffDelayMs(3u) == 8'000ull);
+			BFG_CHECK(RoomRejoinState::ComputeBackoffDelayMs(4u) == 16'000ull);
+			BFG_CHECK(RoomRejoinState::ComputeBackoffDelayMs(5u) == 32'000ull);
+			BFG_CHECK(RoomRejoinState::ComputeBackoffDelayMs(9u) == 32'000ull);
+
+			RoomRejoinState st{};
+			st.OnConfirmedRoomActivity("KFQB23", 10'000ull);
+			BFG_CHECK(st.IsArmedFor("KFQB23"));
+			BFG_CHECK(!st.rejoining);
+
+			// Quiet before 8s -> None; at 8s -> SendProbe; at 11s -> SendProbe; at 15s -> BeginRejoin.
+			BFG_CHECK(st.TickLobbyLiveness(17'999ull) == RoomRejoinState::LivenessAction::None);
+			BFG_CHECK(st.TickLobbyLiveness(18'000ull) == RoomRejoinState::LivenessAction::SendProbe);
+			BFG_CHECK(st.TickLobbyLiveness(20'500ull) == RoomRejoinState::LivenessAction::None);
+			BFG_CHECK(st.TickLobbyLiveness(21'000ull) == RoomRejoinState::LivenessAction::SendProbe);
+			BFG_CHECK(st.TickLobbyLiveness(25'000ull) == RoomRejoinState::LivenessAction::BeginRejoin);
+			BFG_CHECK(st.rejoining);
+			BFG_CHECK(st.graceDeadlineMs == 85'000ull);
+
+			// Verify exact exponential backoff firing schedule: t+0 (Join), +1s, +3s, +7s, +15s, +31s (RebindAndJoin),
+			// capped cleanly by 60s grace deadline at 85'000ms!
+			BFG_CHECK(st.TickRejoinAttempt(25'000ull) == RoomRejoinState::RejoinAction::Join);
+			BFG_CHECK(st.nextAttemptMs == 26'000ull);
+			BFG_CHECK(st.TickRejoinAttempt(25'999ull) == RoomRejoinState::RejoinAction::None);
+			BFG_CHECK(st.TickRejoinAttempt(26'000ull) == RoomRejoinState::RejoinAction::RebindAndJoin);
+			BFG_CHECK(st.nextAttemptMs == 28'000ull);
+			BFG_CHECK(st.TickRejoinAttempt(28'000ull) == RoomRejoinState::RejoinAction::RebindAndJoin);
+			BFG_CHECK(st.nextAttemptMs == 32'000ull);
+			BFG_CHECK(st.TickRejoinAttempt(32'000ull) == RoomRejoinState::RejoinAction::RebindAndJoin);
+			BFG_CHECK(st.nextAttemptMs == 40'000ull);
+			BFG_CHECK(st.TickRejoinAttempt(40'000ull) == RoomRejoinState::RejoinAction::RebindAndJoin);
+			BFG_CHECK(st.nextAttemptMs == 56'000ull);
+			BFG_CHECK(st.TickRejoinAttempt(56'000ull) == RoomRejoinState::RejoinAction::RebindAndJoin);
+			BFG_CHECK(st.nextAttemptMs == 85'000ull); // Clamped to graceDeadlineMs (56s + 32s > 85s)
+			BFG_CHECK(st.TickRejoinAttempt(84'999ull) == RoomRejoinState::RejoinAction::None);
+			BFG_CHECK(st.TickRejoinAttempt(85'000ull) == RoomRejoinState::RejoinAction::GraceExpired);
+			BFG_CHECK(!st.IsArmed());
+			BFG_CHECK(!st.rejoining);
+
+			// OnMatchEntered preserves rejoinRoomCode while pausing lobby liveness probes; Clear cancels permanently.
+			st.OnConfirmedRoomActivity("REMTCH", 100'000ull);
+			st.OnMatchEntered();
+			BFG_CHECK(st.IsArmedFor("REMTCH"));
+			BFG_CHECK(st.TickLobbyLiveness(200'000ull) == RoomRejoinState::LivenessAction::None);
+			st.Clear();
+			BFG_CHECK(!st.IsArmed());
+			BFG_CHECK(!st.BeginRejoin(200'000ull));
+		}
+
+		// 2. StageSetupGetView 3s pick-timer grace parity (shows 0s at 30s, fires timeUp only at 33s+).
+		{
+			std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+			auto savedStage = ForGloryOnline::CoreBackend::Detail::g_stage;
+			auto& stg = ForGloryOnline::CoreBackend::Detail::g_stage;
+			stg = {};
+			stg.active = true;
+			stg.game = 1u;
+			stg.anyonePicks = false;
+			stg.decidedStage = 0xFFFFu;
+			stg.starters = { 1u, 2u, 30u, 29u, 20u };
+			stg.strikePattern = { 1u, 2u, 1u };
+			stg.stepTimeoutSeconds = 30u;
+
+			// At elapsed = 30s: displayed seconds == 0, but timeUp MUST still be false (3s grace!).
+			stg.stepStartSteady = std::chrono::steady_clock::now() - std::chrono::seconds(30);
+			auto v30 = ForGloryOnline::CoreBackend::Detail::BuildStageViewLocked();
+			BFG_CHECK(v30.seconds == 0u);
+			BFG_CHECK(!v30.timeUp);
+
+			// At elapsed = 32s: still inside 3s grace.
+			stg.stepStartSteady = std::chrono::steady_clock::now() - std::chrono::seconds(32);
+			auto v32 = ForGloryOnline::CoreBackend::Detail::BuildStageViewLocked();
+			BFG_CHECK(v32.seconds == 0u);
+			BFG_CHECK(!v32.timeUp);
+
+			// At elapsed = 33s: grace expired -> timeUp == true.
+			stg.stepStartSteady = std::chrono::steady_clock::now() - std::chrono::seconds(33);
+			auto v33 = ForGloryOnline::CoreBackend::Detail::BuildStageViewLocked();
+			BFG_CHECK(v33.seconds == 0u);
+			BFG_CHECK(v33.timeUp);
+
+			stg = savedStage;
+		}
+
+		// 3. Live loopback UDP integration test: simulated mm restart -> auto-rejoin RoomJoin -> slot recovery,
+		//    followed by explicit RoomLeave cancellation and terminal Kick cancellation.
+		{
+			namespace fs = std::filesystem;
+			const fs::path tmpDir = fs::temp_directory_path() / "cemu_bella_forglory_room_rejoin_test";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			{
+				std::ofstream u(tmpDir / "user.json", std::ios::out | std::ios::binary | std::ios::trunc);
+				u << R"({"uid":"33333333-4444-5555-6666-777777777777","playKey":"test_play_key_rejoin_0123456789abcde","displayName":"RejoinHost","connectCode":"RJN#1"})";
+			}
+
+			SOCKET mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(mockMm != INVALID_SOCKET);
+			u_long nonBlock = 1u;
+			(void)::ioctlsocket(mockMm, FIONBIO, &nonBlock);
+			sockaddr_in bindAddr{};
+			bindAddr.sin_family = AF_INET;
+			bindAddr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+			bindAddr.sin_port = 0u;
+			BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
+			int addrLen = sizeof(bindAddr);
+			BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&bindAddr), &addrLen) == 0);
+			const uint16_t mmPort = ::ntohs(bindAddr.sin_port);
+
+			auto recvAnyPkt = [&](smash4_online::MmPacket& outPkt, sockaddr_in& outFrom, int timeoutMs) -> bool {
+				std::array<uint8_t, 2048> buf{};
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+				while (std::chrono::steady_clock::now() < deadline)
+				{
+					int flen = sizeof(outFrom);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()),
+						static_cast<int>(buf.size()), 0, reinterpret_cast<sockaddr*>(&outFrom), &flen);
+					if (n > 0)
+					{
+						if (smash4_online::decode_mm_packet(buf.data(), static_cast<size_t>(n), outPkt))
+							return true;
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				return false;
+			};
+			auto sendPkt = [&](const smash4_online::MmPacket& pkt, const sockaddr_in& toAddr) {
+				std::vector<uint8_t> wire;
+				BFG_CHECK(smash4_online::encode_mm_packet(pkt, wire));
+				::sendto(mockMm, reinterpret_cast<const char*>(wire.data()),
+					static_cast<int>(wire.size()), 0, reinterpret_cast<const sockaddr*>(&toAddr), sizeof(toAddr));
+			};
+
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, "https://4glory.gg", {});
+
+			// Tighten liveness/backoff timers for fast deterministic test execution.
+			{
+				std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+				auto& rj = ForGloryOnline::CoreBackend::Detail::g_roomRejoin;
+				rj.probeAfterMs = 40ull;
+				rj.probeRetryMs = 30ull;
+				rj.heartbeatTimeoutMs = 90ull;
+				rj.graceWindowMs = 2'000ull;
+				rj.backoffBaseMs = 40ull;
+				rj.backoffMaxMs = 160ull;
+			}
+
+			BFG_CHECK(BrawlOnlineCore::RoomCreate(true, false));
+			smash4_online::MmPacket rxCreate{};
+			sockaddr_in cliAddr{};
+			BFG_CHECK(recvAnyPkt(rxCreate, cliAddr, 500));
+			BFG_CHECK(rxCreate.type == smash4_online::MmMsgType::kRoomCreate);
+			const std::string createdCode = rxCreate.room_code;
+
+			// Confirm RoomCreate -> arms g_roomRejoin for createdCode.
+			smash4_online::MmPacket replyOk{};
+			replyOk.type = smash4_online::MmMsgType::kRoomReply;
+			replyOk.status = smash4_online::MatchmakingError::kOk;
+			replyOk.local_slot = 0u;
+			replyOk.current_players = 1u;
+			replyOk.max_players = 2u;
+			replyOk.room_code = createdCode;
+			replyOk.detail = "room created";
+			sendPkt(replyOk, cliAddr);
+
+			const auto snapConfirmed = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(snapConfirmed.inRoom);
+			BFG_CHECK(!snapConfirmed.joining);
+			{
+				std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+				BFG_CHECK(ForGloryOnline::CoreBackend::Detail::g_roomRejoin.IsArmedFor(createdCode));
+				// Simulate a high pre-restart roster_seq (50) so we prove auto-rejoin resets
+				// g_lastRoomRosterSeq and accepts a restarted server's lower roster_seq (1).
+				ForGloryOnline::CoreBackend::Detail::g_lastRoomRosterSeq = 50u;
+				ForGloryOnline::CoreBackend::Detail::g_lastRoomRosterCode = createdCode;
+				ForGloryOnline::CoreBackend::Detail::g_hasRoomRosterSnapshot = true;
+			}
+
+			auto buildSimpleRoomRoster = [&](const std::string& code, uint32_t seq) -> std::vector<uint8_t> {
+				namespace D = ForGloryOnline::CoreBackend::Detail;
+				auto putLe16 = [](uint8_t* p, uint16_t v) {
+					p[0] = static_cast<uint8_t>(v & 0xFFu);
+					p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+				};
+				auto putLe32 = [](uint8_t* p, uint32_t v) {
+					p[0] = static_cast<uint8_t>(v & 0xFFu);
+					p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+					p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+					p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+				};
+				const size_t bodyLen = D::kMmRoomRosterFixedBodyBytes + D::kMmRoomRosterEntryBytes;
+				std::vector<uint8_t> out(smash4_online::kMmHeaderBytes + bodyLen, 0u);
+				putLe32(out.data() + 0u, smash4_online::kMmMagic);
+				out[4] = smash4_online::kMmVersion;
+				out[5] = D::kMmMsgRoomRoster;
+				putLe16(out.data() + 6u, static_cast<uint16_t>(bodyLen));
+				uint8_t* body = out.data() + smash4_online::kMmHeaderBytes;
+				const size_t codeCopy = std::min<size_t>(code.size(), smash4_online::kMmRoomCodeMax);
+				std::memcpy(body + 0u, code.data(), codeCopy);
+				body[8] = 0u; // hostSlot
+				body[9] = 1u; // memberCount
+				putLe32(body + 10u, seq);
+				uint8_t* entry = body + D::kMmRoomRosterFixedBodyBytes;
+				entry[0] = 0u;    // slot
+				entry[1] = 0x03u; // OCCUPIED | IS_HOST
+				entry[2] = 0xFFu; // teamId
+				entry[3] = 0xFFu; // fighterId
+				entry[4] = 0u;    // costumeId
+				const uint32_t crc = wiiunet::crc32(body, bodyLen, wiiunet::crc32(out.data(), 8u, 0u));
+				putLe32(out.data() + 8u, crc);
+				return out;
+			};
+
+			// Simulate mm restart: ignore traffic for >90ms until client sends auto-rejoin RoomJoin!
+			std::this_thread::sleep_for(std::chrono::milliseconds(110));
+			bool sawAutoRejoin = false;
+			sockaddr_in rejoinAddr{};
+			for (int attempt = 0; attempt < 25 && !sawAutoRejoin; ++attempt)
+			{
+				(void)BrawlOnlineCore::GetRoomSnapshot();
+				smash4_online::MmPacket rx{};
+				while (recvAnyPkt(rx, rejoinAddr, 20))
+				{
+					if (rx.type == smash4_online::MmMsgType::kRoomJoin && rx.room_code == createdCode)
+					{
+						sawAutoRejoin = true;
+						break;
+					}
+				}
+			}
+			BFG_CHECK(sawAutoRejoin);
+
+			// P1 Finding #5a: A stray RoomRoster while rejoining && room_current_players() == 0
+			// MUST NOT disarm g_roomRejoin.rejoining (60s grace cap stays armed until RoomReply(kOk))!
+			{
+				const auto strayRoster = buildSimpleRoomRoster(createdCode, 1u);
+				::sendto(mockMm, reinterpret_cast<const char*>(strayRoster.data()),
+					static_cast<int>(strayRoster.size()), 0,
+					reinterpret_cast<const sockaddr*>(&rejoinAddr), sizeof(rejoinAddr));
+				(void)BrawlOnlineCore::GetRoomSnapshot();
+				std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+				BFG_CHECK(ForGloryOnline::CoreBackend::Detail::g_roomRejoin.rejoining);
+				// P1 Finding #5b: Lower post-restart roster_seq (1 < 50) MUST be accepted cleanly!
+				BFG_CHECK(ForGloryOnline::CoreBackend::Detail::g_lastRoomRosterSeq == 1u);
+			}
+
+			// "Restarted" mm answers RoomJoin with exact slot 0 -> client recovers cleanly!
+			replyOk.detail = "rejoined room";
+			sendPkt(replyOk, rejoinAddr);
+			const auto snapRecovered = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(snapRecovered.inRoom);
+			BFG_CHECK(!snapRecovered.joining);
+			BFG_CHECK(!snapRecovered.error);
+			BFG_CHECK(snapRecovered.code == createdCode);
+			BFG_CHECK(snapRecovered.localSlot == 0);
+			{
+				std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+				BFG_CHECK(!ForGloryOnline::CoreBackend::Detail::g_roomRejoin.rejoining);
+				BFG_CHECK(ForGloryOnline::CoreBackend::Detail::g_roomRejoin.IsArmedFor(createdCode));
+			}
+
+			// Terminal server kick ("Removed by host") MUST clear rejoinRoomCode and never auto-rejoin!
+			smash4_online::MmPacket kickReply{};
+			kickReply.type = smash4_online::MmMsgType::kRoomReply;
+			kickReply.status = smash4_online::MatchmakingError::kRoomNotFound;
+			kickReply.room_code = createdCode;
+			kickReply.detail = "Removed by host";
+			sendPkt(kickReply, rejoinAddr);
+			const auto snapKicked = BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(!snapKicked.inRoom);
+			BFG_CHECK(snapKicked.error);
+			{
+				std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+				BFG_CHECK(!ForGloryOnline::CoreBackend::Detail::g_roomRejoin.IsArmed());
+			}
+
+			// Re-create room and explicitly call RoomLeave() -> MUST clear rejoinRoomCode immediately!
+			BFG_CHECK(BrawlOnlineCore::RoomCreate(true, false));
+			BFG_CHECK(recvAnyPkt(rxCreate, cliAddr, 500));
+			replyOk.room_code = rxCreate.room_code;
+			sendPkt(replyOk, cliAddr);
+			(void)BrawlOnlineCore::GetRoomSnapshot();
+			BFG_CHECK(BrawlOnlineCore::RoomLeave());
+			{
+				std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+				BFG_CHECK(!ForGloryOnline::CoreBackend::Detail::g_roomRejoin.IsArmed());
+				BFG_CHECK(!ForGloryOnline::CoreBackend::Detail::g_roomRejoin.rejoining);
+			}
+
+			BrawlOnlineCore::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+			::closesocket(mockMm);
+			fs::remove_all(tmpDir, ec);
+		}
+
+		std::printf("  [PASS] Suite 102: Room Auto-Rejoin 1s..32s Exponential Backoff, Explicit-Leave/Kick Clear & BrawlOnline Timeout Parity\n");
 	}
 } // namespace
 
@@ -24697,7 +25013,10 @@ int main()
 		std::printf("[post-set-chat] TestV0331PostSetRankedChatGraceAndIsolation...\n");
 		std::fflush(stdout);
 		TestV0331PostSetRankedChatGraceAndIsolation();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 103 SUITES PASSED\n");
+		std::printf("[102/102] TestRoomAutoRejoinBackoffAndTimeoutParity...\n");
+		std::fflush(stdout);
+		TestRoomAutoRejoinBackoffAndTimeoutParity();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 104 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
