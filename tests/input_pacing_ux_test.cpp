@@ -865,11 +865,11 @@ namespace
 
 	// =========================================================================
 	// 5. Post-Mortem Gate #2: Asymmetric Hitching / 58 FPS Peer Wall-Guard Stress Test
-	//    Proves that against a remote peer hitching to 58.0 FPS for 7.0 seconds
+	//    Proves that against a remote peer hitching to 58.0 FPS for 5.0 seconds
 	//    while local runs 60.0 FPS (40 ms RTT), wiiunet's gentle -1.5% wall-guard
-	//    keeps local strictly below the 8-frame rollback wall with stalls == 0
-	//    and slowPacePct == 0.0%, and once the peer recovers to VSync-locked 60 FPS,
-	//    frames_ahead() recovers cleanly (does NOT stay trapped at maxAhead = 4.00!).
+	//    keeps local strictly within the 8-frame rollback window with stalls == 0
+	//    and slowPacePct == 0.0%, and over 12.0 seconds of VSync-locked 60 FPS peer
+	//    recovery, frames_ahead() recovers cleanly (does NOT stay trapped at maxAhead = 4.00!).
 	// =========================================================================
 	void TestAsymmetricHitching58FpsPeerWallGuardRecovery()
 	{
