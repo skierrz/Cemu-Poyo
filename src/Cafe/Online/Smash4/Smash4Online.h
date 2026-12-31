@@ -1889,13 +1889,17 @@ namespace Smash4Online
 	}
 
 	// Returns true when a forced SceneReplace exits an in-match scene (MeleeScene/PracticeScene)
-	// or stacked offline Training/Stage/Sound/MyMusic scene directly to MeleeLocalSequenceScene,
-	// bypassing State5_ReturnToCSS (0x02177420..0x0217743C) so CSS menu BGM is restored on PushCSS (#321, #346).
+	// directly to MeleeLocalSequenceScene or MenuSequenceScene, or exits stacked offline
+	// Training/Stage/Sound/MyMusic scenes directly to MeleeLocalSequenceScene, bypassing retail
+	// State5_ReturnToCSS (0x02177420..0x0217743C) so menu BGM is restored on arrival (#321, #346).
 	inline bool ShouldArmMenuBgmRestoreOnSceneReplace(
 		std::string_view curScene,
 		uint32_t nextSceneVa) noexcept
 	{
-		if (SanitizePendingSceneReplaceTargetVa(nextSceneVa) != kVaMeleeLocalSeqSceneNameConst)
+		const uint32_t targetVa = SanitizePendingSceneReplaceTargetVa(nextSceneVa);
+		if (targetVa == kVaMenuSequenceSceneNameConst)
+			return curScene == "MeleeScene" || curScene == "PracticeScene";
+		if (targetVa != kVaMeleeLocalSeqSceneNameConst)
 			return false;
 		return curScene == "MeleeScene" ||
 		       curScene == "PracticeScene" ||
@@ -4857,6 +4861,41 @@ namespace Smash4Online
 		}
 	}
 
+	struct NonMiiCustomMoveFields
+	{
+		bool active = false;
+		std::array<uint8_t, 4> specials{};      // entry92[0x0C..0x0F]
+		std::array<uint8_t, 12> customSetIds{}; // entry92[0x38..0x43] (setIdx BE32, slotId BE32, saveSlot BE32)
+	};
+
+	// Extract live non-Mii custom specials (+0x0C..+0x0F) and custom set IDs (+0x38..+0x43) from
+	// an existing 92-byte CSS selection entry when Room Custom Fighters is enabled and the source
+	// slot holds the same Human non-Mii fighter (#393).
+	inline NonMiiCustomMoveFields ExtractPreservedNonMiiCustomMoveFieldsFromEntry92(
+		const uint8_t* srcEntry92,
+		bool customFightersEnabled,
+		uint8_t targetKind,
+		uint8_t targetFid) noexcept
+	{
+		NonMiiCustomMoveFields out{};
+		if (!srcEntry92 || !customFightersEnabled ||
+		    targetKind != 2u || targetFid == 0xFFu ||
+		    (targetFid >= 1u && targetFid <= 3u))
+		{
+			return out;
+		}
+		if (srcEntry92[0x06u] != 2u || srcEntry92[0x02u] != targetFid)
+			return out;
+		for (size_t i = 0u; i < 4u; ++i)
+		{
+			const uint8_t sp = srcEntry92[0x0Cu + i];
+			out.specials[i] = (sp <= 2u) ? sp : 0u;
+		}
+		std::memcpy(out.customSetIds.data(), srcEntry92 + 0x38u, 12u);
+		out.active = true;
+		return out;
+	}
+
 	inline void InitSlotEntry92Base(uint8_t* dst,
 	                                int slotIdx,
 	                                bool isLocalHeldEmpty,
@@ -4864,7 +4903,8 @@ namespace Smash4Online
 	                                uint8_t fid,
 	                                uint8_t cid,
 	                                uint8_t team,
-	                                uint8_t handicap = 0u) noexcept
+	                                uint8_t handicap = 0u,
+	                                const NonMiiCustomMoveFields* preservedCustomMoves = nullptr) noexcept
 	{
 		if (!dst)
 			return;
@@ -4887,6 +4927,13 @@ namespace Smash4Online
 		{
 			ClearNonMiiCssSelectionCustomMoveFields(dst, kind, fid);
 			std::memset(dst + 0x3Cu, 0xFF, 8u);
+		}
+		if (preservedCustomMoves && preservedCustomMoves->active &&
+		    kind == 2u && fid != 0xFFu && !(fid >= 1u && fid <= 3u))
+		{
+			for (size_t i = 0u; i < 4u; ++i)
+				dst[0x0Cu + i] = (preservedCustomMoves->specials[i] <= 2u) ? preservedCustomMoves->specials[i] : 0u;
+			std::memcpy(dst + 0x38u, preservedCustomMoves->customSetIds.data(), 12u);
 		}
 	}
 

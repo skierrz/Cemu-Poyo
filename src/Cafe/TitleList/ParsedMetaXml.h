@@ -1,22 +1,23 @@
 #pragma once
 
+#include <charconv>
 #include <pugixml.hpp>
 #include "config/CemuConfig.h"
 
 struct ParsedMetaXml
 {
-	uint32 m_version;
+	uint32 m_version{};
 	std::string m_product_code;
 	std::string m_company_code;
 	std::string m_content_platform;
-	uint64 m_title_id;
-	CafeConsoleRegion m_region;
+	uint64 m_title_id{};
+	CafeConsoleRegion m_region{};
 
 	std::array<std::string, 12> m_long_name;
 	std::array<std::string, 12> m_short_name;
 	std::array<std::string, 12> m_publisher;
 
-	uint32 m_olv_accesskey;
+	uint32 m_olv_accesskey{};
 
 	std::string GetShortName(CafeConsoleLanguage languageId) const
 	{
@@ -84,7 +85,13 @@ struct ParsedMetaXml
 			else if (name == "content_platform")
 				parsedMetaXml->m_content_platform = child.text().as_string();
 			else if (name == "title_id")
-				parsedMetaXml->m_title_id = std::stoull(child.text().as_string(), nullptr, 16);
+			{
+				uint64 parsedId = 0;
+				if (ParseTitleIdHex(child.text().as_string(), parsedId))
+					parsedMetaXml->m_title_id = parsedId;
+				else
+					parsedMetaXml->m_title_id = 0;
+			}
 			else if (name == "region")
 				parsedMetaXml->m_region = (CafeConsoleRegion)child.text().as_uint();
 			else if (boost::starts_with(name, "longname_"))
@@ -121,6 +128,25 @@ struct ParsedMetaXml
 	}
 
 private:
+	static bool ParseTitleIdHex(std::string_view raw, uint64& outTitleId) noexcept
+	{
+		outTitleId = 0;
+		while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '\r' || raw.front() == '\n'))
+			raw.remove_prefix(1);
+		while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '\r' || raw.back() == '\n'))
+			raw.remove_suffix(1);
+		if (raw.size() >= 2 && raw[0] == '0' && (raw[1] == 'x' || raw[1] == 'X'))
+			raw.remove_prefix(2);
+		if (raw.empty() || raw.size() > 16)
+			return false;
+		uint64 val = 0;
+		const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), val, 16);
+		if (ec != std::errc() || ptr != raw.data() + raw.size() || val == 0)
+			return false;
+		outTitleId = val;
+		return true;
+	}
+
 	static sint32 GetLanguageIndex(std::string_view language) // move to NCrypto ?
 	{
 		if (language == "ja")

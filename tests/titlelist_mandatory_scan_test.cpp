@@ -3,6 +3,7 @@
 // fixtures and controlled TitleInfo scan timing so races are reproduced deterministically.
 
 #include "Cafe/TitleList/TitleList.h"
+#include "Cafe/TitleList/ParsedMetaXml.h"
 
 #include <atomic>
 #include <chrono>
@@ -490,6 +491,53 @@ namespace
 
 		CafeTitleList::Shutdown();
 	}
+
+	// Case 7: ParsedMetaXml::Parse must never throw std::invalid_argument / std::out_of_range
+	// (0xe06d7363) on malformed, empty, whitespace, negative, or overflowing <title_id> strings.
+	void TestCase7_ParsedMetaXmlMalformedTitleIdNoThrow()
+	{
+		auto parseStr = [](const std::string& xml) -> ParsedMetaXml* {
+			std::vector<uint8> buf(xml.begin(), xml.end());
+			return ParsedMetaXml::Parse(buf.data(), buf.size());
+		};
+
+		const char* badXmls[] = {
+			"<menu><title_id></title_id></menu>",
+			"<menu><title_id>   </title_id></menu>",
+			"<menu><title_id>NOT_HEX</title_id></menu>",
+			"<menu><title_id>-1</title_id></menu>",
+			"<menu><title_id>0005000010144F00EXTRA</title_id></menu>",
+			"<menu><title_id>FFFFFFFFFFFFFFFFFF</title_id></menu>",
+			"<menu><title_id>0000000000000000</title_id></menu>",
+			"<menu><title_version>304</title_version></menu>",
+		};
+		for (const char* xml : badXmls)
+		{
+			bool threw = false;
+			ParsedMetaXml* res = nullptr;
+			try
+			{
+				res = parseStr(xml);
+			}
+			catch (...)
+			{
+				threw = true;
+			}
+			CHECK(!threw, "ParsedMetaXml::Parse must never throw on malformed <title_id>");
+			CHECK(res == nullptr, "ParsedMetaXml::Parse must return nullptr on invalid <title_id>");
+			delete res;
+		}
+
+		ParsedMetaXml* okUpper = parseStr("<menu><title_id>0005000010144F00</title_id><title_version>304</title_version></menu>");
+		CHECK(okUpper != nullptr && okUpper->GetTitleId() == 0x0005000010144F00ULL && okUpper->GetTitleVersion() == 304u,
+			"ParsedMetaXml::Parse must parse valid 16-hex uppercase title_id");
+		delete okUpper;
+
+		ParsedMetaXml* okPrefix = parseStr("<menu><title_id>  0x0005000010144f00 \n</title_id></menu>");
+		CHECK(okPrefix != nullptr && okPrefix->GetTitleId() == 0x0005000010144F00ULL,
+			"ParsedMetaXml::Parse must parse trimmed lowercase 0x-prefixed title_id");
+		delete okPrefix;
+	}
 }
 
 int main()
@@ -505,6 +553,7 @@ int main()
 	TestCase4_WarmCacheIsWaitFree(persistedCache, tempRoot / "case4_warm_cache");
 	TestCase5_WorkerExceptionNeverDeadlocksWaiter(tempRoot / "case5_worker_exception");
 	TestCase6_RapidRefreshBurstsNoJoinDeadlock(tempRoot / "case6_rapid_refresh");
+	TestCase7_ParsedMetaXmlMalformedTitleIdNoThrow();
 
 	CafeTitleList::Shutdown();
 	fs::remove_all(tempRoot, ec);
@@ -513,6 +562,6 @@ int main()
 		std::fprintf(stderr, "CemuTitleListMandatoryScanTest FAILED (%d failure(s))\n", g_failures);
 		return 1;
 	}
-	std::printf("CemuTitleListMandatoryScanTest PASSED (6/6 scenarios)\n");
+	std::printf("CemuTitleListMandatoryScanTest PASSED (7/7 scenarios)\n");
 	return 0;
 }

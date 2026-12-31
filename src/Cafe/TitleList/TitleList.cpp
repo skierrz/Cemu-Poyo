@@ -47,13 +47,21 @@ static void _StartRefreshWorkerLocked(std::unique_lock<std::mutex>& lock, bool (
 	{
 		sTLRefreshWorker = std::thread(workerFn);
 	}
-	catch (...)
+	catch (const std::exception& ex)
 	{
+		cemuLog_log(LogType::Force, "TitleList: failed to spawn refresh worker thread: {}", ex.what());
 		sTLRefreshWorkerActive = false;
 		sTLRefreshRequests = 0;
 		sTLIsScanMandatory.store(false, std::memory_order_release);
 		sTLScanFinishedCV.notify_all();
-		throw;
+	}
+	catch (...)
+	{
+		cemuLog_log(LogType::Force, "TitleList: failed to spawn refresh worker thread (unknown exception)");
+		sTLRefreshWorkerActive = false;
+		sTLRefreshRequests = 0;
+		sTLIsScanMandatory.store(false, std::memory_order_release);
+		sTLScanFinishedCV.notify_all();
 	}
 }
 
@@ -115,52 +123,63 @@ void CafeTitleList::LoadCacheFile()
 	sTLIsScanMandatory.store(true, std::memory_order_release);
 	cemu_assert_debug(sTLInitialized);
 	cemu_assert_debug(sTLList.empty());
-	auto xmlData = FileStream::LoadIntoMemory(sTLCacheFilePath);
-	if (!xmlData)
-		return;
-	pugi::xml_document doc;
-	if (!doc.load_buffer_inplace(xmlData->data(), xmlData->size(), pugi::parse_default, pugi::xml_encoding::encoding_utf8))
-		return;
-	auto titleListNode = doc.child("title_list");
-	pugi::xml_node itNode = titleListNode.first_child();
-	for (const auto& titleInfoNode : doc.child("title_list"))
+	try
 	{
-		TitleId titleId;
-		if( !TitleIdParser::ParseFromStr(titleInfoNode.attribute("titleId").as_string(), titleId))
-			continue;
-		uint16 titleVersion = titleInfoNode.attribute("version").as_uint();
-		uint32 sdkVersion = titleInfoNode.attribute("sdk_version").as_uint();
-		TitleInfo::TitleDataFormat format = (TitleInfo::TitleDataFormat)ConvertString<uint32>(titleInfoNode.child_value("format"));
-		CafeConsoleRegion region = (CafeConsoleRegion)ConvertString<uint32>(titleInfoNode.child_value("region"));
-		std::string name = titleInfoNode.child_value("name");
-		std::string path = titleInfoNode.child_value("path");
-		std::string sub_path = titleInfoNode.child_value("sub_path");
-		uint32 group_id = ConvertString<uint32>(titleInfoNode.attribute("group_id").as_string(), 16);
-		uint32 app_type = ConvertString<uint32>(titleInfoNode.attribute("app_type").as_string(), 16);
-
-		TitleInfo::CachedInfo cacheEntry;
-		cacheEntry.titleId = titleId;
-		cacheEntry.titleVersion = titleVersion;
-		cacheEntry.sdkVersion = sdkVersion;
-		cacheEntry.titleDataFormat = format;
-		cacheEntry.region = region;
-		cacheEntry.titleName = std::move(name);
-		cacheEntry.path = _utf8ToPath(path);
-		cacheEntry.subPath = std::move(sub_path);
-		cacheEntry.group_id = group_id;
-		cacheEntry.app_type = app_type;
-
-		TitleInfo* ti = new TitleInfo(cacheEntry);
-		if (!ti->IsValid())
+		auto xmlData = FileStream::LoadIntoMemory(sTLCacheFilePath);
+		if (!xmlData)
+			return;
+		pugi::xml_document doc;
+		if (!doc.load_buffer_inplace(xmlData->data(), xmlData->size(), pugi::parse_default, pugi::xml_encoding::encoding_utf8))
+			return;
+		auto titleListNode = doc.child("title_list");
+		pugi::xml_node itNode = titleListNode.first_child();
+		for (const auto& titleInfoNode : doc.child("title_list"))
 		{
-			cemuLog_log(LogType::Force, "Title cache contained invalid title");
-			delete ti;
-			continue;
+			TitleId titleId;
+			if( !TitleIdParser::ParseFromStr(titleInfoNode.attribute("titleId").as_string(), titleId))
+				continue;
+			uint16 titleVersion = titleInfoNode.attribute("version").as_uint();
+			uint32 sdkVersion = titleInfoNode.attribute("sdk_version").as_uint();
+			TitleInfo::TitleDataFormat format = (TitleInfo::TitleDataFormat)ConvertString<uint32>(titleInfoNode.child_value("format"));
+			CafeConsoleRegion region = (CafeConsoleRegion)ConvertString<uint32>(titleInfoNode.child_value("region"));
+			std::string name = titleInfoNode.child_value("name");
+			std::string path = titleInfoNode.child_value("path");
+			std::string sub_path = titleInfoNode.child_value("sub_path");
+			uint32 group_id = ConvertString<uint32>(titleInfoNode.attribute("group_id").as_string(), 16);
+			uint32 app_type = ConvertString<uint32>(titleInfoNode.attribute("app_type").as_string(), 16);
+
+			TitleInfo::CachedInfo cacheEntry;
+			cacheEntry.titleId = titleId;
+			cacheEntry.titleVersion = titleVersion;
+			cacheEntry.sdkVersion = sdkVersion;
+			cacheEntry.titleDataFormat = format;
+			cacheEntry.region = region;
+			cacheEntry.titleName = std::move(name);
+			cacheEntry.path = _utf8ToPath(path);
+			cacheEntry.subPath = std::move(sub_path);
+			cacheEntry.group_id = group_id;
+			cacheEntry.app_type = app_type;
+
+			TitleInfo* ti = new TitleInfo(cacheEntry);
+			if (!ti->IsValid())
+			{
+				cemuLog_log(LogType::Force, "Title cache contained invalid title");
+				delete ti;
+				continue;
+			}
+			AddTitle(ti);
 		}
-		AddTitle(ti);
+		sTLIsScanMandatory.store(false, std::memory_order_release);
+		sTLScanFinishedCV.notify_all();
 	}
-	sTLIsScanMandatory.store(false, std::memory_order_release);
-	sTLScanFinishedCV.notify_all();
+	catch (const std::exception& ex)
+	{
+		cemuLog_log(LogType::Force, "TitleList: failed to load cache file: {}", ex.what());
+	}
+	catch (...)
+	{
+		cemuLog_log(LogType::Force, "TitleList: failed to load cache file (unknown exception)");
+	}
 }
 
 void CafeTitleList::StoreCacheFile()
@@ -168,44 +187,55 @@ void CafeTitleList::StoreCacheFile()
 	cemu_assert_debug(sTLInitialized);
 	if (sTLCacheFilePath.empty())
 		return;
-	std::unique_lock _lock(sTLMutex);
-
-	pugi::xml_document doc;
-	auto declarationNode = doc.append_child(pugi::node_declaration);
-	declarationNode.append_attribute("version") = "1.0";
-	declarationNode.append_attribute("encoding") = "UTF-8";
-	auto title_list_node = doc.append_child("title_list");
-
-	for (auto& tiIt : sTLList)
+	try
 	{
-		TitleInfo::CachedInfo info = tiIt->MakeCacheEntry();
-		auto titleInfoNode = title_list_node.append_child("title");
-		titleInfoNode.append_attribute("titleId").set_value(fmt::format("{:016x}", info.titleId).c_str());
-		titleInfoNode.append_attribute("version").set_value(fmt::format("{:}", info.titleVersion).c_str());
-		titleInfoNode.append_attribute("sdk_version").set_value(fmt::format("{:}", info.sdkVersion).c_str());
-		titleInfoNode.append_attribute("group_id").set_value(fmt::format("{:08x}", info.group_id).c_str());
-		titleInfoNode.append_attribute("app_type").set_value(fmt::format("{:08x}", info.app_type).c_str());
-		titleInfoNode.append_child("region").append_child(pugi::node_pcdata).set_value(fmt::format("{}", (uint32)info.region).c_str());
-		titleInfoNode.append_child("name").append_child(pugi::node_pcdata).set_value(info.titleName.c_str());
-		titleInfoNode.append_child("format").append_child(pugi::node_pcdata).set_value(fmt::format("{}", (uint32)info.titleDataFormat).c_str());
-		titleInfoNode.append_child("path").append_child(pugi::node_pcdata).set_value(_pathToUtf8(info.path).c_str());
-		if(!info.subPath.empty())
-			titleInfoNode.append_child("sub_path").append_child(pugi::node_pcdata).set_value(_pathToUtf8(info.subPath).c_str());
-	}
+		std::unique_lock _lock(sTLMutex);
 
-	fs::path tmpPath = fs::path(sTLCacheFilePath.parent_path()).append(fmt::format("{}__tmp", _pathToUtf8(sTLCacheFilePath.filename())));
-	std::ofstream fileOut(tmpPath, std::ios::out | std::ios::binary | std::ios::trunc);
-	if (!fileOut.is_open())
+		pugi::xml_document doc;
+		auto declarationNode = doc.append_child(pugi::node_declaration);
+		declarationNode.append_attribute("version") = "1.0";
+		declarationNode.append_attribute("encoding") = "UTF-8";
+		auto title_list_node = doc.append_child("title_list");
+
+		for (auto& tiIt : sTLList)
+		{
+			TitleInfo::CachedInfo info = tiIt->MakeCacheEntry();
+			auto titleInfoNode = title_list_node.append_child("title");
+			titleInfoNode.append_attribute("titleId").set_value(fmt::format("{:016x}", info.titleId).c_str());
+			titleInfoNode.append_attribute("version").set_value(fmt::format("{:}", info.titleVersion).c_str());
+			titleInfoNode.append_attribute("sdk_version").set_value(fmt::format("{:}", info.sdkVersion).c_str());
+			titleInfoNode.append_attribute("group_id").set_value(fmt::format("{:08x}", info.group_id).c_str());
+			titleInfoNode.append_attribute("app_type").set_value(fmt::format("{:08x}", info.app_type).c_str());
+			titleInfoNode.append_child("region").append_child(pugi::node_pcdata).set_value(fmt::format("{}", (uint32)info.region).c_str());
+			titleInfoNode.append_child("name").append_child(pugi::node_pcdata).set_value(info.titleName.c_str());
+			titleInfoNode.append_child("format").append_child(pugi::node_pcdata).set_value(fmt::format("{}", (uint32)info.titleDataFormat).c_str());
+			titleInfoNode.append_child("path").append_child(pugi::node_pcdata).set_value(_pathToUtf8(info.path).c_str());
+			if(!info.subPath.empty())
+				titleInfoNode.append_child("sub_path").append_child(pugi::node_pcdata).set_value(_pathToUtf8(info.subPath).c_str());
+		}
+
+		fs::path tmpPath = fs::path(sTLCacheFilePath.parent_path()).append(fmt::format("{}__tmp", _pathToUtf8(sTLCacheFilePath.filename())));
+		std::ofstream fileOut(tmpPath, std::ios::out | std::ios::binary | std::ios::trunc);
+		if (!fileOut.is_open())
+		{
+			cemuLog_log(LogType::Force, "Unable to store title list in {}", _pathToUtf8(tmpPath));
+			return;
+		}
+		doc.save(fileOut, " ", 1, pugi::xml_encoding::encoding_utf8);
+		fileOut.flush();
+		fileOut.close();
+
+		std::error_code ec;
+		fs::rename(tmpPath, sTLCacheFilePath, ec);
+	}
+	catch (const std::exception& ex)
 	{
-		cemuLog_log(LogType::Force, "Unable to store title list in {}", _pathToUtf8(tmpPath));
-		return;
+		cemuLog_log(LogType::Force, "TitleList: failed to store cache file: {}", ex.what());
 	}
-	doc.save(fileOut, " ", 1, pugi::xml_encoding::encoding_utf8);
-	fileOut.flush();
-	fileOut.close();
-
-	std::error_code ec;
-	fs::rename(tmpPath, sTLCacheFilePath, ec);
+	catch (...)
+	{
+		cemuLog_log(LogType::Force, "TitleList: failed to store cache file (unknown exception)");
+	}
 }
 
 void CafeTitleList::ClearScanPaths()

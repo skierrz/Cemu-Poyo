@@ -131,12 +131,18 @@ namespace Smash4Online
 
 		std::filesystem::path ResolvePlaybackStatusFilePath()
 		{
-			if (const char* p = std::getenv("FORGLORY_PLAYBACK_STATUS_FILE"); p && p[0])
-				return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(p), std::strlen(p)));
-			if (const char* p = std::getenv("SM4SHNET_PLAYBACK_STATUS_FILE"); p && p[0])
-				return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(p), std::strlen(p)));
-			if (auto onlineDir = LaunchSettings::GetBrawlOnlineDir(); onlineDir.has_value() && !onlineDir->empty())
-				return *onlineDir / "playback-status.json";
+			try
+			{
+				if (const char* p = std::getenv("FORGLORY_PLAYBACK_STATUS_FILE"); p && p[0])
+					return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(p), std::strlen(p)));
+				if (const char* p = std::getenv("SM4SHNET_PLAYBACK_STATUS_FILE"); p && p[0])
+					return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(p), std::strlen(p)));
+				if (auto onlineDir = LaunchSettings::GetBrawlOnlineDir(); onlineDir.has_value() && !onlineDir->empty())
+					return *onlineDir / "playback-status.json";
+			}
+			catch (...)
+			{
+			}
 			return {};
 		}
 
@@ -149,45 +155,51 @@ namespace Smash4Online
 		                                   uint32_t mismatches,
 		                                   const std::string& errorMsg = {})
 		{
-			const auto statusPath = ResolvePlaybackStatusFilePath();
-			if (statusPath.empty())
-				return;
-			picojson::object o;
-			o["state"] = picojson::value(state);
-			if (!replayPath.empty())
-				o["replay"] = picojson::value(replayPath);
-			o["frame"] = picojson::value(static_cast<double>(std::max<int32_t>(0, frame)));
-			o["totalFrames"] = picojson::value(static_cast<double>(totalFrames));
-			o["paused"] = picojson::value(paused);
-			o["speed"] = picojson::value(static_cast<double>(speed));
-			o["mismatches"] = picojson::value(static_cast<double>(mismatches));
-			if (!errorMsg.empty())
-				o["error"] = picojson::value(errorMsg);
-			const std::string body = picojson::value(o).serialize();
+			try
+			{
+				const auto statusPath = ResolvePlaybackStatusFilePath();
+				if (statusPath.empty())
+					return;
+				picojson::object o;
+				o["state"] = picojson::value(state);
+				if (!replayPath.empty())
+					o["replay"] = picojson::value(replayPath);
+				o["frame"] = picojson::value(static_cast<double>(std::max<int32_t>(0, frame)));
+				o["totalFrames"] = picojson::value(static_cast<double>(totalFrames));
+				o["paused"] = picojson::value(paused);
+				o["speed"] = picojson::value(static_cast<double>(speed));
+				o["mismatches"] = picojson::value(static_cast<double>(mismatches));
+				if (!errorMsg.empty())
+					o["error"] = picojson::value(errorMsg);
+				const std::string body = picojson::value(o).serialize();
 
-			std::error_code ec;
-			if (statusPath.has_parent_path())
-				std::filesystem::create_directories(statusPath.parent_path(), ec);
-			auto tmpPath = statusPath;
-			tmpPath += ".tmp";
-			{
-				std::ofstream out(tmpPath, std::ios::out | std::ios::binary | std::ios::trunc);
-				if (!out.is_open())
-					return;
-				out.write(body.data(), static_cast<std::streamsize>(body.size()));
-				out.flush();
-				if (!out.good())
-					return;
-			}
-			std::filesystem::rename(tmpPath, statusPath, ec);
-			if (ec)
-			{
-				std::error_code rmEc;
-				std::filesystem::remove(statusPath, rmEc);
-				ec.clear();
+				std::error_code ec;
+				if (statusPath.has_parent_path())
+					std::filesystem::create_directories(statusPath.parent_path(), ec);
+				auto tmpPath = statusPath;
+				tmpPath += ".tmp";
+				{
+					std::ofstream out(tmpPath, std::ios::out | std::ios::binary | std::ios::trunc);
+					if (!out.is_open())
+						return;
+					out.write(body.data(), static_cast<std::streamsize>(body.size()));
+					out.flush();
+					if (!out.good())
+						return;
+				}
 				std::filesystem::rename(tmpPath, statusPath, ec);
 				if (ec)
-					std::filesystem::remove(tmpPath, rmEc);
+				{
+					std::error_code rmEc;
+					std::filesystem::remove(statusPath, rmEc);
+					ec.clear();
+					std::filesystem::rename(tmpPath, statusPath, ec);
+					if (ec)
+						std::filesystem::remove(tmpPath, rmEc);
+				}
+			}
+			catch (...)
+			{
 			}
 		}
 
@@ -759,6 +771,8 @@ namespace Smash4Online
 		                          bool exitOnEnd,
 		                          std::string& errOut)
 		{
+			try
+			{
 			if (!g_eligible.load(std::memory_order_acquire) || !Rollback::HasBaseSnapshot())
 			{
 				errOut = "BaseSnapshot not ready for replay playback";
@@ -1081,6 +1095,25 @@ namespace Smash4Online
 				s_cliReplay.lastStatusWriteMs = SteadyNowMs();
 			}
 			return true;
+			}
+			catch (const std::exception& e)
+			{
+				Rollback::SetReplayPlayback(false, 0u, 0u, {}, {});
+				ResetActiveReplaySimVersion();
+				g_gcSlotMask.store(0u, std::memory_order_release);
+				errOut = std::string("Replay launch failed: ") + e.what();
+				cemuLog_log(LogType::Force, "[Smash4Replay] LaunchReplayInternal exception for '{}': {}", path, e.what());
+				return false;
+			}
+			catch (...)
+			{
+				Rollback::SetReplayPlayback(false, 0u, 0u, {}, {});
+				ResetActiveReplaySimVersion();
+				g_gcSlotMask.store(0u, std::memory_order_release);
+				errOut = "Replay launch failed (unknown exception)";
+				cemuLog_log(LogType::Force, "[Smash4Replay] LaunchReplayInternal unknown exception for '{}'", path);
+				return false;
+			}
 		}
 	} // namespace
 
@@ -1113,30 +1146,61 @@ namespace Smash4Online
 
 	bool StartReplayPlaybackFromLaunchSettings(std::string* errOut)
 	{
-		const auto rf = LaunchSettings::GetReplayFile();
-		if (!rf.has_value() || rf->empty())
+		try
 		{
-			if (errOut) *errOut = "No --replay file configured";
+			const auto rf = LaunchSettings::GetReplayFile();
+			if (!rf.has_value() || rf->empty())
+			{
+				if (errOut) *errOut = "No --replay file configured";
+				return false;
+			}
+			std::string pathUtf8;
+			try
+			{
+				const auto u8Path = rf->u8string();
+				pathUtf8.assign(reinterpret_cast<const char*>(u8Path.data()), u8Path.size());
+			}
+			catch (const std::exception& e)
+			{
+				const std::string err = std::string("Invalid replay path encoding: ") + e.what();
+				cemuLog_log(LogType::Force, "[Smash4Replay] {}", err);
+				WritePlaybackStatusJsonAtomic("error", {}, 0, 0u, false, 1.0f, 0u, err);
+				if (errOut) *errOut = err;
+				return false;
+			}
+			const int32_t startFrame = LaunchSettings::GetReplayStartFrame().has_value()
+				? static_cast<int32_t>(*LaunchSettings::GetReplayStartFrame())
+				: 0;
+			const int32_t endFrame = LaunchSettings::GetReplayEndFrame().has_value()
+				? static_cast<int32_t>(*LaunchSettings::GetReplayEndFrame())
+				: -1;
+			const bool exitOnEnd = LaunchSettings::ReplayExitOnEndEnabled();
+			std::string err;
+			const bool ok = LaunchReplayInternal(pathUtf8, /*isCliReplay=*/true, startFrame, endFrame, exitOnEnd, err);
+			if (!ok)
+			{
+				cemuLog_log(LogType::Force, "[Smash4Replay] Failed to launch CLI replay '{}': {}", pathUtf8, err);
+				WritePlaybackStatusJsonAtomic("error", pathUtf8, 0, 0u, false, 1.0f, 0u, err);
+				if (errOut) *errOut = err;
+			}
+			return ok;
+		}
+		catch (const std::exception& e)
+		{
+			const std::string err = std::string("Replay launch exception: ") + e.what();
+			cemuLog_log(LogType::Force, "[Smash4Replay] {}", err);
+			WritePlaybackStatusJsonAtomic("error", {}, 0, 0u, false, 1.0f, 0u, err);
+			if (errOut) *errOut = err;
 			return false;
 		}
-		const auto u8Path = rf->u8string();
-		const std::string pathUtf8(reinterpret_cast<const char*>(u8Path.data()), u8Path.size());
-		const int32_t startFrame = LaunchSettings::GetReplayStartFrame().has_value()
-			? static_cast<int32_t>(*LaunchSettings::GetReplayStartFrame())
-			: 0;
-		const int32_t endFrame = LaunchSettings::GetReplayEndFrame().has_value()
-			? static_cast<int32_t>(*LaunchSettings::GetReplayEndFrame())
-			: -1;
-		const bool exitOnEnd = LaunchSettings::ReplayExitOnEndEnabled();
-		std::string err;
-		const bool ok = LaunchReplayInternal(pathUtf8, /*isCliReplay=*/true, startFrame, endFrame, exitOnEnd, err);
-		if (!ok)
+		catch (...)
 		{
-			cemuLog_log(LogType::Force, "[Smash4Replay] Failed to launch CLI replay '{}': {}", pathUtf8, err);
-			WritePlaybackStatusJsonAtomic("error", pathUtf8, 0, 0u, false, 1.0f, 0u, err);
+			const std::string err = "Replay launch exception (unknown)";
+			cemuLog_log(LogType::Force, "[Smash4Replay] {}", err);
+			WritePlaybackStatusJsonAtomic("error", {}, 0, 0u, false, 1.0f, 0u, err);
 			if (errOut) *errOut = err;
+			return false;
 		}
-		return ok;
 	}
 
 	void Detail::DispatchPlaybackColdBootToCss(const char* curtainLabel) noexcept
@@ -1176,10 +1240,18 @@ namespace Smash4Online
 					const auto rf = LaunchSettings::GetReplayFile();
 					if (rf.has_value())
 					{
-						const auto u8Path = rf->u8string();
+						std::string replayUtf8;
+						try
+						{
+							const auto u8Path = rf->u8string();
+							replayUtf8.assign(reinterpret_cast<const char*>(u8Path.data()), u8Path.size());
+						}
+						catch (...)
+						{
+						}
 						WritePlaybackStatusJsonAtomic(
 							"loading",
-							std::string(reinterpret_cast<const char*>(u8Path.data()), u8Path.size()),
+							replayUtf8,
 							0, 0u, false, 1.0f, 0u);
 						s_cliReplay.lastStatusState = "loading";
 						s_cliReplay.lastStatusWriteMs = SteadyNowMs();

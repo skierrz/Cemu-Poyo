@@ -959,95 +959,121 @@ namespace ForGloryOnline::CoreBackend
 
 	void ReplayEndGame(const std::string& endgJson, uint32_t lastFrame)
 	{
-		std::vector<uint8_t> bytes;
-		std::string finalPathUtf8;
+		try
 		{
-			std::lock_guard lk(Detail::g_mtx);
-			// Flush S4SE without POST /stop so multi-game sets transition cleanly to Between for Game 2+.
-			Detail::StopSpectateUploaderLocked(lastFrame, /*completed=*/true, /*sendStop=*/false);
-			if (!Detail::g_replayRecording)
+			std::vector<uint8_t> bytes;
+			std::string finalPathUtf8;
 			{
+				std::lock_guard lk(Detail::g_mtx);
+				// Flush S4SE without POST /stop so multi-game sets transition cleanly to Between for Game 2+.
+				Detail::StopSpectateUploaderLocked(lastFrame, /*completed=*/true, /*sendStop=*/false);
+				if (!Detail::g_replayRecording)
+				{
+					Detail::g_replayRecorder.reset();
+					return;
+				}
+				Detail::g_replayRecording = false;
+
+				if (!Detail::ResolveReplayRecordingEnabledLocked() || Detail::g_replayFramesRecorded == 0u)
+				{
+					Detail::g_replayRecorder.reset();
+					return;
+				}
+
+				const std::filesystem::path replayRoot = Detail::ResolveReplayRootDirLocked();
+				if (replayRoot.empty())
+				{
+					Detail::g_replayRecorder.reset();
+					return;
+				}
+
+				smash4_online::ReplayEndSummary summary{};
+				(void)Detail::ParseReplayEndSummaryJson(
+					endgJson,
+					lastFrame,
+					Detail::g_replayRecorder.num_players(),
+					summary,
+					Detail::g_replayActivePortsMask);
+
+				std::string err;
+				if (!Detail::g_replayRecorder.serialize(summary, bytes, &err))
+				{
+					Detail::g_replayRecorder.reset();
+					return;
+				}
 				Detail::g_replayRecorder.reset();
-				return;
-			}
-			Detail::g_replayRecording = false;
 
-			if (!Detail::ResolveReplayRecordingEnabledLocked() || Detail::g_replayFramesRecorded == 0u)
-			{
-				Detail::g_replayRecorder.reset();
-				return;
-			}
-
-			const std::filesystem::path replayRoot = Detail::ResolveReplayRootDirLocked();
-			if (replayRoot.empty())
-			{
-				Detail::g_replayRecorder.reset();
-				return;
-			}
-
-			smash4_online::ReplayEndSummary summary{};
-			(void)Detail::ParseReplayEndSummaryJson(
-				endgJson,
-				lastFrame,
-				Detail::g_replayRecorder.num_players(),
-				summary,
-				Detail::g_replayActivePortsMask);
-
-			std::string err;
-			if (!Detail::g_replayRecorder.serialize(summary, bytes, &err))
-			{
-				Detail::g_replayRecorder.reset();
-				return;
-			}
-			Detail::g_replayRecorder.reset();
-
-			const std::time_t tt = std::time(nullptr);
-			std::tm tmBuf{};
+				const std::time_t tt = std::time(nullptr);
+				std::tm tmBuf{};
 #if defined(_WIN32)
-			localtime_s(&tmBuf, &tt);
+				localtime_s(&tmBuf, &tt);
 #else
-			localtime_r(&tt, &tmBuf);
+				localtime_r(&tt, &tmBuf);
 #endif
-			char monthDir[16]{};
-			std::snprintf(monthDir, sizeof(monthDir), "%04d-%02d", tmBuf.tm_year + 1900, tmBuf.tm_mon + 1);
-			std::string safeMatch;
-			for (char c : Detail::g_replayMatchId)
-			{
-				if (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_')
-					safeMatch.push_back(c);
-				if (safeMatch.size() >= 24u)
-					break;
+				char monthDir[16]{};
+				std::snprintf(monthDir, sizeof(monthDir), "%04d-%02d", tmBuf.tm_year + 1900, tmBuf.tm_mon + 1);
+				std::string safeMatch;
+				for (char c : Detail::g_replayMatchId)
+				{
+					if (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_')
+						safeMatch.push_back(c);
+					if (safeMatch.size() >= 24u)
+						break;
+				}
+				if (safeMatch.empty())
+					safeMatch = "smash4";
+
+				const std::filesystem::path dir = replayRoot / monthDir;
+				const std::string fileName = safeMatch + "_g" + std::to_string(Detail::g_replayGameNum) + "_" +
+					std::to_string(static_cast<long long>(tt)) + ".sm4rep";
+				const std::filesystem::path finalPath = dir / fileName;
+				const auto u8Final = finalPath.u8string();
+				finalPathUtf8.assign(reinterpret_cast<const char*>(u8Final.data()), u8Final.size());
 			}
-			if (safeMatch.empty())
-				safeMatch = "smash4";
 
-			const std::filesystem::path dir = replayRoot / monthDir;
-			const std::string fileName = safeMatch + "_g" + std::to_string(Detail::g_replayGameNum) + "_" +
-				std::to_string(static_cast<long long>(tt)) + ".sm4rep";
-			const std::filesystem::path finalPath = dir / fileName;
-			const auto u8Final = finalPath.u8string();
-			finalPathUtf8.assign(reinterpret_cast<const char*>(u8Final.data()), u8Final.size());
+			// Perform atomic `.tmp` + flush + rename disk I/O strictly outside Detail::g_mtx.
+			std::string writeErr;
+			if (smash4_online::write_replay_file_atomic(finalPathUtf8, bytes, &writeErr))
+			{
+				std::lock_guard lk(Detail::g_mtx);
+				Detail::g_lastReplayPath = finalPathUtf8;
+			}
 		}
-
-		// Perform atomic `.tmp` + flush + rename disk I/O strictly outside Detail::g_mtx.
-		std::string writeErr;
-		if (smash4_online::write_replay_file_atomic(finalPathUtf8, bytes, &writeErr))
+		catch (...)
 		{
 			std::lock_guard lk(Detail::g_mtx);
-			Detail::g_lastReplayPath = finalPathUtf8;
+			Detail::g_replayRecording = false;
+			Detail::g_replayRecorder.reset();
 		}
 	}
 
 	bool ReplayLoadParsed(const std::string& path, smash4_online::ParsedSm4Rep& out, std::string& errOut)
 	{
-		return smash4_online::read_replay_file(path, out, &errOut);
+		try
+		{
+			return smash4_online::read_replay_file(path, out, &errOut);
+		}
+		catch (const std::exception& e)
+		{
+			out = {};
+			errOut = std::string("Replay load failed: ") + e.what();
+			return false;
+		}
+		catch (...)
+		{
+			out = {};
+			errOut = "Replay load failed (unknown exception)";
+			return false;
+		}
 	}
 
 	bool ReplayLoadForPlayback(const std::string& path, BrawlOnlineCore::LoadedReplay& out, std::string& errOut)
 	{
-		smash4_online::ParsedSm4Rep parsed{};
-		if (!smash4_online::read_replay_file(path, parsed, &errOut))
-			return false;
+		try
+		{
+			smash4_online::ParsedSm4Rep parsed{};
+			if (!smash4_online::read_replay_file(path, parsed, &errOut))
+				return false;
 
 		out = {};
 		out.path = path;
@@ -1294,6 +1320,19 @@ namespace ForGloryOnline::CoreBackend
 			out.frames.push_back(std::move(dst));
 		}
 		return true;
+		}
+		catch (const std::exception& e)
+		{
+			out = {};
+			errOut = std::string("Replay load failed: ") + e.what();
+			return false;
+		}
+		catch (...)
+		{
+			out = {};
+			errOut = "Replay load failed (unknown exception)";
+			return false;
+		}
 	}
 
 	void ReplayGetStats(bool& recording, std::string& lastPath, uint32_t& framesRecorded, uint32_t& spectateChunks)

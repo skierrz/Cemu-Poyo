@@ -119,6 +119,45 @@ namespace Smash4AudioRollback
 			InvokeGuestStops(ctx, cmds, sessionGen);
 		}
 
+		void InvokeGuestSetVols(PoyoBridge::GuestHookContext& ctx,
+		                        const std::vector<PendingVolCmd>& cmds,
+		                        uint32_t sessionGen) noexcept
+		{
+			if (cmds.empty() || !memory_base)
+				return;
+			const uint32_t stopScratchVa = Smash4Online::Detail::VaNusStopTempHandleScratch();
+			if (stopScratchVa == 0u || !memory_isAddressRangeAccessible(stopScratchVa, 16u))
+				return;
+
+			std::array<uint32_t, 8> savedGpr{};
+			std::array<double, 8> savedFpr{};
+			for (uint32_t i = 0; i < 8u; ++i)
+			{
+				savedGpr[i] = ctx.gpr[3u + i];
+				savedFpr[i] = PoyoBridge::ReadGuestFprPs0(ctx, 1u + i);
+			}
+
+			const uint32_t curThreadVa = CurrentGuestThreadVa();
+			g_internalDepth.Enter(curThreadVa);
+			for (const PendingVolCmd& cmd : cmds)
+			{
+				Rollback::EnsureWritable(memory_base + stopScratchVa, 16u);
+				PrepareTempSoundHandle(memory_base, stopScratchVa, cmd.objPtr, sessionGen);
+				const uint32_t gprArgs[2] = { stopScratchVa, cmd.fadeMs };
+				const double fprArg = static_cast<double>(cmd.targetDb);
+				(void)PoyoBridge::CallGuestFull(ctx, V304::kNuscSoundSetVolVa, gprArgs, 2u, &fprArg, 1u);
+			}
+			Rollback::EnsureWritable(memory_base + stopScratchVa, 16u);
+			std::memset(memory_base + stopScratchVa, 0, 16u);
+			g_internalDepth.Leave(curThreadVa);
+
+			for (uint32_t i = 0; i < 8u; ++i)
+			{
+				ctx.gpr[3u + i] = savedGpr[i];
+				PoyoBridge::WriteGuestFprPs0(ctx, 1u + i, savedFpr[i]);
+			}
+		}
+
 		void InvokeGuestBankUnloads(PoyoBridge::GuestHookContext& ctx,
 		                            const std::vector<uint32_t>& bankImpls) noexcept
 		{
@@ -454,6 +493,92 @@ namespace Smash4AudioRollback
 				memory_base, &MemValidCb, nullptr, bgmStreamVa, arg4, arg5, arg6, curThreadVa, prevObj);
 			return PoyoBridge::GuestHookAction::Return;
 		}
+
+		PoyoBridge::GuestHookAction HookStreamSetVolFade(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+		{
+			if (!g_core.IsActiveFast() || !memory_base)
+				return PoyoBridge::GuestHookAction::RunOriginal;
+			const uint32_t curThreadVa = CurrentGuestThreadVa();
+			if (V304::ShouldBypassStopHook(g_internalDepth.Depth(curThreadVa), g_bankUnloadDepth.Depth(curThreadVa)))
+				return PoyoBridge::GuestHookAction::RunOriginal;
+			const uint32_t streamObjVa = ctx.gpr[3];
+			const uint32_t fadeFrames = ctx.gpr[4];
+			const double linearVolD = PoyoBridge::ReadGuestFprPs0(ctx, 1u);
+			const float linearVol = static_cast<float>(linearVolD);
+			const bool isSilent = (!std::isfinite(linearVol) || linearVol <= 0.001f);
+			float targetDb = 0.0f;
+			if (isSilent)
+			{
+				const uint32_t savedR3 = ctx.gpr[3];
+				const uint32_t savedR4 = ctx.gpr[4];
+				g_internalDepth.Enter(curThreadVa);
+				const auto dbRes = PoyoBridge::CallGuestFull(ctx, V304::kNuscLinearToDbVa, nullptr, 0u, &linearVolD, 1u);
+				g_internalDepth.Leave(curThreadVa);
+				ctx.gpr[3] = savedR3;
+				ctx.gpr[4] = savedR4;
+				PoyoBridge::WriteGuestFprPs0(ctx, 1u, linearVolD);
+				targetDb = static_cast<float>(dbRes.f1);
+			}
+			else
+			{
+				targetDb = 20.0f * std::log10(linearVol);
+			}
+			const VolFadeAction action = g_core.EvaluateStreamSetVol(
+				memory_base, &MemValidCb, nullptr,
+				streamObjVa, targetDb, fadeFrames, isSilent, curThreadVa,
+				g_bgmDepth.Depth(curThreadVa) > 0);
+			if (action == VolFadeAction::DeferSilentUntilConfirm)
+			{
+				if (memory_isAddressRangeAccessible(streamObjVa + V304::kAppStreamVol0Off, 4u))
+				{
+					Rollback::EnsureWritable(memory_base + streamObjVa + V304::kAppStreamVol0Off, 4u);
+					WriteBeFloat(memory_base, streamObjVa + V304::kAppStreamVol0Off, targetDb);
+				}
+				return PoyoBridge::GuestHookAction::Return;
+			}
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		}
+
+		PoyoBridge::GuestHookAction HookStreamSetVol2(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+		{
+			if (!g_core.IsActiveFast() || !memory_base)
+				return PoyoBridge::GuestHookAction::RunOriginal;
+			const uint32_t curThreadVa = CurrentGuestThreadVa();
+			if (V304::ShouldBypassStopHook(g_internalDepth.Depth(curThreadVa), g_bankUnloadDepth.Depth(curThreadVa)))
+				return PoyoBridge::GuestHookAction::RunOriginal;
+			const uint32_t streamObjVa = ctx.gpr[3];
+			const uint32_t fadeFrames = ctx.gpr[4];
+			const float dbVol = static_cast<float>(PoyoBridge::ReadGuestFprPs0(ctx, 1u));
+			const bool isSilent = (!std::isfinite(dbVol) || dbVol <= -60.0f);
+			const VolFadeAction action = g_core.EvaluateStreamSetVol(
+				memory_base, &MemValidCb, nullptr,
+				streamObjVa, dbVol, fadeFrames, isSilent, curThreadVa,
+				g_bgmDepth.Depth(curThreadVa) > 0);
+			if (action == VolFadeAction::DeferSilentUntilConfirm)
+			{
+				if (memory_isAddressRangeAccessible(streamObjVa + V304::kAppStreamVol0Off, 4u))
+				{
+					Rollback::EnsureWritable(memory_base + streamObjVa + V304::kAppStreamVol0Off, 4u);
+					WriteBeFloat(memory_base, streamObjVa + V304::kAppStreamVol0Off, dbVol);
+				}
+				return PoyoBridge::GuestHookAction::Return;
+			}
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		}
+
+		PoyoBridge::GuestHookAction HookBgmPlayerUpdate(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+		{
+			if (!g_core.IsActiveFast() || !memory_base)
+				return PoyoBridge::GuestHookAction::RunOriginal;
+			const uint32_t curThreadVa = CurrentGuestThreadVa();
+			if (g_internalDepth.Depth(curThreadVa) > 0)
+				return PoyoBridge::GuestHookAction::RunOriginal;
+			const uint32_t bgmPlayerVa = ctx.gpr[3];
+			g_core.OnBgmPlayerUpdateBegin(memory_base, &MemValidCb, nullptr, bgmPlayerVa, curThreadVa);
+			PoyoBridge::CallOriginal(ctx);
+			g_core.OnBgmPlayerUpdateAfterOrig(memory_base, &MemValidCb, nullptr, bgmPlayerVa, curThreadVa);
+			return PoyoBridge::GuestHookAction::Return;
+		}
 	} // namespace
 
 	void ArmHooks() noexcept
@@ -475,6 +600,15 @@ namespace Smash4AudioRollback
 				return;
 			}
 		}
+		for (const auto& spec : V304::kAudioAuxCalleeSpecs)
+		{
+			if (!PoyoBridge::VerifyGuestSig4(spec.va, spec.sig4))
+			{
+				cemuLog_log(LogType::Force, "[Smash4AudioRb] callee sig4 mismatch at 0x{:08x} ({}) - rollback-free audio disabled",
+					spec.va, spec.name);
+				return;
+			}
+		}
 
 		const bool ok =
 			PoyoBridge::RegisterGuestHook(V304::kNuscPlayVa, &HookNuscPlay, nullptr, false) &&
@@ -488,7 +622,10 @@ namespace Smash4AudioRollback
 			PoyoBridge::RegisterGuestHook(V304::kNuscHandleBindVa, &HookNuscHandleBind, nullptr, false) &&
 			PoyoBridge::RegisterGuestHook(V304::kNuscHandleReleaseVa, &HookNuscHandleRelease, nullptr, false) &&
 			PoyoBridge::RegisterGuestHook(V304::kAppNusBankUnloadVa, &HookBankUnload, nullptr, false) &&
-			PoyoBridge::RegisterGuestHook(V304::kAppBgmStreamPlayVa, &HookBgmStreamPlay, nullptr, false);
+			PoyoBridge::RegisterGuestHook(V304::kAppBgmStreamPlayVa, &HookBgmStreamPlay, nullptr, false) &&
+			PoyoBridge::RegisterGuestHook(V304::kAppStreamSetVolFadeVa, &HookStreamSetVolFade, nullptr, false) &&
+			PoyoBridge::RegisterGuestHook(V304::kAppStreamSetVol2Va, &HookStreamSetVol2, nullptr, false) &&
+			PoyoBridge::RegisterGuestHook(V304::kAppBgmPlayerUpdateVa, &HookBgmPlayerUpdate, nullptr, false);
 
 		if (!ok)
 		{
@@ -594,13 +731,15 @@ namespace Smash4AudioRollback
 				g_lastMatchTelemetry.leakedPins = st.pinsActive;
 			}
 			cemuLog_log(LogType::Force,
-				"[Smash4AudioRb] Match summary: plays={} reattach={} newResim={} stopped={} bgmKept={} supStops={} bind={} rel={} refRb={} bankFlush={} pins={}/{}/{} bgmDefer={} bgmCancel={} bgmKeyOnCancel={} bgmKeyOnSup={} bgmExec={} bgmBankDefer={} bgmBankExec={} ringUnderrun={} ringOverflow={} ringSoftTrim={} ringReprime={} ringFade={} ringRb={}",
+				"[Smash4AudioRb] Match summary: plays={} reattach={} newResim={} stopped={} bgmKept={} supStops={} bind={} rel={} refRb={} bankFlush={} pins={}/{}/{} bgmDefer={} bgmCancel={} bgmKeyOnCancel={} bgmKeyOnSup={} bgmExec={} bgmVolDefer={} bgmVolCancel={} bgmVolRestore={} bgmVolExec={} bgmLoopGuard={} bgmBankDefer={} bgmBankExec={} ringUnderrun={} ringOverflow={} ringSoftTrim={} ringReprime={} ringFade={} ringRb={}",
 				st.playsRecorded, st.reattachedSfx, st.newResimSfx, st.stoppedSfx,
 				st.bgmPreserved, st.suppressedStops, st.bindOps, st.releaseOps,
 				st.refcountRollbacks, st.bankUnloadsFlushed,
 				st.pinsAcquired, st.pinsReleased, st.pinsActive,
 				st.bgmStopsDeferred, st.bgmStopsCancelledOnRollback,
 				st.bgmStopsCancelledOnKeyOn, st.bgmKeyOnSuppressed, st.bgmStopsExecuted,
+				st.bgmVolFadesDeferred, st.bgmVolFadesCancelledOnRollback,
+				st.bgmVolRestoredOnRollback, st.bgmVolFadesExecuted, st.bgmLoopWrapGuarded,
 				st.bgmBankUnloadsDeferred, st.bgmBankUnloadsExecuted,
 				ringDelta.underrunEvents, ringDelta.hardTrims, ringDelta.softTrims,
 				ringDelta.reprimeEvents, ringDelta.transitionFades, ringDelta.rollbackNotes);
@@ -674,6 +813,13 @@ namespace Smash4AudioRollback
 				{
 					InvokeGuestStops(ctx, cmds, sessionGen);
 					g_core.ReleaseStoppedCmdPins(memory_base, &MemValidCb, nullptr, cmds);
+				}
+				std::vector<PendingVolCmd> volCmds;
+				uint32_t volSessionGen = 0u;
+				if (g_core.TakePendingVolCmds(volCmds, volSessionGen))
+				{
+					InvokeGuestSetVols(ctx, volCmds, volSessionGen);
+					g_core.ReleaseVolCmdPins(memory_base, &MemValidCb, nullptr, volCmds);
 				}
 				std::vector<uint32_t> bankImpls;
 				if (g_core.TakePendingBankUnloads(bankImpls))

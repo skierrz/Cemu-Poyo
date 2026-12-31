@@ -5293,7 +5293,8 @@ namespace Smash4Online::Detail
 						const uint32_t savedR3 = ctx.gpr[3];
 						const uint32_t savedR4 = ctx.gpr[4];
 						g_inCommitSlotEntry = true;
-						PrepareSlotEntry92(dst, newSlot, localHeldEmpty, 2u, initFid, initCid, initTeam, initMiiSlot);
+						const int customSrcSlot = (oldLocalSlot >= 0 && oldLocalSlot < 4) ? oldLocalSlot : -1;
+						PrepareSlotEntry92(dst, newSlot, localHeldEmpty, 2u, initFid, initCid, initTeam, initMiiSlot, customSrcSlot);
 						PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(newSlot), slotEntryVa);
 						if (oldLocalSlot >= 0 && oldLocalSlot < 4 && oldLocalSlot != newSlot)
 						{
@@ -5334,6 +5335,22 @@ namespace Smash4Online::Detail
 					}
 					else
 					{
+						bool swapCustomFighters = false;
+						{
+							std::lock_guard lkSwap(g_mtx);
+							swapCustomFighters = ResolveEffectiveRoomCustomFighters(g_inRoomSessionMode, g_roomRules.customFighters);
+						}
+						NonMiiCustomMoveFields migratedCustomMoves{};
+						if (swapCustomFighters && oldLocalSlot >= 0 && oldLocalSlot < 4 && oldLocalSlot != newSlot &&
+						    initFid != 0xFFu && !(initFid >= 1u && initFid <= 3u))
+						{
+							const uint32_t sbOldCustomVa = kVaCssSelectionBlock + static_cast<uint32_t>(oldLocalSlot) * kCssSlotStride + 0x18u;
+							if (memory_isAddressRangeAccessible(sbOldCustomVa, 0x44u))
+							{
+								migratedCustomMoves = ExtractPreservedNonMiiCustomMoveFieldsFromEntry92(
+									memory_getPointerFromVirtualOffset(sbOldCustomVa), true, 2u, initFid);
+							}
+						}
 						if (oldLocalSlot >= 0 && oldLocalSlot < 4 && oldLocalSlot != newSlot)
 						{
 							const uint32_t sbOld = kVaCssSelectionBlock + static_cast<uint32_t>(oldLocalSlot) * kCssSlotStride;
@@ -5353,10 +5370,13 @@ namespace Smash4Online::Detail
 						WriteU8(sbNew + 0x18u + 0x07u, initFid);
 						WriteU8(sbNew + 0x18u + 0x08u, initCid);
 						WriteU8(sbNew + 0x18u + 0x09u, static_cast<uint8_t>(newSlot));
-						bool swapCustomFighters = false;
+						if (migratedCustomMoves.active && IsGuestWritable(sbNew + 0x18u + 0x0Cu, 4u) &&
+						    IsGuestWritable(sbNew + 0x18u + 0x38u, 12u))
 						{
-							std::lock_guard lkSwap(g_mtx);
-							swapCustomFighters = ResolveEffectiveRoomCustomFighters(g_inRoomSessionMode, g_roomRules.customFighters);
+							for (size_t i = 0u; i < 4u; ++i)
+								WriteU8(sbNew + 0x18u + 0x0Cu + static_cast<uint32_t>(i), migratedCustomMoves.specials[i]);
+							std::memcpy(memory_getPointerFromVirtualOffset(sbNew + 0x18u + 0x38u),
+								migratedCustomMoves.customSetIds.data(), 12u);
 						}
 						ClearNonMiiCssSlotCustomMoveFields(sbNew, 2u, initFid, swapCustomFighters);
 					}

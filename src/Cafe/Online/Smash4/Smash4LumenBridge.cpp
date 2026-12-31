@@ -89,7 +89,7 @@ namespace Smash4Online::Detail
 	// entry92[3] (sb + 0x1B) is holderSlot: 0xFF = placed on grid / empty / remote; slotIdx = held by cursors[slotIdx].
 	// CursorManager (0x0289FF88) maps holderSlot -> cursors[sub_02909BB4(holderSlot)], so holderSlot=slotIdx puts
 	// coin[slotIdx] directly into cursors[slotIdx]'s hand (P1..P4)!
-	void PrepareSlotEntry92(uint8_t* dst, int slotIdx, bool isLocalHeldEmpty, uint8_t kind, uint8_t fid, uint8_t cid, uint8_t team, uint32_t miiSlot) noexcept
+	void PrepareSlotEntry92(uint8_t* dst, int slotIdx, bool isLocalHeldEmpty, uint8_t kind, uint8_t fid, uint8_t cid, uint8_t team, uint32_t miiSlot, int customSourceSlot) noexcept
 	{
 		uint8_t preservedHandicap = 0u;
 		if (kind == 2u && slotIdx >= 0 && slotIdx < 8)
@@ -102,7 +102,24 @@ namespace Smash4Online::Detail
 					preservedHandicap = ClampHandicapIdxForPolicy(ReadU8(hcVa), hcPol);
 			}
 		}
-		InitSlotEntry92Base(dst, slotIdx, isLocalHeldEmpty, kind, fid, cid, team, preservedHandicap);
+		bool roomCustomFightersOn = false;
+		{
+			std::lock_guard lk(g_mtx);
+			roomCustomFightersOn = ResolveEffectiveRoomCustomFighters(g_inRoomSessionMode, g_roomRules.customFighters);
+		}
+		NonMiiCustomMoveFields preservedCustomMoves{};
+		const int srcCustomSlot = (customSourceSlot >= 0 && customSourceSlot < 8) ? customSourceSlot : slotIdx;
+		if (roomCustomFightersOn && kind == 2u && fid != 0xFFu && !(fid >= 1u && fid <= 3u) &&
+		    srcCustomSlot >= 0 && srcCustomSlot < 8)
+		{
+			const uint32_t srcEntryVa = kVaCssSelectionBlock + static_cast<uint32_t>(srcCustomSlot) * kCssSlotStride + 0x18u;
+			if (memory_isAddressRangeAccessible(srcEntryVa, 0x44u))
+			{
+				preservedCustomMoves = ExtractPreservedNonMiiCustomMoveFieldsFromEntry92(
+					memory_getPointerFromVirtualOffset(srcEntryVa), true, kind, fid);
+			}
+		}
+		InitSlotEntry92Base(dst, slotIdx, isLocalHeldEmpty, kind, fid, cid, team, preservedHandicap, &preservedCustomMoves);
 		if (kind != 1u && fid >= 1u && fid <= 3u)
 		{
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -145,11 +162,12 @@ namespace Smash4Online::Detail
 			dst[0x43u] = static_cast<uint8_t>(resolvedMii & 0xFFu);
 #endif
 		}
-		else
+		else if (!preservedCustomMoves.active)
 		{
 			// Retail cross_f.rpx (0x028BA340..0x028BA3D4) renders the grey O custom-moves ring
 			// ("equip_mc") if *(int32_t*)(entry92 + 0x40) != -1 OR (customMovesFlag != 0 &&
-			// *(int32_t*)(entry92 + 0x38) != 0x40). Clear all 3 fields for non-Mii / Empty slots.
+			// *(int32_t*)(entry92 + 0x38) != 0x40). Clear all 3 fields for non-Mii / Empty slots
+			// unless Room Custom Fighters is enabled and preserving live custom moves (#393).
 			ClearNonMiiCssSelectionCustomMoveFields(dst, kind, fid);
 		}
 		// Preserve/repopulate entry92[0x44..0x59] (22B UTF-16BE nametag = LocalCssBlock[slot]+0x5C)

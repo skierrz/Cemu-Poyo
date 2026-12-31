@@ -1174,7 +1174,8 @@ namespace Smash4Online::Detail
 	void PlayUiSfx(PoyoBridge::GuestHookContext& ctx, uint32_t seCode) noexcept;
 	void WriteRawUtf16Be(uint32_t dstVa, std::string_view utf8, size_t maxChars) noexcept;
 	void PrepareSlotEntry92(uint8_t* dst, int slotIdx, bool isLocalHeldEmpty, uint8_t kind,
-	                        uint8_t fid, uint8_t cid, uint8_t team, uint32_t miiSlot = 0xFFFFFFFFu) noexcept;
+	                        uint8_t fid, uint8_t cid, uint8_t team, uint32_t miiSlot = 0xFFFFFFFFu,
+	                        int customSourceSlot = -1) noexcept;
 	void ClearNonMiiCssSlotCustomMoveFields(uint32_t sb, uint8_t kind, uint8_t fid,
 	                                        bool customFightersEnabled = false) noexcept;
 	uint32_t WriteMsbtPoolUtf16Be(uint32_t slotIdx, std::string_view utf8) noexcept;
