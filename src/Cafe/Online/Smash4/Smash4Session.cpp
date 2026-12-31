@@ -4773,6 +4773,7 @@ namespace Smash4Online
 		if (!g_enabled.load(std::memory_order_relaxed))
 			return;
 
+		UpdateOutputShaderStageFlagsFromGuest();
 		const uint64_t bootFrame = Rollback::GetBootSwapCount();
 
 		// 1. Capture BaseSnapshot once after CSS settles and guest scene/portrait/layout managers are quiesced.
@@ -8662,6 +8663,8 @@ namespace Smash4Online
 
 	void Shutdown()
 	{
+		g_currentSceneIsResult.store(false, std::memory_order_release);
+		ClearOutputShaderStageFlags();
 		g_modalCloseDrainMask.store(0u, std::memory_order_release);
 		Smash4Spectate::Shutdown();
 		Smash4Spectate::RegisterBufferingRepaintCallback(nullptr);

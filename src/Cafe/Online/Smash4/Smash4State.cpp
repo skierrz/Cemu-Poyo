@@ -1,3 +1,4 @@
+#include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/ForGlory/TerminateDiagnostics.h"
@@ -62,6 +63,38 @@ namespace Smash4Online::Detail
 	std::atomic<bool> g_eligible{ false };
 	std::atomic<bool> g_activeMatchPauseEnabled{ false };
 	std::atomic<bool> g_inMeleeScene{ false };
+	std::atomic<uint32_t> g_outputShaderStageFlags{ 0u };
+	std::atomic<bool> g_currentSceneIsResult{ false };
+
+	void ClearOutputShaderStageFlags() noexcept
+	{
+		g_outputShaderStageFlags.store(
+			OnlinePlugin::kOutputStageFlagContextValid,
+			std::memory_order_release);
+	}
+
+	void UpdateOutputShaderStageFlagsFromGuest() noexcept
+	{
+		const bool stageMgrLive =
+			memory_isAddressRangeAccessible(kVaStageManagerGlobalPtr, 4u) &&
+			ReadBE32(kVaStageManagerGlobalPtr) >= 0x10000000u;
+		const bool inMelee = g_inMeleeScene.load(std::memory_order_acquire);
+		const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
+		const bool inResult = g_currentSceneIsResult.load(std::memory_order_acquire);
+		const bool inLiveBattle = inMelee && !inPractice && stageMgrLive && !inResult;
+		const uint32_t internalStageId =
+			(inLiveBattle && memory_isAddressRangeAccessible(kAddrStageSetup, 4u))
+				? ReadBE32(kAddrStageSetup)
+				: 0xFFFFFFFFu;
+		static_assert(OnlinePlugin::kOutputStageFlagLiveBattle == (1u << 0));
+		static_assert(OnlinePlugin::kOutputStageFlagFinalDestination == (1u << 1));
+		static_assert(OnlinePlugin::kOutputStageFlagContextValid == (1u << 2));
+		static_assert(kInternalStageIdFinalDestination == 0x01u);
+		const uint32_t flags = ComputeOutputShaderStageFlags(
+			inMelee, inPractice, stageMgrLive, inResult, internalStageId);
+		g_outputShaderStageFlags.store(flags, std::memory_order_release);
+	}
+
 	std::atomic<bool> g_coreInited{ false };
 	std::atomic<State> g_state{ State::Disabled };
 	std::atomic<MatchLifecyclePhase> g_lifecyclePhase{ MatchLifecyclePhase::Disabled };
@@ -1288,6 +1321,11 @@ namespace Smash4Online
 	bool ShouldForceFullFrameMiiCaptureSync() noexcept
 	{
 		return g_sceneLoadBakeWindow.IsInCharaMakeEditor();
+	}
+
+	uint32_t GetOutputShaderStageFlags() noexcept
+	{
+		return g_outputShaderStageFlags.load(std::memory_order_acquire);
 	}
 
 	const std::vector<StageCatalogEntry>& GetStageCatalog()

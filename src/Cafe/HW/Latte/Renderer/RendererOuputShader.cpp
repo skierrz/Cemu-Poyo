@@ -1,6 +1,7 @@
 #include "Cafe/HW/Latte/Renderer/RendererOuputShader.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
+#include "Cafe/Online/OnlinePlugin.h"
 #include "config/ActiveSettings.h"
 
 const std::string RendererOutputShader::s_copy_shader_source =
@@ -275,7 +276,7 @@ RendererOutputShader::RendererOutputShader(const std::string& vertex_source, con
 
 RendererOutputShader::OutputUniformVariables RendererOutputShader::FillUniformBlockBuffer(const LatteTextureView& texture_view, const Vector2i& output_res, const bool padView) const
 {
-	OutputUniformVariables vars;
+	OutputUniformVariables vars{};
 
 	sint32 effectiveWidth, effectiveHeight;
 	texture_view.baseTexture->GetEffectiveSize(effectiveWidth, effectiveHeight, 0);
@@ -287,6 +288,7 @@ RendererOutputShader::OutputUniformVariables RendererOutputShader::FillUniformBl
 	vars.applySRGBEncoding = padView ? LatteGPUState.drcBufferUsesSRGB : LatteGPUState.tvBufferUsesSRGB;
 	vars.targetGamma = padView ? ActiveSettings::GetDRCGamma() : ActiveSettings::GetTVGamma();
 	vars.displayGamma = GetConfig().userDisplayGamma;
+	vars.outputShaderFlags = padView ? 0u : OnlinePlugin::GetOutputShaderStageFlags();
 
 	return vars;
 }
@@ -441,6 +443,7 @@ vertex VertexOut main0(ushort vid [[vertex_id]]) {
 std::string RendererOutputShader::PrependFragmentPreamble(const std::string& shaderSrc)
 {
 	return R"(#version 430
+#define CEMU_OUTPUT_SHADER_STAGE_FLAGS 1
 layout(location = 0) smooth in vec2 passUV;
 layout(binding = 0) uniform sampler2D textureSrc;
 layout(location = 0) out vec4 colorOut0;
@@ -457,6 +460,7 @@ uniform vec2 outputResolution;
 uniform bool applySRGBEncoding;
 uniform float targetGamma;
 uniform float displayGamma;
+uniform uint outputShaderFlags;
 };
 
 float sRGBEncode(float linear)
@@ -478,14 +482,21 @@ void outputShader();
 void main()
 {
 	outputShader(); // sets colorOut0
+	vec3 rgb = max(colorOut0.rgb, vec3(0.0f));
 	if(applySRGBEncoding)
-		colorOut0 = vec4(sRGBEncode(colorOut0.rgb), 1.0f);
+		rgb = sRGBEncode(rgb);
 
 	if (displayGamma > 0.0f)
-		colorOut0 = pow(colorOut0, vec4(targetGamma / displayGamma) );
+	{
+		if (abs(targetGamma - displayGamma) > 0.0001f)
+			rgb = pow(rgb, vec3(targetGamma / displayGamma));
+	}
 	else
-		colorOut0 = vec4( sRGBEncode( pow(colorOut0.rgb, vec3(targetGamma)) ), 1.0f);
+	{
+		rgb = sRGBEncode(pow(rgb, vec3(targetGamma)));
+	}
 
+	colorOut0 = vec4(clamp(rgb, 0.0f, 1.0f), 1.0f);
 }
 
 )" + shaderSrc;

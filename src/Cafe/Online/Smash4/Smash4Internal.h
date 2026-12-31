@@ -328,6 +328,10 @@ namespace Smash4Online::Detail
 	extern std::atomic<bool> g_eligible;
 	extern std::atomic<bool> g_activeMatchPauseEnabled;
 	extern std::atomic<bool> g_inMeleeScene;
+	extern std::atomic<uint32_t> g_outputShaderStageFlags;
+	extern std::atomic<bool> g_currentSceneIsResult;
+	void UpdateOutputShaderStageFlagsFromGuest() noexcept;
+	void ClearOutputShaderStageFlags() noexcept;
 	extern std::atomic<bool> g_coreInited;
 	void UpdateCharaMakeEditorSyncScene(std::string_view targetScene) noexcept;
 	void ResetCharaMakeEditorSyncScene() noexcept;

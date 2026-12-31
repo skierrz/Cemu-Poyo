@@ -14597,6 +14597,36 @@ namespace Smash4Online
 		return !spectateEnabled && (replayPlaybackActive || cliReplayMode);
 	}
 
+	// Pure stage-aware output-shader context flags (bit 0 = live battle, bit 1 = Final Destination End_f,
+	// bit 2 = context valid). Returns live FD ONLY during an active match on internal stage 0x01 (End_f);
+	// strictly 0 on Online Waiting Room (0x62), menus, CSS, SSS, Results, and all other stages.
+	inline constexpr bool IsResultSceneForOutputShader(std::string_view sceneName) noexcept
+	{
+		return sceneName == "ResultScene" ||
+		       sceneName == "MeleeViewResultScene" ||
+		       sceneName == "MeleeViewClearGetterScene";
+	}
+
+	inline constexpr uint32_t ComputeOutputShaderStageFlags(
+		bool inMeleeScene,
+		bool inPracticeQueue,
+		bool stageMgrLive,
+		bool inResultScene,
+		uint32_t internalStageId) noexcept
+	{
+		constexpr uint32_t kFlagLiveBattle = 1u << 0;
+		constexpr uint32_t kFlagFinalDestination = 1u << 1;
+		constexpr uint32_t kFlagContextValid = 1u << 2;
+		const bool inLiveBattle = inMeleeScene && !inPracticeQueue && stageMgrLive && !inResultScene;
+		const bool isFinalDestination = inLiveBattle && (internalStageId == 0x01u);
+		return kFlagContextValid |
+		       (inLiveBattle ? kFlagLiveBattle : 0u) |
+		       (isFinalDestination ? kFlagFinalDestination : 0u);
+	}
+
+	// Lock-free GPU render-thread read of current stage flags (zero mutexes, zero guest RAM reads).
+	uint32_t GetOutputShaderStageFlags() noexcept;
+
 	// Shutdown / reset state on emulator exit.
 	void PrepareShutdownBeforeTitleStop();
 	void Shutdown();

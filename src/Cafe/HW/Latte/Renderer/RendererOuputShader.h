@@ -5,6 +5,8 @@
 
 #include "Cafe/HW/Latte/Core/LatteTexture.h"
 
+#include <cstddef>
+
 class RendererOutputShader
 {
 public:
@@ -16,7 +18,12 @@ public:
 		uint32 applySRGBEncoding;
 		float targetGamma;
 		float displayGamma;
+		uint32 outputShaderFlags = 0;
+		uint32 _pad0 = 0;
+		uint32 _pad1 = 0;
 	};
+	static_assert(sizeof(OutputUniformVariables) == 48, "OutputUniformVariables must match std140 UBO layout");
+	static_assert(offsetof(OutputUniformVariables, outputShaderFlags) == 36, "outputShaderFlags must sit at std140 offset 36");
 	enum Shader
 	{
 		kCopy,

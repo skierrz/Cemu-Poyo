@@ -529,6 +529,10 @@ namespace Smash4Online::Detail
 				g_state.load(std::memory_order_acquire),
 				g_inPracticeQueue.load(std::memory_order_acquire));
 			g_inMeleeScene.store(nextInMelee, std::memory_order_release);
+			if (IsResultSceneForOutputShader(targetScene))
+				ClearOutputShaderStageFlags();
+			else
+				UpdateOutputShaderStageFlagsFromGuest();
 			UpdateCharaMakeEditorSyncScene(targetScene);
 #if defined(ENABLE_4GLORY_PLUGIN)
 			if (IsForGloryMode())
@@ -1374,6 +1378,8 @@ namespace Smash4Online::Detail
 					g_meleeIntroAbortGate.Reset();
 					g_inMeleeScene.store(false, std::memory_order_release);
 					g_inPracticeQueue.store(true, std::memory_order_release);
+					g_currentSceneIsResult.store(false, std::memory_order_release);
+					ClearOutputShaderStageFlags();
 					cemuLog_log(LogType::Force, "[Smash4Online] LaunchMelee redirected -> PracticeScene waiting room (fid={}, cid={}, cpu={}, cpuFid={}, cpuLv={}, roomWaiting={}, seq=0x{:08x}, mgr=0x{:08x})",
 						static_cast<unsigned>(ps.players[0].fighterId), static_cast<unsigned>(ps.players[0].costumeId),
 						ps.players[1].active ? 1 : 0,
@@ -1548,6 +1554,7 @@ namespace Smash4Online::Detail
 			}
 			Smash4Online::ReseedMatchPrngNow();
 		}
+		UpdateOutputShaderStageFlagsFromGuest();
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
@@ -1739,6 +1746,8 @@ namespace Smash4Online::Detail
 				g_visitedOffline3dBeforeBaseSnapshot.store(true, std::memory_order_release);
 			}
 		}
+		g_currentSceneIsResult.store(false, std::memory_order_release);
+		UpdateOutputShaderStageFlagsFromGuest();
 		bool onlineCssNowForDelay = false;
 		bool inRoomNowForDelay = false;
 		{
@@ -2688,6 +2697,7 @@ namespace Smash4Online::Detail
 	{
 		g_meleeIntroAbortGate.Reset();
 		g_inMeleeScene.store(false, std::memory_order_release);
+		ClearOutputShaderStageFlags();
 		SetSoundMgrOnlineAllowDlcBgm(ctx, false);
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
@@ -2761,6 +2771,8 @@ namespace Smash4Online::Detail
 		g_sceneReplaceFadeState.stopAllSeBanksOnCssPush.store(false, std::memory_order_release);
 		g_meleeIntroAbortGate.Reset();
 		g_inMeleeScene.store(false, std::memory_order_release);
+		g_currentSceneIsResult.store(false, std::memory_order_release);
+		ClearOutputShaderStageFlags();
 		SetSoundMgrOnlineAllowDlcBgm(ctx, false);
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
@@ -2820,6 +2832,8 @@ namespace Smash4Online::Detail
 		g_liveMatchFrameCached.store(0u, std::memory_order_release);
 		g_meleeIntroAbortGate.Reset();
 		g_inMeleeScene.store(false, std::memory_order_release);
+		g_currentSceneIsResult.store(false, std::memory_order_release);
+		ClearOutputShaderStageFlags();
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 			ForGloryOnline::Extensions::SetOfflineDelayMatchActive(false);
@@ -3767,6 +3781,8 @@ namespace Smash4Online
 		g_activeLocalSource.store(static_cast<uint8_t>(LocalPadSource::Vpad), std::memory_order_release);
 		g_activeLocalGcPort.store(0u, std::memory_order_release);
 		g_modalCloseDrainMask.store(0u, std::memory_order_release);
+		g_currentSceneIsResult.store(false, std::memory_order_release);
+		ClearOutputShaderStageFlags();
 
 		// Install hooks (MainLoopSeam, ShouldRunMidFrameCatchupUpdate, and SceneChange use leaf=false).
 		PoyoBridge::RegisterGuestHook(0x033F3868u, &HookMainLoopSeam, nullptr, false);

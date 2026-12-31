@@ -998,6 +998,11 @@ namespace Smash4Online
 				return Smash4Online::ShouldForceFullFrameMiiCaptureSync();
 			}
 
+			uint32_t GetOutputShaderStageFlags() const noexcept override
+			{
+				return Smash4Online::GetOutputShaderStageFlags();
+			}
+
 			bool IsOnlineSessionActive() const override
 			{
 				return Smash4Online::IsOnlineSessionActive();
