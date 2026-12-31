@@ -658,6 +658,14 @@ void InputManager::on_device_changed()
 	EventService::instance().signal<Events::ControllerChanged>();
 }
 
+void InputManager::request_device_rescan() noexcept
+{
+	m_device_rescan_requested.store(true, std::memory_order_release);
+	std::unique_lock pacerLk(m_update_pacer_mtx, std::try_to_lock);
+	if (pacerLk.owns_lock() && m_update_pacer != nullptr)
+		m_update_pacer->Wake();
+}
+
 ControllerProviderPtr InputManager::get_api_provider(InputAPI::Type api) const
 {
 	if(!m_api_available[api].empty())
@@ -893,6 +901,12 @@ void InputManager::update_thread()
 	              highResModeActive ? InputPollCadence::kDefaultIdleBackoffUs : InputPollCadence::kIdleUpdatePeriodUs);
 	while (!m_update_thread_shutdown.load(std::memory_order::acquire))
 	{
+		if (m_device_rescan_requested.exchange(false, std::memory_order_acq_rel))
+		{
+			on_device_changed();
+			if (m_update_thread_shutdown.load(std::memory_order::acquire))
+				break;
+		}
 		const auto selfTestHook = g_inputManagerSelfTestPollHook.load(std::memory_order_acquire);
 		const bool wantHighRes = (selfTestHook != nullptr);
 		const uint64_t startUs = InputPollPacer::SteadyNowUs();
@@ -941,7 +955,7 @@ void InputManager::update_thread()
 
 		const uint64_t endUs = InputPollPacer::SteadyNowUs();
 		const uint64_t wakeUs = cadence.ComputeNextWakeUs(startUs, endUs, hadActivePad);
-		if (!pacer.WaitUntilSteadyUs(wakeUs, &m_update_thread_shutdown))
+		if (!pacer.WaitUntilSteadyUs(wakeUs, &m_update_thread_shutdown, &m_device_rescan_requested))
 			break;
 	}
 }

@@ -205,7 +205,7 @@ void SDLControllerProvider::HandleSDLEvent(SDL_Event& event)
 		}
 		case SDL_EVENT_GAMEPAD_ADDED: /**< A new Game controller has been inserted into the system */
 		{
-			InputManager::instance().on_device_changed();
+			InputManager::instance().request_device_rescan();
 			break;
 		}
 		case SDL_EVENT_GAMEPAD_REMOVED: /**< An opened Game controller has been removed */
@@ -214,7 +214,7 @@ void SDLControllerProvider::HandleSDLEvent(SDL_Event& event)
 				std::scoped_lock _l(s_mutex);
 				s_motion_states.erase(event.gdevice.which);
 			}
-			InputManager::instance().on_device_changed();
+			InputManager::instance().request_device_rescan();
 			break;
 		}
 		case SDL_EVENT_GAMEPAD_REMAPPED: 			/**< The controller mapping was updated */

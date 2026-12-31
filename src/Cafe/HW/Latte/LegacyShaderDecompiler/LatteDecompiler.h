@@ -205,6 +205,7 @@ struct LatteDecompilerShader
 		float ufCurrentValueFragCoordScale[2];
 		sint32 loc_verticesPerInstance;
 		sint32 loc_streamoutBufferBase[LATTE_NUM_STREAMOUT_BUFFER];
+		sint32 loc_viewportDepthRange; // uf_viewportDepthRange (Vulkan affine Z-range emulation)
 		uint32 uniformRangeSize; // entire size of uniform variable block
 	}uniform{ 0 };
 	// fast access
@@ -234,6 +235,7 @@ struct LatteDecompilerOutputUniformOffsets
 	sint32 offset_texScale[LATTE_NUM_MAX_TEX_UNITS];
 	sint32 offset_verticesPerInstance{-1};
 	sint32 offset_streamoutBufferBase[LATTE_NUM_STREAMOUT_BUFFER]{ -1, -1, -1, -1 };
+	sint32 offset_viewportDepthRange{ -1 };
 	sint32 offset_endOfBlock; // stores size of uniform variable block
 
 	LatteDecompilerOutputUniformOffsets()
@@ -261,6 +263,7 @@ struct LatteDecompilerOptions
 	bool strictMul{}; // if true, 0*anything=0 rule is emulated
 	// Vulkan-specific
 	bool useTFViaSSBO{ false };
+	bool emulateUnrestrictedDepthRange{ false };
 	struct
 	{
 		bool hasRoundingModeRTEFloat32{ false };

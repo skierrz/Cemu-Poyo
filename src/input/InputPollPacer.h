@@ -159,6 +159,15 @@ public:
 	InputPollTimerMode Mode() const noexcept { return m_mode; }
 	bool IsHighResolution() const noexcept { return m_isHighRes; }
 
+	void Wake() noexcept
+	{
+		m_wakePending.store(true, std::memory_order_release);
+#if defined(_WIN32)
+		if (m_wakeEvent != nullptr)
+			::SetEvent(m_wakeEvent);
+#endif
+	}
+
 	void Cancel() noexcept
 	{
 		m_canceled.store(true, std::memory_order_release);
@@ -171,9 +180,12 @@ public:
 	void ResetCancel() noexcept
 	{
 		m_canceled.store(false, std::memory_order_release);
+		m_wakePending.store(false, std::memory_order_release);
 #if defined(_WIN32)
 		if (m_cancelEvent != nullptr)
 			::ResetEvent(m_cancelEvent);
+		if (m_wakeEvent != nullptr)
+			::ResetEvent(m_wakeEvent);
 #endif
 	}
 
@@ -186,16 +198,27 @@ public:
 	}
 
 	// Pure CPU-idle kernel wait until steady_clock reaches targetUs (zero spin).
-	// Returns true if the deadline was reached, false if canceled or stopFlag became true.
-	bool WaitUntilSteadyUs(uint64_t targetUs, const std::atomic<bool>* stopFlag = nullptr) noexcept
+	// Returns true if the deadline was reached or Wake()/wakeFlag signaled early,
+	// false if canceled or stopFlag became true.
+	bool WaitUntilSteadyUs(
+		uint64_t targetUs,
+		const std::atomic<bool>* stopFlag = nullptr,
+		const std::atomic<bool>* wakeFlag = nullptr) noexcept
 	{
 		auto shouldStop = [this, stopFlag]() noexcept -> bool {
 			return m_canceled.load(std::memory_order_acquire) ||
 			       (stopFlag != nullptr && stopFlag->load(std::memory_order_acquire));
 		};
+		auto shouldWake = [this, wakeFlag]() noexcept -> bool {
+			if (m_wakePending.exchange(false, std::memory_order_acq_rel))
+				return true;
+			return wakeFlag != nullptr && wakeFlag->load(std::memory_order_acquire);
+		};
 
 		if (shouldStop())
 			return false;
+		if (shouldWake())
+			return true;
 
 		const uint64_t nowUs = SteadyNowUs();
 		if (nowUs >= targetUs)
@@ -213,17 +236,29 @@ public:
 				: ::SetWaitableTimer(m_timer, &due, 0, nullptr, nullptr, FALSE);
 			if (armed != FALSE)
 			{
+				if (shouldStop())
+					return false;
+				if (shouldWake())
+					return true;
+
+				HANDLE handles[3]{};
+				DWORD handleCount = 0;
+				handles[handleCount++] = m_timer;
+				DWORD cancelIdx = DWORD(-1);
 				if (m_cancelEvent != nullptr)
 				{
-					HANDLE handles[2] = { m_timer, m_cancelEvent };
-					const DWORD rc = ::WaitForMultipleObjects(2, handles, FALSE, INFINITE);
-					if (rc == WAIT_OBJECT_0 + 1)
-						return false;
+					cancelIdx = handleCount;
+					handles[handleCount++] = m_cancelEvent;
 				}
-				else
+				if (m_wakeEvent != nullptr)
 				{
-					::WaitForSingleObject(m_timer, INFINITE);
+					handles[handleCount++] = m_wakeEvent;
 				}
+
+				const DWORD rc = ::WaitForMultipleObjects(handleCount, handles, FALSE, INFINITE);
+				m_wakePending.store(false, std::memory_order_release);
+				if (cancelIdx != DWORD(-1) && rc == WAIT_OBJECT_0 + cancelIdx)
+					return false;
 				return !shouldStop();
 			}
 		}
@@ -235,6 +270,8 @@ public:
 		{
 			if (shouldStop())
 				return false;
+			if (shouldWake())
+				return true;
 			const uint64_t curUs = SteadyNowUs();
 			if (curUs >= targetUs)
 				return true;
@@ -251,6 +288,7 @@ private:
 #if defined(_WIN32)
 		m_timer = nullptr;
 		m_cancelEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		m_wakeEvent = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
 		if (mode == InputPollTimerMode::ForceSleepUntil)
 			return;
 
@@ -286,6 +324,11 @@ private:
 			::CloseHandle(m_cancelEvent);
 			m_cancelEvent = nullptr;
 		}
+		if (m_wakeEvent != nullptr)
+		{
+			::CloseHandle(m_wakeEvent);
+			m_wakeEvent = nullptr;
+		}
 #endif
 		m_isHighRes = false;
 	}
@@ -293,8 +336,10 @@ private:
 	InputPollTimerMode m_mode = InputPollTimerMode::Auto;
 	bool m_isHighRes = false;
 	std::atomic<bool> m_canceled{ false };
+	std::atomic<bool> m_wakePending{ false };
 #if defined(_WIN32)
 	HANDLE m_timer = nullptr;
 	HANDLE m_cancelEvent = nullptr;
+	HANDLE m_wakeEvent = nullptr;
 #endif
 };

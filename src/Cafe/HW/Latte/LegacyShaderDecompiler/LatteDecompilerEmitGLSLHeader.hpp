@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanViewportDepthPolicy.h"
+
 namespace LatteDecompiler
 {
 	void _emitUniformVariables(LatteDecompilerShaderContext* decompilerContext, RendererAPI rendererType, LatteDecompilerOutputUniformOffsets& uniformOffsets)
@@ -151,6 +153,18 @@ namespace LatteDecompiler
 			}
 		}
 
+		if (rendererType == RendererAPI::Vulkan &&
+			VulkanViewportDepthPolicy::ShouldEmitViewportDepthRangeUniform(
+				decompilerContext->shaderType == LatteConst::ShaderType::Vertex || decompilerContext->shaderType == LatteConst::ShaderType::Geometry,
+				decompilerContext->shaderType == LatteConst::ShaderType::Vertex && decompilerContext->options->usesGeometryShader,
+				decompilerContext->options->emulateUnrestrictedDepthRange))
+		{
+			uniformCurrentOffset = (uniformCurrentOffset + 7) & ~7;
+			shaderSrc->add("uniform vec2 uf_viewportDepthRange;" _CRLF);
+			uniformOffsets.offset_viewportDepthRange = uniformCurrentOffset;
+			uniformCurrentOffset += 8;
+		}
+
 		uniformOffsets.offset_endOfBlock = uniformCurrentOffset;
 		if (rendererType == RendererAPI::Vulkan)
 		{
@@ -286,13 +300,24 @@ namespace LatteDecompiler
 			if (decompilerContext->analyzer.hasStreamoutWrite)
 				src->add("#define XFB_BLOCK_LAYOUT(__bufferIndex, __stride, __location) layout(location = __location, xfb_buffer = __bufferIndex, xfb_stride = __stride, xfb_offset = 0)" _CRLF);
 
+			const bool emitViewportDepthRange = VulkanViewportDepthPolicy::ShouldEmitViewportDepthRangeUniform(
+				decompilerContext->shaderType == LatteConst::ShaderType::Vertex || decompilerContext->shaderType == LatteConst::ShaderType::Geometry,
+				decompilerContext->shaderType == LatteConst::ShaderType::Vertex && decompilerContext->options->usesGeometryShader,
+				decompilerContext->options->emulateUnrestrictedDepthRange);
+
 			if (decompilerContext->contextRegistersNew->PA_CL_CLIP_CNTL.get_DX_CLIP_SPACE_DEF())
 			{
-				src->add("#define SET_POSITION(_v) gl_Position = _v" _CRLF);
+				if (emitViewportDepthRange)
+					src->add("#define SET_POSITION(_v) gl_Position = _v; gl_Position.z = gl_Position.z * uf_viewportDepthRange.x + uf_viewportDepthRange.y * gl_Position.w" _CRLF);
+				else
+					src->add("#define SET_POSITION(_v) gl_Position = _v" _CRLF);
 			}
 			else
 			{
-				src->add("#define SET_POSITION(_v) gl_Position = _v; gl_Position.z = (gl_Position.z + gl_Position.w) / 2.0" _CRLF);
+				if (emitViewportDepthRange)
+					src->add("#define SET_POSITION(_v) gl_Position = _v; gl_Position.z = (gl_Position.z + gl_Position.w) / 2.0; gl_Position.z = gl_Position.z * uf_viewportDepthRange.x + uf_viewportDepthRange.y * gl_Position.w" _CRLF);
+				else
+					src->add("#define SET_POSITION(_v) gl_Position = _v; gl_Position.z = (gl_Position.z + gl_Position.w) / 2.0" _CRLF);
 			}
 
 			if (decompilerContext->shaderType == LatteConst::ShaderType::Vertex || decompilerContext->shaderType == LatteConst::ShaderType::Geometry)

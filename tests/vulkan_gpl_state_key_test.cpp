@@ -374,6 +374,70 @@ namespace
 			GPL_CHECK(c.driverAllowed);
 			GPL_CHECK(c.envToggle == VulkanGpl::EnvToggle::Auto);
 		}
+		// Mesa RADV broken pipeline window [25.3.0, 26.0.4] (< 26.0.5) must be blocked under auto,
+		// while versions outside the window (< 25.3.0 or >= 26.0.5) remain allowed.
+		GPL_CHECK(!VulkanGpl::IsBrokenMesaRadvVersion(0u));
+		GPL_CHECK(!VulkanGpl::IsBrokenMesaRadvVersion(VK_MAKE_VERSION(24, 3, 9)));
+		GPL_CHECK(!VulkanGpl::IsBrokenMesaRadvVersion(VK_MAKE_VERSION(25, 2, 9)));
+		GPL_CHECK(VulkanGpl::IsBrokenMesaRadvVersion(VK_MAKE_VERSION(25, 3, 0)));
+		GPL_CHECK(VulkanGpl::IsBrokenMesaRadvVersion(VK_MAKE_VERSION(25, 3, 5)));
+		GPL_CHECK(VulkanGpl::IsBrokenMesaRadvVersion(VK_MAKE_VERSION(26, 0, 0)));
+		GPL_CHECK(VulkanGpl::IsBrokenMesaRadvVersion(VK_MAKE_VERSION(26, 0, 4)));
+		GPL_CHECK(!VulkanGpl::IsBrokenMesaRadvVersion(VK_MAKE_VERSION(26, 0, 5)));
+		GPL_CHECK(!VulkanGpl::IsBrokenMesaRadvVersion(VK_MAKE_VERSION(26, 1, 0)));
+		GPL_CHECK(!VulkanGpl::IsBrokenMesaRadvVersion(VK_MAKE_VERSION(27, 0, 0)));
+
+		for (const uint32_t brokenRadvVer : {
+			VK_MAKE_VERSION(25, 3, 0),
+			VK_MAKE_VERSION(26, 0, 0),
+			VK_MAKE_VERSION(26, 0, 4) })
+		{
+			const auto autoCap = VulkanGpl::EvaluateCapability(
+				true, true, true, true, nullptr, VK_DRIVER_ID_MESA_RADV, nullptr, brokenRadvVer, false);
+			GPL_CHECK(!autoCap.enabled);
+			GPL_CHECK(!autoCap.driverAllowed);
+			GPL_CHECK(!autoCap.ltoEnabled);
+
+			// Explicit CEMU_VK_GPL=1 override remains preserved for testing.
+			const auto forceCap = VulkanGpl::EvaluateCapability(
+				true, true, true, true, "1", VK_DRIVER_ID_MESA_RADV, nullptr, brokenRadvVer, false);
+			GPL_CHECK(forceCap.enabled);
+			GPL_CHECK(!forceCap.driverAllowed);
+			GPL_CHECK(forceCap.ltoEnabled);
+		}
+		for (const uint32_t goodRadvVer : {
+			VK_MAKE_VERSION(25, 2, 9),
+			VK_MAKE_VERSION(26, 0, 5),
+			VK_MAKE_VERSION(26, 1, 0) })
+		{
+			const auto autoCap = VulkanGpl::EvaluateCapability(
+				true, true, true, true, nullptr, VK_DRIVER_ID_MESA_RADV, nullptr, goodRadvVer, false);
+			GPL_CHECK(autoCap.enabled);
+			GPL_CHECK(autoCap.driverAllowed);
+			GPL_CHECK(autoCap.ltoEnabled);
+		}
+
+		// Windows-under-Wine (wine_get_version detected) must be excluded under CEMU_VK_GPL=auto
+		// regardless of underlying driver ID/version, while CEMU_VK_GPL=1 override still works.
+		for (const VkDriverId wineDriver : { VK_DRIVER_ID_MESA_RADV, VK_DRIVER_ID_NVIDIA_PROPRIETARY })
+		{
+			const uint32_t safeVer = VK_MAKE_VERSION(26, 0, 5);
+			const auto wineAuto = VulkanGpl::EvaluateCapability(
+				true, true, true, true, nullptr, wineDriver, nullptr, safeVer, /*runningUnderWine=*/true);
+			GPL_CHECK(!wineAuto.enabled);
+			GPL_CHECK(!wineAuto.driverAllowed);
+			GPL_CHECK(!wineAuto.ltoEnabled);
+
+			const auto wineForceOn = VulkanGpl::EvaluateCapability(
+				true, true, true, true, "1", wineDriver, nullptr, safeVer, /*runningUnderWine=*/true);
+			GPL_CHECK(wineForceOn.enabled);
+			GPL_CHECK(!wineForceOn.driverAllowed);
+			GPL_CHECK(wineForceOn.ltoEnabled);
+
+			const auto wineForceOff = VulkanGpl::EvaluateCapability(
+				true, true, true, true, "0", wineDriver, nullptr, safeVer, /*runningUnderWine=*/true);
+			GPL_CHECK(!wineForceOff.enabled);
+		}
 		{
 			const auto c = VulkanGpl::EvaluateCapability(true, true, true, false, "1", VK_DRIVER_ID_NVIDIA_PROPRIETARY);
 			GPL_CHECK(c.enabled);

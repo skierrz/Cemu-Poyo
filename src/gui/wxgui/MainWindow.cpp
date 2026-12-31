@@ -893,14 +893,15 @@ WXLRESULT MainWindow::MSWWindowProc(WXUINT nMsg, WXWPARAM wParam, WXLPARAM lPara
 	{
 		if (wParam == DBT_DEVNODES_CHANGED && !IsBeingDeleted())
 		{
-			// Defer and coalesce device-change rescans off WM_DEVICECHANGE so Win32 never blocks
-			// inside WndProc or re-enters InputManager::m_mutex during USB detach storms.
+			// Coalesce WM_DEVICECHANGE storms off WndProc via CallAfter, then trigger
+			// lock-free async rescan on InputManager::update_thread() so slow Bluetooth/HIDAPI
+			// controller reconnects never stall MainThread_UI.
 			if (!m_deviceChangePending.exchange(true, std::memory_order_acq_rel))
 			{
 				CallAfter([this]() {
 					m_deviceChangePending.store(false, std::memory_order_release);
 					if (!m_isClosing && !IsBeingDeleted())
-						InputManager::instance().on_device_changed();
+						InputManager::instance().request_device_rescan();
 				});
 			}
 		}

@@ -50,6 +50,8 @@ namespace VulkanDeviceConfig
 		uint32_t instanceApiVersion = VK_API_VERSION_1_1;
 		uint32_t deviceApiVersion = VK_API_VERSION_1_1;
 		VkDriverId driverId = static_cast<VkDriverId>(0);
+		uint32_t driverVersion = 0u;
+		bool runningUnderWine = false;
 		const char* gplEnvValue = nullptr;
 		const char* gplLtoEnvValue = nullptr;
 
@@ -211,7 +213,9 @@ namespace VulkanDeviceConfig
 			gplExtSupported && q.graphicsPipelineLibraryIndependentInterpProp,
 			q.gplEnvValue,
 			q.driverId,
-			q.gplLtoEnvValue);
+			q.gplLtoEnvValue,
+			q.driverVersion,
+			q.runningUnderWine);
 		out.graphics_pipeline_library = out.gplCap.enabled;
 		out.pipeline_library = out.gplCap.enabled;
 

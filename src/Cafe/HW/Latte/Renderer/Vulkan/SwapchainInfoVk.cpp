@@ -9,6 +9,7 @@
 #include "Cafe/HW/Latte/Core/LatteTiming.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanSwapchainFormatPolicy.h"
 
 SwapchainInfoVk::SwapchainInfoVk(bool mainWindow, Vector2i size) : mainWindow(mainWindow), m_desiredExtent(size)
 {
@@ -34,6 +35,29 @@ void SwapchainInfoVk::Create()
 	const auto details = QuerySwapchainSupport(m_surface, m_physicalDevice);
 	m_surfaceFormat = ChooseSurfaceFormat(details.formats);
 	m_actualExtent = ChooseSwapExtent(details.capabilities);
+
+	{
+		std::string offeredList;
+		for (size_t i = 0; i < details.formats.size(); ++i)
+		{
+			if (i > 0)
+				offeredList += ", ";
+			offeredList += fmt::format("{}({})/{}({})",
+				VulkanSwapchainFormatPolicy::FormatName(details.formats[i].format),
+				static_cast<sint32>(details.formats[i].format),
+				VulkanSwapchainFormatPolicy::ColorSpaceName(details.formats[i].colorSpace),
+				static_cast<sint32>(details.formats[i].colorSpace));
+		}
+		cemuLog_log(LogType::Force,
+			"[Vulkan] Swapchain ({}) surface format: {}({}) colorSpace={}({}) from {} offered: [{}]",
+			mainWindow ? "main" : "pad",
+			VulkanSwapchainFormatPolicy::FormatName(m_surfaceFormat.format),
+			static_cast<sint32>(m_surfaceFormat.format),
+			VulkanSwapchainFormatPolicy::ColorSpaceName(m_surfaceFormat.colorSpace),
+			static_cast<sint32>(m_surfaceFormat.colorSpace),
+			details.formats.size(),
+			offeredList);
+	}
 
 	// Request triple-buffer headroom (minImageCount + 1, at least 3) so MAILBOX and FIFO don't starve vkAcquireNextImageKHR
 	uint32_t image_count = std::max(3u, details.capabilities.minImageCount + 1u);
@@ -294,16 +318,7 @@ SwapchainInfoVk::SwapchainSupportDetails SwapchainInfoVk::QuerySwapchainSupport(
 
 VkSurfaceFormatKHR SwapchainInfoVk::ChooseSurfaceFormat(const std::vector<VkSurfaceFormatKHR>& formats) const
 {
-	if (formats.size() == 1 && formats[0].format == VK_FORMAT_UNDEFINED)
-		return{ VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
-
-	for (const auto& format : formats)
-	{
-		if (format.format == VK_FORMAT_B8G8R8A8_UNORM && format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
-			return format;
-	}
-
-	return formats[0];
+	return VulkanSwapchainFormatPolicy::ChoosePreferredSurfaceFormat(formats);
 }
 
 VkExtent2D SwapchainInfoVk::ChooseSwapExtent(const VkSurfaceCapabilitiesKHR& capabilities) const

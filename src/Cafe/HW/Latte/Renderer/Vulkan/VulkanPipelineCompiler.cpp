@@ -3,6 +3,8 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineStableCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCachePolicy.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanViewportDepthPolicy.h"
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -536,9 +538,23 @@ void PipelineCompiler::InitRasterizerState(const LatteContextRegister& latteRegi
 	cemu_assert_debug(latteRegister.PA_CL_CLIP_CNTL.get_ZCLIP_NEAR_DISABLE() == latteRegister.PA_CL_CLIP_CNTL.get_ZCLIP_FAR_DISABLE()); // near or far clipping can be disabled individually
 	bool zClipEnable = latteRegister.PA_CL_CLIP_CNTL.get_ZCLIP_FAR_DISABLE() == false;
 
+	float vpNearZ = 0.0f;
+	float vpFarZ = 1.0f;
+	VulkanViewportDepthPolicy::ComputeNearFarFromRegisters(
+		latteRegister.PA_CL_VPORT_ZSCALE.get_SCALE(),
+		latteRegister.PA_CL_VPORT_ZOFFSET.get_OFFSET(),
+		latteRegister.PA_CL_CLIP_CNTL.get_DX_CLIP_SPACE_DEF(),
+		vpNearZ,
+		vpFarZ);
+	const bool effectiveZClipEnable = VulkanViewportDepthPolicy::ComputeEffectiveDepthClipEnable(
+		zClipEnable,
+		vkRenderer->HasDepthRangeUnrestricted(),
+		vpNearZ,
+		vpFarZ);
+
 	// z-clipping
 	rasterizerExt.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT;
-	rasterizerExt.depthClipEnable = zClipEnable;
+	rasterizerExt.depthClipEnable = effectiveZClipEnable;
 	rasterizerExt.flags = 0;
 
 	rasterizer.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
@@ -1044,19 +1060,64 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 
 	pipelineInfo.pNext = prevStruct;
 
-	const bool measureCompile = (forceCompile && showInOverlay);
-	const auto compileStart = measureCompile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+	const bool measureRenderOp = VulkanPipelineCachePolicy::ShouldMeasureRenderThreadPipelineOp(
+		forceCompile, isRenderThread, showInOverlay);
+	const auto cacheTarget = VulkanPipelineCachePolicy::SelectPipelineCacheTarget(
+		isRenderThread, showInOverlay, vkRenderer->m_worker_pipeline_cache != VK_NULL_HANDLE);
+	const bool useWorkerCache = (cacheTarget == VulkanPipelineCachePolicy::PipelineCacheTarget::Worker);
+	VkPipelineCache targetCache = useWorkerCache ? vkRenderer->m_worker_pipeline_cache : vkRenderer->m_pipeline_cache;
+	std::shared_mutex& targetCacheMutex = useWorkerCache ? vkRenderer->m_worker_pipeline_cache_mutex : vkRenderer->m_pipeline_cache_save_mutex;
+
+	const auto opStart = measureRenderOp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+	uint64_t lockWaitUs = 0ull;
 	VkPipeline pipeline = VK_NULL_HANDLE;
 	VkResult result;
 	uint8 retryCount = 0;
 	while (retryCount < 3)
 	{
-		std::shared_lock lock(vkRenderer->m_pipeline_cache_save_mutex);
-		result = vkCreateGraphicsPipelines(vkRenderer->m_logicalDevice, vkRenderer->m_pipeline_cache, 1, &pipelineInfo, nullptr, &pipeline);
+		const auto lockStart = measureRenderOp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+		std::shared_lock lock(targetCacheMutex);
+		if (measureRenderOp)
+		{
+			lockWaitUs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+				std::chrono::steady_clock::now() - lockStart).count());
+		}
+		result = vkCreateGraphicsPipelines(vkRenderer->m_logicalDevice, targetCache, 1, &pipelineInfo, nullptr, &pipeline);
 		lock.unlock();
 		if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY)
 			break;
 		retryCount++;
+	}
+
+	const uint64_t totalOpUs = measureRenderOp
+		? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+			  std::chrono::steady_clock::now() - opStart).count())
+		: 0ull;
+
+	if (measureRenderOp)
+	{
+		if (!forceCompile)
+		{
+			const bool probeStalled = VulkanShaderObs::RecordRenderThreadProbeLatency(totalOpUs, lockWaitUs);
+			if (probeStalled)
+			{
+				static std::atomic<uint64_t> s_lastProbeStallLogUs{ 0 };
+				const uint64_t nowUs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
+				uint64_t prevUs = s_lastProbeStallLogUs.load(std::memory_order_relaxed);
+				if (nowUs - prevUs >= 2'000'000ull &&
+					s_lastProbeStallLogUs.compare_exchange_strong(prevUs, nowUs, std::memory_order_relaxed))
+				{
+					cemuLog_log(LogType::Force,
+						"[VulkanShader] Render-thread pipeline probe stall: totalUs={} lockWaitUs={} result={}",
+						totalOpUs, lockWaitUs, static_cast<sint32>(result));
+				}
+			}
+		}
+		else
+		{
+			VulkanShaderObs::RecordRenderThreadLockWait(lockWaitUs);
+		}
 	}
 
 	if (result == VK_ERROR_PIPELINE_COMPILE_REQUIRED_EXT)
@@ -1073,7 +1134,7 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 		cemu_assert_debug(false);
 		return true; // true indicates that caller should no longer attempt to compile this pipeline again
 	}
-	vkRenderer->m_pipeline_cache_semaphore.notify();
+	vkRenderer->NotifyPipelineCacheDirty(useWorkerCache);
 
 	const bool feedbackEnabled = vkRenderer->m_featureControl.deviceExtensions.pipeline_feedback;
 	const bool isCacheHit = VulkanGpl::ClassifyMonolithicPipelineCacheHit(
@@ -1087,10 +1148,7 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 		}
 		else
 		{
-			const uint64_t elapsedUs = measureCompile
-				? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-					  std::chrono::steady_clock::now() - compileStart).count())
-				: 0ull;
+			const uint64_t elapsedUs = (forceCompile && measureRenderOp) ? totalOpUs : 0ull;
 			if (isRenderThread)
 			{
 				const bool feedbackValid = feedbackEnabled &&
@@ -1474,7 +1532,7 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 			return false;
 		}
 		m_vkrObjPipeline->SetPipeline(preloadPipeline);
-		vkRenderer->m_pipeline_cache_semaphore.notify();
+		vkRenderer->NotifyPipelineCacheDirty(false);
 		if (ltoEnabled)
 			gplCache->RecordLtoCompiled();
 		else
@@ -1513,7 +1571,7 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 	}
 
 	m_vkrObjPipeline->SetPipeline(fastLinkedPipeline);
-	vkRenderer->m_pipeline_cache_semaphore.notify();
+	vkRenderer->NotifyPipelineCacheDirty(false);
 	gplCache->RecordFastLink();
 
 	if (ltoEnabled)
@@ -1589,7 +1647,7 @@ void PipelineCompiler::CompileLtoOptimization()
 	if (action == VulkanGpl::CompletedLtoAction::Submit)
 	{
 		m_vkrObjPipeline->SubmitLtoPipeline(ltoPipeline);
-		vkRenderer->m_pipeline_cache_semaphore.notify();
+		vkRenderer->NotifyPipelineCacheDirty(false);
 		gplCache->RecordLtoCompiled();
 	}
 	else if (action == VulkanGpl::CompletedLtoAction::DestroyImmediately)
@@ -1668,15 +1726,12 @@ void PipelineCompiler::CompileThreadPool_Start()
 		std::lock_guard lock(s_compileQueueMutex);
 		s_compileThreadsShutdownSignal.store(false, std::memory_order_release);
 	}
-	uint32 numCompileThreads;
-
 	uint32 cpuCoreCount = GetPhysicalCoreCount();
-	if (cpuCoreCount <= 2)
-		numCompileThreads = 1;
-	else
-		numCompileThreads = 2 + (cpuCoreCount - 3); // 2 plus one additionally for every extra core above 3
-
-	numCompileThreads = std::min(numCompileThreads, 8u); // cap at 8
+	const bool isIntelWindowsDriver =
+		VulkanRenderer::GetInstance() != nullptr &&
+		VulkanRenderer::GetInstance()->IsIntelWindowsVulkanDriver();
+	const uint32 numCompileThreads = VulkanPipelineCachePolicy::ComputeCompileThreadCount(
+		cpuCoreCount, isIntelWindowsDriver);
 
 	for (uint32_t i = 0; i < numCompileThreads; i++)
 	{

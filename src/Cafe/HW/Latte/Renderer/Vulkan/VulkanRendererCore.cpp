@@ -4,6 +4,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/RendererShaderVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanViewportDepthPolicy.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteSmash4SyncPipelinePolicy.h"
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteSmash4TangentFallback.h"
 
@@ -144,6 +145,27 @@ uint64 VulkanRenderer::draw_calculateGraphicsPipelineHash(const LatteFetchShader
 	{
 		// front offset enabled
 		stateHash += 0x1111;
+	}
+
+	// On devices without VK_EXT_depth_range_unrestricted, out-of-[0,1] viewport depth ranges
+	// disable VK_EXT_depth_clip_enable on the pipeline so shader-emulated affine Z values
+	// clamp to [0, 1] instead of clipping at the wrong plane.
+	if (VulkanRenderer* vkRenderer = VulkanRenderer::GetInstance();
+		vkRenderer && !vkRenderer->HasDepthRangeUnrestricted() && vkRenderer->HasDepthClipEnable())
+	{
+		float nearZ = 0.0f;
+		float farZ = 1.0f;
+		VulkanViewportDepthPolicy::ComputeNearFarFromRegisters(
+			lcr.PA_CL_VPORT_ZSCALE.get_SCALE(),
+			lcr.PA_CL_VPORT_ZOFFSET.get_OFFSET(),
+			lcr.PA_CL_CLIP_CNTL.get_DX_CLIP_SPACE_DEF(),
+			nearZ,
+			farZ);
+		if (VulkanViewportDepthPolicy::IsViewportDepthRangeOutOfRange(nearZ, farZ))
+		{
+			stateHash = std::rotl<uint64>(stateHash, 7);
+			stateHash ^= 0x5A5A5A5AULL;
+		}
 	}
 
 	return stateHash;
@@ -509,6 +531,12 @@ void VulkanRenderer::uniformData_updateUniformVars(uint32 shaderStageIndex, Latt
 				*(uint32*)GET_UNIFORM_DATA_PTR(shader->uniform.loc_streamoutBufferBase[b]) = m_streamoutState.buffer[b].ringBufferOffset;
 			}
 		}
+	}
+	if (shader->uniform.loc_viewportDepthRange >= 0)
+	{
+		float* v = GET_UNIFORM_DATA_PTR(shader->uniform.loc_viewportDepthRange);
+		v[0] = m_state.viewportDepthRangeTransform[0];
+		v[1] = m_state.viewportDepthRangeTransform[1];
 	}
 	dynamicOffsetInfo.uniformVarBufferOffset[shaderStageIndex] = uniformData_uploadUniformDataBufferGetOffset({(uint8*)uniformBuf, shader->uniform.uniformRangeSize});
 }
