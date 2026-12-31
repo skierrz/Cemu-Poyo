@@ -915,7 +915,9 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 				vkDestroySurfaceKHR(self->m_instance, *surfacePtr, nullptr);
 				*surfacePtr = VK_NULL_HANDLE;
 			}
+#if BOOST_OS_WINDOWS
 			self->m_dxgi_wrapper.reset();
+#endif
 			self->memoryManager.reset();
 			if (self->m_logicalDevice != VK_NULL_HANDLE)
 			{
@@ -1188,7 +1190,9 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 				vkDestroySurfaceKHR(m_instance, surface, nullptr);
 				surface = VK_NULL_HANDLE;
 			}
+#if BOOST_OS_WINDOWS
 			m_dxgi_wrapper.reset();
+#endif
 			memoryManager.reset();
 			if (m_instance != VK_NULL_HANDLE)
 			{
