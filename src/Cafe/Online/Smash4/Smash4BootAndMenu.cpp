@@ -91,6 +91,13 @@ namespace Smash4Online::Detail
 			{
 				g_currentScene = "MenuButtonSequenceScene";
 			}
+#if defined(ENABLE_4GLORY_PLUGIN)
+			// MenuButtonSequenceScene is never an offline CSS scene: unconditionally reset cached
+			// offline Mii Specials overrides when backing out to Main Menu (independent of g_wasOnCss,
+			// which is only set by Online CSS), so overrides never leak into Events/Orders/Mii Test.
+			if (!g_onlineCssSession)
+				ResetAllOfflineCssMiiSpecialsLocked();
+#endif
 		}
 		if (menuBtnSeq >= 0x10000000u &&
 		    g_sceneReplaceFadeState.restoreMenuBgmOnCssPush.load(std::memory_order_acquire))
@@ -1523,7 +1530,7 @@ namespace Smash4Online::Detail
 		const uint32_t bootSeq = ctx.gpr[3];
 		const auto bootPol = EvaluatePlaybackColdBootPolicy(
 			IsCliReplayModeEnabled(),
-			Smash4Spectate::IsEnabled(),
+			Smash4Spectate::IsStandaloneCliMode(),
 			g_bootToOnlinePending.load(std::memory_order_acquire));
 		if (bootPol.bypassBootSpotPass &&
 		    bootSeq >= 0x10000000u && memory_isAddressRangeAccessible(bootSeq + 0x8Cu, 4u))

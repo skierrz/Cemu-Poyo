@@ -388,6 +388,20 @@ namespace Smash4Online::Detail
 		std::atomic<bool> awaiting{ false };
 	};
 
+	struct WaitingRoomRuntimeState
+	{
+		std::atomic<bool> isRoomWaiting{ false };
+		std::atomic<uint8_t> activatedFighterMask{ 0u };
+		std::atomic<bool> exitPreserveTransport{ false };
+
+		void ResetAll() noexcept
+		{
+			isRoomWaiting.store(false, std::memory_order_release);
+			activatedFighterMask.store(0u, std::memory_order_release);
+			exitPreserveTransport.store(false, std::memory_order_release);
+		}
+	};
+
 	struct PostStrikeCharPickState
 	{
 		bool active = false;
@@ -398,6 +412,7 @@ namespace Smash4Online::Detail
 	};
 
 	extern PracticeQueueAckState g_practiceQueueAck;
+	extern WaitingRoomRuntimeState g_waitingRoomState;
 	extern std::atomic<bool> g_pendingExitPracticeToCss;
 	extern PostStrikeCharPickState g_postStrikeCharPick;
 	extern std::atomic<bool> g_forceClear1v1P2Panel;
@@ -473,6 +488,28 @@ namespace Smash4Online::Detail
 	extern bool g_cssMiiSpecialsGuestWritePending;
 	extern std::vector<PendingCssMiiSpecialsUiEvent> g_pendingCssMiiSpecialsEvents;
 	extern std::atomic<bool> g_cssMiiSpecialsPickerOrQueueActive;
+	struct OfflineCssMiiSlotState
+	{
+		smash4_online::CssMiiSpecialsOverride override{};
+		std::string activeCreateIdHex;
+		CssMiiSpecialsPickerState picker{};
+		bool baselineLoaded = false;
+		bool guestWritePending = false;
+		uint8_t liveFighterId = 0xFFu;
+		uint8_t liveSlotKind = 0u;
+		bool coinPlaced = false;
+		bool subDialogOpen = false;
+		int32_t boundPadSlot = -1;
+		float panelCenterNormX = -1.0f;
+		std::vector<PendingCssMiiSpecialsUiEvent> pendingEvents;
+	};
+	extern std::array<OfflineCssMiiSlotState, kMaxOfflineMiiSpecialsSlots> g_offlineCssMiiSlots;
+	extern std::atomic<bool> g_offlineCssMiiActive;
+	extern std::atomic<bool> g_offlineCssMiiHasVisibleBadge;
+	extern std::atomic<bool> g_offlineCssAnyPickerOpen;
+	extern OfflineCssSceneKind g_offlineCssSceneKind;
+	extern uint32_t g_offlineCssSceneThis;
+	extern bool g_offlineCssHasTeamFlag;
 #endif
 	struct RoomHandicapCssTracker
 	{
@@ -1275,6 +1312,8 @@ namespace Smash4Online::Detail
 	void RefreshBtn02EmblemNative(PoyoBridge::GuestHookContext& ctx, uint32_t cssThis) noexcept;
 	void SyncCssHeaderRuleControls(PoyoBridge::GuestHookContext& ctx, uint32_t cssThis, bool canEditRules, bool isRoom) noexcept;
 	void TriggerOnlineCssStart();
+	void ExitRoomWaitingRoomToCss() noexcept;
+	bool HasAllPracticeQueueCapabilities() noexcept;
 	PoyoBridge::GuestHookAction HookCursorIdxToSlot(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCursorMgrTryJoinPad(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookCursorMgrActivateCursor(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
@@ -1453,6 +1492,33 @@ namespace Smash4Online::Detail
 		uint32_t dirStep) noexcept;
 #if defined(ENABLE_4GLORY_PLUGIN)
 	smash4_online::CssMiiSpecialsOverride SnapshotCssMiiSpecialsOverride() noexcept;
+	void TickOfflineCssMiiSpecialsOnCssUpdate(PoyoBridge::GuestHookContext& ctx, uint32_t cssThis) noexcept;
+	void ClearOfflineCssMiiSpecialsRuntimeLocked(uint32_t cssThis = 0u) noexcept;
+	void ResetAllOfflineCssMiiSpecialsLocked() noexcept;
+	bool IsAnyOfflineCssMiiSpecialsPickerOpenLocked() noexcept;
+	int FindOfflineCssMiiSlotForPad(int32_t padSlot,
+	                                OfflineCssSceneKind& outSceneKind,
+	                                bool& outHasTeamFlag,
+	                                uint8_t& outSlotKind,
+	                                bool& outCoinPlaced,
+	                                uint8_t& outLiveFid,
+	                                bool& outSubDialogOpen,
+	                                bool& outPickerOpen,
+	                                float& outPanelCenterNormX) noexcept;
+	bool IsOfflineCssCursorOverMiiSpecialsBadge(int slotIdx,
+	                                            OfflineCssSceneKind sceneKind,
+	                                            bool hasTeamFlagTopLeft,
+	                                            float panelCenterNormX) noexcept;
+	CssMiiSpecialsPickerStepResult HandleOfflineCssMiiSpecialsControllerInput(
+		int slotIdx,
+		uint8_t liveFid,
+		bool coinPlaced,
+		bool canEdit,
+		bool cursorOverBadge,
+		uint32_t edgePress,
+		uint32_t dirStep) noexcept;
+	void CloseOfflineCssMiiSpecialsPickerForSlot(int slotIdx) noexcept;
+	void ApplyOfflineCssMiiSpecialsToGuestMatchPlayers() noexcept;
 #endif
 
 	// ---- Smash4PeerTransport.cpp ----

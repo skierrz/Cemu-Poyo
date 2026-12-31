@@ -257,9 +257,15 @@ namespace BrawlOnlineCore
 		bool randomTeams = false;
 		bool gameActive = false;
 		bool error = false;
-		int localSlot = -1; // 0-based (0..3)
-		int hostSlot = -1;  // 0-based (0..3)
+		int localSlot = -1; // 0-based (0..7)
+		int hostSlot = -1;  // 0-based (0..7)
 		uint8_t maxPlayers = 4; // Active room capacity / open slot cap (2..8)
+		uint8_t rotationPolicy = 0; // 0=Manual, 1=WinnerStays, 2=LoserStays, 3=RoundRobin
+		uint8_t activeSeatCap = 4;  // Effective active fighter seats (2..4)
+		uint8_t maxWinStreak = 0;   // 0=Unlimited, 1..9 (WinnerStays only)
+		uint8_t winStreakSlot = 0xFF; // Room slot holding active win streak, or 0xFF
+		uint8_t winStreakCount = 0;
+		std::vector<uint8_t> benchQueueSlots; // Ordered bench queue slots (index 0 = Up Next)
 		uint32_t gameNumber = 1;
 		uint32_t rulesServerSeq = 0u; // 0 = pre-sync local baseline; >= 1 = authoritative Host rules via SM4M RoomRules (0x28)
 		uint8_t stagePickersMask = 0;
@@ -304,6 +310,15 @@ namespace BrawlOnlineCore
 	bool RoomSetSitOut(int slot0to7, bool sitOut);
 	// Local player: set RoomWatch in-room spectating flag (clears ready/startRequested).
 	bool RoomSetWatching(bool watching);
+	// Host: set room rotation mode (0=Manual, 1=WinnerStays, 2=LoserStays, 3=RoundRobin),
+	// active seat cap (0=auto, 2..4), and WinnerStays win streak cap (0=unlimited, 1..9).
+	bool RoomSetRotation(uint8_t rotationPolicy, uint8_t activeSeatCap = 0u, uint8_t maxWinStreak = 0u);
+	// Active match participant: report room match outcome for server-authoritative rotation.
+	void RoomReportMatchOutcome(uint8_t outcomeKind,
+	                            uint8_t winnerMask,
+	                            uint8_t forfeiterMask,
+	                            uint8_t winnerTeam,
+	                            const std::array<uint8_t, 4>& placements);
 	// Host: kick an occupied non-host slot (0..7).
 	bool RoomKick(int slot0to7);
 	void RoomSetLocalLock(bool ready, uint32_t game, uint8_t fighterId, uint8_t costumeId, uint8_t stocks = 2);

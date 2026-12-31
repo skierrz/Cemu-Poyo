@@ -1309,6 +1309,118 @@ namespace
 		std::filesystem::remove_all(rootTmp, ec);
 		std::printf("[PASS] TestPostSetRankedChatGraceAndZeroCrossOpponentLeak\n");
 	}
+
+	void TestEightMemberRoomChatForRoomWatch()
+	{
+		namespace fs = std::filesystem;
+		std::error_code ec;
+		const fs::path rootTmp = fs::temp_directory_path(ec) / "4glory_chat_8p_roomwatch_test";
+		fs::remove_all(rootTmp, ec);
+
+		struct Peer
+		{
+			std::string uid;
+			std::string name;
+			std::string code;
+			ForGloryOnline::ChatClient client;
+			std::string idKeyHex;
+			std::string kxHex;
+			std::string kxSigHex;
+		};
+		std::array<Peer, 8> peers;
+		for (int i = 0; i < 8; ++i)
+		{
+			char uidBuf[40]{};
+			std::snprintf(uidBuf, sizeof(uidBuf), "00000000-0000-4000-8000-%012d", i + 1);
+			peers[i].uid = uidBuf;
+			peers[i].name = (i < 4) ? ("Fighter" + std::to_string(i + 1)) : ("Watcher" + std::to_string(i + 1));
+			peers[i].code = "RW8#" + std::to_string(100 + i);
+			const fs::path pdir = rootTmp / ("p" + std::to_string(i));
+			fs::create_directories(pdir, ec);
+			peers[i].client.Configure(pdir, peers[i].uid, "pk_test_000000000000000000000000", "https://4glory.gg", "0.3.31", false);
+			peers[i].idKeyHex = peers[i].client.IdentityPublicKeyHex();
+			CRYPTO_CHECK(peers[i].idKeyHex.size() == 64u);
+			CRYPTO_CHECK(peers[i].client.OnServerMessage(
+				R"({"type":"chat-hello-ok","connToken":"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff","chatEnabled":true})"));
+		}
+
+		auto buildGroupJson = [&](int forIdx, bool withKx) {
+			picojson::object o;
+			o["type"] = picojson::value("chat-group");
+			o["group"] = picojson::value("room-RW8P-1");
+			o["kind"] = picojson::value("room");
+			o["you"] = picojson::value(peers[forIdx].uid);
+			picojson::array arr;
+			for (int j = 0; j < 8; ++j)
+			{
+				picojson::object m;
+				m["uid"] = picojson::value(peers[j].uid);
+				m["displayName"] = picojson::value(peers[j].name);
+				m["connectCode"] = picojson::value(peers[j].code);
+				m["idKey"] = picojson::value(peers[j].idKeyHex);
+				m["kx"] = withKx ? picojson::value(peers[j].kxHex) : picojson::value();
+				m["kxSig"] = withKx ? picojson::value(peers[j].kxSigHex) : picojson::value();
+				arr.emplace_back(std::move(m));
+			}
+			o["members"] = picojson::value(std::move(arr));
+			return picojson::value(std::move(o)).serialize();
+		};
+
+		// 1. All 8 room members join shared room chat group and publish signed kx keys.
+		for (int i = 0; i < 8; ++i)
+		{
+			CRYPTO_CHECK(peers[i].client.OnServerMessage(buildGroupJson(i, false)));
+			const auto out = peers[i].client.TakeOutbox();
+			CRYPTO_CHECK(out.size() == 1u);
+			picojson::value kv;
+			CRYPTO_CHECK(picojson::parse(kv, out[0]).empty() && kv.is<picojson::object>());
+			const auto& ko = kv.get<picojson::object>();
+			CRYPTO_CHECK(ko.at("type").get<std::string>() == "chat-key");
+			peers[i].kxHex = ko.at("kx").get<std::string>();
+			peers[i].kxSigHex = ko.at("sig").get<std::string>();
+			CRYPTO_CHECK(peers[i].kxHex.size() == 64u && peers[i].kxSigHex.size() == 128u);
+		}
+		for (int i = 0; i < 8; ++i)
+		{
+			CRYPTO_CHECK(peers[i].client.OnServerMessage(buildGroupJson(i, true)));
+			CRYPTO_CHECK(peers[i].client.TakeOutbox().empty());
+		}
+
+		// 2. Sit-out RoomWatch member #8 (slot 7) sends a message -> active fighter #1 (slot 0) decrypts it!
+		CRYPTO_CHECK(peers[7].client.Send("nice spike from the bench!") == ForGloryOnline::ChatClient::SendResult::Sent);
+		const auto sendBatch = peers[7].client.TakeOutbox();
+		CRYPTO_CHECK(sendBatch.size() == 1u);
+		picojson::value sentVal;
+		CRYPTO_CHECK(picojson::parse(sentVal, sendBatch[0]).empty() && sentVal.is<picojson::object>());
+		const auto& boxes = sentVal.get<picojson::object>().at("boxes").get<picojson::object>();
+		CRYPTO_CHECK(boxes.size() == 7u);
+		const std::string boxForP1 = boxes.at(peers[0].uid).get<std::string>();
+
+		picojson::object relayMsg;
+		relayMsg["type"] = picojson::value("chat-msg");
+		relayMsg["group"] = picojson::value("room-RW8P-1");
+		relayMsg["from"] = picojson::value(peers[7].uid);
+		relayMsg["box"] = picojson::value(boxForP1);
+		CRYPTO_CHECK(peers[0].client.OnServerMessage(picojson::value(std::move(relayMsg)).serialize()));
+
+		bool changed = false;
+		const auto p1View = peers[0].client.GetView(0u, changed);
+		CRYPTO_CHECK(p1View.active && p1View.isRoom && p1View.members.size() == 8u);
+		for (const auto& mv : p1View.members)
+			CRYPTO_CHECK(mv.color >= 0 && mv.color < 4);
+		bool foundWatcherLine = false;
+		for (const auto& ln : p1View.recentLines)
+		{
+			if (ln.text == "nice spike from the bench!" && ln.uid == peers[7].uid)
+				foundWatcherLine = true;
+		}
+		CRYPTO_CHECK(foundWatcherLine);
+
+		for (auto& p : peers)
+			p.client.Shutdown();
+		fs::remove_all(rootTmp, ec);
+		std::printf("[PASS] TestEightMemberRoomChatForRoomWatch (8/8 room members E2EE verified)\n");
+	}
 } // namespace
 
 int main()
@@ -1319,13 +1431,14 @@ int main()
 	TestDirectCssChromeAndMockup03Helpers();
 	TestSecurityHardeningRegressions();
 	TestV0315ChatDeliveryResilienceAndDiagnostics();
+	TestEightMemberRoomChatForRoomWatch();
 #ifdef _WIN32
 	TestWinHttpChunkedStreamLoopback();
 	TestPostSetRankedChatGraceAndZeroCrossOpponentLeak();
-	std::printf("ALL ForGloryChatCrypto TESTS PASSED (8/8)\n");
+	std::printf("ALL ForGloryChatCrypto TESTS PASSED (9/9)\n");
 #else
 	TestPostSetRankedChatGraceAndZeroCrossOpponentLeak();
-	std::printf("ALL ForGloryChatCrypto TESTS PASSED (7/7)\n");
+	std::printf("ALL ForGloryChatCrypto TESTS PASSED (8/8)\n");
 #endif
 	return 0;
 }

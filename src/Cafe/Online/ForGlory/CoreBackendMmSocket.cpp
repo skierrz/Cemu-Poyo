@@ -676,9 +676,13 @@ namespace ForGloryOnline::CoreBackend
 					return false;
 			}
 
-			const size_t bodyLen = kMmRoomRosterFixedBodyBytes + pkt.members.size() * kMmRoomRosterEntryBytes;
+			const size_t baseBodyLen = kMmRoomRosterFixedBodyBytes + pkt.members.size() * kMmRoomRosterEntryBytes;
+			const size_t bodyLen = baseBodyLen + (pkt.hasRotationExt ? smash4_online::kRoomRosterRotationExtBytes : 0u);
 			const size_t totalLen = smash4_online::kMmHeaderBytes + bodyLen;
-			if (totalLen > kMmRoomRosterMaxWireBytes)
+			if (totalLen > kMmRoomRosterExtMaxWireBytes)
+				return false;
+			uint8_t extRaw[smash4_online::kRoomRosterRotationExtBytes]{};
+			if (pkt.hasRotationExt && !smash4_online::encode_room_roster_rotation_ext(pkt.rotationExt, extRaw))
 				return false;
 			out.assign(totalLen, 0u);
 
@@ -708,6 +712,10 @@ namespace ForGloryOnline::CoreBackend
 				if (dnLen > 0u)
 					std::memcpy(body + off + 5u + kMmConnectCodeWireMax, m.displayName.data(), dnLen);
 				off += kMmRoomRosterEntryBytes;
+			}
+			if (pkt.hasRotationExt)
+			{
+				std::memcpy(body + baseBodyLen, extRaw, smash4_online::kRoomRosterRotationExtBytes);
 			}
 
 			const uint32_t c0 = wiiunet::crc32(out.data(), 8u, 0u);
@@ -750,7 +758,8 @@ namespace ForGloryOnline::CoreBackend
 				return false;
 			}
 			const size_t expectedBody = kMmRoomRosterFixedBodyBytes + static_cast<size_t>(memberCount) * kMmRoomRosterEntryBytes;
-			if (bodyLen != expectedBody)
+			const bool hasRotExt = (bodyLen == expectedBody + smash4_online::kRoomRosterRotationExtBytes);
+			if (bodyLen != expectedBody && !hasRotExt)
 				return false;
 			const uint32_t rosterSeq = wiiunet::wire::rd_u32_le(body + 10u);
 
@@ -791,6 +800,16 @@ namespace ForGloryOnline::CoreBackend
 				}
 				out.members.push_back(std::move(m));
 				off += kMmRoomRosterEntryBytes;
+			}
+			if (hasRotExt)
+			{
+				if (!smash4_online::decode_room_roster_rotation_ext(
+				        body + expectedBody, smash4_online::kRoomRosterRotationExtBytes, out.rotationExt))
+				{
+					out = {};
+					return false;
+				}
+				out.hasRotationExt = true;
 			}
 			return true;
 		}

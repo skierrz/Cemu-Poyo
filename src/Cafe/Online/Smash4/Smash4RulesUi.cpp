@@ -104,6 +104,9 @@ namespace Smash4Online::Detail
 			for (uint8_t id : grp) s += std::to_string(id) + ",";
 			s += ";";
 		}
+		s += "|" + std::to_string(room.rotationPolicy) + ":" +
+		     std::to_string(room.activeSeatCap) + ":" +
+		     std::to_string(room.maxWinStreak);
 		return s;
 	}
 
@@ -173,7 +176,7 @@ namespace Smash4Online::Detail
 			return;
 		const bool hasAnyRuleset = !room.ruleset.code.empty() || !room.ruleset.starters.empty() ||
 		                           room.ruleset.bestOf > 0 || !room.ruleset.stageChoice.empty() ||
-		                           roomHasStageExtras;
+		                           roomHasStageExtras || room.rotationPolicy != 0u;
 		if (!room.rules.valid && !hasAnyRuleset)
 			return;
 		const std::string sig = ComputeRoomRulesSignature(room);
@@ -233,6 +236,9 @@ namespace Smash4Online::Detail
 				if (!room.ruleset.name.empty())
 					g_roomRules.rulesetName = room.ruleset.name;
 			}
+			g_roomRules.rotationPolicy = room.rotationPolicy;
+			g_roomRules.activeSeatCap = room.activeSeatCap;
+			g_roomRules.maxWinStreak = room.maxWinStreak;
 			if (!g_rulesSigInitialized || sig != g_lastSyncedRulesSig)
 				rulesChanged = true;
 			const bool prevReceivedServer = g_receivedServerRoomRules;
@@ -886,7 +892,7 @@ namespace Smash4Online
 			if (ls >= 0 && ls < static_cast<int>(rm.slots.size()))
 			{
 				const bool nextSitOut = !rm.slots[ls].sittingOut;
-				if (!nextSitOut && ls >= 4)
+				if (!nextSitOut && ls >= 4 && rm.rotationPolicy == 0u)
 				{
 					g_pendingCssSfx.store(3u, std::memory_order_release);
 				}
@@ -1044,6 +1050,52 @@ namespace Smash4Online
 			{
 				cfg.alternateStages = !cfg.alternateStages;
 				pushFormat = true;
+			}
+			else if (row == 6) // Rotation Mode: 0=Manual, 1=WinnerStays, 2=LoserStays, 3=RoundRobin
+			{
+				cfg.rotationPolicy = static_cast<uint8_t>((static_cast<int>(cfg.rotationPolicy) + delta + 4) % 4);
+				if (cfg.rotationPolicy != 1u)
+					cfg.maxWinStreak = 0u;
+				if (cfg.rotationPolicy != 0u && cfg.activeSeatCap < 2u)
+					cfg.activeSeatCap = rm.teams ? 4u : 2u;
+				(void)RoomSetRotation(cfg.rotationPolicy, cfg.activeSeatCap, cfg.maxWinStreak);
+				g_pendingCssSfx.store(1u, std::memory_order_release);
+				return;
+			}
+			else if (row == 7) // Active Fighter Seats: 2P / 3P / 4P (locked to 4 in Teams/2v2)
+			{
+				if (rm.teams)
+				{
+					g_pendingCssSfx.store(3u, std::memory_order_release);
+					return;
+				}
+				const uint8_t curCap = std::clamp<uint8_t>(cfg.activeSeatCap >= 2u ? cfg.activeSeatCap : 2u, 2u, 4u);
+				const uint8_t nextCap = static_cast<uint8_t>(2 + ((static_cast<int>(curCap) - 2 + delta + 3) % 3));
+				cfg.activeSeatCap = nextCap;
+				(void)RoomSetRotation(cfg.rotationPolicy, cfg.activeSeatCap, cfg.maxWinStreak);
+				g_pendingCssSfx.store(1u, std::memory_order_release);
+				return;
+			}
+			else if (row == 8) // Winner Stays Win Streak Cap: Off (0) or 2..9
+			{
+				if (cfg.rotationPolicy == 1u)
+				{
+					int nextS = static_cast<int>(cfg.maxWinStreak) + delta;
+					if (nextS == 1)
+						nextS = (delta > 0) ? 2 : 0;
+					else if (nextS < 0)
+						nextS = 9;
+					else if (nextS > 9)
+						nextS = 0;
+					cfg.maxWinStreak = static_cast<uint8_t>(nextS);
+					(void)RoomSetRotation(cfg.rotationPolicy, cfg.activeSeatCap, cfg.maxWinStreak);
+					g_pendingCssSfx.store(1u, std::memory_order_release);
+				}
+				else
+				{
+					g_pendingCssSfx.store(3u, std::memory_order_release);
+				}
+				return;
 			}
 		}
 		else if (tab == 3) // STAGE SWITCH tab

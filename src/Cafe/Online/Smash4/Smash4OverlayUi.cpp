@@ -1127,7 +1127,7 @@ namespace
 		s_fi.onStageSelect = Smash4Online::ResolveChatAnchorOnStageSelect(
 			rankedSssActive, rankedSssSceneReady, s4.sssSceneLive, s4.cssSceneVisible, s4.state);
 		s_fi.isRoom = s4.chatIsRoom;
-		s_fi.isSpectate = s4.chatIsSpectate && Smash4Spectate::IsEnabled();
+		s_fi.isSpectate = s4.chatIsSpectate && Smash4Spectate::IsStandaloneCliMode();
 		s_fi.spectateViewerCount = s4.spectateViewerCount;
 		s_fi.spectateChatOver = s4.spectateChatOver;
 		s_fi.spectatorsListMore = s4.spectateViewersMore;
@@ -1270,10 +1270,13 @@ namespace
 			return;
 
 		const auto& pal = Pal();
-		const std::string modeLbl = s4.modeLabel.empty() ? "ONLINE" : s4.modeLabel;
-		const std::string statusLbl = s4.statusLine.empty() ? "Searching for opponent" : s4.statusLine;
-		const bool isUnranked = modeLbl.find("UNRANKED") != std::string::npos || modeLbl.find("Unranked") != std::string::npos;
-		const bool isRanked = !isUnranked && (modeLbl.find("RANKED") != std::string::npos || modeLbl.find("Ranked") != std::string::npos);
+		const auto pillCopy = Smash4Online::ResolveWaitingRoomPillCopy(
+			s4.inRoomMode, s4.modeLabel, s4.statusLine);
+		const std::string& modeLbl = pillCopy.modeLabel;
+		const std::string& statusLbl = pillCopy.statusLine;
+		const char* cancelTail = pillCopy.cancelTail;
+		const bool isUnranked = !pillCopy.isRoomPill && (modeLbl.find("UNRANKED") != std::string::npos || modeLbl.find("Unranked") != std::string::npos);
+		const bool isRanked = !pillCopy.isRoomPill && !isUnranked && (modeLbl.find("RANKED") != std::string::npos || modeLbl.find("Ranked") != std::string::npos);
 		const ImU32 modeAccent = isRanked ? pal.accentRanked : (isUnranked ? pal.accentUnranked : pal.accentGold);
 		// Pure Wii U red has lower perceived luminance on dark charcoal than emerald; lift text slightly while keeping the pill border pure For Glory red.
 		const ImU32 modeTextCol = isRanked ? MixColor(pal.accentRanked, IM_COL32(255, 196, 196, 255), 0.34f) : modeAccent;
@@ -1295,12 +1298,12 @@ namespace
 		const float divThick = std::max(2.0f, std::round(1.5f * v.sc));
 		const float sepW = divGap * 2.0f + divThick;
 		// Optical right-bearing compensation on bold Folk uppercase digits ("1V1") so Divider 1 sits visually centered.
-		const float wMode = std::max(1.0f, std::round(modeFont->CalcTextSizeA(modeSz, FLT_MAX, 0.0f, modeLbl.c_str()).x - 3.0f * v.sc));
+		const float wMode = std::max(1.0f, std::round(modeFont->CalcTextSizeA(modeSz, FLT_MAX, 0.0f, modeLbl.c_str()).x - (pillCopy.isRoomPill ? 0.0f : 3.0f * v.sc)));
 		const float wStatus = std::round(statusFont->CalcTextSizeA(sz, FLT_MAX, 0.0f, statusLbl.c_str()).x);
 		const float wHold = std::round(cancelFont->CalcTextSizeA(sz, FLT_MAX, 0.0f, cancelVerb).x);
 		const float badgeGap = std::round(2.5f * v.sc);
 		const float wBtn = CalcButtonBadgeWidth(startCapFont, v.icons, bSz, cancelBtn, v.isGc);
-		const float wTail = std::round(cancelFont->CalcTextSizeA(sz, FLT_MAX, 0.0f, " to cancel").x);
+		const float wTail = std::round(cancelFont->CalcTextSizeA(sz, FLT_MAX, 0.0f, cancelTail).x);
 		const float padX = std::round(18.0f * v.sc);
 		const float pillW = std::round(wMode + sepW + wStatus + sepW + wHold + badgeGap + wBtn + badgeGap + wTail + padX * 2.0f);
 		const float badgeH = std::ceil(bSz * 1.32f);
@@ -1341,7 +1344,7 @@ namespace
 		const ImU32 startBg = showingHoldBar ? pal.accentRed : 0u;
 		tx += DrawButtonBadge(v.dl, startCapFont, v.icons, bSz, ImVec2(std::round(tx), std::round(rowCenterY - badgeH * 0.5f)), cancelBtn, startBg, pal.textPrimary, v.isGc);
 		tx += badgeGap;
-		AddShadowText(v.dl, cancelFont, sz, ImVec2(tx, ty), cancelTxtCol, " to cancel", nullptr, 220);
+		AddShadowText(v.dl, cancelFont, sz, ImVec2(tx, ty), cancelTxtCol, cancelTail, nullptr, 220);
 		if (showingHoldBar)
 		{
 			// True semicircular rounded-capsule recessed progress meter with balanced bottom clearance
@@ -1979,6 +1982,278 @@ namespace
 		v.dl->PopClipRect();
 	}
 
+	void RenderRoomWatchOfferPill(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	{
+		if (!s4.onOnlineCss || !s4.inRoomMode || !s4.roomWatchOfferVisible || s4.roomWatchActive ||
+		    s4.codePrompt != Smash4Online::CodePromptKind::None || s4.bootJoinCurtainAlpha > 0.05f)
+		{
+			return;
+		}
+		const auto& pal = Pal();
+		const float sc = v.sc;
+		const float fontPx = ForGloryOnline::OnlineChatUi::ComputeSpectateHudFontPx(v.gh);
+		ImFont* uiFont = ImGui_GetFont(std::round(fontPx));
+		if (!uiFont)
+			uiFont = v.small ? v.small : v.med;
+		if (!uiFont)
+			return;
+
+		const float savedFontScale = uiFont->Scale;
+		const float baseSz = (uiFont->FontSize > 0.0f) ? uiFont->FontSize : 14.0f;
+		const float desiredScale = (std::fabs(baseSz - fontPx) <= 0.6f)
+			? 1.0f
+			: std::clamp(fontPx / baseSz, 0.45f, 2.5f);
+		uiFont->Scale = savedFontScale * desiredScale;
+		ImGui::PushFont(uiFont);
+
+		const float padX = std::round(11.0f * sc);
+		const float padY = std::round(6.0f * sc);
+		const float btnPadX = std::round(9.0f * sc);
+		const float btnPadY = std::max(2.0f, std::round(2.5f * sc));
+		const float gap = std::round(8.0f * sc);
+		const std::string statusText = !s4.roomWatchOfferLabel.empty()
+			? s4.roomWatchOfferLabel
+			: (s4.roomWatchOfferDisabled
+				? std::string("Match in progress (Spectating off)")
+				: (s4.roomWatchOfferReady
+					? std::string("Match in progress")
+					: std::string("Match in progress - Connecting...")));
+		const char* watchBtnLabel = "Watch Match (Y)";
+		const float statusW = std::ceil(ImGui::CalcTextSize(statusText.c_str()).x);
+		const float btnW = s4.roomWatchOfferReady
+			? (std::ceil(ImGui::CalcTextSize(watchBtnLabel).x) + 2.0f * btnPadX)
+			: 0.0f;
+		const float totalW = 2.0f * padX + statusW + (s4.roomWatchOfferReady ? (gap + btnW) : 0.0f);
+		const float rowH = std::max(1.0f, ImGui::GetFontSize()) + 2.0f * btnPadY;
+		const float pillH = rowH + 2.0f * padY;
+
+		const auto bounds = Smash4SpectateOverlay::ComputeTopRightPillBounds(
+			{ v.gx, v.gy, v.gw, v.gh, sc }, totalW, pillH);
+
+		ImGui::SetNextWindowPos(ImVec2(bounds.x0, bounds.y0), ImGuiCond_Always);
+		ImGui::SetNextWindowSize(ImVec2(bounds.x1 - bounds.x0, bounds.y1 - bounds.y0), ImGuiCond_Always);
+		ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(14.0f / 255.0f, 16.0f / 255.0f, 22.0f / 255.0f, 0.90f));
+		ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.16f));
+		ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(242.0f / 255.0f, 244.0f / 255.0f, 248.0f / 255.0f, 1.0f));
+		ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(42.0f / 255.0f, 46.0f / 255.0f, 56.0f / 255.0f, 0.94f));
+		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(64.0f / 255.0f, 70.0f / 255.0f, 84.0f / 255.0f, 0.98f));
+		ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(78.0f / 255.0f, 84.0f / 255.0f, 100.0f / 255.0f, 1.0f));
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1.0f, 1.0f));
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+		ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, std::round(6.0f * sc));
+		ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, std::round(4.0f * sc));
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padX, padY));
+		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(btnPadX, btnPadY));
+		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap, 0.0f));
+
+		constexpr ImGuiWindowFlags kFlags =
+			ImGuiWindowFlags_NoTitleBar |
+			ImGuiWindowFlags_NoResize |
+			ImGuiWindowFlags_NoMove |
+			ImGuiWindowFlags_NoScrollbar |
+			ImGuiWindowFlags_NoScrollWithMouse |
+			ImGuiWindowFlags_NoCollapse |
+			ImGuiWindowFlags_NoSavedSettings |
+			ImGuiWindowFlags_NoFocusOnAppearing |
+			ImGuiWindowFlags_NoNav;
+
+		if (ImGui::Begin("##4GloryRoomWatchOfferPill", nullptr, kFlags))
+		{
+			const float frameH = ImGui::GetFrameHeight();
+			ImGui::AlignTextToFramePadding();
+			ImGui::PushStyleColor(
+				ImGuiCol_Text,
+				s4.roomWatchOfferDisabled
+					? ImVec4(188.0f / 255.0f, 194.0f / 255.0f, 208.0f / 255.0f, 1.0f)
+					: ImVec4(242.0f / 255.0f, 244.0f / 255.0f, 248.0f / 255.0f, 1.0f));
+			ImGui::TextUnformatted(statusText.c_str());
+			ImGui::PopStyleColor();
+
+			if (s4.roomWatchOfferReady)
+			{
+				ImGui::SameLine(0.0f, gap);
+				ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(pal.accentGold));
+				ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(245.0f / 255.0f, 198.0f / 255.0f, 92.0f / 255.0f, 0.42f));
+				if (ImGui::Button(watchBtnLabel, ImVec2(btnW, frameH)))
+					(void)Smash4Online::StartRoomWatch();
+				ImGui::PopStyleColor(2);
+			}
+		}
+		ImGui::End();
+		ImGui::PopStyleVar(8);
+		ImGui::PopStyleColor(6);
+		ImGui::PopFont();
+		uiFont->Scale = savedFontScale;
+	}
+
+	// Smash 4 Wii U native-style 8P Room Bench Strip rendered cleanly along the bottom CSS edge.
+	// Hidden automatically in live gameplay, RoomWatch, modals, and plain 1v1/2v2/4P Manual rooms.
+	// Uses Smash 4 Pass 3 geometry (+20 deg single shared slash on mode header, semicircular stadium
+	// chips, crisp #0A0B0E ink outline, zero colored side-tab bars).
+	void RenderRoomBenchStrip(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	{
+		const bool inMatchOrWatch = (s4.state == Smash4Online::State::InMatchRollback) || s4.roomWatchActive;
+		const bool modalOrChatOpen = (s4.codePrompt != Smash4Online::CodePromptKind::None) || s4.quickChatOpen;
+		const auto lay = Smash4Online::ComputeRoomBenchStripLayout(
+			s4.onOnlineCss,
+			s4.inRoomMode,
+			s4.roomSnapshot.inRoom,
+			inMatchOrWatch,
+			modalOrChatOpen,
+			s4.roomRotationPolicy,
+			s4.roomBenchEntries.size(),
+			s4.cssChromePlan.mode,
+			v.gx, v.gy, v.gw, v.gh, v.sc);
+		if (!lay.visible)
+			return;
+
+		const auto& pal = Pal();
+		const ImU32 frameBlack = IM_COL32(10, 11, 14, 255);
+		const ImU32 barBg = IM_COL32(16, 20, 29, 232);
+		const ImU32 topBevel = IM_COL32(255, 255, 255, 42);
+		const float bx0 = std::round(lay.barX0);
+		const float by0 = std::round(lay.barY0);
+		const float bx1 = std::round(lay.barX1);
+		const float by1 = std::round(lay.barY1);
+		const float bh = std::max(20.0f, by1 - by0);
+		const float borderW = std::max(1.5f, 1.8f * v.sc);
+
+		// Grounded dark horizontal bar with thick Smash 4 black ink outline and crisp top bevel.
+		v.dl->AddRectFilled(ImVec2(bx0, by0), ImVec2(bx1, by1), barBg, 2.0f * v.sc);
+		v.dl->AddLine(ImVec2(bx0 + 1.0f, by0 + 1.0f), ImVec2(bx1 - 1.0f, by0 + 1.0f), topBevel, 1.0f);
+		v.dl->AddRect(ImVec2(bx0, by0), ImVec2(bx1, by1), frameBlack, 2.0f * v.sc, 0, borderW);
+
+		// Left-anchored mode header with Smash 4's +20 deg right slash.
+		std::string modeTxt = Smash4Online::BuildRoomRotationModeShortLabel(s4.roomRotationPolicy);
+		if (s4.roomRotationPolicy == 1u && s4.roomMaxWinStreak > 0u)
+			modeTxt += " (" + std::to_string(s4.roomMaxWinStreak) + "W)";
+		const float slashDx = std::round(bh * 0.36397f);
+		const float modeSz = std::clamp(bh * 0.44f, 11.0f, v.tinySz * 0.96f);
+		ImFont* const modeFont = v.pickFolk(modeSz);
+		const ImVec2 modePx = modeFont->CalcTextSizeA(modeSz, FLT_MAX, 0.0f, modeTxt.c_str());
+		const float tagW = std::clamp(modePx.x + slashDx + 22.0f * v.sc, lay.modeTagW * 0.72f, lay.modeTagW * 1.25f);
+		ImVec2 tagPoly[4] = {
+			ImVec2(bx0, by0),
+			ImVec2(bx0 + tagW, by0),
+			ImVec2(bx0 + tagW - slashDx, by1),
+			ImVec2(bx0, by1),
+		};
+		v.dl->AddConvexPolyFilled(tagPoly, 4, IM_COL32(28, 35, 50, 248));
+		v.dl->AddLine(tagPoly[1], tagPoly[2], frameBlack, borderW);
+		AddShadowText(v.dl, modeFont, modeSz,
+			ImVec2(std::round(bx0 + 10.0f * v.sc), std::round(by0 + (bh - modePx.y) * 0.5f)),
+			(s4.roomRotationPolicy != 0u) ? pal.accentGold : pal.textPrimary, modeTxt.c_str());
+
+		float cursorX = bx0 + tagW + 8.0f * v.sc;
+		const float rightLimit = bx1 - 10.0f * v.sc;
+		const float chipH = std::max(16.0f, bh - 6.0f * v.sc);
+		const float chipY0 = std::round(by0 + (bh - chipH) * 0.5f);
+		const float chipRad = chipH * 0.5f;
+		const float chipGap = 7.0f * v.sc;
+		const float txtSz = std::clamp(chipH * 0.56f, 10.5f, v.tinySz * 0.92f);
+		ImFont* const chipFont = v.pickGothic(txtSz);
+
+		// Optional active champion streak callout when Winner Stays has an active >= 2W streak.
+		if (s4.roomRotationPolicy == 1u && s4.roomWinStreakCount >= 2u && !s4.roomWinStreakHolderName.empty())
+		{
+			std::string streakLabel = s4.roomWinStreakHolderName + " " + std::to_string(s4.roomWinStreakCount) + "W";
+			const ImVec2 spx = chipFont->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, streakLabel.c_str());
+			const float sw = std::round(spx.x + 16.0f * v.sc);
+			if (cursorX + sw < rightLimit - 40.0f * v.sc)
+			{
+				v.dl->AddRectFilled(ImVec2(cursorX, chipY0), ImVec2(cursorX + sw, chipY0 + chipH), IM_COL32(42, 34, 18, 232), chipRad);
+				v.dl->AddRect(ImVec2(cursorX, chipY0), ImVec2(cursorX + sw, chipY0 + chipH), pal.accentGold, chipRad, 0, 1.2f);
+				AddShadowText(v.dl, chipFont, txtSz,
+					ImVec2(std::round(cursorX + 8.0f * v.sc), std::round(chipY0 + (chipH - spx.y) * 0.5f)),
+					pal.accentGold, streakLabel.c_str());
+				cursorX += sw + chipGap;
+			}
+		}
+
+		if (s4.roomBenchEntries.empty())
+		{
+			const char* emptyHint = "No players waiting on bench";
+			const ImVec2 epx = chipFont->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, emptyHint);
+			v.dl->AddText(chipFont, txtSz,
+				ImVec2(std::round(cursorX + 4.0f * v.sc), std::round(by0 + (bh - epx.y) * 0.5f)),
+				pal.textSecondary, emptyHint);
+			return;
+		}
+
+		size_t drawn = 0u;
+		for (size_t i = 0; i < s4.roomBenchEntries.size() && drawn < lay.maxVisibleChips; ++i)
+		{
+			const auto& e = s4.roomBenchEntries[i];
+			std::string badge;
+			ImU32 badgeCol = pal.textSecondary;
+			ImU32 chipBorder = IM_COL32(255, 255, 255, 58);
+			ImU32 chipFill = IM_COL32(24, 29, 41, 224);
+			if (e.isUpNext)
+			{
+				badge = "UP NEXT";
+				badgeCol = pal.accentGold;
+				chipBorder = pal.accentGold;
+				chipFill = IM_COL32(36, 33, 24, 236);
+			}
+			else if (e.queuePosition > 1u)
+			{
+				badge = "#" + std::to_string(e.queuePosition);
+				badgeCol = IM_COL32(204, 214, 232, 255);
+			}
+			else if (e.watching)
+			{
+				badge = "WATCHING";
+				badgeCol = IM_COL32(150, 206, 255, 255);
+			}
+			else
+			{
+				badge = "SIT OUT";
+				badgeCol = pal.textSecondary;
+			}
+			if (e.isLocal)
+				chipBorder = IM_COL32(255, 255, 255, 225);
+
+			std::string namePart = e.displayName;
+			if (e.watching && e.queuePosition > 0u)
+				namePart += " (WATCH)";
+			const std::string fullPrefix = badge + " ";
+			const ImVec2 bpx = chipFont->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, fullPrefix.c_str());
+			const ImVec2 npx = chipFont->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, namePart.c_str());
+			const float maxChipW = std::clamp(196.0f * v.sc, 120.0f, 340.0f);
+			const float chipW = std::min(maxChipW, std::round(bpx.x + npx.x + 18.0f * v.sc));
+			const bool needOverflowReserve = (i + 1u < s4.roomBenchEntries.size());
+			const float reserveW = needOverflowReserve ? (48.0f * v.sc) : 0.0f;
+			if (cursorX + chipW + reserveW > rightLimit && drawn > 0u)
+				break;
+
+			v.dl->AddRectFilled(ImVec2(cursorX, chipY0), ImVec2(cursorX + chipW, chipY0 + chipH), chipFill, chipRad);
+			v.dl->AddRect(ImVec2(cursorX, chipY0), ImVec2(cursorX + chipW, chipY0 + chipH), chipBorder, chipRad, 0, e.isLocal ? 1.6f : 1.1f);
+			v.dl->PushClipRect(ImVec2(cursorX + 6.0f * v.sc, chipY0), ImVec2(cursorX + chipW - 6.0f * v.sc, chipY0 + chipH), true);
+			const float ty = std::round(chipY0 + (chipH - bpx.y) * 0.5f);
+			const float tx = std::round(cursorX + 9.0f * v.sc);
+			AddShadowText(v.dl, chipFont, txtSz, ImVec2(tx, ty), badgeCol, fullPrefix.c_str());
+			AddShadowText(v.dl, chipFont, txtSz, ImVec2(tx + bpx.x, ty), pal.textPrimary, namePart.c_str());
+			v.dl->PopClipRect();
+
+			cursorX += chipW + chipGap;
+			++drawn;
+		}
+
+		const size_t remaining = (s4.roomBenchEntries.size() > drawn) ? (s4.roomBenchEntries.size() - drawn) : 0u;
+		if (remaining > 0u && cursorX + 36.0f * v.sc <= rightLimit)
+		{
+			const std::string moreTxt = "+" + std::to_string(remaining);
+			const ImVec2 mpx = chipFont->CalcTextSizeA(txtSz, FLT_MAX, 0.0f, moreTxt.c_str());
+			const float mw = std::round(mpx.x + 14.0f * v.sc);
+			v.dl->AddRectFilled(ImVec2(cursorX, chipY0), ImVec2(cursorX + mw, chipY0 + chipH), IM_COL32(28, 34, 48, 228), chipRad);
+			v.dl->AddRect(ImVec2(cursorX, chipY0), ImVec2(cursorX + mw, chipY0 + chipH), IM_COL32(255, 255, 255, 76), chipRad, 0, 1.0f);
+			AddShadowText(v.dl, chipFont, txtSz,
+				ImVec2(std::round(cursorX + 7.0f * v.sc), std::round(chipY0 + (chipH - mpx.y) * 0.5f)),
+				pal.textPrimary, moreTxt.c_str());
+		}
+	}
+
 	void RenderRoomKickBar(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
 	{
 		if (!s4.onOnlineCss || !s4.inRoomMode)
@@ -2329,31 +2604,28 @@ namespace
 	// - Open: Card-bound 4-row Smash 4 picker strictly inside the portrait frame (keeping top P1
 	//   badge and bottom Tag bar anchored), showing directional B symbols, bold Folk 1/2/3 digits,
 	//   and all 36 retail Smash 4 Wii U English move names with gold selection frame + < > arrows.
-	void RenderCssMiiSpecialsPill(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	void RenderCssMiiSpecialsCard(const ViewportCtx& v,
+	                              const Smash4Online::CssMiiSpecialsLayout& layout,
+	                              bool readOnly,
+	                              bool pickerOpen,
+	                              bool handHoveredBadge,
+	                              bool allowMouse,
+	                              bool allowOutsideClickClose,
+	                              uint8_t miiClass,
+	                              const std::array<uint8_t, 4>& specials,
+	                              uint8_t focusedRowIn,
+	                              int offlineSlotIdx,
+	                              bool& prevMouseHoveredBadge)
 	{
-		static bool s_prevMouseHoveredBadge = false;
+		auto enqueueEvent = [offlineSlotIdx](Smash4Online::CssMiiSpecialsUiEventKind kind,
+		                                     uint8_t rowIdx = 0u,
+		                                     int delta = 0) noexcept {
+			if (offlineSlotIdx >= 0)
+				(void)Smash4Online::EnqueueOfflineCssMiiSpecialsUiEvent(offlineSlotIdx, kind, rowIdx, delta);
+			else
+				(void)Smash4Online::EnqueueCssMiiSpecialsUiEvent(kind, rowIdx, delta);
+		};
 
-		if (!s4.cssMiiSpecialsVisible || !s4.onOnlineCss || !s4.cssSceneVisible ||
-		    s4.codePrompt != Smash4Online::CodePromptKind::None || s4.bootJoinCurtainAlpha > 0.05f)
-		{
-			s_prevMouseHoveredBadge = false;
-			return;
-		}
-
-		const auto layout = Smash4Online::ComputeCssMiiSpecialsLayout(
-			s4.inRoomMode,
-			s4.cssMiiSpecialsPanelSlot,
-			v.gx,
-			v.gy,
-			v.gw,
-			v.gh,
-			v.sc,
-			s4.cssMiiSpecialsHasTeamFlag);
-
-		const bool readOnly = s4.cssMiiSpecialsReadOnly;
-		const bool pickerOpen = !readOnly && s4.cssMiiSpecialsPickerOpen;
-		const bool allowMouse = !readOnly && !s4.quickChatOpen && !s4.roomBarFocused &&
-			!ForGloryOnline::OnlineChatUi::IsTyping();
 		const ImVec2 mp = ImGui::GetMousePos();
 		const ImU32 kInkBlack = IM_COL32(10, 11, 14, 255);
 		const ImU32 kSmashGold = IM_COL32(255, 206, 57, 255);
@@ -2362,7 +2634,7 @@ namespace
 		char codeStr[5] = {};
 		for (int i = 0; i < 4; ++i)
 		{
-			const uint8_t d = static_cast<uint8_t>(std::min<uint8_t>(s4.cssMiiSpecials[static_cast<size_t>(i)], 2u) + 1u);
+			const uint8_t d = static_cast<uint8_t>(std::min<uint8_t>(specials[static_cast<size_t>(i)], 2u) + 1u);
 			codeStr[i] = static_cast<char>('0' + d);
 		}
 		codeStr[4] = '\0';
@@ -2374,18 +2646,18 @@ namespace
 			? layout.badgeLockedRect
 			: (pickerOpen ? layout.openBadgeRect : layout.badgeRect);
 		const bool badgeHoveredByMouse = allowMouse && baseBadge.Contains(mp.x, mp.y, 2.0f * v.sc);
-		if (!pickerOpen && allowMouse && badgeHoveredByMouse && !s_prevMouseHoveredBadge)
+		if (!pickerOpen && allowMouse && badgeHoveredByMouse && !prevMouseHoveredBadge)
 		{
-			(void)Smash4Online::EnqueueCssMiiSpecialsUiEvent(Smash4Online::CssMiiSpecialsUiEventKind::HoverTick);
+			enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::HoverTick);
 		}
-		s_prevMouseHoveredBadge = (!pickerOpen && allowMouse && badgeHoveredByMouse);
+		prevMouseHoveredBadge = (!pickerOpen && allowMouse && badgeHoveredByMouse);
 
 		if (allowMouse && badgeHoveredByMouse && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
 		{
-			(void)Smash4Online::EnqueueCssMiiSpecialsUiEvent(Smash4Online::CssMiiSpecialsUiEventKind::ToggleOpen);
+			enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::ToggleOpen);
 		}
 
-		const bool badgeHovered = !readOnly && (s4.cssMiiSpecialsBadgeHovered || badgeHoveredByMouse);
+		const bool badgeHovered = !readOnly && (handHoveredBadge || badgeHoveredByMouse);
 		const bool badgeActive = !readOnly && (badgeHovered || pickerOpen);
 		const float badgeScale = (badgeHovered && !pickerOpen) ? 1.06f : 1.0f;
 		const float bcx = (baseBadge.x0 + baseBadge.x1) * 0.5f;
@@ -2483,11 +2755,11 @@ namespace
 		const float pRad = std::round(7.0f * v.sc);
 
 		// Close cleanly when clicking outside both the picker frame and the header badge.
-		if (allowMouse &&
+		if (allowMouse && allowOutsideClickClose &&
 		    (ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsMouseClicked(ImGuiMouseButton_Right)) &&
 		    !pr.Contains(mp.x, mp.y) && !baseBadge.Contains(mp.x, mp.y, 2.0f * v.sc))
 		{
-			(void)Smash4Online::EnqueueCssMiiSpecialsUiEvent(Smash4Online::CssMiiSpecialsUiEventKind::Close);
+			enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::Close);
 		}
 
 		// Solid opaque Smash 4 card-flip container with bold #0A0B0E outline & subtle inner silver rim.
@@ -2502,7 +2774,7 @@ namespace
 			IM_COL32(224, 228, 238, 84), std::max(1.0f, pRad - 1.5f), 0, 1.0f);
 		v.dl->AddRect(ImVec2(px0, py0), ImVec2(px1, py1), kInkBlack, pRad, 0, std::max(2.4f, 2.8f * v.sc));
 
-		const uint8_t focusedRow = static_cast<uint8_t>(s4.cssMiiSpecialsFocusedSlot & 3u);
+		const uint8_t focusedRow = static_cast<uint8_t>(focusedRowIn & 3u);
 		const float rowDigSz = std::clamp(16.0f * v.sc, 12.0f, 38.0f);
 		const float baseNameSz = std::clamp(13.0f * v.sc, 10.5f, 32.0f);
 		ImFont* const rowDigFont = v.pickFolk(rowDigSz);
@@ -2528,13 +2800,13 @@ namespace
 				if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
 				{
 					if (leftHovered)
-						(void)Smash4Online::EnqueueCssMiiSpecialsUiEvent(Smash4Online::CssMiiSpecialsUiEventKind::CycleRow, r, -1);
+						enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::CycleRow, r, -1);
 					else
-						(void)Smash4Online::EnqueueCssMiiSpecialsUiEvent(Smash4Online::CssMiiSpecialsUiEventKind::CycleRow, r, +1);
+						enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::CycleRow, r, +1);
 				}
 				else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right))
 				{
-					(void)Smash4Online::EnqueueCssMiiSpecialsUiEvent(Smash4Online::CssMiiSpecialsUiEventKind::CycleRow, r, -1);
+					enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::CycleRow, r, -1);
 				}
 			}
 
@@ -2598,7 +2870,7 @@ namespace
 			}
 
 			// 2c. Bold Folk digit (1 / 2 / 3), optically ink-centered in a fixed column.
-			const uint8_t moveIdx = std::min<uint8_t>(s4.cssMiiSpecials[r], 2u);
+			const uint8_t moveIdx = std::min<uint8_t>(specials[r], 2u);
 			const char digCh = static_cast<char>('1' + moveIdx);
 			char digBuf[2] = { digCh, '\0' };
 			const ImVec2 dsz = rowDigFont->CalcTextSizeA(rowDigSz, FLT_MAX, 0.0f, digBuf);
@@ -2610,7 +2882,7 @@ namespace
 			AddShadowText(v.dl, rowDigFont, rowDigSz, ImVec2(dx, dy), digCol, digBuf, nullptr, 230);
 
 			// 2d. Authentic retail Smash 4 Wii U move name in clean Gothic (auto-fit width, zero clipping).
-			const char* moveName = Smash4Online::CssMiiSpecialMoveName(s4.cssMiiSpecialsClass, r, moveIdx);
+			const char* moveName = Smash4Online::CssMiiSpecialMoveName(miiClass, r, moveIdx);
 			const float nameX0 = std::round(digColX0 + digColW + 4.0f * v.sc);
 			const float nameX1 = std::round(rl.rightArrowRect.x0 - 2.0f * v.sc);
 			const float availNameW = std::max(40.0f * v.sc, nameX1 - nameX0);
@@ -2631,6 +2903,96 @@ namespace
 				ImVec2(nameX0, std::round(rCy - nsz.y * 0.5f)),
 				nameCol, moveName, nullptr, 225);
 			v.dl->PopClipRect();
+		}
+	}
+
+	void RenderCssMiiSpecialsPill(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	{
+		static bool s_prevMouseHoveredBadge = false;
+		static std::array<bool, 4> s_prevOfflineMouseHovered{};
+
+		if (s4.onOnlineCss)
+		{
+			s_prevOfflineMouseHovered.fill(false);
+			if (!s4.cssMiiSpecialsVisible || !s4.cssSceneVisible ||
+			    s4.codePrompt != Smash4Online::CodePromptKind::None || s4.bootJoinCurtainAlpha > 0.05f)
+			{
+				s_prevMouseHoveredBadge = false;
+				return;
+			}
+			const auto layout = Smash4Online::ComputeCssMiiSpecialsLayout(
+				s4.inRoomMode,
+				s4.cssMiiSpecialsPanelSlot,
+				v.gx,
+				v.gy,
+				v.gw,
+				v.gh,
+				v.sc,
+				s4.cssMiiSpecialsHasTeamFlag);
+			const bool readOnly = s4.cssMiiSpecialsReadOnly;
+			const bool pickerOpen = !readOnly && s4.cssMiiSpecialsPickerOpen;
+			const bool allowMouse = !readOnly && !s4.quickChatOpen && !s4.roomBarFocused &&
+				!ForGloryOnline::OnlineChatUi::IsTyping();
+			RenderCssMiiSpecialsCard(
+				v, layout, readOnly, pickerOpen, s4.cssMiiSpecialsBadgeHovered, allowMouse,
+				/*allowOutsideClickClose=*/true, s4.cssMiiSpecialsClass, s4.cssMiiSpecials,
+				s4.cssMiiSpecialsFocusedSlot, /*offlineSlotIdx=*/-1, s_prevMouseHoveredBadge);
+			return;
+		}
+
+		s_prevMouseHoveredBadge = false;
+		if (s4.offlineCssSceneKind == Smash4Online::OfflineCssSceneKind::None ||
+		    s4.codePrompt != Smash4Online::CodePromptKind::None ||
+		    s4.bootJoinCurtainAlpha > 0.05f)
+		{
+			s_prevOfflineMouseHovered.fill(false);
+			return;
+		}
+
+		const int maxSlots = Smash4Online::MaxOfflineMiiSpecialsSlots(s4.offlineCssSceneKind);
+		std::array<Smash4Online::CssMiiSpecialsLayout, 4> layouts{};
+		const ImVec2 mp = ImGui::GetMousePos();
+		bool mouseInsideAnyOfflineUi = false;
+		for (int s = 0; s < maxSlots; ++s)
+		{
+			const auto& slot = s4.offlineCssMiiSpecials[static_cast<size_t>(s)];
+			if (!slot.visible)
+			{
+				s_prevOfflineMouseHovered[static_cast<size_t>(s)] = false;
+				continue;
+			}
+			layouts[static_cast<size_t>(s)] = Smash4Online::ComputeOfflineCssMiiSpecialsLayout(
+				s4.offlineCssSceneKind,
+				slot.panelSlot,
+				v.gx, v.gy, v.gw, v.gh, v.sc,
+				s4.offlineCssMiiSpecialsHasTeamFlag,
+				slot.panelCenterNormX);
+			const auto& L = layouts[static_cast<size_t>(s)];
+			if (L.badgeRect.Contains(mp.x, mp.y, 2.0f * v.sc) ||
+			    (slot.pickerOpen && L.pickerRect.Contains(mp.x, mp.y)))
+			{
+				mouseInsideAnyOfflineUi = true;
+			}
+		}
+
+		const bool allowMouse = !ForGloryOnline::OnlineChatUi::IsTyping();
+		for (int s = 0; s < maxSlots; ++s)
+		{
+			const auto& slot = s4.offlineCssMiiSpecials[static_cast<size_t>(s)];
+			if (!slot.visible)
+				continue;
+			RenderCssMiiSpecialsCard(
+				v, layouts[static_cast<size_t>(s)],
+				/*readOnly=*/false,
+				slot.pickerOpen,
+				slot.badgeHovered,
+				allowMouse,
+				/*allowOutsideClickClose=*/!mouseInsideAnyOfflineUi,
+				slot.miiClass,
+				slot.specials,
+				slot.focusedSlot,
+				s,
+				s_prevOfflineMouseHovered[static_cast<size_t>(s)]);
 		}
 	}
 
@@ -2873,6 +3235,8 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	RenderRankedCharPickStatusStrip(v, s4);
 	RenderRoomRulesToast(v, s4);
 	RenderRoomKickBar(v, s4);
+	RenderRoomBenchStrip(v, s4);
+	RenderRoomWatchOfferPill(v, s4);
 	RenderPairedHoldZPrompt(v, s4);
 	RenderCssHoldZDisconnectHint(v, s4);
 

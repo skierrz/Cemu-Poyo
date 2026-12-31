@@ -43,7 +43,8 @@ namespace
 	constexpr size_t kMaxReasonBytes = 200u;
 	constexpr size_t kMaxHiddenFileBytes = 64u * 1024u;
 	constexpr size_t kMaxLines = 100u;
-	constexpr size_t kMaxMembers = 4u;
+	constexpr size_t kMaxMembers = 8u;
+	constexpr size_t kChatColorSlots = 4u;
 	constexpr size_t kMaxHidden = 500u;
 	constexpr size_t kMaxReportedMessages = 20u;
 	constexpr size_t kMaxPending = 8u;
@@ -645,6 +646,7 @@ std::string ChatClient::BuildHelloJson()
 	o["user"] = picojson::value(user);
 	o["appVersion"] = picojson::value(m_appVersion);
 	o["platform"] = picojson::value("win");
+	o["maxGroupMembers"] = picojson::value(static_cast<double>(kMaxMembers));
 	if (!m_identityHex.empty())
 		o["chatKey"] = picojson::value(m_identityHex);
 	return picojson::value(o).serialize();
@@ -953,7 +955,7 @@ int ChatClient::ColorOfLocked(std::string_view uid) const
 	for (size_t i = 0; i < m_members.size(); ++i)
 	{
 		if (m_members[i].uid == uid)
-			return static_cast<int>(i % kMaxMembers);
+			return static_cast<int>(i % kChatColorSlots);
 	}
 	return 0;
 }
@@ -1708,7 +1710,7 @@ BrawlOnlineCore::ChatViewSnapshot ChatClient::GetView(uint64_t knownSerial, bool
 		cm.isMe = (m.uid == m_you);
 		cm.hasKey = m.kx.has_value();
 		cm.hidden = m_hidden.contains(m.uid);
-		cm.color = static_cast<int>(i % kMaxMembers);
+		cm.color = static_cast<int>(i % kChatColorSlots);
 		snap.members.push_back(std::move(cm));
 	}
 	snap.recentLines.reserve(m_lines.size());

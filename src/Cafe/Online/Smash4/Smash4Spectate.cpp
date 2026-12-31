@@ -20,6 +20,7 @@
 #include <windows.h>
 #endif
 #if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+#include "Cafe/Online/ForGlory/CoreBackendRoomWatch.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #include "Cafe/Rollback/Rollback.h"
@@ -38,6 +39,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -58,6 +60,8 @@ namespace Smash4Spectate
 		constexpr size_t kMaxSmallJsonBytes = 512u * 1024u;
 		constexpr size_t kTailReadChunkBytes = 64u * 1024u;
 		constexpr size_t kMaxChatOutboxEntries = 64u;
+		constexpr size_t kMaxRoomWatchQueuedGames = 4u;
+		constexpr size_t kMaxRoomWatchBufferedBytesPerGame = 8u * 1024u * 1024u;
 
 		struct HostAudioMuteGuard
 		{
@@ -319,11 +323,23 @@ namespace Smash4Spectate
 			bool listNext = false;
 		};
 
+		struct RoomWatchGameBuffer
+		{
+			uint32_t gameNumber = 1u;
+			bool cut = false;
+			bool hasLastChunkSeq = false;
+			uint32_t lastChunkSeq = 0u;
+			bool hasEndChunk = false;
+			std::deque<std::vector<uint8_t>> chunks;
+			size_t bufferedBytes = 0u;
+		};
+
 		struct SpectateState
 		{
 			std::mutex mtx;
 			std::condition_variable bufferWaitCv;
 			bool enabled = false;
+			SpectateMode mode = SpectateMode::kNone;
 			fs::path commPath;
 			std::string runId;
 
@@ -331,6 +347,23 @@ namespace Smash4Spectate
 			bool hasComm = false;
 			uint64_t lastCommHash = 0u;
 			uint64_t lastCommPollMs = 0u;
+
+			// In-process RoomWatch stream state (zero disk files, bounded in-memory queues).
+			std::string roomWatchCode;
+			std::string roomWatchStreamId;
+			std::vector<RoomWatchGameBuffer> rwGames;
+			uint64_t rwBytesFed = 0ull;
+			bool rwStreamOver = false;
+			bool rwFatalError = false;
+			std::string rwErrorMessage;
+			bool rwExitPending = false;
+			std::string rwExitNotice;
+			bool rwHasLeftCss = false;
+			bool rwInRoom = true;
+			bool rwLocalSittingOut = true;
+			bool rwLocalWatching = true;
+			bool rwLocalInGame = false;
+			bool rwAnyPeerInGame = true;
 
 			size_t activeQueueIndex = 0u;
 			std::string activeFilePath;
@@ -395,11 +428,41 @@ namespace Smash4Spectate
 
 		SpectateState g_sp;
 		std::atomic<bool> g_enabledAtomic{ false };
+		std::atomic<uint8_t> g_modeAtomic{ static_cast<uint8_t>(SpectateMode::kNone) };
 		std::atomic<bool> g_activeMatchPlaybackAtomic{ false };
 		std::atomic<bool> g_muteAudioCatchupAtomic{ false };
 		std::atomic<bool> g_skipPresentCatchupAtomic{ false };
 		std::atomic<bool> g_shutdownRequestedAtomic{ false };
+		std::atomic<bool> g_roomWatchExitPendingAtomic{ false };
 		std::atomic<BufferingRepaintCallback> g_bufferingRepaintCb{ nullptr };
+		std::atomic<RoomWatchPumpCallback> g_roomWatchPumpCb{ nullptr };
+
+		bool IsRoomWatchLocked() noexcept
+		{
+			return g_sp.mode == SpectateMode::kInProcessRoomWatch;
+		}
+
+		void PumpRoomWatchStateUnlocked(std::unique_lock<std::mutex>& lk)
+		{
+			if (!IsRoomWatchLocked())
+				return;
+			const auto pumpCb = g_roomWatchPumpCb.load(std::memory_order_acquire);
+			if (!pumpCb)
+				return;
+			lk.unlock();
+			pumpCb();
+			lk.lock();
+		}
+
+		size_t ActiveQueueCountLocked() noexcept
+		{
+			return IsRoomWatchLocked() ? g_sp.rwGames.size() : g_sp.comm.queue.size();
+		}
+
+		bool IsStreamOverLocked() noexcept
+		{
+			return IsRoomWatchLocked() ? g_sp.rwStreamOver : g_sp.comm.streamOver;
+		}
 
 		void ApplyDecodedReplayStepLocked(const smash4_online::ReplayCursorStep& step) noexcept
 		{
@@ -444,9 +507,128 @@ namespace Smash4Spectate
 
 		bool IsCurrentQueueEntryCutLocked() noexcept
 		{
+			if (IsRoomWatchLocked())
+			{
+				if (g_sp.activeQueueIndex < g_sp.rwGames.size())
+					return g_sp.rwGames[g_sp.activeQueueIndex].cut;
+				return g_sp.rwStreamOver;
+			}
 			if (g_sp.activeQueueIndex < g_sp.comm.queue.size())
 				return g_sp.comm.queue[g_sp.activeQueueIndex].cut;
 			return g_sp.hasComm && g_sp.comm.streamOver;
+		}
+
+		void ApplyHostAudioMuteLocked(bool wantMutedStandalone,
+		                              bool isBuffering,
+		                              bool fastForwardCatchup,
+		                              bool gameFinished) noexcept
+		{
+			if (IsRoomWatchLocked())
+			{
+				g_hostAudioMute.SetMuted(ShouldMuteHostAudioForRoomWatchState(
+					g_sp.enabled,
+					g_sp.rwHasLeftCss,
+					g_sp.matchLaunchedForCurrentFile,
+					g_sp.matchSimStarted,
+					gameFinished,
+					g_sp.dlcStageStandby,
+					isBuffering,
+					fastForwardCatchup));
+			}
+			else
+			{
+				g_hostAudioMute.SetMuted(wantMutedStandalone);
+			}
+		}
+
+		void EvaluateAndArmRoomWatchExitLocked()
+		{
+			if (!IsRoomWatchLocked() || !g_sp.enabled || g_sp.rwExitPending)
+				return;
+			const auto st = g_sp.client.status();
+			const bool curCut = IsCurrentQueueEntryCutLocked();
+			const bool hasNext = (g_sp.activeQueueIndex + 1u) < g_sp.rwGames.size();
+			const bool gameFinished = IsCurrentSpectateGameFinished(
+				g_sp.matchLaunchedForCurrentFile,
+				st.phase,
+				curCut,
+				st.buffered_ahead_frames,
+				g_sp.baseSnapshotReady,
+				st.header_armed,
+				g_sp.rwStreamOver,
+				hasNext);
+			smash4_online::RoomWatchExitInputs ex{};
+			ex.active = g_sp.enabled;
+			ex.user_requested = g_sp.exitRequested;
+			ex.in_room = g_sp.rwInRoom;
+			ex.local_sitting_out = g_sp.rwLocalSittingOut;
+			ex.local_watching = g_sp.rwLocalWatching;
+			ex.local_in_game = g_sp.rwLocalInGame;
+			ex.any_peer_in_game = g_sp.rwAnyPeerInGame;
+			ex.stream_over = g_sp.rwStreamOver;
+			ex.has_next_queued_game = hasNext;
+			ex.game_finished = gameFinished;
+			ex.has_fatal_error = g_sp.rwFatalError || (st.phase == smash4_online::SpectatePlaybackPhase::kError && !hasNext);
+			ex.dlc_stage_standby = g_sp.dlcStageStandby;
+			ex.header_armed = st.header_armed;
+			ex.buffered_ahead_frames = st.buffered_ahead_frames;
+			const auto reason = smash4_online::evaluate_room_watch_exit_reason(ex);
+			if (reason == smash4_online::RoomWatchExitReason::kNone)
+				return;
+			g_sp.rwExitPending = true;
+			if (reason == smash4_online::RoomWatchExitReason::kStreamError)
+			{
+				g_sp.rwExitNotice = !g_sp.rwErrorMessage.empty()
+					? g_sp.rwErrorMessage
+					: (!st.error_message.empty() ? st.error_message : "Room Watch connection lost.");
+			}
+			else if (reason == smash4_online::RoomWatchExitReason::kStreamEnded ||
+			         reason == smash4_online::RoomWatchExitReason::kRoomReturnedToLobby)
+			{
+				g_sp.rwExitNotice.clear();
+			}
+			g_roomWatchExitPendingAtomic.store(true, std::memory_order_release);
+		}
+
+		void DrainRoomWatchChunksLocked()
+		{
+			if (!IsRoomWatchLocked() || g_sp.activeQueueIndex >= g_sp.rwGames.size())
+				return;
+			auto& buf = g_sp.rwGames[g_sp.activeQueueIndex];
+			size_t fedBytes = 0u;
+			while (!buf.chunks.empty() && fedBytes < 512u * 1024u)
+			{
+				std::vector<uint8_t> chunk = std::move(buf.chunks.front());
+				buf.chunks.pop_front();
+				const size_t sz = chunk.size();
+				buf.bufferedBytes = (buf.bufferedBytes >= sz) ? (buf.bufferedBytes - sz) : 0u;
+				if (sz == 0u)
+					continue;
+				g_sp.rwBytesFed += sz;
+				fedBytes += sz;
+				std::string err;
+				(void)g_sp.client.feed_bytes(chunk.data(), sz, &err);
+				if (!err.empty())
+				{
+					g_sp.rwFatalError = true;
+					g_sp.rwErrorMessage = err;
+					g_sp.statusDirty = true;
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+					cemuLog_log(LogType::Force, "[Smash4Spectate] RoomWatch stream decode error: {}", err);
+#endif
+					break;
+				}
+			}
+		}
+
+		void TailActiveSm4LiveLocked();
+
+		void TailOrDrainActiveStreamLocked()
+		{
+			if (IsRoomWatchLocked())
+				DrainRoomWatchChunksLocked();
+			else
+				TailActiveSm4LiveLocked();
 		}
 
 		const char* ComputeStatusStateStringLocked() noexcept
@@ -458,13 +640,13 @@ namespace Smash4Spectate
 			in.baseSnapshotReady = g_sp.baseSnapshotReady;
 			in.headerArmed = st.header_armed;
 			in.curCut = IsCurrentQueueEntryCutLocked();
-			in.hasNextQueued = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
-			in.streamOver = g_sp.comm.streamOver;
-			in.autoPlay = g_sp.comm.autoPlay;
-			in.closeOnEnd = g_sp.comm.closeOnEnd;
+			in.hasNextQueued = (g_sp.activeQueueIndex + 1u) < ActiveQueueCountLocked();
+			in.streamOver = IsStreamOverLocked();
+			in.autoPlay = !IsRoomWatchLocked() && g_sp.comm.autoPlay;
+			in.closeOnEnd = !IsRoomWatchLocked() && g_sp.comm.closeOnEnd;
 			in.forceCatchUp = g_sp.forceCatchUp && !g_sp.userDroppedCatchUp;
 			in.userDroppedCatchUp = g_sp.userDroppedCatchUp;
-			in.holdEndedFrame = (g_sp.comm.closeOnEnd || g_sp.comm.autoPlay) && !g_sp.endCountdown.expired;
+			in.holdEndedFrame = !IsRoomWatchLocked() && (g_sp.comm.closeOnEnd || g_sp.comm.autoPlay) && !g_sp.endCountdown.expired;
 			in.dlcStageStandby = g_sp.dlcStageStandby;
 			in.dlcStageColdBlocked = g_sp.dlcStageColdBlocked;
 			in.clientPhase = st.phase;
@@ -476,8 +658,10 @@ namespace Smash4Spectate
 		{
 			const uint64_t nowMs = SteadyNowMs();
 			const auto st = g_sp.client.status();
+			const bool isRw = IsRoomWatchLocked();
 			const bool curCut = IsCurrentQueueEntryCutLocked();
-			const bool hasNextQueued = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
+			const bool hasNextQueued = (g_sp.activeQueueIndex + 1u) < ActiveQueueCountLocked();
+			const bool streamOverNow = IsStreamOverLocked();
 			const bool drainingCutFile = g_sp.matchLaunchedForCurrentFile && curCut && st.buffered_ahead_frames > 0u;
 			const bool gameFinished = IsCurrentSpectateGameFinished(
 				g_sp.matchLaunchedForCurrentFile,
@@ -486,16 +670,18 @@ namespace Smash4Spectate
 				st.buffered_ahead_frames,
 				g_sp.baseSnapshotReady,
 				st.header_armed,
-				g_sp.comm.streamOver,
+				streamOverNow,
 				hasNextQueued);
 			const bool effectiveCatchingUp =
 				!g_sp.userDroppedCatchUp && (dec.fast_forward_catchup || g_sp.forceCatchUp);
 
 			g_sp.overlay.active = g_sp.enabled;
+			g_sp.overlay.isRoomWatch = isRw;
+			g_sp.overlay.roomCode = isRw ? g_sp.roomWatchCode : std::string{};
 			g_sp.overlay.currentFrame = st.cursor_frame;
 			g_sp.overlay.liveEdgeFrame = st.buffered_frames;
 			g_sp.overlay.gameNumber = (st.game_number > 0u) ? st.game_number : g_sp.activeGameNumber;
-			g_sp.overlay.viewers = std::max(g_sp.chat.viewers, g_sp.chat.spectatorsListCount);
+			g_sp.overlay.viewers = isRw ? 0u : std::max(g_sp.chat.viewers, g_sp.chat.spectatorsListCount);
 			g_sp.overlay.liveLagSeconds = dec.live_lag_seconds;
 			g_sp.overlay.catchingUp = effectiveCatchingUp;
 			g_sp.overlay.userDroppedCatchUp = g_sp.userDroppedCatchUp;
@@ -508,14 +694,16 @@ namespace Smash4Spectate
 						? dec.present_stride
 						: smash4_online::kSpectateCatchupPresentStride)
 				: 1u;
-			g_sp.overlay.closeOnEnd = g_sp.comm.closeOnEnd;
+			g_sp.overlay.closeOnEnd = !isRw && g_sp.comm.closeOnEnd;
 			g_sp.overlay.dlcStageStandby = g_sp.dlcStageStandby;
 			g_sp.overlay.dlcStandbyStageId = g_sp.dlcStandbyStageId;
-			g_sp.overlay.banner = g_sp.comm.banner;
-			g_sp.overlay.errorMessage = !g_sp.dlcColdBlockError.empty() ? g_sp.dlcColdBlockError : st.error_message;
+			g_sp.overlay.banner = isRw ? std::string{} : g_sp.comm.banner;
+			g_sp.overlay.errorMessage = !g_sp.rwErrorMessage.empty()
+				? g_sp.rwErrorMessage
+				: (!g_sp.dlcColdBlockError.empty() ? g_sp.dlcColdBlockError : st.error_message);
 
 			const bool wasBehindLive = (g_sp.overlay.phase == UiPillPhase::kBehindLive);
-			if (g_sp.dlcStageColdBlocked || st.phase == smash4_online::SpectatePlaybackPhase::kError)
+			if (g_sp.dlcStageColdBlocked || g_sp.rwFatalError || st.phase == smash4_online::SpectatePlaybackPhase::kError)
 			{
 				g_sp.overlay.phase = UiPillPhase::kError;
 				if (g_sp.dlcStageColdBlocked)
@@ -523,14 +711,14 @@ namespace Smash4Spectate
 			}
 			else if (g_sp.dlcStageStandby)
 			{
-				g_sp.overlay.muteAudio = true;
-				g_sp.overlay.phase = (g_sp.comm.streamOver && !hasNextQueued)
+				g_sp.overlay.muteAudio = !isRw || g_sp.rwHasLeftCss;
+				g_sp.overlay.phase = (streamOverNow && !hasNextQueued)
 					? UiPillPhase::kEnded
 					: UiPillPhase::kDlcStageStandby;
 			}
 			else if (gameFinished)
 			{
-				g_sp.overlay.phase = (g_sp.comm.streamOver && !hasNextQueued)
+				g_sp.overlay.phase = (streamOverNow && !hasNextQueued)
 					? UiPillPhase::kEnded
 					: UiPillPhase::kBetweenGames;
 			}
@@ -558,12 +746,13 @@ namespace Smash4Spectate
 				g_sp.overlay.phase = UiPillPhase::kLive;
 			}
 
-			// 1. 5-second cancellable end countdown (closeOnEnd or autoPlay) while holding final frame.
+			// 1. 5-second cancellable end countdown (standalone --spectate closeOnEnd/autoPlay only).
 			const bool countdownEligible =
-				(gameFinished || g_sp.dlcStageStandby) && g_sp.comm.streamOver && !hasNextQueued &&
+				!isRw &&
+				(gameFinished || g_sp.dlcStageStandby) && streamOverNow && !hasNextQueued &&
 				(g_sp.comm.closeOnEnd || g_sp.comm.autoPlay) && !g_sp.exitRequested;
 			const bool wasExpired = g_sp.endCountdown.expired;
-			const bool expiredNow = AdvanceEndCountdown(g_sp.endCountdown, countdownEligible, g_sp.comm.autoPlay, nowMs);
+			const bool expiredNow = AdvanceEndCountdown(g_sp.endCountdown, countdownEligible, !isRw && g_sp.comm.autoPlay, nowMs);
 			if (expiredNow && !wasExpired)
 				g_sp.statusDirty = true;
 			g_sp.overlay.endCountdownActive = g_sp.endCountdown.active;
@@ -577,7 +766,7 @@ namespace Smash4Spectate
 			const bool isWaitingForData = ShouldCountWaitingForBusyExplainer(
 				gameFinished,
 				curCut,
-				g_sp.comm.streamOver,
+				streamOverNow,
 				g_sp.baseSnapshotReady,
 				g_sp.matchLaunchedForCurrentFile,
 				st.header_armed,
@@ -586,7 +775,7 @@ namespace Smash4Spectate
 				g_sp.waitingExplainer,
 				isWaitingForData,
 				nowMs,
-				g_sp.activeFileOffset,
+				isRw ? g_sp.rwBytesFed : g_sp.activeFileOffset,
 				st.buffered_frames);
 			g_sp.overlay.showBusyConnectionExplainer = g_sp.waitingExplainer.showBusyExplainer;
 			g_sp.overlay.waitingSeconds = g_sp.waitingExplainer.waitingSeconds;
@@ -878,6 +1067,38 @@ namespace Smash4Spectate
 		bool AdvanceToNextQueuedGameIfReadyLocked(bool& outNeedDisengage)
 		{
 			outNeedDisengage = false;
+			if (IsRoomWatchLocked())
+			{
+				if ((g_sp.activeQueueIndex + 1u) >= g_sp.rwGames.size())
+					return false;
+				const auto st = g_sp.client.status();
+				const bool curCut = g_sp.rwGames[g_sp.activeQueueIndex].cut;
+				const bool finishedCurrent =
+					g_sp.dlcStageStandby ||
+					IsCurrentSpectateGameFinished(
+						g_sp.matchLaunchedForCurrentFile,
+						st.phase,
+						curCut,
+						st.buffered_ahead_frames,
+						g_sp.baseSnapshotReady,
+						st.header_armed,
+						g_sp.rwStreamOver,
+						/*hasNextQueued=*/true) ||
+					(st.phase == smash4_online::SpectatePlaybackPhase::kError);
+				if (!finishedCurrent)
+					return false;
+				const size_t nextIdx = g_sp.activeQueueIndex + 1u;
+				const uint32_t nextGame = std::max<uint32_t>(g_sp.activeGameNumber + 1u, g_sp.rwGames[nextIdx].gameNumber);
+				const bool wasRunning = g_sp.matchLaunchedForCurrentFile;
+				ResetClientForFileLocked({}, nextIdx, nextGame);
+				if (wasRunning)
+					outNeedDisengage = true;
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+				cemuLog_log(LogType::Force, "[Smash4Spectate] RoomWatch seamless set transition -> game {} (no process restart)",
+					nextGame);
+#endif
+				return true;
+			}
 			if (!g_sp.hasComm || (g_sp.activeQueueIndex + 1u) >= g_sp.comm.queue.size())
 				return false;
 			const auto st = g_sp.client.status();
@@ -927,37 +1148,55 @@ namespace Smash4Spectate
 				       g_sp.enabled &&
 				       !inOutNeedDisengage &&
 				       !g_sp.exitRequested &&
+				       !g_sp.rwExitPending &&
 				       !g_sp.closeTriggered &&
 				       !g_shutdownRequestedAtomic.load(std::memory_order_acquire))
 				{
-					const bool curCutNow = (g_sp.activeQueueIndex < g_sp.comm.queue.size()) &&
-					                       g_sp.comm.queue[g_sp.activeQueueIndex].cut;
-					const bool hasNext = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
-					if (curCutNow || (g_sp.comm.streamOver && !hasNext))
+					const bool curCutNow = IsCurrentQueueEntryCutLocked();
+					const bool hasNext = (g_sp.activeQueueIndex + 1u) < ActiveQueueCountLocked();
+					if (curCutNow || (IsStreamOverLocked() && !hasNext) || g_sp.rwFatalError ||
+					    (IsRoomWatchLocked() && !g_sp.rwInRoom))
 						break;
 					didBufferWait = true;
-					g_hostAudioMute.SetMuted(true);
+					ApplyHostAudioMuteLocked(true, /*isBuffering=*/true, /*fastForwardCatchup=*/false, /*gameFinished=*/false);
 					g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
 					UpdateOverlaySnapshotLocked(outDec);
 					WriteStatusJsonLocked(true);
 					if (const auto repaintCb = g_bufferingRepaintCb.load(std::memory_order_acquire))
 						repaintCb();
 					g_sp.bufferWaitCv.wait_for(lk, std::chrono::milliseconds(16), []() {
-						return !g_sp.enabled || g_sp.exitRequested || g_sp.closeTriggered ||
+						return !g_sp.enabled || g_sp.exitRequested || g_sp.rwExitPending || g_sp.closeTriggered ||
+						       g_sp.rwFatalError || g_sp.rwStreamOver ||
+						       (IsRoomWatchLocked() && (!g_sp.rwInRoom || !g_sp.rwAnyPeerInGame)) ||
+						       (IsRoomWatchLocked() && g_sp.activeQueueIndex < g_sp.rwGames.size() &&
+						        !g_sp.rwGames[g_sp.activeQueueIndex].chunks.empty()) ||
 						       g_shutdownRequestedAtomic.load(std::memory_order_acquire);
 					});
-					if (!g_sp.enabled || g_sp.exitRequested || g_sp.closeTriggered ||
+					PumpRoomWatchStateUnlocked(lk);
+					if (!g_sp.enabled || g_sp.exitRequested || g_sp.rwExitPending || g_sp.closeTriggered ||
+					    g_sp.rwFatalError || (IsRoomWatchLocked() && !g_sp.rwInRoom) ||
 					    g_shutdownRequestedAtomic.load(std::memory_order_acquire))
 						break;
-					bool dummyD = false;
-					(void)PollCommJsonLocked(true, dummyD);
-					if (dummyD)
+					if (IsRoomWatchLocked() && !g_sp.rwAnyPeerInGame)
 					{
-						inOutNeedDisengage = true;
+						if (g_sp.activeQueueIndex < g_sp.rwGames.size())
+							g_sp.rwGames[g_sp.activeQueueIndex].cut = true;
+						EvaluateAndArmRoomWatchExitLocked();
 						break;
 					}
-					TailActiveSm4LiveLocked();
-					PollChatFilesLocked(false);
+					if (!IsRoomWatchLocked())
+					{
+						bool dummyD = false;
+						(void)PollCommJsonLocked(true, dummyD);
+						if (dummyD)
+						{
+							inOutNeedDisengage = true;
+							break;
+						}
+					}
+					TailOrDrainActiveStreamLocked();
+					if (!IsRoomWatchLocked())
+						PollChatFilesLocked(false);
 					bool nextD = false;
 					if (AdvanceToNextQueuedGameIfReadyLocked(nextD))
 					{
@@ -974,7 +1213,8 @@ namespace Smash4Spectate
 				auto shouldFreezeFinalFrameNow = [&]() -> bool {
 					const auto stNow = g_sp.client.status();
 					const bool curCutNow = IsCurrentQueueEntryCutLocked();
-					const bool hasNext = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
+					const bool hasNext = (g_sp.activeQueueIndex + 1u) < ActiveQueueCountLocked();
+					const bool streamOverNow = IsStreamOverLocked();
 					const bool finishedNow = IsCurrentSpectateGameFinished(
 						g_sp.matchLaunchedForCurrentFile,
 						stNow.phase,
@@ -982,8 +1222,18 @@ namespace Smash4Spectate
 						stNow.buffered_ahead_frames,
 						g_sp.baseSnapshotReady,
 						stNow.header_armed,
-						g_sp.comm.streamOver,
+						streamOverNow,
 						hasNext);
+					if (IsRoomWatchLocked())
+					{
+						// In RoomWatch: release immediately to ExitRoomWatchToCss once stream ends
+						// or room returns to lobby/kicks us; hold ONLY between Bo3 games while active!
+						if (!finishedNow || hasNext || g_sp.exitRequested || g_sp.rwExitPending ||
+						    g_sp.rwFatalError || streamOverNow || !g_sp.rwInRoom || !g_sp.rwAnyPeerInGame ||
+						    g_shutdownRequestedAtomic.load(std::memory_order_acquire))
+							return false;
+						return true;
+					}
 					return ShouldFreezeGuestSimAtGameEnd(
 						finishedNow,
 						hasNext,
@@ -999,7 +1249,7 @@ namespace Smash4Spectate
 				while (g_sp.enabled && !inOutNeedDisengage && shouldFreezeFinalFrameNow())
 				{
 					didBufferWait = true;
-					g_hostAudioMute.SetMuted(true);
+					ApplyHostAudioMuteLocked(true, /*isBuffering=*/false, /*fastForwardCatchup=*/false, /*gameFinished=*/true);
 					g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
 					UpdateOverlaySnapshotLocked(outDec);
 					WriteStatusJsonLocked(g_sp.statusDirty);
@@ -1009,22 +1259,36 @@ namespace Smash4Spectate
 						repaintCb();
 					const bool cancelledBeforeWait = g_sp.endCountdown.cancelled;
 					g_sp.bufferWaitCv.wait_for(lk, std::chrono::milliseconds(16), [&]() {
-						return !g_sp.enabled || g_sp.exitRequested || g_sp.closeTriggered ||
+						return !g_sp.enabled || g_sp.exitRequested || g_sp.rwExitPending || g_sp.closeTriggered ||
+						       g_sp.rwStreamOver || g_sp.rwFatalError ||
+						       (IsRoomWatchLocked() && (!g_sp.rwInRoom || !g_sp.rwAnyPeerInGame ||
+						                                (g_sp.activeQueueIndex + 1u) < g_sp.rwGames.size())) ||
 						       g_shutdownRequestedAtomic.load(std::memory_order_acquire) ||
 						       g_sp.endCountdown.cancelled != cancelledBeforeWait;
 					});
-					if (!g_sp.enabled || g_sp.exitRequested || g_sp.closeTriggered ||
+					PumpRoomWatchStateUnlocked(lk);
+					if (!g_sp.enabled || g_sp.exitRequested || g_sp.rwExitPending || g_sp.closeTriggered ||
+					    g_sp.rwFatalError ||
+					    (IsRoomWatchLocked() && (!g_sp.rwInRoom || !g_sp.rwAnyPeerInGame)) ||
 					    g_shutdownRequestedAtomic.load(std::memory_order_acquire))
-						break;
-					bool dummyD = false;
-					(void)PollCommJsonLocked(true, dummyD);
-					if (dummyD)
 					{
-						inOutNeedDisengage = true;
+						if (IsRoomWatchLocked())
+							EvaluateAndArmRoomWatchExitLocked();
 						break;
 					}
-					TailActiveSm4LiveLocked();
-					PollChatFilesLocked(false);
+					if (!IsRoomWatchLocked())
+					{
+						bool dummyD = false;
+						(void)PollCommJsonLocked(true, dummyD);
+						if (dummyD)
+						{
+							inOutNeedDisengage = true;
+							break;
+						}
+					}
+					TailOrDrainActiveStreamLocked();
+					if (!IsRoomWatchLocked())
+						PollChatFilesLocked(false);
 					bool nextD = false;
 					if (AdvanceToNextQueuedGameIfReadyLocked(nextD))
 					{
@@ -1036,8 +1300,7 @@ namespace Smash4Spectate
 				}
 			}
 
-			const bool curCutNow = (g_sp.activeQueueIndex < g_sp.comm.queue.size()) &&
-			                       g_sp.comm.queue[g_sp.activeQueueIndex].cut;
+			const bool curCutNow = IsCurrentQueueEntryCutLocked();
 			const bool drainingCutFile = curCutNow && outDec.hold_playback && outDec.buffered_ahead_frames > 0u;
 			const bool isBufferingNow = outDec.hold_playback && !drainingCutFile;
 
@@ -1058,7 +1321,7 @@ namespace Smash4Spectate
 			bool skipPresentNow = false;
 			if (fastForward)
 			{
-				g_hostAudioMute.SetMuted(true);
+				ApplyHostAudioMuteLocked(true, /*isBuffering=*/false, /*fastForwardCatchup=*/true, /*gameFinished=*/false);
 				++g_sp.catchupFrameCounter;
 				const uint32_t stride = std::max<uint32_t>(
 					1u,
@@ -1071,7 +1334,7 @@ namespace Smash4Spectate
 			else
 			{
 				const auto stStep = g_sp.client.status();
-				const bool hasNextStep = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
+				const bool hasNextStep = (g_sp.activeQueueIndex + 1u) < ActiveQueueCountLocked();
 				const bool gameFinishedStep = IsCurrentSpectateGameFinished(
 					g_sp.matchLaunchedForCurrentFile,
 					stStep.phase,
@@ -1079,19 +1342,23 @@ namespace Smash4Spectate
 					stStep.buffered_ahead_frames,
 					g_sp.baseSnapshotReady,
 					stStep.header_armed,
-					g_sp.comm.streamOver,
+					IsStreamOverLocked(),
 					hasNextStep);
 				const bool muteForBuffering = isBufferingNow &&
 					(outDec.phase == smash4_online::SpectatePlaybackPhase::kBufferingInitial ||
 					 outDec.phase == smash4_online::SpectatePlaybackPhase::kUnderrunBuffering);
-				g_hostAudioMute.SetMuted(ShouldMuteHostAudioForSpectateState(
-					g_sp.enabled,
-					g_sp.baseSnapshotReady,
-					g_sp.matchLaunchedForCurrentFile,
-					g_sp.matchSimStarted,
-					gameFinishedStep,
+				ApplyHostAudioMuteLocked(
+					ShouldMuteHostAudioForSpectateState(
+						g_sp.enabled,
+						g_sp.baseSnapshotReady,
+						g_sp.matchLaunchedForCurrentFile,
+						g_sp.matchSimStarted,
+						gameFinishedStep,
+						muteForBuffering,
+						/*fastForwardCatchup=*/false),
 					muteForBuffering,
-					/*fastForwardCatchup=*/false));
+					/*fastForwardCatchup=*/false,
+					gameFinishedStep);
 				g_sp.catchupFrameCounter = 0u;
 				skipPresentNow = false;
 				g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
@@ -2349,12 +2616,23 @@ namespace Smash4Spectate
 	{
 		std::lock_guard lk(g_sp.mtx);
 		g_sp.enabled = true;
+		g_sp.mode = SpectateMode::kStandaloneCli;
 		g_sp.commPath = commPath;
 		g_sp.runId = MakeProcessRunId();
 		g_sp.comm = {};
 		g_sp.hasComm = false;
 		g_sp.lastCommHash = 0u;
 		g_sp.lastCommPollMs = 0u;
+		g_sp.roomWatchCode.clear();
+		g_sp.roomWatchStreamId.clear();
+		g_sp.rwGames.clear();
+		g_sp.rwBytesFed = 0ull;
+		g_sp.rwStreamOver = false;
+		g_sp.rwFatalError = false;
+		g_sp.rwErrorMessage.clear();
+		g_sp.rwExitPending = false;
+		g_sp.rwExitNotice.clear();
+		g_sp.rwHasLeftCss = false;
 		g_sp.activeQueueIndex = 0u;
 		g_sp.activeFilePath.clear();
 		g_sp.activeFileOffset = 0u;
@@ -2410,6 +2688,8 @@ namespace Smash4Spectate
 
 		g_shutdownRequestedAtomic.store(false, std::memory_order_release);
 		g_enabledAtomic.store(true, std::memory_order_release);
+		g_modeAtomic.store(static_cast<uint8_t>(SpectateMode::kStandaloneCli), std::memory_order_release);
+		g_roomWatchExitPendingAtomic.store(false, std::memory_order_release);
 		g_activeMatchPlaybackAtomic.store(false, std::memory_order_release);
 		g_muteAudioCatchupAtomic.store(false, std::memory_order_release);
 		g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
@@ -2439,13 +2719,32 @@ namespace Smash4Spectate
 		g_bufferingRepaintCb.store(cb, std::memory_order_release);
 	}
 
+	void RegisterRoomWatchPumpCallback(RoomWatchPumpCallback cb) noexcept
+	{
+		g_roomWatchPumpCb.store(cb, std::memory_order_release);
+	}
+
 	void Shutdown()
 	{
 		g_shutdownRequestedAtomic.store(true, std::memory_order_release);
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+		ForGloryOnline::CoreBackend::StopRoomWatchStream();
+#endif
 		{
 			std::lock_guard lk(g_sp.mtx);
 			g_hostAudioMute.SetMuted(false);
 			g_sp.enabled = false;
+			g_sp.mode = SpectateMode::kNone;
+			g_sp.roomWatchCode.clear();
+			g_sp.roomWatchStreamId.clear();
+			g_sp.rwGames.clear();
+			g_sp.rwBytesFed = 0ull;
+			g_sp.rwStreamOver = false;
+			g_sp.rwFatalError = false;
+			g_sp.rwErrorMessage.clear();
+			g_sp.rwExitPending = false;
+			g_sp.rwExitNotice.clear();
+			g_sp.rwHasLeftCss = false;
 			g_sp.baseSnapshotReady = false;
 			g_sp.hasLaunchedAnyBaseGame = false;
 			g_sp.dlcStageStandby = false;
@@ -2468,6 +2767,8 @@ namespace Smash4Spectate
 			g_sp.chat = {};
 			g_sp.chatOutbox.clear();
 			g_enabledAtomic.store(false, std::memory_order_release);
+			g_modeAtomic.store(static_cast<uint8_t>(SpectateMode::kNone), std::memory_order_release);
+			g_roomWatchExitPendingAtomic.store(false, std::memory_order_release);
 			g_activeMatchPlaybackAtomic.store(false, std::memory_order_release);
 			g_muteAudioCatchupAtomic.store(false, std::memory_order_release);
 			g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
@@ -2487,9 +2788,445 @@ namespace Smash4Spectate
 		return g_enabledAtomic.load(std::memory_order_acquire);
 	}
 
+	bool IsStandaloneCliMode() noexcept
+	{
+		return static_cast<SpectateMode>(g_modeAtomic.load(std::memory_order_acquire)) == SpectateMode::kStandaloneCli;
+	}
+
+	bool IsRoomWatchMode() noexcept
+	{
+		return static_cast<SpectateMode>(g_modeAtomic.load(std::memory_order_acquire)) == SpectateMode::kInProcessRoomWatch;
+	}
+
 	bool IsActiveMatchPlayback() noexcept
 	{
 		return g_activeMatchPlaybackAtomic.load(std::memory_order_acquire);
+	}
+
+	namespace
+	{
+		bool ArmRoomWatchStateLocked(const std::string& roomCode, const std::string& streamId)
+		{
+			if (roomCode.empty() || streamId.empty())
+				return false;
+			if (g_sp.enabled && g_sp.mode == SpectateMode::kStandaloneCli)
+				return false;
+			g_sp.enabled = true;
+			g_sp.mode = SpectateMode::kInProcessRoomWatch;
+			g_sp.commPath.clear();
+			g_sp.comm = {};
+			g_sp.hasComm = false;
+			g_sp.roomWatchCode = roomCode;
+			g_sp.roomWatchStreamId = streamId;
+			g_sp.rwGames.clear();
+			g_sp.rwBytesFed = 0ull;
+			g_sp.rwStreamOver = false;
+			g_sp.rwFatalError = false;
+			g_sp.rwErrorMessage.clear();
+			g_sp.rwExitPending = false;
+			g_sp.rwExitNotice.clear();
+			g_sp.rwHasLeftCss = false;
+			g_sp.rwInRoom = true;
+			g_sp.rwLocalSittingOut = true;
+			g_sp.rwLocalWatching = true;
+			g_sp.rwLocalInGame = false;
+			g_sp.rwAnyPeerInGame = true;
+			g_sp.activeQueueIndex = 0u;
+			g_sp.activeFilePath.clear();
+			g_sp.activeFileOffset = 0u;
+			g_sp.activeGameNumber = 1u;
+			g_sp.baseSnapshotReady = true;
+			g_sp.hasLaunchedAnyBaseGame = false;
+			g_sp.matchLaunchedForCurrentFile = false;
+			g_sp.matchSimStarted = false;
+			g_sp.dlcStageStandby = false;
+			g_sp.dlcStageColdBlocked = false;
+			g_sp.dlcStandbyStageId = 0u;
+			g_sp.dlcColdBlockError.clear();
+			g_sp.bootCssDispatched = true;
+			g_sp.forceCatchUp = false;
+			g_sp.userDroppedCatchUp = false;
+			g_sp.exitRequested = false;
+			g_sp.closeTriggered = false;
+			g_sp.endCountdown = {};
+			g_sp.waitingExplainer = {};
+			g_sp.catchupProgress = {};
+			g_sp.statusDirty = true;
+			g_sp.hasActiveStep = false;
+			g_sp.activeFrameIndex = -1;
+			g_sp.activePortsMask = 0u;
+			g_sp.activeGcMask = 0u;
+			g_sp.denseSlotCount = 0u;
+			g_sp.activeRawPads.fill({});
+			g_sp.activeGcPads.fill(GameCube::PadStatus::Neutral());
+			g_sp.prevVpadHold.fill(0u);
+			g_sp.activeVpadHold.fill(0u);
+			g_sp.activeVpadTrig.fill(0u);
+			g_sp.activeVpadRelease.fill(0u);
+			g_sp.catchupFrameCounter = 0u;
+			g_sp.wasBuffering = false;
+			g_sp.wasFastForward = false;
+			g_sp.lastPacing = {};
+			g_sp.overlay = {};
+			g_sp.overlay.active = true;
+			g_sp.overlay.isRoomWatch = true;
+			g_sp.overlay.roomCode = roomCode;
+			g_sp.overlay.phase = UiPillPhase::kLoading;
+			g_sp.chat = {};
+			g_sp.chatOutbox.clear();
+
+			auto jcfg = smash4_online::SpectateJitterConfig::from_target_buffer(
+				smash4_online::kSpectateDefaultLiveBufferFrames);
+			jcfg.catchup_present_stride = smash4_online::kSpectateCatchupPresentStride;
+			g_sp.client.configure(jcfg);
+			g_sp.client.set_expected_manifest({}, false);
+			g_sp.client.start();
+
+			g_shutdownRequestedAtomic.store(false, std::memory_order_release);
+			g_enabledAtomic.store(true, std::memory_order_release);
+			g_modeAtomic.store(static_cast<uint8_t>(SpectateMode::kInProcessRoomWatch), std::memory_order_release);
+			g_roomWatchExitPendingAtomic.store(false, std::memory_order_release);
+			g_activeMatchPlaybackAtomic.store(false, std::memory_order_release);
+			g_muteAudioCatchupAtomic.store(false, std::memory_order_release);
+			g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
+			g_hostAudioMute.SetMuted(false);
+			return true;
+		}
+	} // namespace
+
+	bool StartRoomWatchForTest(const std::string& roomCode, const std::string& streamId)
+	{
+		std::lock_guard lk(g_sp.mtx);
+		return ArmRoomWatchStateLocked(roomCode, streamId);
+	}
+
+	bool StartRoomWatch(const std::string& roomCode, const std::string& streamId)
+	{
+		{
+			std::lock_guard lk(g_sp.mtx);
+			if (!ArmRoomWatchStateLocked(roomCode, streamId))
+				return false;
+		}
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+		ForGloryOnline::CoreBackend::RoomWatchStreamCallbacks cbs{};
+		cbs.onEvent = [](const smash4_online::SpectateSseEvent& ev) {
+			OnRoomWatchSseEvent(ev);
+		};
+		cbs.onError = [](uint32_t status, const std::string& err, bool fatal) {
+			OnRoomWatchStreamError(status, err, fatal);
+		};
+		cbs.onClosed = []() {
+			{
+				std::lock_guard lk(g_sp.mtx);
+				if (IsRoomWatchLocked() && g_sp.enabled && !g_sp.rwStreamOver && !g_sp.rwFatalError)
+				{
+					g_sp.rwStreamOver = true;
+					EvaluateAndArmRoomWatchExitLocked();
+				}
+			}
+			g_sp.bufferWaitCv.notify_all();
+		};
+		if (!ForGloryOnline::CoreBackend::StartRoomWatchStream(roomCode, streamId, std::move(cbs)))
+		{
+			StopRoomWatch();
+			return false;
+		}
+		cemuLog_log(LogType::Force, "[Smash4Spectate] In-process RoomWatch started (room='{}', stream='{}')",
+			roomCode, streamId);
+#endif
+		return true;
+	}
+
+	void StopRoomWatch()
+	{
+		if (!IsRoomWatchMode())
+			return;
+		{
+			std::lock_guard lk(g_sp.mtx);
+			g_sp.exitRequested = true;
+			g_sp.rwExitPending = false;
+			g_roomWatchExitPendingAtomic.store(false, std::memory_order_release);
+		}
+		g_sp.bufferWaitCv.notify_all();
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+		ForGloryOnline::CoreBackend::StopRoomWatchStream();
+#endif
+		{
+			std::lock_guard lk(g_sp.mtx);
+			if (!IsRoomWatchLocked())
+				return;
+			g_hostAudioMute.SetMuted(false);
+			g_sp.enabled = false;
+			g_sp.mode = SpectateMode::kNone;
+			g_sp.roomWatchCode.clear();
+			g_sp.roomWatchStreamId.clear();
+			g_sp.rwGames.clear();
+			g_sp.rwBytesFed = 0ull;
+			g_sp.rwStreamOver = false;
+			g_sp.rwFatalError = false;
+			g_sp.rwErrorMessage.clear();
+			g_sp.rwExitPending = false;
+			g_sp.rwExitNotice.clear();
+			g_sp.rwHasLeftCss = false;
+			g_sp.matchLaunchedForCurrentFile = false;
+			g_sp.hasLaunchedAnyBaseGame = false;
+			g_sp.matchSimStarted = false;
+			g_sp.dlcStageStandby = false;
+			g_sp.dlcStageColdBlocked = false;
+			g_sp.dlcStandbyStageId = 0u;
+			g_sp.dlcColdBlockError.clear();
+			g_sp.hasActiveStep = false;
+			g_sp.activeFrameIndex = -1;
+			g_sp.wasBuffering = false;
+			g_sp.wasFastForward = false;
+			g_sp.lastPacing = {};
+			g_sp.client.reset();
+			g_sp.overlay = {};
+			g_enabledAtomic.store(false, std::memory_order_release);
+			g_modeAtomic.store(static_cast<uint8_t>(SpectateMode::kNone), std::memory_order_release);
+			g_roomWatchExitPendingAtomic.store(false, std::memory_order_release);
+			g_activeMatchPlaybackAtomic.store(false, std::memory_order_release);
+			g_muteAudioCatchupAtomic.store(false, std::memory_order_release);
+			g_skipPresentCatchupAtomic.store(false, std::memory_order_release);
+		}
+#if !defined(CEMU_SPECTATE_HEADLESS_TEST)
+		Rollback::SetSpectatePlayback(false, 0u, 0u, {});
+#endif
+		g_sp.bufferWaitCv.notify_all();
+	}
+
+	bool ConsumePendingRoomWatchExit(std::string* outNotice) noexcept
+	{
+		if (!g_roomWatchExitPendingAtomic.load(std::memory_order_acquire))
+			return false;
+		std::lock_guard lk(g_sp.mtx);
+		if (!IsRoomWatchLocked() || !g_sp.rwExitPending)
+		{
+			g_roomWatchExitPendingAtomic.store(false, std::memory_order_release);
+			return false;
+		}
+		g_sp.rwExitPending = false;
+		g_roomWatchExitPendingAtomic.store(false, std::memory_order_release);
+		if (outNotice)
+			*outNotice = g_sp.rwExitNotice;
+		return true;
+	}
+
+	bool HasRoomWatchLeftCss() noexcept
+	{
+		std::lock_guard lk(g_sp.mtx);
+		return IsRoomWatchLocked() && g_sp.rwHasLeftCss;
+	}
+
+	void NotifyRoomWatchRoomState(bool inRoom,
+	                              bool localSittingOut,
+	                              bool localWatching,
+	                              bool localInGame,
+	                              bool anyPeerInGame)
+	{
+		if (!IsRoomWatchMode())
+			return;
+		bool wake = false;
+		{
+			std::lock_guard lk(g_sp.mtx);
+			if (!IsRoomWatchLocked() || !g_sp.enabled)
+				return;
+			g_sp.rwInRoom = inRoom;
+			g_sp.rwLocalSittingOut = localSittingOut;
+			g_sp.rwLocalWatching = localWatching;
+			g_sp.rwLocalInGame = localInGame;
+			g_sp.rwAnyPeerInGame = anyPeerInGame;
+			const bool wasExit = g_sp.rwExitPending;
+			EvaluateAndArmRoomWatchExitLocked();
+			wake = (!wasExit && g_sp.rwExitPending) || !inRoom || !anyPeerInGame;
+		}
+		if (wake)
+			g_sp.bufferWaitCv.notify_all();
+	}
+
+	void OnRoomWatchGuestMatchExit(bool reachedCss) noexcept
+	{
+		if (!IsRoomWatchMode())
+			return;
+		bool wake = false;
+		{
+			std::lock_guard lk(g_sp.mtx);
+			if (!IsRoomWatchLocked() || !g_sp.enabled)
+				return;
+			g_sp.matchSimStarted = false;
+			g_activeMatchPlaybackAtomic.store(false, std::memory_order_release);
+			const bool hasNext = (g_sp.activeQueueIndex + 1u) < g_sp.rwGames.size();
+			if (hasNext)
+			{
+				// Next Bo3 game is already queued: let the next OnFrameBoundary advance cleanly.
+				wake = true;
+			}
+			else if (reachedCss || g_sp.rwStreamOver || g_sp.rwFatalError ||
+			         !g_sp.rwInRoom || !g_sp.rwAnyPeerInGame || g_sp.exitRequested)
+			{
+				// Guest exited back to CSS (or stream/room already ended) with no next game queued:
+				// arm clean RoomWatch exit immediately so StopRoomWatch() + RoomSetWatching(false)
+				// run and CSS input can never deadlock with IsRoomWatchMode()==true.
+				g_sp.rwExitPending = true;
+				g_roomWatchExitPendingAtomic.store(true, std::memory_order_release);
+				wake = true;
+			}
+			else
+			{
+				EvaluateAndArmRoomWatchExitLocked();
+				wake = g_sp.rwExitPending;
+			}
+		}
+		if (wake)
+			g_sp.bufferWaitCv.notify_all();
+	}
+
+	void OnRoomWatchSseEvent(const smash4_online::SpectateSseEvent& ev)
+	{
+		if (!IsRoomWatchMode())
+			return;
+		{
+			std::lock_guard lk(g_sp.mtx);
+			if (!IsRoomWatchLocked() || !g_sp.enabled)
+				return;
+			switch (ev.kind)
+			{
+			case smash4_online::SpectateSseEventKind::kGame:
+			{
+				const uint32_t gnum = std::max<uint32_t>(1u, ev.game_number);
+				// Deduplicate reconnect replay of an already-queued game header if game_number matches
+				// an existing queued/active game buffer.
+				RoomWatchGameBuffer* target = nullptr;
+				for (auto& gb : g_sp.rwGames)
+				{
+					if (gb.gameNumber == gnum)
+					{
+						target = &gb;
+						break;
+					}
+				}
+				if (!target)
+				{
+					if (g_sp.rwGames.size() >= kMaxRoomWatchQueuedGames)
+					{
+						if (g_sp.activeQueueIndex > 0u)
+						{
+							g_sp.rwGames.erase(g_sp.rwGames.begin());
+							--g_sp.activeQueueIndex;
+						}
+						else
+						{
+							break; // Bounded queue cap reached
+						}
+					}
+					RoomWatchGameBuffer nb{};
+					nb.gameNumber = gnum;
+					if (!ev.data_bytes.empty())
+					{
+						if (ev.data_bytes.size() <= kMaxRoomWatchBufferedBytesPerGame)
+						{
+							nb.bufferedBytes += ev.data_bytes.size();
+							nb.chunks.push_back(ev.data_bytes);
+						}
+						else
+						{
+							nb.cut = true;
+						}
+					}
+					g_sp.rwGames.push_back(std::move(nb));
+				}
+				break;
+			}
+			case smash4_online::SpectateSseEventKind::kChunk:
+			case smash4_online::SpectateSseEventKind::kEnd:
+			{
+				if (ev.data_bytes.empty())
+					break;
+				RoomWatchGameBuffer* target = nullptr;
+				if (ev.game_number > 0u)
+				{
+					// Strict per-game routing: NEVER mix chunks from an unqueued/dropped game_number
+					// into a different game's buffer (rwGames.back()).
+					for (auto& gb : g_sp.rwGames)
+					{
+						if (gb.gameNumber == ev.game_number)
+						{
+							target = &gb;
+							break;
+						}
+					}
+				}
+				else if (!g_sp.rwGames.empty())
+				{
+					target = &g_sp.rwGames.back();
+				}
+				if (!target || target->cut)
+					break;
+				if (ev.kind == smash4_online::SpectateSseEventKind::kChunk && ev.has_chunk_seq)
+				{
+					// Deduplicate SSE reconnect replays so duplicate chunks never corrupt SpectateClient.
+					if (target->hasLastChunkSeq && ev.chunk_seq <= target->lastChunkSeq)
+						break;
+				}
+				if (ev.kind == smash4_online::SpectateSseEventKind::kEnd && target->hasEndChunk)
+					break;
+				if ((target->bufferedBytes + ev.data_bytes.size()) > kMaxRoomWatchBufferedBytesPerGame)
+				{
+					// Fail closed on per-game buffer overflow: mark cut instead of silently creating a frame hole.
+					target->cut = true;
+					break;
+				}
+				if (ev.kind == smash4_online::SpectateSseEventKind::kChunk && ev.has_chunk_seq)
+				{
+					target->hasLastChunkSeq = true;
+					target->lastChunkSeq = ev.chunk_seq;
+				}
+				else if (ev.kind == smash4_online::SpectateSseEventKind::kEnd)
+				{
+					target->hasEndChunk = true;
+				}
+				target->bufferedBytes += ev.data_bytes.size();
+				target->chunks.push_back(ev.data_bytes);
+				break;
+			}
+			case smash4_online::SpectateSseEventKind::kBad:
+			{
+				for (auto& gb : g_sp.rwGames)
+				{
+					if (ev.game_number == 0u || gb.gameNumber == ev.game_number)
+						gb.cut = true;
+				}
+				break;
+			}
+			case smash4_online::SpectateSseEventKind::kOver:
+			{
+				g_sp.rwStreamOver = true;
+				EvaluateAndArmRoomWatchExitLocked();
+				break;
+			}
+			default:
+				break;
+			}
+		}
+		g_sp.bufferWaitCv.notify_all();
+	}
+
+	void OnRoomWatchStreamError(uint32_t /*httpStatus*/, const std::string& errorMsg, bool fatal)
+	{
+		if (!IsRoomWatchMode())
+			return;
+		{
+			std::lock_guard lk(g_sp.mtx);
+			if (!IsRoomWatchLocked() || !g_sp.enabled)
+				return;
+			if (fatal)
+			{
+				g_sp.rwFatalError = true;
+				g_sp.rwErrorMessage = errorMsg.empty() ? "Room Watch connection lost." : errorMsg;
+				EvaluateAndArmRoomWatchExitLocked();
+			}
+		}
+		g_sp.bufferWaitCv.notify_all();
 	}
 
 	bool ShouldMuteAudioForCatchup() noexcept
@@ -2521,7 +3258,7 @@ namespace Smash4Spectate
 				// (Frame 1, 2, ...) advance on each post-frame OnFrameBoundary().
 				if (g_sp.matchLaunchedForCurrentFile && !g_sp.hasActiveStep)
 				{
-					TailActiveSm4LiveLocked();
+					TailOrDrainActiveStreamLocked();
 					smash4_online::SpectateLiveEdgeDecision dec{};
 #if defined(CEMU_SPECTATE_HEADLESS_TEST)
 					constexpr bool kAllowBufferWait = false;
@@ -2531,22 +3268,29 @@ namespace Smash4Spectate
 					StepPlaybackFrameLocked(lk, kAllowBufferWait, needDisengage, dec);
 					UpdateOverlaySnapshotLocked(dec);
 
-					const bool hasNextQueued = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
-					const bool streamFinished =
-						g_sp.overlay.phase == UiPillPhase::kEnded &&
-						g_sp.comm.streamOver &&
-						!hasNextQueued;
-					const bool countdownDoneForClose =
-						streamFinished && g_sp.comm.closeOnEnd && !g_sp.comm.autoPlay && g_sp.endCountdown.expired;
-					if ((g_sp.exitRequested || countdownDoneForClose) &&
-					    !g_sp.closeTriggered &&
-					    !g_shutdownRequestedAtomic.load(std::memory_order_acquire))
+					if (IsRoomWatchLocked())
 					{
-						g_sp.closeTriggered = true;
-						g_sp.statusDirty = true;
-						needCloseApp = true;
+						EvaluateAndArmRoomWatchExitLocked();
 					}
-					WriteStatusJsonLocked(needCloseApp);
+					else
+					{
+						const bool hasNextQueued = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
+						const bool streamFinished =
+							g_sp.overlay.phase == UiPillPhase::kEnded &&
+							g_sp.comm.streamOver &&
+							!hasNextQueued;
+						const bool countdownDoneForClose =
+							streamFinished && g_sp.comm.closeOnEnd && !g_sp.comm.autoPlay && g_sp.endCountdown.expired;
+						if ((g_sp.exitRequested || countdownDoneForClose) &&
+						    !g_sp.closeTriggered &&
+						    !g_shutdownRequestedAtomic.load(std::memory_order_acquire))
+						{
+							g_sp.closeTriggered = true;
+							g_sp.statusDirty = true;
+							needCloseApp = true;
+						}
+						WriteStatusJsonLocked(needCloseApp);
+					}
 				}
 			}
 #if !defined(CEMU_SPECTATE_HEADLESS_TEST)
@@ -2588,9 +3332,11 @@ namespace Smash4Spectate
 			return;
 
 		// Before BaseSnapshot is captured, fast-boot straight to CSS (bypassing Online menu)
-		// and keep host TV/Pad audio muted so Title/Menu/CSS SFX & BGM never bleed during boot.
+		// in standalone CLI --spectate mode only (in-process RoomWatch starts from Room CSS).
 		if (!Rollback::HasBaseSnapshot())
 		{
+			if (!IsStandaloneCliMode())
+				return;
 			g_hostAudioMute.SetMuted(true);
 			if (!Smash4Online::Detail::g_bootJoinCurtainActive.load(std::memory_order_acquire) &&
 			    !Smash4Online::Detail::g_inMeleeScene.load(std::memory_order_acquire))
@@ -2644,14 +3390,19 @@ namespace Smash4Spectate
 		{
 			std::unique_lock lk(g_sp.mtx);
 			g_sp.baseSnapshotReady = true;
-			bool commDisengage = false;
-			(void)PollCommJsonLocked(false, commDisengage);
-			if (commDisengage)
-				needDisengage = true;
-			TailActiveSm4LiveLocked();
-			PollChatFilesLocked(false);
+			const bool isRw = IsRoomWatchLocked();
+			if (!isRw)
+			{
+				bool commDisengage = false;
+				(void)PollCommJsonLocked(false, commDisengage);
+				if (commDisengage)
+					needDisengage = true;
+			}
+			TailOrDrainActiveStreamLocked();
+			if (!isRw)
+				PollChatFilesLocked(false);
 
-			const size_t maxAdvances = g_sp.comm.queue.size();
+			const size_t maxAdvances = ActiveQueueCountLocked();
 			for (size_t adv = 0u; adv < maxAdvances; ++adv)
 			{
 				bool nextGameDisengage = false;
@@ -2659,18 +3410,20 @@ namespace Smash4Spectate
 					break;
 				if (nextGameDisengage)
 					needDisengage = true;
-				TailActiveSm4LiveLocked();
+				TailOrDrainActiveStreamLocked();
 			}
 
-			// Launch immediately into BattleScene once S4SH header arrives for current .sm4live,
+			// Launch immediately into BattleScene once S4SH header arrives for current game,
 			// EXCEPT when the incoming stage is an unowned paid DLC stage (48..55):
-			//   - Cold launch (no base-stage game launched yet): fail closed with clear error and exit cleanly.
-			//   - Mid-set transition (e.g. G1 Smashville -> G2 Dream Land 64): hold calmly in DLC-stage
-			//     standby (host audio muted, never load stage), keep listening for next game, and resume
-			//     automatically if G3 returns to a base stage!
+			//   - Standalone --spectate cold launch: fail closed with clear error and close cleanly.
+			//   - Mid-set transition OR In-Process RoomWatch (cold or mid-set): hold calmly in
+			//     DLC-stage standby (never load stage, never close Cemu in RoomWatch), keep listening
+			//     for next base-stage game, and auto-resume if a later game returns to a base stage!
 			if (!g_sp.matchLaunchedForCurrentFile &&
 			    !g_sp.dlcStageStandby &&
 			    !g_sp.dlcStageColdBlocked &&
+			    !g_sp.rwExitPending &&
+			    !g_sp.rwFatalError &&
 			    g_sp.client.is_header_armed())
 			{
 				const uint16_t incomingStageId = g_sp.client.match_setup().stage_id;
@@ -2679,11 +3432,19 @@ namespace Smash4Spectate
 				const uint8_t unownedMask = ResolveLocalSpectateUnownedDlcStageMask();
 				if (Smash4Online::ShouldBlockPlaybackForUnownedDlcStage(incomingStageId, unownedMask))
 				{
-					g_hostAudioMute.SetMuted(true);
 					g_sp.dlcStandbyStageId = incomingStageId;
 					g_sp.statusDirty = true;
-					if (!g_sp.hasLaunchedAnyBaseGame)
+					if (isRw)
 					{
+						g_sp.dlcStageStandby = true;
+						ApplyHostAudioMuteLocked(true, /*isBuffering=*/false, /*fastForwardCatchup=*/false, /*gameFinished=*/false);
+						cemuLog_log(LogType::Force,
+							"[Smash4Spectate] RoomWatch Game {} is on unowned DLC stage {} -> holding in calm DLC-stage standby (never closing Cemu)",
+							static_cast<unsigned>(g_sp.activeGameNumber), static_cast<unsigned>(incomingStageId));
+					}
+					else if (!g_sp.hasLaunchedAnyBaseGame)
+					{
+						g_hostAudioMute.SetMuted(true);
 						g_sp.dlcStageColdBlocked = true;
 						g_sp.dlcColdBlockError =
 							"This match is currently on a DLC stage. Add your Smash 4 USA DLC folder in Settings to spectate DLC stages.";
@@ -2698,6 +3459,7 @@ namespace Smash4Spectate
 					}
 					else
 					{
+						g_hostAudioMute.SetMuted(true);
 						g_sp.dlcStageStandby = true;
 						cemuLog_log(LogType::Force,
 							"[Smash4Spectate] Mid-set Game {} moved to unowned DLC stage {} -> entering calm spectator standby (waiting for next base-stage game)",
@@ -2713,6 +3475,8 @@ namespace Smash4Spectate
 				{
 					g_sp.matchLaunchedForCurrentFile = true;
 					g_sp.hasLaunchedAnyBaseGame = true;
+					if (isRw)
+						g_sp.rwHasLeftCss = true;
 					g_sp.matchSimStarted = false;
 					g_sp.dlcStageStandby = false;
 					g_sp.dlcStageColdBlocked = false;
@@ -2749,29 +3513,40 @@ namespace Smash4Spectate
 			}
 			else
 			{
-				// Keep host audio muted while waiting for S4SH header, between games, or loading BattleScene.
-				g_hostAudioMute.SetMuted(true);
+				// Keep host audio muted while waiting for S4SH header, between games, or loading BattleScene
+				// (in RoomWatch before leaving Room CSS, keep Room CSS/chat audio unmuted!).
+				ApplyHostAudioMuteLocked(true, /*isBuffering=*/false, /*fastForwardCatchup=*/false, /*gameFinished=*/false);
 			}
 
 			UpdateOverlaySnapshotLocked(dec);
 
-			// Clean exit on stream end once 5-second countdown expires (when closeOnEnd == true and not autoPlay), or user clicked Exit.
-			const bool hasNextQueued = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
-			const bool streamFinished =
-				g_sp.overlay.phase == UiPillPhase::kEnded &&
-				g_sp.comm.streamOver &&
-				!hasNextQueued;
-			const bool countdownDoneForClose =
-				streamFinished && g_sp.comm.closeOnEnd && !g_sp.comm.autoPlay && g_sp.endCountdown.expired;
-			if ((g_sp.exitRequested || countdownDoneForClose) &&
-			    !g_sp.closeTriggered &&
-			    !g_shutdownRequestedAtomic.load(std::memory_order_acquire))
+			if (isRw)
 			{
-				g_sp.closeTriggered = true;
-				g_sp.statusDirty = true;
-				needCloseApp = true;
+				// RoomWatch NEVER closes Cemu; instead arms clean return to Room CSS!
+				EvaluateAndArmRoomWatchExitLocked();
+				if (g_sp.rwExitPending)
+					needLaunch = false;
 			}
-			WriteStatusJsonLocked(needCloseApp);
+			else
+			{
+				// Clean exit on stream end once 5-second countdown expires (when closeOnEnd == true and not autoPlay), or user clicked Exit.
+				const bool hasNextQueued = (g_sp.activeQueueIndex + 1u) < g_sp.comm.queue.size();
+				const bool streamFinished =
+					g_sp.overlay.phase == UiPillPhase::kEnded &&
+					g_sp.comm.streamOver &&
+					!hasNextQueued;
+				const bool countdownDoneForClose =
+					streamFinished && g_sp.comm.closeOnEnd && !g_sp.comm.autoPlay && g_sp.endCountdown.expired;
+				if ((g_sp.exitRequested || countdownDoneForClose) &&
+				    !g_sp.closeTriggered &&
+				    !g_shutdownRequestedAtomic.load(std::memory_order_acquire))
+				{
+					g_sp.closeTriggered = true;
+					g_sp.statusDirty = true;
+					needCloseApp = true;
+				}
+				WriteStatusJsonLocked(needCloseApp);
+			}
 		}
 
 		if (needDisengage)
@@ -3009,11 +3784,20 @@ namespace Smash4Spectate
 				return;
 			g_sp.exitRequested = true;
 			g_sp.statusDirty = true;
-			WriteStatusJsonLocked(true);
-			if (!g_sp.closeTriggered)
+			if (IsRoomWatchLocked())
 			{
-				g_sp.closeTriggered = true;
-				triggerNow = true;
+				g_sp.rwExitPending = true;
+				g_sp.rwExitNotice.clear();
+				g_roomWatchExitPendingAtomic.store(true, std::memory_order_release);
+			}
+			else
+			{
+				WriteStatusJsonLocked(true);
+				if (!g_sp.closeTriggered)
+				{
+					g_sp.closeTriggered = true;
+					triggerNow = true;
+				}
 			}
 		}
 		g_sp.bufferWaitCv.notify_all();
@@ -3157,47 +3941,58 @@ namespace Smash4Spectate
 		return g_hostAudioMute.IsMuted();
 	}
 
-	bool PollOnceForTest(bool launchReady, bool inMatch, bool* outRequestedLaunch, Smash4Online::MatchSetup* outSetup)
+	bool PollOnceForTest(bool launchReady, bool inMatch, bool* outRequestedLaunch, Smash4Online::MatchSetup* outSetup, bool allowBufferWait)
 	{
 		if (outRequestedLaunch)
 			*outRequestedLaunch = false;
 		std::unique_lock lk(g_sp.mtx);
 		if (!g_sp.enabled)
 			return false;
+		const bool isRw = IsRoomWatchLocked();
 		g_sp.baseSnapshotReady = launchReady;
 		bool dummyD = false;
-		(void)PollCommJsonLocked(true, dummyD);
-		TailActiveSm4LiveLocked();
-		PollChatFilesLocked(true);
-		const size_t maxAdvances = g_sp.comm.queue.size();
+		if (!isRw)
+			(void)PollCommJsonLocked(true, dummyD);
+		TailOrDrainActiveStreamLocked();
+		if (!isRw)
+			PollChatFilesLocked(true);
+		const size_t maxAdvances = ActiveQueueCountLocked();
 		for (size_t adv = 0u; adv < maxAdvances; ++adv)
 		{
 			if (!AdvanceToNextQueuedGameIfReadyLocked(dummyD))
 				break;
-			TailActiveSm4LiveLocked();
+			TailOrDrainActiveStreamLocked();
 		}
 
 		if (launchReady &&
 		    !g_sp.matchLaunchedForCurrentFile &&
 		    !g_sp.dlcStageStandby &&
 		    !g_sp.dlcStageColdBlocked &&
+		    !g_sp.rwExitPending &&
+		    !g_sp.rwFatalError &&
 		    g_sp.client.is_header_armed())
 		{
 			const uint16_t incomingStageId = g_sp.client.match_setup().stage_id;
 			const uint8_t unownedMask = ResolveLocalSpectateUnownedDlcStageMask();
 			if (Smash4Online::ShouldBlockPlaybackForUnownedDlcStage(incomingStageId, unownedMask))
 			{
-				g_hostAudioMute.SetMuted(true);
 				g_sp.dlcStandbyStageId = incomingStageId;
 				g_sp.statusDirty = true;
-				if (!g_sp.hasLaunchedAnyBaseGame)
+				if (isRw)
 				{
+					g_sp.dlcStageStandby = true;
+					ApplyHostAudioMuteLocked(true, /*isBuffering=*/false, /*fastForwardCatchup=*/false, /*gameFinished=*/false);
+				}
+				else if (!g_sp.hasLaunchedAnyBaseGame)
+				{
+					g_hostAudioMute.SetMuted(true);
 					g_sp.dlcStageColdBlocked = true;
 					g_sp.dlcColdBlockError =
 						"This match is currently on a DLC stage. Add your Smash 4 USA DLC folder in Settings to spectate DLC stages.";
 				}
 				else
 				{
+					g_hostAudioMute.SetMuted(true);
 					g_sp.dlcStageStandby = true;
 				}
 			}
@@ -3210,6 +4005,8 @@ namespace Smash4Spectate
 				{
 					g_sp.matchLaunchedForCurrentFile = true;
 					g_sp.hasLaunchedAnyBaseGame = true;
+					if (isRw)
+						g_sp.rwHasLeftCss = true;
 					g_sp.matchSimStarted = inMatch;
 					g_sp.dlcStageStandby = false;
 					g_sp.dlcStageColdBlocked = false;
@@ -3236,15 +4033,18 @@ namespace Smash4Spectate
 		if (inMatch && g_sp.matchLaunchedForCurrentFile)
 		{
 			g_sp.matchSimStarted = true;
-			StepPlaybackFrameLocked(lk, /*allowBufferWait=*/false, dummyD, dec);
+			StepPlaybackFrameLocked(lk, allowBufferWait, dummyD, dec);
 		}
 		else
 		{
-			g_hostAudioMute.SetMuted(true);
+			ApplyHostAudioMuteLocked(true, /*isBuffering=*/false, /*fastForwardCatchup=*/false, /*gameFinished=*/false);
 			dec = g_sp.client.evaluate_live_edge();
 		}
 		UpdateOverlaySnapshotLocked(dec);
-		WriteStatusJsonLocked(true);
+		if (isRw)
+			EvaluateAndArmRoomWatchExitLocked();
+		else
+			WriteStatusJsonLocked(true);
 		return true;
 	}
 

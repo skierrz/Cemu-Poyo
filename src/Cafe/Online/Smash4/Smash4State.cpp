@@ -129,13 +129,21 @@ namespace Smash4Online::Detail
 		{
 			g_exitDisposition = ExitDisposition::None;
 		}
+		if (next == MatchLifecyclePhase::RoomWatching)
+		{
+			g_roomLocalReady = false;
+			g_onlineCssLock = false;
+			g_roomBarFocused = false;
+			BumpFilterSnapEpoch();
+		}
 		if (next == MatchLifecyclePhase::Searching ||
 		    next == MatchLifecyclePhase::CharPick ||
 		    next == MatchLifecyclePhase::StageStriking ||
 		    next == MatchLifecyclePhase::LaunchingMatch ||
 		    next == MatchLifecyclePhase::InMatchActive ||
 		    next == MatchLifecyclePhase::MatchEndedPendingExit ||
-		    next == MatchLifecyclePhase::ReturningToCss)
+		    next == MatchLifecyclePhase::ReturningToCss ||
+		    next == MatchLifecyclePhase::RoomWatching)
 		{
 			ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
 		}
@@ -168,6 +176,7 @@ namespace Smash4Online::Detail
 	std::atomic<bool> g_pendingForceLaunchGuest{ false };
 	std::atomic<bool> g_pendingEnterPractice{ false };
 	PracticeQueueAckState g_practiceQueueAck{};
+	WaitingRoomRuntimeState g_waitingRoomState{};
 	std::atomic<bool> g_awaitingPracticeLaunch{ false };
 	std::atomic<bool> g_inPracticeQueue{ false };
 	std::atomic<bool> g_practiceFighterActivated{ false };
@@ -390,6 +399,13 @@ namespace Smash4Online::Detail
 	bool g_cssMiiSpecialsGuestWritePending = false;
 	std::vector<PendingCssMiiSpecialsUiEvent> g_pendingCssMiiSpecialsEvents;
 	std::atomic<bool> g_cssMiiSpecialsPickerOrQueueActive{ false };
+	std::array<OfflineCssMiiSlotState, kMaxOfflineMiiSpecialsSlots> g_offlineCssMiiSlots{};
+	std::atomic<bool> g_offlineCssMiiActive{ false };
+	std::atomic<bool> g_offlineCssMiiHasVisibleBadge{ false };
+	std::atomic<bool> g_offlineCssAnyPickerOpen{ false };
+	OfflineCssSceneKind g_offlineCssSceneKind = OfflineCssSceneKind::None;
+	uint32_t g_offlineCssSceneThis = 0u;
+	bool g_offlineCssHasTeamFlag = false;
 #endif
 	uint8_t g_rememberedRoomHandicapIdx = 0u;
 	RoomHandicapCssTracker g_roomHandicapCssTracker{};

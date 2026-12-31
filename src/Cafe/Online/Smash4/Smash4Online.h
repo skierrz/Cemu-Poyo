@@ -12,7 +12,9 @@
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "input/api/GameCube/GCPadStatus.h"
 #include "smash4_online/guest_layout.h"
+#include "smash4_online/mii_sync.h"
 #include "smash4_online/random_fighter_pool.h"
+#include "smash4_online/room_rotation.h"
 #include "smash4_online/weighted_random_stage_pool.h"
 
 #include <algorithm>
@@ -108,6 +110,7 @@ namespace Smash4Online
 		LaunchingMatch,      // Base snapshot restored, MatchSetup injected, loading MeleeScene
 		InMatchRollback,     // Active gameplay-only rollback (since BattleScene::OnSimStart)
 		ReturningToCss,      // Disengaging rollback -> back to zero-rollback CSS
+		RoomWatching,        // In-process RoomWatch (sit-out member watching live room match)
 	};
 
 	// Authoritative unified online match lifecycle phase (replaces scattered end-of-match /
@@ -124,6 +127,7 @@ namespace Smash4Online
 		InMatchActive,
 		MatchEndedPendingExit,
 		ReturningToCss,
+		RoomWatching,
 	};
 
 	enum class ExitDisposition : uint8_t
@@ -149,6 +153,7 @@ namespace Smash4Online
 		case MatchLifecyclePhase::InMatchActive:         return State::InMatchRollback;
 		case MatchLifecyclePhase::MatchEndedPendingExit: return State::InMatchRollback;
 		case MatchLifecyclePhase::ReturningToCss:        return State::ReturningToCss;
+		case MatchLifecyclePhase::RoomWatching:          return State::RoomWatching;
 		default:                                         return State::Disabled;
 		}
 	}
@@ -167,6 +172,7 @@ namespace Smash4Online
 		case MatchLifecyclePhase::InMatchActive:         return "in_match_active";
 		case MatchLifecyclePhase::MatchEndedPendingExit: return "match_ended_pending_exit";
 		case MatchLifecyclePhase::ReturningToCss:        return "returning_to_css";
+		case MatchLifecyclePhase::RoomWatching:          return "room_watching";
 		default:                                         return "unknown";
 		}
 	}
@@ -2152,6 +2158,43 @@ namespace Smash4Online
 		std::string rulesetCode;
 		std::string rulesetName;
 		bool rulesetCustom = false;
+		uint8_t rotationPolicy = 0; // 0=Manual, 1=WinnerStays, 2=LoserStays, 3=RoundRobin
+		uint8_t activeSeatCap = 0;  // 0=Auto (2 for rotation, 4 for Manual/Teams), or 2..4
+		uint8_t maxWinStreak = 0;   // 0=Unlimited, 1..9 (WinnerStays only)
+	};
+
+	struct RoomBenchStripEntry
+	{
+		uint8_t slot = 0xFFu;
+		std::string displayName;
+		uint8_t queuePosition = 0u; // 1=Up Next, 2..6=Queue #2..#6, 0=Voluntary sit-out / Manual bench
+		bool watching = false;
+		bool voluntarySitOut = false;
+		bool isHost = false;
+		bool isLocal = false;
+		bool isUpNext = false;
+	};
+
+	struct RoomBenchStripLayout
+	{
+		bool visible = false;
+		bool liftedAboveBottomTicker = false;
+		float barX0 = 0.0f;
+		float barY0 = 0.0f;
+		float barX1 = 0.0f;
+		float barY1 = 0.0f;
+		float modeTagW = 0.0f;
+		size_t maxVisibleChips = 0u;
+		size_t overflowCount = 0u;
+	};
+
+	struct RoomRotationOutcomeSummary
+	{
+		uint8_t outcomeKind = 0u;
+		uint8_t winnerMask = 0u;
+		uint8_t forfeiterMask = 0u;
+		uint8_t winnerTeam = 0xFFu;
+		std::array<uint8_t, 4> placements{ 0xFFu, 0xFFu, 0xFFu, 0xFFu };
 	};
 
 	struct OverlayHudState
@@ -2192,6 +2235,13 @@ namespace Smash4Online
 		std::string roomSummary;     // e.g. "Room KFQB [2/4, 1 ready]"
 		BrawlOnlineCore::RoomSnapshot roomSnapshot{};
 		RoomRulesConfig roomRules{};
+		uint8_t roomRotationPolicy = 0u;
+		uint8_t roomActiveSeatCap = 4u;
+		uint8_t roomMaxWinStreak = 0u;
+		uint8_t roomWinStreakSlot = 0xFFu;
+		uint8_t roomWinStreakCount = 0u;
+		std::string roomWinStreakHolderName;
+		std::vector<RoomBenchStripEntry> roomBenchEntries;
 		bool roomLocalReady = false;
 		bool roomBarFocused = false;
 		int roomBarFocusIdx = 0;     // 0=Rules, 1=Teams, 2=Vis, 3=SitOut, 4..7=Slots P1..P4
@@ -2199,6 +2249,11 @@ namespace Smash4Online
 
 		std::string stageStrikeLine; // e.g. "Strike 1 starter (28s): BF, FD, SV, T&C, Lylat"
 		std::string spectateLine;    // e.g. "Live spectate stream active"
+		bool roomWatchActive = false;
+		bool roomWatchOfferVisible = false;
+		bool roomWatchOfferReady = false;
+		bool roomWatchOfferDisabled = false;
+		std::string roomWatchOfferLabel;
 		std::string quickChatBanner; // transient QuickChat message banner
 		bool quickChatOpen = false;
 		int quickChatGroup = 0;
@@ -2409,7 +2464,38 @@ namespace Smash4Online
 		bool cssMiiSpecialsHasTeamFlag = false;  // True in Teams Room or 2v2 Unranked (top-left Red/Blue Team ribbon)
 		std::array<uint8_t, 4> cssMiiSpecials{ 0u, 0u, 0u, 0u };
 		uint8_t cssMiiSpecialsFocusedSlot = 0u;  // 0..3 active row inside card-bound picker
+
+		// Offline Local Smash (Normal 1P-4P, Melee8 1P-4P) & Training Mode (1P) CSS Mii Specials state
+		// (strictly separate from online CSS state; zero online chrome or hooks bleed into offline play)
+		enum class OfflineCssSceneKind : uint8_t
+		{
+			None = 0,
+			Normal = 1,   // CharacterSelectNormalScene (4P Local Smash)
+			Melee8 = 2,   // CharacterSelectMelee8Scene (8P Local Smash, local slots 0..3)
+			Training = 3, // CharacterSelectTrainingScene (Training Mode, slot 0)
+		};
+		struct OfflineCssMiiSpecialsHudSlot
+		{
+			bool visible = false;
+			bool pickerOpen = false;
+			bool badgeHovered = false;
+			uint8_t miiClass = 0u;          // 0=Brawler, 1=Swordfighter, 2=Gunner
+			int panelSlot = 0;              // 0..3
+			float panelCenterNormX = -1.0f; // Live Lumen card center X / 1920.0f when available, else < 0
+			std::array<uint8_t, 4> specials{ 0u, 0u, 0u, 0u };
+			uint8_t focusedSlot = 0u;       // 0..3 active row inside card-bound picker
+		};
+		OfflineCssSceneKind offlineCssSceneKind = OfflineCssSceneKind::None;
+		bool offlineCssMiiSpecialsHasTeamFlag = false;
+		std::array<OfflineCssMiiSpecialsHudSlot, 4> offlineCssMiiSpecials{};
 	};
+	using OfflineCssSceneKind = OverlayHudState::OfflineCssSceneKind;
+	using OfflineCssMiiSpecialsHudSlot = OverlayHudState::OfflineCssMiiSpecialsHudSlot;
+	inline constexpr size_t kMaxOfflineMiiSpecialsSlots = 4u;
+	// Verified USA Update v304 cross_f.rpx primary scene vtables stored at cssThis + 0x54.
+	inline constexpr uint32_t kVaVtableCssNormal = 0x100088B8u;
+	inline constexpr uint32_t kVaVtableCssMelee8 = 0x10008694u;
+	inline constexpr uint32_t kVaVtableCssTraining = 0x1000B188u;
 	OverlayHudState GetOverlayHudState();
 
 	// Render-thread-safe UI events enqueued by mouse clicks/hover and drained on the 60 Hz PPC CSS thread.
@@ -2423,6 +2509,7 @@ namespace Smash4Online
 	};
 
 	bool EnqueueCssMiiSpecialsUiEvent(CssMiiSpecialsUiEventKind kind, uint8_t rowIdx = 0u, int delta = 0) noexcept;
+	bool EnqueueOfflineCssMiiSpecialsUiEvent(int slotIdx, CssMiiSpecialsUiEventKind kind, uint8_t rowIdx = 0u, int delta = 0) noexcept;
 
 	// Handles direct slot cycling click on row (0..3) of the live CSS Mii Specials UI.
 	// Strictly no-op when locked/READY, unplaced, non-Mii, non-CSS, or while rollback is active.
@@ -2508,6 +2595,186 @@ namespace Smash4Online
 		if (slotKind != 2u || !localCoinPlaced)
 			return false;
 		return IsMiiUiFighter(localFighterId);
+	}
+
+	// Classifies an offline CSS scene from its retail USA v304 primary vtable (cssThis + 0x54)
+	// when available, falling back to scene name when vtable == 0 (unit tests).
+	// Strictly rejects all other CSS subclasses (Classic, All-Star, Stadium, Smash Tour, etc.)
+	// and non-CSS scenes.
+	inline constexpr OfflineCssSceneKind ClassifyOfflineCssScene(
+		std::string_view sceneName,
+		uint32_t cssVtable = 0u) noexcept
+	{
+		if (cssVtable != 0u)
+		{
+			if (cssVtable == kVaVtableCssNormal)
+				return OfflineCssSceneKind::Normal;
+			if (cssVtable == kVaVtableCssMelee8)
+				return OfflineCssSceneKind::Melee8;
+			if (cssVtable == kVaVtableCssTraining)
+				return OfflineCssSceneKind::Training;
+			return OfflineCssSceneKind::None;
+		}
+		if (sceneName == "CharacterSelectNormalScene")
+			return OfflineCssSceneKind::Normal;
+		if (sceneName == "CharacterSelectMelee8Scene")
+			return OfflineCssSceneKind::Melee8;
+		if (sceneName == "CharacterSelectTrainingScene")
+			return OfflineCssSceneKind::Training;
+		return OfflineCssSceneKind::None;
+	}
+
+	// Returns true when a SceneManager transition leaves the Offline Local Smash / Training Mode
+	// loop (CSS <-> Rules <-> StageSelect <-> Melee/Training <-> Result) and therefore MUST reset
+	// all cached offline Mii Specials overrides so stale specials never leak into Main Menu,
+	// Event Match, Master/Crazy Orders, Mii Fighter Test, Stage Builder, Smash Tour, or Online.
+	inline constexpr bool ShouldResetOfflineCssMiiSpecialsOnSceneChange(
+		std::string_view targetScene) noexcept
+	{
+		if (targetScene.empty())
+			return false;
+		const bool keepInOfflineLoop =
+			targetScene == "CharacterSelectNormalScene" ||
+			targetScene == "CharacterSelectMelee8Scene" ||
+			targetScene == "CharacterSelectTrainingScene" ||
+			targetScene == "MeleeLocalSequenceScene" ||
+			targetScene == "SingleTrainingSeqCtrlScene" ||
+			targetScene == "StageSelectScene" ||
+			targetScene == "MeleeScene" ||
+			targetScene == "TrainingScene" ||
+			targetScene == "MeleeViewResultScene" ||
+			targetScene == "ResultScene" ||
+			targetScene == "MeleeViewClearGetterScene" ||
+			targetScene == "RuleSequenceScene" ||
+			targetScene == "RuleViewRuleScene" ||
+			targetScene == "RuleViewRuleSpScene" ||
+			targetScene == "RuleViewItemSwitchScene" ||
+			targetScene == "RuleViewStageSwitchScene";
+		return !keepInOfflineLoop;
+	}
+
+	inline constexpr int MaxOfflineMiiSpecialsSlots(OfflineCssSceneKind kind) noexcept
+	{
+		switch (kind)
+		{
+		case OfflineCssSceneKind::Normal:
+		case OfflineCssSceneKind::Melee8:
+			return 4;
+		case OfflineCssSceneKind::Training:
+			return 1;
+		case OfflineCssSceneKind::None:
+		default:
+			return 0;
+		}
+	}
+
+	inline constexpr bool ShouldShowOfflineCssMiiSpecialsPill(OfflineCssSceneKind sceneKind,
+	                                                          int slotIdx,
+	                                                          bool onlineCssSession,
+	                                                          bool inMeleeScene,
+	                                                          bool inRuleFlow,
+	                                                          bool nativePopupOpen,
+	                                                          CodePromptKind codePrompt,
+	                                                          uint8_t slotKind,
+	                                                          bool coinPlaced,
+	                                                          uint8_t fighterId,
+	                                                          bool subDialogOpen) noexcept
+	{
+		if (onlineCssSession || sceneKind == OfflineCssSceneKind::None)
+			return false;
+		if (slotIdx < 0 || slotIdx >= MaxOfflineMiiSpecialsSlots(sceneKind))
+			return false;
+		if (inMeleeScene || inRuleFlow || nativePopupOpen || codePrompt != CodePromptKind::None)
+			return false;
+		if (slotKind != 2u || !coinPlaced || subDialogOpen)
+			return false;
+		return IsMiiUiFighter(fighterId);
+	}
+
+	inline constexpr bool CanProcessOfflineCssMiiSpecialsInput(OfflineCssSceneKind sceneKind,
+	                                                           int slotIdx,
+	                                                           bool onlineCssSession,
+	                                                           bool inMeleeScene,
+	                                                           bool inRuleFlow,
+	                                                           bool nativePopupOpen,
+	                                                           CodePromptKind codePrompt,
+	                                                           uint8_t slotKind,
+	                                                           bool coinPlaced,
+	                                                           uint8_t fighterId,
+	                                                           bool subDialogOpen,
+	                                                           bool rollbackActive,
+	                                                           bool rollbackResimulating) noexcept
+	{
+		if (rollbackActive || rollbackResimulating)
+			return false;
+		return ShouldShowOfflineCssMiiSpecialsPill(
+			sceneKind, slotIdx, onlineCssSession, inMeleeScene, inRuleFlow,
+			nativePopupOpen, codePrompt, slotKind, coinPlaced, fighterId, subDialogOpen);
+	}
+
+	// Offline/Training READY TO FIGHT! banner suppression gate: strictly hides the banner while
+	// ANY local player's Mii Specials picker is open on an eligible offline CSS scene, and never
+	// interferes with online CSS or non-CSS scenes.
+	inline constexpr bool ShouldHideOfflineCssReadyBanner(bool onlineCssSession,
+	                                                      OfflineCssSceneKind sceneKind,
+	                                                      bool anyOfflinePickerOpen) noexcept
+	{
+		return !onlineCssSession &&
+		       sceneKind != OfflineCssSceneKind::None &&
+		       anyOfflinePickerOpen;
+	}
+
+	// Writes an active offline/Training Mii Specials override into a single MatchPlayerSetup slot
+	// buffer (0x10472888 + slot * 0x3A0) strictly when the slot is an active Human Mii Fighter
+	// matching the override's Mii class (1=Brawler, 2=Swordfighter, 3=Gunner). Never touches CPU,
+	// Absent, non-Mii fighters, equipment/stats, or system_data.bin.
+	inline bool ApplyOfflineMiiSpecialsToMatchPlayerBuf(
+		uint8_t* mpSlot,
+		size_t stride,
+		const smash4_online::CssMiiSpecialsOverride& ov) noexcept
+	{
+		if (mpSlot == nullptr || stride < (smash4_online::guest_layout::kMpCustomSpecialsOff + 4u))
+			return false;
+		if (!ov.active || !IsMiiUiFighter(ov.fighter_id))
+			return false;
+		const uint8_t playerType = mpSlot[smash4_online::guest_layout::kMpPlayerTypeOff];
+		const uint8_t cssFid = mpSlot[smash4_online::guest_layout::kMpCssFighterRawOff];
+		const uint8_t isMii = mpSlot[smash4_online::guest_layout::kMpIsMiiOff];
+		if (playerType != smash4_online::guest_layout::kMpTypeHuman ||
+		    isMii == 0u ||
+		    cssFid != ov.fighter_id)
+		{
+			return false;
+		}
+		const auto clamped = smash4_online::clamp_mii_specials(ov.specials);
+		for (size_t i = 0u; i < 4u; ++i)
+			mpSlot[smash4_online::guest_layout::kMpCustomSpecialsOff + i] = clamped[i];
+		return true;
+	}
+
+	// Applies active offline/Training Mii Specials overrides across a full MatchPlayerSetup table
+	// (up to 8 entries) by matching each entry's retail CSS port index (mpSlot[kMpPortIndexOff],
+	// written by BuildMatchFromCSS 0x03012D34 from CssSlotEntry+0x98). Handles both contiguous
+	// (P1+P2) and packed non-contiguous layouts (e.g. P1 + P3 with P2 empty in 4P/8P Local Smash).
+	inline uint32_t ApplyOfflineMiiSpecialsToMatchPlayerTable(
+		uint8_t* mpTable,
+		size_t entryCount,
+		size_t stride,
+		const std::array<smash4_online::CssMiiSpecialsOverride, kMaxOfflineMiiSpecialsSlots>& overrides) noexcept
+	{
+		if (mpTable == nullptr || stride < (smash4_online::guest_layout::kMpCustomSpecialsOff + 4u))
+			return 0u;
+		uint32_t applied = 0u;
+		for (size_t mpIdx = 0u; mpIdx < entryCount; ++mpIdx)
+		{
+			uint8_t* mpSlot = mpTable + mpIdx * stride;
+			const uint8_t cssPort = mpSlot[smash4_online::guest_layout::kMpPortIndexOff];
+			if (cssPort >= kMaxOfflineMiiSpecialsSlots)
+				continue;
+			if (ApplyOfflineMiiSpecialsToMatchPlayerBuf(mpSlot, stride, overrides[cssPort]))
+				++applied;
+		}
+		return applied;
 	}
 
 	// Canonical Smash4InputRouter button bit masks used by CssMiiSpecialsPickerState.
@@ -2759,6 +3026,175 @@ namespace Smash4Online
 		}
 		const auto layout = ComputeCssMiiSpecialsLayout(
 			inRoomMode, panelSlot, 0.0f, 0.0f, kCssLumenCanvasWidth, kCssLumenCanvasHeight, 1.5f, hasTeamFlagTopLeft);
+		return layout.badgeRect.Contains(lumenX, lumenY, 8.0f);
+	}
+
+	// Card-bound Mii Specials geometry for Offline Local Smash (4P Normal, 8P Melee8 slots 0..3)
+	// and Training Mode (slot 0). Reuses the exact calibrated 4-panel Normal geometry for Normal CSS,
+	// anchors Training Mode cleanly on the live Lumen card center (CursorManager + 0x54) with a
+	// centered-left fallback, and gives Melee8's narrow 8-panel cards a legible clamped picker width.
+	inline CssMiiSpecialsLayout ComputeOfflineCssMiiSpecialsLayout(
+		OfflineCssSceneKind sceneKind,
+		int panelSlot,
+		float gx,
+		float gy,
+		float gw,
+		float gh,
+		float sc,
+		bool hasTeamFlagTopLeft = false,
+		float panelCenterNormX = -1.0f) noexcept
+	{
+		const int clampedSlot = (panelSlot < 0) ? 0 : ((panelSlot > 3) ? 3 : panelSlot);
+		const bool effectiveTeamFlag = (sceneKind != OfflineCssSceneKind::Training) && hasTeamFlagTopLeft;
+
+		if (sceneKind == OfflineCssSceneKind::Normal)
+		{
+			return ComputeCssMiiSpecialsLayout(
+				/*inRoomMode=*/true, clampedSlot, gx, gy, gw, gh, sc, effectiveTeamFlag);
+		}
+
+		constexpr float kCardWidth4pNorm = 0.2210f;
+		constexpr float kCardWidth8pNorm = 0.1110f;
+		constexpr float kCardBaseX0Norm = 0.0320f;
+		constexpr float kCard8pStrideNorm = 0.1177f;
+		constexpr float kTrainingDefaultX0Norm = 0.2674f;
+		constexpr float kPortraitTopNorm = 0.5935f;
+		constexpr float kPortraitBottomNorm = 0.8574f;
+		constexpr float kCardBottomNorm = 0.9685f;
+
+		const bool isMelee8 = (sceneKind == OfflineCssSceneKind::Melee8);
+		const float cardWidthNorm = isMelee8 ? kCardWidth8pNorm : kCardWidth4pNorm;
+		const bool hasLiveCenter = std::isfinite(panelCenterNormX) &&
+			panelCenterNormX >= 0.04f && panelCenterNormX <= 0.96f;
+
+		float normX0 = isMelee8
+			? (kCardBaseX0Norm + static_cast<float>(clampedSlot) * kCard8pStrideNorm)
+			: kTrainingDefaultX0Norm;
+		if (hasLiveCenter)
+		{
+			normX0 = std::clamp(panelCenterNormX - cardWidthNorm * 0.5f, 0.01f, 0.99f - cardWidthNorm);
+		}
+
+		const float cardX0 = gx + normX0 * gw;
+		const float cardX1 = gx + (normX0 + cardWidthNorm) * gw;
+		const float cardW = cardX1 - cardX0;
+		const float portraitY0 = gy + kPortraitTopNorm * gh;
+		const float portraitY1 = gy + kPortraitBottomNorm * gh;
+		const float cardY1 = gy + kCardBottomNorm * gh;
+
+		const float badgeH = 26.0f * sc;
+		const float rawBadgeW = 82.0f * sc;
+		const float maxBadgeW = cardW * (isMelee8 ? 0.78f : 0.31f);
+		const float badgeW = (rawBadgeW < maxBadgeW) ? rawBadgeW : maxBadgeW;
+		const float rawLockedW = 60.0f * sc;
+		const float maxLockedW = cardW * (isMelee8 ? 0.62f : 0.24f);
+		const float lockedW = (rawLockedW < maxLockedW) ? rawLockedW : maxLockedW;
+
+		const float badgeX0 = (effectiveTeamFlag || isMelee8)
+			? (cardX0 + (cardW - badgeW) * 0.5f)
+			: (cardX0 + 7.0f * sc);
+		const float badgeY0 = effectiveTeamFlag
+			? (portraitY0 + (isMelee8 ? 34.0f : 7.0f) * sc)
+			: (portraitY0 + 6.0f * sc);
+		const float lockedX0 = (effectiveTeamFlag || isMelee8)
+			? (cardX0 + (cardW - lockedW) * 0.5f)
+			: badgeX0;
+
+		float pickerX0 = cardX0 + 8.0f * sc;
+		float pickerX1 = cardX1 - 8.0f * sc;
+		if (isMelee8)
+		{
+			const float minPickerW = 310.0f * sc;
+			if ((pickerX1 - pickerX0) < minPickerW)
+			{
+				const float cx = (cardX0 + cardX1) * 0.5f;
+				pickerX0 = cx - minPickerW * 0.5f;
+				pickerX1 = cx + minPickerW * 0.5f;
+				const float minX = gx + 10.0f * sc;
+				const float maxX = gx + gw - 10.0f * sc;
+				if (pickerX0 < minX)
+				{
+					pickerX1 += (minX - pickerX0);
+					pickerX0 = minX;
+				}
+				if (pickerX1 > maxX)
+				{
+					pickerX0 -= (pickerX1 - maxX);
+					pickerX1 = maxX;
+				}
+				if (pickerX0 < minX)
+					pickerX0 = minX;
+			}
+		}
+		const float pickerY0 = effectiveTeamFlag
+			? (portraitY0 + (isMelee8 ? (badgeY0 - portraitY0 + badgeH + 3.0f * sc) : 55.0f * sc))
+			: (badgeY0 + badgeH + 3.0f * sc);
+		const float pickerY1 = portraitY1 - 2.0f * sc;
+
+		CssMiiSpecialsLayout out{};
+		out.cardRect = { cardX0, portraitY0, cardX1, cardY1 };
+		out.portraitRect = { cardX0, portraitY0, cardX1, portraitY1 };
+		out.badgeRect = { badgeX0, badgeY0, badgeX0 + badgeW, badgeY0 + badgeH };
+		out.badgeLockedRect = { lockedX0, badgeY0, lockedX0 + lockedW, badgeY0 + badgeH };
+		out.openBadgeRect = out.badgeRect;
+		out.pickerRect = { pickerX0, pickerY0, pickerX1, pickerY1 };
+
+		const float padX = 5.0f * sc;
+		const float padY = 4.5f * sc;
+		const float rowGap = 3.0f * sc;
+		const float pickerH = pickerY1 - pickerY0;
+		const float rowH = (pickerH - 2.0f * padY - 3.0f * rowGap) * 0.25f;
+		const float rx0 = pickerX0 + padX;
+		const float rx1 = pickerX1 - padX;
+		const float dirColW = 34.0f * sc;
+		const float arrowW = 18.0f * sc;
+
+		for (size_t r = 0u; r < 4u; ++r)
+		{
+			const float ry0 = pickerY0 + padY + static_cast<float>(r) * (rowH + rowGap);
+			const float ry1 = ry0 + rowH;
+			const float leftAx0 = rx0 + dirColW;
+			const float leftAx1 = leftAx0 + arrowW;
+			const float rightAx1 = rx1 - 2.0f * sc;
+			const float rightAx0 = rightAx1 - arrowW;
+			out.rows[r].rowRect = { rx0, ry0, rx1, ry1 };
+			out.rows[r].leftArrowRect = { leftAx0, ry0 + 2.0f * sc, leftAx1, ry1 - 2.0f * sc };
+			out.rows[r].rightArrowRect = { rightAx0, ry0 + 2.0f * sc, rightAx1, ry1 - 2.0f * sc };
+		}
+		return out;
+	}
+
+	inline bool HitTestOfflineCssMiiSpecialsBadgeByLumenCursor(
+		OfflineCssSceneKind sceneKind,
+		int panelSlot,
+		float lumenX,
+		float lumenY,
+		bool hasTeamFlagTopLeft = false,
+		float panelCenterNormX = -1.0f) noexcept
+	{
+		if (sceneKind == OfflineCssSceneKind::None ||
+		    panelSlot < 0 || panelSlot >= MaxOfflineMiiSpecialsSlots(sceneKind))
+		{
+			return false;
+		}
+		if (!std::isfinite(lumenX) || !std::isfinite(lumenY))
+			return false;
+		if ((std::fabs(lumenX) < 0.5f && std::fabs(lumenY) < 0.5f) ||
+		    lumenX < 0.0f || lumenX > kCssLumenCanvasWidth ||
+		    lumenY < 0.0f || lumenY > kCssLumenCanvasHeight)
+		{
+			return false;
+		}
+		if (sceneKind == OfflineCssSceneKind::Normal && hasTeamFlagTopLeft)
+		{
+			const auto teamFlag = ComputeCssNativeTeamFlagRect(
+				true, panelSlot, 0.0f, 0.0f, kCssLumenCanvasWidth, kCssLumenCanvasHeight, 1.5f);
+			if (teamFlag.Contains(lumenX, lumenY))
+				return false;
+		}
+		const auto layout = ComputeOfflineCssMiiSpecialsLayout(
+			sceneKind, panelSlot, 0.0f, 0.0f, kCssLumenCanvasWidth, kCssLumenCanvasHeight,
+			1.5f, hasTeamFlagTopLeft, panelCenterNormX);
 		return layout.badgeRect.Contains(lumenX, lumenY, 8.0f);
 	}
 
@@ -3190,6 +3626,23 @@ namespace Smash4Online
 		case LocalPadSource::Vpad:
 		default:
 			return 0;
+		}
+	}
+
+	// Maps a physical (LocalPadSource, channelOrGcPort) directly to its retail Smash 4 PadManager
+	// slot index (0=VPAD0, 2..8=KPAD0..6, 9..16=HPAD0..7), or -1 if out of range.
+	inline constexpr int32_t ResolveOfflineRetailPadSlot(LocalPadSource src, int channelOrGcPort) noexcept
+	{
+		switch (src)
+		{
+		case LocalPadSource::Vpad:
+			return (channelOrGcPort == 0) ? 0 : -1;
+		case LocalPadSource::Kpad:
+			return (channelOrGcPort >= 0 && channelOrGcPort <= 6) ? (2 + channelOrGcPort) : -1;
+		case LocalPadSource::GameCube:
+			return (channelOrGcPort >= 0 && channelOrGcPort <= 7) ? (9 + channelOrGcPort) : -1;
+		default:
+			return -1;
 		}
 	}
 
@@ -4543,7 +4996,242 @@ namespace Smash4Online
 	bool RoomSetTeamColor(uint8_t team0to2);
 	bool RoomSetSitOut(int slot0to7, bool sitOut);
 	bool RoomSetWatching(bool watching);
+	bool RoomSetRotation(uint8_t rotationPolicy, uint8_t activeSeatCap = 0u, uint8_t maxWinStreak = 0u);
 	bool RoomKick(int slot0to7);
+	bool StartRoomWatch();
+	void StopRoomWatch();
+	bool IsRoomWatchActive() noexcept;
+
+	inline const char* BuildRoomRotationModeShortLabel(uint8_t rotationPolicy) noexcept
+	{
+		switch (rotationPolicy)
+		{
+		case 1u: return "WINNER STAYS";
+		case 2u: return "LOSER STAYS";
+		case 3u: return "ROUND ROBIN";
+		default: return "BENCH";
+		}
+	}
+
+	// Returns 1-based queue position (1 = Up Next, 2..6 = Queue #2..#6), or 0 if not in benchQueueSlots.
+	inline uint8_t FindRoomSlotBenchQueuePos(const BrawlOnlineCore::RoomSnapshot& rm, int slot) noexcept
+	{
+		if (slot < 0 || slot >= 8)
+			return 0u;
+		for (size_t i = 0; i < rm.benchQueueSlots.size() && i < 8u; ++i)
+		{
+			if (static_cast<int>(rm.benchQueueSlots[i]) == slot)
+				return static_cast<uint8_t>(i + 1u);
+		}
+		return 0u;
+	}
+
+	// Resolves localSlot across all 0..7 room slots for CSS panel click hooks without aliasing
+	// benched members (slots 4..7) onto Panel 0.
+	inline int ResolveRoomPanelClickLocalSlot(const BrawlOnlineCore::RoomSnapshot& rm) noexcept
+	{
+		return (rm.localSlot >= 0 && rm.localSlot < static_cast<int>(rm.slots.size()))
+			? rm.localSlot : -1;
+	}
+
+	// Builds deterministic ordered bench entries for the 8P Room CSS Bench Strip.
+	// Queued fighters appear first in authoritative server rotation order (index 0 = Up Next),
+	// followed by any remaining occupied sitting-out/watching bench members sorted by slot.
+	inline std::vector<RoomBenchStripEntry> BuildRoomBenchEntries(const BrawlOnlineCore::RoomSnapshot& rm)
+	{
+		std::vector<RoomBenchStripEntry> out;
+		if (!rm.inRoom || rm.slots.empty())
+			return out;
+		std::array<bool, 8> emitted{};
+		auto appendSlot = [&](int s, uint8_t qPos, bool voluntary) {
+			if (s < 0 || s >= static_cast<int>(rm.slots.size()) || s >= 8)
+				return;
+			if (emitted[static_cast<size_t>(s)])
+				return;
+			const auto& sl = rm.slots[static_cast<size_t>(s)];
+			if (!sl.occupied)
+				return;
+			emitted[static_cast<size_t>(s)] = true;
+			RoomBenchStripEntry e{};
+			e.slot = static_cast<uint8_t>(s);
+			e.displayName = !sl.name.empty() ? sl.name : ("Player " + std::to_string(s + 1));
+			e.queuePosition = qPos;
+			e.watching = sl.watching;
+			e.voluntarySitOut = voluntary;
+			e.isHost = sl.host || (rm.hostSlot == s);
+			e.isLocal = (rm.localSlot == s);
+			e.isUpNext = (qPos == 1u);
+			out.push_back(std::move(e));
+		};
+		uint8_t nextPos = 1u;
+		for (uint8_t qs : rm.benchQueueSlots)
+		{
+			if (qs < rm.slots.size() && rm.slots[qs].occupied && (rm.slots[qs].sittingOut || rm.slots[qs].watching))
+			{
+				appendSlot(static_cast<int>(qs), nextPos, false);
+				++nextPos;
+			}
+		}
+		for (int s = 0; s < static_cast<int>(rm.slots.size()) && s < 8; ++s)
+		{
+			const auto& sl = rm.slots[static_cast<size_t>(s)];
+			if (!sl.occupied || emitted[static_cast<size_t>(s)])
+				continue;
+			if (sl.sittingOut || sl.watching || s >= 4)
+			{
+				const bool voluntary = (rm.rotationPolicy != 0u) && sl.sittingOut && !sl.watching;
+				appendSlot(s, 0u, voluntary);
+			}
+		}
+		return out;
+	}
+
+	// Computes collision-free 16:9 safe-zone layout for the 8P Room CSS Bench Strip.
+	// Hidden automatically in plain 1v1/2v2/4P Manual rooms (rotationPolicy==0 && entries==0),
+	// during live gameplay, RoomWatch, and modal prompts; lifts cleanly above BottomTickerFallback
+	// on custom CSS mods so zero overlap ever occurs.
+	inline RoomBenchStripLayout ComputeRoomBenchStripLayout(
+		bool onOnlineCss,
+		bool inRoomMode,
+		bool inRoom,
+		bool inMatchOrWatch,
+		bool modalOrChatOpen,
+		uint8_t rotationPolicy,
+		size_t benchEntryCount,
+		CssChromePlacementMode chromeMode,
+		float gx,
+		float gy,
+		float gw,
+		float gh,
+		float sc) noexcept
+	{
+		RoomBenchStripLayout lay{};
+		if (!onOnlineCss || !inRoomMode || !inRoom || inMatchOrWatch || modalOrChatOpen)
+			return lay;
+		if (rotationPolicy == 0u && benchEntryCount == 0u)
+			return lay;
+
+		lay.visible = true;
+		lay.liftedAboveBottomTicker = (chromeMode == CssChromePlacementMode::BottomTickerFallback);
+		const float safeMarginX = 24.0f * sc;
+		const float barH = std::clamp(30.0f * sc, 22.0f, 56.0f);
+		lay.barX0 = gx + safeMarginX;
+		lay.barX1 = gx + gw - safeMarginX;
+		if (lay.liftedAboveBottomTicker)
+		{
+			lay.barY1 = gy + 0.946f * gh;
+			lay.barY0 = lay.barY1 - barH;
+		}
+		else
+		{
+			lay.barY1 = gy + 0.994f * gh;
+			lay.barY0 = lay.barY1 - barH;
+		}
+		const float barW = std::max(120.0f, lay.barX1 - lay.barX0);
+		lay.modeTagW = std::clamp(168.0f * sc, 110.0f, barW * 0.28f);
+		const float availChipsW = std::max(0.0f, barW - lay.modeTagW - 22.0f * sc);
+		const float minChipW = std::clamp(124.0f * sc, 88.0f, 220.0f);
+		const size_t fitCount = (availChipsW > 0.0f) ? static_cast<size_t>(availChipsW / minChipW) : 0u;
+		const size_t capChips = std::clamp<size_t>(fitCount, 1u, 6u);
+		if (benchEntryCount <= capChips)
+		{
+			lay.maxVisibleChips = benchEntryCount;
+			lay.overflowCount = 0u;
+		}
+		else
+		{
+			const size_t keep = (capChips > 1u) ? (capChips - 1u) : 1u;
+			lay.maxVisibleChips = keep;
+			lay.overflowCount = benchEntryCount - keep;
+		}
+		return lay;
+	}
+
+	// Deterministic converter from Smash 4 MatchResult / abort state to RoomMatchOutcome wire payload.
+	inline RoomRotationOutcomeSummary ResolveRoomRotationMatchOutcome(
+		bool teamBattle,
+		const std::array<PlayerSetup, 8>& players,
+		uint8_t winnerSlot,
+		uint8_t winnerTeam,
+		bool validWinner,
+		bool isNoContest,
+		bool isDisconnectForfeit,
+		uint8_t forfeiterMask,
+		const std::array<uint8_t, 4>& rawRanks) noexcept
+	{
+		RoomRotationOutcomeSummary out{};
+		if (isNoContest)
+		{
+			out.outcomeKind = static_cast<uint8_t>(smash4_online::RoomMatchOutcomeKind::kNoContestOrAbort);
+			return out;
+		}
+		if (isDisconnectForfeit)
+		{
+			out.outcomeKind = static_cast<uint8_t>(smash4_online::RoomMatchOutcomeKind::kDisconnectForfeit);
+			out.forfeiterMask = forfeiterMask;
+			for (uint8_t s = 0u; s < 4u; ++s)
+			{
+				if (!players[s].active)
+					continue;
+				if ((forfeiterMask & static_cast<uint8_t>(1u << s)) != 0u)
+				{
+					out.placements[s] = 3u;
+				}
+				else
+				{
+					out.winnerMask |= static_cast<uint8_t>(1u << s);
+					out.placements[s] = 0u;
+					if (teamBattle && out.winnerTeam == 0xFFu && players[s].teamId <= 1u)
+						out.winnerTeam = players[s].teamId;
+				}
+			}
+			return out;
+		}
+		out.outcomeKind = static_cast<uint8_t>(smash4_online::RoomMatchOutcomeKind::kNormal);
+		if (!validWinner)
+		{
+			for (uint8_t s = 0u; s < 4u; ++s)
+				if (players[s].active)
+					out.placements[s] = 0u;
+			return out;
+		}
+		if (teamBattle)
+		{
+			uint8_t resolvedTeam = (winnerTeam <= 1u) ? winnerTeam : 0xFFu;
+			if (resolvedTeam == 0xFFu && winnerSlot < 4u && players[winnerSlot].active && players[winnerSlot].teamId <= 1u)
+				resolvedTeam = players[winnerSlot].teamId;
+			out.winnerTeam = resolvedTeam;
+			for (uint8_t s = 0u; s < 4u; ++s)
+			{
+				if (!players[s].active)
+					continue;
+				if (resolvedTeam <= 1u && players[s].teamId == resolvedTeam)
+				{
+					out.winnerMask |= static_cast<uint8_t>(1u << s);
+					out.placements[s] = 0u;
+				}
+				else
+				{
+					out.placements[s] = 1u;
+				}
+			}
+			return out;
+		}
+		if (winnerSlot < 4u && players[winnerSlot].active)
+		{
+			out.winnerMask = static_cast<uint8_t>(1u << winnerSlot);
+			for (uint8_t s = 0u; s < 4u; ++s)
+			{
+				if (!players[s].active)
+					continue;
+				if (s == winnerSlot)
+					out.placements[s] = 0u;
+				else
+					out.placements[s] = (rawRanks[s] > 0u && rawRanks[s] < 0xFFu) ? rawRanks[s] : 1u;
+			}
+		}
+		return out;
+	}
 
 	// Pure BrawlOnline-clear Room CSS status line builder (unit-tested in CTest).
 	inline std::string BuildRoomCssStatusLine(
@@ -4559,7 +5247,18 @@ namespace Smash4Online
 			if (localSl.watching)
 				return "Watching match - Press B to return";
 			if (localSl.sittingOut)
+			{
+				if (rm.rotationPolicy != 0u)
+				{
+					const uint8_t qPos = FindRoomSlotBenchQueuePos(rm, rm.localSlot);
+					if (qPos == 1u)
+						return "Up next - waiting for current match";
+					if (qPos > 1u)
+						return "In queue (#" + std::to_string(qPos) + ") - waiting for your turn";
+					return "Sitting out - Press START to join queue";
+				}
 				return "Sitting out - Press START to play";
+			}
 		}
 		int activePlaying = 0;
 		bool hasTeam0 = false;
@@ -4916,15 +5615,15 @@ namespace Smash4Online
 	}
 
 	// Spectator Chat mode applies ONLY to standalone Live Spectate playback clients
-	// (`Smash4Spectate::IsEnabled()`). Active players streaming/uploading their own match
-	// (`spectateUploading == true`) or non-spectate clients MUST NEVER switch into
-	// Spectator Chat mode (#396).
+	// (`Smash4Spectate::IsStandaloneCliMode()`). Active players streaming/uploading their own match
+	// (`spectateUploading == true`) and in-process RoomWatch members (who share Room Chat inside
+	// the room) MUST NEVER switch into public Spectator Chat mode (#396, Phase A2).
 	inline constexpr bool ResolveOnlineChatIsSpectate(
-		bool spectateClientEnabled, bool spectateUploading, bool spectateWatching) noexcept
+		bool standaloneSpectateEnabled, bool spectateUploading, bool spectateWatching) noexcept
 	{
 		(void)spectateUploading;
 		(void)spectateWatching;
-		return spectateClientEnabled;
+		return standaloneSpectateEnabled;
 	}
 
 	// Room-only pre-match peer packets (`S4RM`, `S4IM`) may ONLY be accepted while in an
@@ -5204,6 +5903,27 @@ namespace Smash4Online
 		if (!inRoom)
 			return 0;
 		return (roomLocalSlot >= 0 && roomLocalSlot < 4) ? roomLocalSlot : -1;
+	}
+
+	// Checks whether the local room member is sitting out or watching across ALL room slots
+	// (0..7, including 5P-8P overflow sit-out slots 4..7 that have no visual 0..3 CSS cursor).
+	inline bool IsLocalRoomMemberSittingOutOrWatching(
+		bool inRoom,
+		int roomLocalSlot,
+		const std::vector<BrawlOnlineCore::RoomSlotInfo>& slots) noexcept
+	{
+		if (!inRoom || roomLocalSlot < 0 || roomLocalSlot >= static_cast<int>(slots.size()))
+			return false;
+		const auto& sl = slots[static_cast<size_t>(roomLocalSlot)];
+		return sl.sittingOut || sl.watching;
+	}
+
+	// Suppresses active-fighter match-end / lobby-return teardown hooks (HookMeleeOnExitResult,
+	// HookState5ReturnToCss, Smash4Session doReturn, HookPushCss returningToCssNow) whenever
+	// the client is watching a match in in-process RoomWatch mode.
+	inline constexpr bool ShouldSuppressActiveFighterMatchTeardown(bool roomWatchActive) noexcept
+	{
+		return roomWatchActive;
 	}
 
 	// Reconcile local CSS ready/lock latches against authoritative room slot flags.
@@ -7341,6 +8061,307 @@ namespace Smash4Online
 		return true;
 	}
 
+	// Waiting Room (PracticeScene on OnlineTraining_f) user configuration & lifecycle helpers.
+	// Supports:
+	//   - Mode: "solo" (default, v0.3.30 parity), "cpu1"/"cpu3"/"cpu5"/"cpu7"/"cpu9" (or "cpu"/"cpu:N"), "off".
+	//   - Public Room Lobby solo-waiting: opt-in entry when alone (occupiedCount == 1) in a Public Room,
+	//     exiting back to Room CSS immediately on peer join, room start/close, or Hold START (36f)
+	//     without canceling matchmaking or closing peer transports (preserveTransport discipline).
+	enum class WaitingRoomMode : uint8_t
+	{
+		Off = 0,
+		Solo = 1,
+		Cpu = 2,
+	};
+
+	struct WaitingRoomConfig
+	{
+		WaitingRoomMode mode = WaitingRoomMode::Solo;
+		bool allowPublicLobby = true;
+		uint8_t cpuLevel = 3u;
+
+		constexpr bool IsEnabled() const noexcept { return mode != WaitingRoomMode::Off; }
+		constexpr bool SpawnCpu() const noexcept { return mode == WaitingRoomMode::Cpu; }
+	};
+
+	inline constexpr uint8_t ClampWaitingRoomCpuLevel(int rawLevel) noexcept
+	{
+		if (rawLevel < 1)
+			return 1u;
+		if (rawLevel > 9)
+			return 9u;
+		return static_cast<uint8_t>(rawLevel);
+	}
+
+	inline WaitingRoomConfig ParseWaitingRoomConfigStrings(
+		std::string_view rawMode,
+		std::string_view rawPublicLobby) noexcept
+	{
+		WaitingRoomConfig cfg{};
+		auto trimAscii = [](std::string_view s) noexcept -> std::string_view {
+			while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
+				s.remove_prefix(1u);
+			while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
+				s.remove_suffix(1u);
+			return s;
+		};
+		auto eqLower = [](std::string_view a, std::string_view b) noexcept -> bool {
+			if (a.size() != b.size())
+				return false;
+			for (size_t i = 0; i < a.size(); ++i)
+			{
+				char c = a[i];
+				if (c >= 'A' && c <= 'Z')
+					c = static_cast<char>(c - 'A' + 'a');
+				if (c != b[i])
+					return false;
+			}
+			return true;
+		};
+		auto startsWithLower = [](std::string_view s, std::string_view prefix) noexcept -> bool {
+			if (s.size() < prefix.size())
+				return false;
+			for (size_t i = 0; i < prefix.size(); ++i)
+			{
+				char c = s[i];
+				if (c >= 'A' && c <= 'Z')
+					c = static_cast<char>(c - 'A' + 'a');
+				if (c != prefix[i])
+					return false;
+			}
+			return true;
+		};
+
+		const std::string_view m = trimAscii(rawMode);
+		if (!m.empty())
+		{
+			if (eqLower(m, "off") || eqLower(m, "0") || eqLower(m, "false") || eqLower(m, "none") || eqLower(m, "disabled"))
+			{
+				cfg.mode = WaitingRoomMode::Off;
+			}
+			else if (eqLower(m, "solo") || eqLower(m, "on") || eqLower(m, "1") || eqLower(m, "true") || eqLower(m, "enabled"))
+			{
+				cfg.mode = WaitingRoomMode::Solo;
+			}
+			else if (eqLower(m, "cpu"))
+			{
+				cfg.mode = WaitingRoomMode::Cpu;
+				cfg.cpuLevel = 3u;
+			}
+			else if (startsWithLower(m, "cpu"))
+			{
+				std::string_view tail = m.substr(3u);
+				if (!tail.empty() && (tail.front() == ':' || tail.front() == '_' || tail.front() == '-'))
+					tail.remove_prefix(1u);
+				if (tail.size() == 1u && tail[0] >= '1' && tail[0] <= '9')
+				{
+					cfg.mode = WaitingRoomMode::Cpu;
+					cfg.cpuLevel = static_cast<uint8_t>(tail[0] - '0');
+				}
+			}
+		}
+
+		const std::string_view p = trimAscii(rawPublicLobby);
+		if (!p.empty())
+		{
+			if (eqLower(p, "0") || eqLower(p, "false") || eqLower(p, "off") || eqLower(p, "no") || eqLower(p, "disabled"))
+				cfg.allowPublicLobby = false;
+			else if (eqLower(p, "1") || eqLower(p, "true") || eqLower(p, "on") || eqLower(p, "yes") || eqLower(p, "enabled"))
+				cfg.allowPublicLobby = true;
+		}
+
+		return cfg;
+	}
+
+	inline WaitingRoomConfig GetLocalWaitingRoomConfigFromEnv() noexcept
+	{
+		const char* modeEnv = std::getenv("FORGLORY_WAITING_ROOM_MODE");
+		const char* pubEnv = std::getenv("FORGLORY_WAITING_ROOM_PUBLIC_LOBBY");
+		return ParseWaitingRoomConfigStrings(
+			modeEnv ? std::string_view(modeEnv) : std::string_view{},
+			pubEnv ? std::string_view(pubEnv) : std::string_view{});
+	}
+
+	// Picks the Waiting Room CPU opponent fighter/costume:
+	// Mirrors standard fighters (matching Smash 4 Wii U For Glory Waiting Room) with a distinct
+	// adjacent alt costume; for Mii Fighters (IDs 1..3) falls back cleanly to Mario (ID 4, alt 0)
+	// so CPU spawn never collides with P1's custom Mii SaveData/GuestMiiManager slot bindings.
+	inline constexpr void ResolveWaitingRoomCpuPick(
+		uint8_t localFighterId,
+		uint8_t localCostumeId,
+		uint8_t localCostumeCount,
+		uint8_t& outCpuFighterId,
+		uint8_t& outCpuCostumeId) noexcept
+	{
+		const bool isMiiOrInvalid =
+			(localFighterId == 0u) ||
+			(localFighterId >= 1u && localFighterId <= 3u) ||
+			(localFighterId == 200u) ||
+			(localFighterId == 0xFFu);
+		if (isMiiOrInvalid)
+		{
+			outCpuFighterId = 4u; // Mario
+			outCpuCostumeId = 0u;
+			return;
+		}
+		outCpuFighterId = localFighterId;
+		const uint8_t count = (localCostumeCount >= 2u) ? localCostumeCount : 8u;
+		outCpuCostumeId = static_cast<uint8_t>((static_cast<uint32_t>(localCostumeId) + 1u) % static_cast<uint32_t>(count));
+	}
+
+	inline constexpr bool EvaluateQueueWaitingRoomEligibility(
+		const WaitingRoomConfig& cfg,
+		bool deferred,
+		bool allowPracticeQueue,
+		bool inRoomNow,
+		bool alreadyInPractice,
+		BrawlOnlineCore::SearchMode mode,
+		bool hasBaseSnapshot,
+		bool hasAllCapabilities) noexcept
+	{
+		return cfg.IsEnabled() &&
+		       !deferred &&
+		       allowPracticeQueue &&
+		       !inRoomNow &&
+		       !alreadyInPractice &&
+		       (mode == BrawlOnlineCore::SearchMode::Unranked || mode == BrawlOnlineCore::SearchMode::Ranked) &&
+		       hasBaseSnapshot &&
+		       hasAllCapabilities;
+	}
+
+	inline constexpr bool EvaluatePublicRoomWaitingRoomEligibility(
+		const WaitingRoomConfig& cfg,
+		bool inRoomSession,
+		bool roomConfirmedInRoom,
+		bool roomIsPublic,
+		uint8_t roomStatus,
+		uint8_t occupiedCount,
+		bool localSittingOut,
+		bool localWatching,
+		State curState,
+		bool charPickActive,
+		bool inStageStrike,
+		bool inNativeRules,
+		bool pendingLaunch,
+		bool hasHandover,
+		bool hasBaseSnapshot,
+		bool hasAllCapabilities,
+		bool alreadyInOrStagingPractice) noexcept
+	{
+		return cfg.IsEnabled() &&
+		       cfg.allowPublicLobby &&
+		       inRoomSession &&
+		       roomConfirmedInRoom &&
+		       roomIsPublic &&
+		       (roomStatus == 0u) &&
+		       (occupiedCount == 1u) &&
+		       !localSittingOut &&
+		       !localWatching &&
+		       (curState == State::LocalCssIdle) &&
+		       !charPickActive &&
+		       !inStageStrike &&
+		       !inNativeRules &&
+		       !pendingLaunch &&
+		       !hasHandover &&
+		       hasBaseSnapshot &&
+		       hasAllCapabilities &&
+		       !alreadyInOrStagingPractice;
+	}
+
+	inline constexpr bool ShouldExitPublicRoomWaitingRoom(
+		bool inRoomWaiting,
+		bool roomConfirmedInRoom,
+		bool roomIsPublic,
+		uint8_t roomStatus,
+		uint8_t occupiedCount,
+		bool hasHandover,
+		bool pendingLaunch) noexcept
+	{
+		if (!inRoomWaiting)
+			return false;
+		return !roomConfirmedInRoom ||
+		       !roomIsPublic ||
+		       (roomStatus != 0u) ||
+		       (occupiedCount >= 2u) ||
+		       (occupiedCount == 0u) ||
+		       hasHandover ||
+		       pendingLaunch;
+	}
+
+	inline constexpr bool IsPracticeSceneAllowedForState(
+		State curState,
+		bool inRoomSessionMode,
+		bool isRoomWaiting) noexcept
+	{
+		if (isRoomWaiting)
+			return inRoomSessionMode && (curState == State::LocalCssIdle);
+		return !inRoomSessionMode && (curState == State::Searching);
+	}
+
+	// #327 (dc-024) transport safety: never destroy a newly formed peer/pre-match relay or
+	// active Room transport when leaving Waiting Room for a match, ping check, S4CP/S4SS,
+	// peer join, or returning to Room CSS. Only tear down transport on unpaired queue cancel/abort.
+	inline constexpr bool ShouldPreserveTransportOnPracticeExit(
+		bool isRoomWaiting,
+		bool isMatchFoundOrPreMatch,
+		bool isMismatchOrAbort) noexcept
+	{
+		if (isMismatchOrAbort)
+			return false;
+		return isRoomWaiting || isMatchFoundOrPreMatch;
+	}
+
+	// When returning from PracticeScene via BaseSnapshot restore, verify that the restored
+	// CSS matches the active session mode (Room 4-panel vs 1v1). If the user visited 1v1 CSS
+	// before creating a Public Room, BaseSnapshot holds a 1v1 CSS and must be rebuilt as Room CSS.
+	inline constexpr bool ShouldRebuildCssAfterPracticeBaseRestore(
+		bool inRoomSessionMode,
+		bool baseSnapshotCssBuiltForRoom) noexcept
+	{
+		return inRoomSessionMode != baseSnapshotCssBuiltForRoom;
+	}
+
+	// Determine whether RoomLeave() should arm an async BaseSnapshot restore back to CSS.
+	// Only arm when the game has actually left CSS into PracticeScene (or popped CSS awaiting
+	// PracticeScene launch), AND the caller is NOT already exiting to menus or synchronously
+	// replacing scenes via Launcher IPC.
+	inline constexpr bool ShouldRoomLeaveArmPracticeExitToCss(
+		bool inPracticeQueue,
+		bool awaitingPracticeLaunch,
+		bool restoreCssIfInPractice) noexcept
+	{
+		return restoreCssIfInPractice && NeedsPracticeExitToCss(inPracticeQueue, awaitingPracticeLaunch);
+	}
+
+	struct WaitingRoomPillCopy
+	{
+		bool isRoomPill = false;
+		std::string modeLabel;
+		std::string statusLine;
+		const char* cancelTail = " to cancel";
+	};
+
+	inline WaitingRoomPillCopy ResolveWaitingRoomPillCopy(
+		bool inRoomMode,
+		std::string_view rawModeLabel,
+		std::string_view rawStatusLine)
+	{
+		WaitingRoomPillCopy out{};
+		if (inRoomMode)
+		{
+			out.isRoomPill = true;
+			out.modeLabel = "PUBLIC ROOM";
+			out.statusLine = "Waiting for player";
+			out.cancelTail = " for lobby";
+			return out;
+		}
+		out.isRoomPill = false;
+		out.modeLabel = rawModeLabel.empty() ? std::string("ONLINE") : std::string(rawModeLabel);
+		out.statusLine = rawStatusLine.empty() ? std::string("Searching for opponent") : std::string(rawStatusLine);
+		out.cancelTail = " to cancel";
+		return out;
+	}
+
 	// Computes the next g_inMeleeScene state across SceneManager::replaceScene,
 	// replaceSceneIfNamed (0x033B9DD4), pushScene (0x033BA034), and resetAndReplaceScene (0x033BA394).
 	// - Entering offline MeleeScene / TrainingScene / MeleeTrainingScene sets true immediately so
@@ -7849,6 +8870,31 @@ namespace Smash4Online
 		if (isActiveChannel || channel == 0 || hasActiveInputNow)
 			return PadChannelOnlineRoute::RouteToOnlineFilter;
 		return PadChannelOnlineRoute::PassThroughOffline;
+	}
+
+	// Returns true when FilterVpadInput / FilterKpadInput should invoke the isolated offline/Training
+	// CSS Mii Specials picker controller router. Must run after FilterCanonicalMenuInput's non-blocking
+	// source-tracking pass returns false (because EvaluatePadChannelOnlineRoute routes VPAD 0, KPAD 0,
+	// and active KPAD 1..6 through RouteToOnlineFilter on offline scenes), while strictly failing closed
+	// on online CSS, stage strike, waiting room practice, match launch, modals, or neutralized pads.
+	inline constexpr bool ShouldRunOfflineCssMiiSpecialsInputFilter(
+		PadChannelOnlineRoute route,
+		bool alreadyHandledByOnlineFilter,
+		bool onlineCssSession,
+		CodePromptKind prompt,
+		bool inStageStrike,
+		bool inPractice,
+		bool isLaunching,
+		bool offlineCssMiiActive) noexcept
+	{
+		return !alreadyHandledByOnlineFilter &&
+		       route != PadChannelOnlineRoute::NeutralizeSecondary &&
+		       !onlineCssSession &&
+		       prompt == CodePromptKind::None &&
+		       !inStageStrike &&
+		       !inPractice &&
+		       !isLaunching &&
+		       offlineCssMiiActive;
 	}
 
 	// Muted dark transition curtain opacity during launcher join-room.json CSS boot.

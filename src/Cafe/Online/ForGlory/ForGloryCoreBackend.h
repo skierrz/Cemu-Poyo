@@ -227,6 +227,12 @@ namespace ForGloryOnline::CoreBackend
 	bool RoomSetTeamColor(uint8_t team0to2);
 	bool RoomSetSitOut(int slot0to7, bool sitOut);
 	bool RoomSetWatching(bool watching);
+	bool RoomSetRotation(uint8_t rotationPolicy, uint8_t activeSeatCap = 0u, uint8_t maxWinStreak = 0u);
+	void RoomReportMatchOutcome(uint8_t outcomeKind,
+	                            uint8_t winnerMask,
+	                            uint8_t forfeiterMask,
+	                            uint8_t winnerTeam,
+	                            const std::array<uint8_t, 4>& placements);
 	bool RoomKick(int slot0to7);
 	void RoomSetLocalLock(bool ready, uint32_t game, uint8_t fighterId, uint8_t costumeId, uint8_t stocks = 2);
 	void RoomSetScreen(uint8_t screen);
