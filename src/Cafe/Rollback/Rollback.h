@@ -174,6 +174,17 @@ namespace Rollback
 		return st == PreMatchConnectState::Succeeded;
 	}
 
+	// Bypass AudioLatencyRing automatic starvation pitch-drop (UpdateAutoSlowPaceLocked)
+	// during networked rollback matches, Replay playback, and Live Spectate playback (#421, #430).
+	// Unrelated local offline play keeps automatic starvation pacing enabled.
+	inline constexpr bool ShouldBypassHostAudioAutoSlowPace(
+		bool startNetSession, bool isReplayPlayback, bool isSpectatePlayback) noexcept
+	{
+		return startNetSession || isReplayPlayback || isSpectatePlayback;
+	}
+
+	bool IsHostAudioAutoSlowPaceBypassed() noexcept;
+
 	bool StartPreMatchAsync(uint64_t timeoutMs = 30000);
 	PreMatchConnectState PollPreMatchAsync(uint64_t* elapsedMsOut = nullptr);
 	void CancelPreMatchAsync();

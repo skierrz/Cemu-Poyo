@@ -139,9 +139,10 @@ public:
 	uint32_t GetRollbackExtraMs() const noexcept { return m_rollbackExtraMs; }
 
 	// Gates automatic starvation pitch-drop (UpdateAutoSlowPaceLocked) off while an online
-	// rollback match is active so network lag spikes, jitter, and transient stalls stay strictly
-	// inside the crisp +/-0.5% clock-skew servo + crossfaded reprime envelope. Explicit
-	// SetSlowPaceRate() from confirmed peer_follow / local_behind remains active when needed.
+	// rollback match, Replay playback, or Live Spectate playback is active so network lag
+	// spikes, jitter, or temporary playback FPS dips (e.g. laptop screen-recording) stay
+	// strictly inside the crisp +/-0.5% clock-skew servo + crossfaded reprime envelope (#421, #430).
+	// Explicit SetSlowPaceRate() from confirmed peer_follow / local_behind remains active when needed.
 	void SetOnlineRollbackMode(bool active) noexcept
 	{
 		if (m_onlineRollbackMode == active)
@@ -1273,9 +1274,10 @@ private:
 		}
 
 		// Gate off aggressive [0.50, 0.975] auto slow-pace pitch-down during online rollback
-		// matches or active rollback bursts (#318, #421): keep online lag/stalls strictly inside
-		// the crisp +/-0.5% clock-skew servo + crossfaded reprime envelope so network lag never
-		// warps or pitches down stage music. Confirmed slow-PC matches drive SetSlowPaceRate explicitly.
+		// matches, Replay/Live Spectate playback, or active rollback bursts (#318, #421, #430):
+		// keep lag/stalls and playback FPS dips strictly inside the crisp +/-0.5% clock-skew
+		// servo + crossfaded reprime envelope so audio never warps or pitches down. Confirmed
+		// slow-PC online matches drive SetSlowPaceRate explicitly.
 		if (m_onlineRollbackMode || hadRollback)
 		{
 			m_autoSlowWindows = 0u;

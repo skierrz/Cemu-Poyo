@@ -24589,7 +24589,81 @@ int main()
 			relayThread.join();
 			wiiunet::udp::close_sock(relaySock);
 		}
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 103 SUITES PASSED\n");
+		// 104. Bug #430 (Replay & Live Spectate audio auto-slow bypass) + MatchPlayerSetup +0x32/+0x36
+		//      handicap canonicalization across Vanilla, 4xM 1.8.2 Ranked/Unranked, Direct, Rooms, 1v1/2v2.
+		{
+			// 104a. Exhaustive ShouldBypassHostAudioAutoSlowPace truth table (#430):
+			BFG_CHECK(!Rollback::ShouldBypassHostAudioAutoSlowPace(false, false, false)); // Offline local play
+			BFG_CHECK(Rollback::ShouldBypassHostAudioAutoSlowPace(true, false, false));   // Online rollback
+			BFG_CHECK(Rollback::ShouldBypassHostAudioAutoSlowPace(false, true, false));   // Replay playback
+			BFG_CHECK(Rollback::ShouldBypassHostAudioAutoSlowPace(false, false, true));   // Live Spectate
+			BFG_CHECK(Rollback::ShouldBypassHostAudioAutoSlowPace(false, true, true));
+			BFG_CHECK(Rollback::ShouldBypassHostAudioAutoSlowPace(true, true, false));
+			BFG_CHECK(Rollback::ShouldBypassHostAudioAutoSlowPace(true, false, true));
+			BFG_CHECK(Rollback::ShouldBypassHostAudioAutoSlowPace(true, true, true));
+
+			// 104b. MatchPlayerSetup +0x32 (primary) & +0x36 (secondary) handicap damage canonicalization:
+			auto setBe16 = [](uint8_t* buf, size_t off, uint16_t v) {
+				buf[off] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+				buf[off + 1u] = static_cast<uint8_t>(v & 0xFFu);
+			};
+			auto getBe16 = [](const uint8_t* buf, size_t off) -> uint16_t {
+				return static_cast<uint16_t>((static_cast<uint16_t>(buf[off]) << 8u) | buf[off + 1u]);
+			};
+
+			// Vanilla & 4xM Ranked/Unranked (1v1 & 2v2: handicapMode=0, max=0): stale 40%/50%/60%/80%
+			// in BOTH +0x32 and +0x36 MUST be unconditionally zeroed.
+			for (uint16_t stale : { uint16_t(40u), uint16_t(50u), uint16_t(60u), uint16_t(80u), uint16_t(300u) })
+			{
+				std::array<uint8_t, Smash4Online::Addresses::kMatchPlayerSetupStride> mp{};
+				setBe16(mp.data(), 0x32u, stale);
+				setBe16(mp.data(), 0x36u, stale);
+				const uint16_t safe = Smash4Online::CanonicalizePostBuildMatchPlayerHandicapDamage(
+					mp.data(), mp.size(), /*handicapMode=*/0u, /*maxHandicapPct=*/0u);
+				BFG_CHECK(safe == 0u);
+				BFG_CHECK(getBe16(mp.data(), 0x32u) == 0u);
+				BFG_CHECK(getBe16(mp.data(), 0x36u) == 0u);
+			}
+
+			// 4xM 1.8.2 Direct 1v1/2v2 & Private Rooms (handicapMode=2, max=300): intentional >= 40%
+			// Turbo and custom handicap values are preserved identically in BOTH +0x32 and +0x36,
+			// while out-of-range values clamp cleanly in BOTH +0x32 and +0x36.
+			for (uint16_t validPct : { uint16_t(0u), uint16_t(40u), uint16_t(50u), uint16_t(60u), uint16_t(80u), uint16_t(300u) })
+			{
+				std::array<uint8_t, Smash4Online::Addresses::kMatchPlayerSetupStride> mp{};
+				setBe16(mp.data(), 0x32u, validPct);
+				setBe16(mp.data(), 0x36u, 999u); // stale secondary must sync to canonical primary
+				const uint16_t safe = Smash4Online::CanonicalizePostBuildMatchPlayerHandicapDamage(
+					mp.data(), mp.size(), /*handicapMode=*/2u, /*maxHandicapPct=*/300u);
+				BFG_CHECK(safe == validPct);
+				BFG_CHECK(getBe16(mp.data(), 0x32u) == validPct);
+				BFG_CHECK(getBe16(mp.data(), 0x36u) == validPct);
+			}
+			{
+				std::array<uint8_t, Smash4Online::Addresses::kMatchPlayerSetupStride> mp{};
+				setBe16(mp.data(), 0x32u, 450u);
+				setBe16(mp.data(), 0x36u, 450u);
+				const uint16_t safe = Smash4Online::CanonicalizePostBuildMatchPlayerHandicapDamage(
+					mp.data(), mp.size(), /*handicapMode=*/2u, /*maxHandicapPct=*/300u);
+				BFG_CHECK(safe == 300u);
+				BFG_CHECK(getBe16(mp.data(), 0x32u) == 300u);
+				BFG_CHECK(getBe16(mp.data(), 0x36u) == 300u);
+			}
+
+			// Inactive slots (2P/3P/4P Rooms, 1v1, 2v2): CanonicalizePostBuildMatchPlayerSlotTeamAndInactive
+			// MUST zero BOTH +0x32 and +0x36.
+			{
+				std::array<uint8_t, Smash4Online::Addresses::kMatchPlayerSetupStride> mp{};
+				setBe16(mp.data(), 0x32u, 80u);
+				setBe16(mp.data(), 0x36u, 80u);
+				Smash4Online::CanonicalizePostBuildMatchPlayerSlotTeamAndInactive(
+					mp.data(), mp.size(), /*slotIndex=*/2u, /*active=*/false, false, true, 1u);
+				BFG_CHECK(getBe16(mp.data(), 0x32u) == 0u);
+				BFG_CHECK(getBe16(mp.data(), 0x36u) == 0u);
+			}
+			std::printf("  [PASS] Suite 104: #430 Replay/Spectate Audio Auto-Slow Bypass & MatchPlayerSetup +0x32/+0x36 Handicap Sync\n");
+		}
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 104 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

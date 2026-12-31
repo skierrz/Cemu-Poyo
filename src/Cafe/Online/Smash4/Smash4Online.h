@@ -10392,6 +10392,8 @@ namespace Smash4Online
 			mpSlot[0x26u] = 120u; // Default KeyConfig
 			mpSlot[0x32u] = 0u;
 			mpSlot[0x33u] = 0u;
+			mpSlot[0x36u] = 0u;
+			mpSlot[0x37u] = 0u;
 			mpSlot[0xE6u] = 0u;
 			return;
 		}
@@ -10407,6 +10409,38 @@ namespace Smash4Online
 		if (!mpSlot || stride < 0x2CCu)
 			return;
 		std::memset(mpSlot + 0x2C6u, 0, 6u);
+	}
+
+	// Clamps and synchronizes MatchPlayerSetup[slot] handicap damage halfwords (+0x32 primary
+	// and +0x36 secondary, both written by USA v304 BuildMatchFromCSS 0x03012D34 @ 0x03012EE0/F24
+	// and copied from +0x36 -> +0x32 by 0x0300F288 @ 0x0300F2E8..0x0300F304).
+	// Unconditionally zeroes both when handicapMode != 2 or maxHandicapPct == 0 (Vanilla,
+	// 4xM Ranked/Unranked) while preserving intentional Direct/Room custom handicaps (incl.
+	// 4xM >= 40% Turbo) up to maxHandicapPct.
+	inline uint16_t CanonicalizePostBuildMatchPlayerHandicapDamage(
+		uint8_t* mpSlot,
+		size_t stride,
+		uint8_t handicapMode,
+		uint16_t maxHandicapPct) noexcept
+	{
+		if (!mpSlot || stride < 0x38u)
+			return 0u;
+		const uint16_t curDmg = static_cast<uint16_t>(
+			(static_cast<uint16_t>(mpSlot[0x32u]) << 8u) | static_cast<uint16_t>(mpSlot[0x33u]));
+		uint16_t safeDmg = 0u;
+		if (handicapMode == 2u && maxHandicapPct > 0u)
+		{
+#if defined(ENABLE_4GLORY_PLUGIN)
+			safeDmg = smash4_online::guest_layout::clamp_handicap_damage(curDmg, maxHandicapPct);
+#else
+			safeDmg = (curDmg > maxHandicapPct) ? maxHandicapPct : curDmg;
+#endif
+		}
+		mpSlot[0x32u] = static_cast<uint8_t>((safeDmg >> 8u) & 0xFFu);
+		mpSlot[0x33u] = static_cast<uint8_t>(safeDmg & 0xFFu);
+		mpSlot[0x36u] = static_cast<uint8_t>((safeDmg >> 8u) & 0xFFu);
+		mpSlot[0x37u] = static_cast<uint8_t>(safeDmg & 0xFFu);
+		return safeDmg;
 	}
 
 	// ---- Post-Desync Session Teardown & Active Search Health Guard ----
