@@ -4605,6 +4605,18 @@ namespace Rollback
 			// Continue executing remaining ops in the current GekkoNet/WiiuNet rollback burst, if any.
 			if (g_netOpCursor + 1 < g_netOps.size())
 			{
+				// Wave 2 (BrawlOnline DeferredReadDueInRerun): if a PacedSleepLead prepaid rollback
+				// burst reaches or crosses the frame's scheduled due instant mid-rerun, capture
+				// local input immediately at this resim boundary instead of waiting for remaining
+				// resim ops to complete (cuts late-read error to <= 1 resim frame and keeps due
+				// fresh inside TimedHistory / MappedHistory).
+				uint64_t deferredTargetFrame = 0ull;
+				if (g_net.ShouldCaptureDeferredLocalInputNow(&deferredTargetFrame))
+				{
+					const PadInput dueIn = SampleLocalNetInput(deferredTargetFrame, 0.0, /*useScheduledDue=*/true);
+					(void)g_net.CaptureDeferredLocalInput(dueIn);
+				}
+
 				const bool wasResim = g_resimulating.load(std::memory_order_relaxed);
 				g_netOpCursor++;
 				g_activeNetOp = g_netOps[g_netOpCursor];
@@ -4707,7 +4719,9 @@ namespace Rollback
 			}
 			if (!stepped && !g_net.HasPeerDisconnected())
 			{
-				const PadInput localIn = SampleLocalNetInput(nextLocalIdx, 0.0, /*useScheduledDue=*/true);
+				PadInput localIn{};
+				if (!g_net.TakeDeferredLocalInput(nextLocalIdx, localIn))
+					localIn = SampleLocalNetInput(nextLocalIdx, 0.0, /*useScheduledDue=*/true);
 				stepped = g_net.StepSession(localIn, saveFrameSlot, onLoad, g_netOps);
 			}
 			if (stepped)

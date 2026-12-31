@@ -7,6 +7,8 @@
 
 #include "util/helpers/Singleton.h"
 
+class InputPollPacer;
+
 class InputManager : public Singleton<InputManager>
 {
 	friend class Singleton<InputManager>;
@@ -86,6 +88,8 @@ private:
 
 	std::thread m_update_thread;
 	std::atomic<bool> m_update_thread_shutdown{false};
+	std::mutex m_update_pacer_mtx;
+	InputPollPacer* m_update_pacer{nullptr};
 
 	std::array<std::vector<ControllerProviderPtr>, InputAPI::MAX> m_api_available{ };
 

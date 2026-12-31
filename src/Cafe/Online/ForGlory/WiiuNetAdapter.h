@@ -1110,6 +1110,76 @@ namespace Rollback
 		return !flushed && !disconnected && !stopRequested && pendingLiveDueUs > nowUs;
 	}
 
+	// Wave 2 (BrawlOnline ArmDeferredLocalInput / DeferredReadDueInRerun / TakeDeferredLocalInput):
+	// When PacedSleepLead wakes early for a rollback burst, local input capture is deferred until
+	// the frame's scheduled due instant. If a multi-frame prepaid rollback overruns dueUs mid-burst,
+	// ShouldCaptureInRerun(nowUs) fires at the very first resim boundary >= dueUs so local input is
+	// captured immediately at due time (preserving short taps & avoiding full-burst late-read error)
+	// and committed unchanged before StepSession / CommitInput.
+	struct DeferredLocalInputState
+	{
+		bool armed = false;
+		bool captured = false;
+		uint64_t targetFrame = 0ull;
+		uint64_t dueUs = 0ull;
+		PadInput capturedInput{};
+		uint64_t capturedAtUs = 0ull;
+
+		void Arm(uint64_t frame, uint64_t scheduledDueUs) noexcept
+		{
+			if (scheduledDueUs == 0ull)
+			{
+				Clear();
+				return;
+			}
+			armed = true;
+			captured = false;
+			targetFrame = frame;
+			dueUs = scheduledDueUs;
+			capturedInput = PadInput{};
+			capturedAtUs = 0ull;
+		}
+
+		bool ShouldCaptureInRerun(uint64_t nowUs) const noexcept
+		{
+			return armed && !captured && dueUs > 0ull && nowUs >= dueUs;
+		}
+
+		bool Capture(const PadInput& input, uint64_t nowUs) noexcept
+		{
+			if (!armed || captured)
+				return false;
+			capturedInput = input;
+			capturedAtUs = nowUs;
+			captured = true;
+			return true;
+		}
+
+		bool TakeCaptured(uint64_t expectedFrame, PadInput& outInput) noexcept
+		{
+			if (!armed || !captured)
+			{
+				Clear();
+				return false;
+			}
+			const bool match = (targetFrame == expectedFrame);
+			if (match)
+				outInput = capturedInput;
+			Clear();
+			return match;
+		}
+
+		void Clear() noexcept
+		{
+			armed = false;
+			captured = false;
+			targetFrame = 0ull;
+			dueUs = 0ull;
+			capturedInput = PadInput{};
+			capturedAtUs = 0ull;
+		}
+	};
+
 	// #324: Zero-allocation fixed-bucket rollback pacing & spike telemetry snapshot.
 	struct RollbackPerfSnapshot
 	{
@@ -1124,6 +1194,7 @@ namespace Rollback
 		uint64_t prepaidBursts = 0ull;
 		uint64_t prepaidOverruns = 0ull;
 		uint64_t prepaidSevereClamps = 0ull;
+		uint64_t deferredMidRerunCaptures = 0ull;
 		uint64_t holdRxDefers = 0ull;
 		uint64_t discreteCatchups = 0ull;
 		uint64_t slowPaceFrames = 0ull;
@@ -1152,6 +1223,7 @@ namespace Rollback
 			m_prepaidBursts = 0ull;
 			m_prepaidOverruns = 0ull;
 			m_prepaidSevereClamps = 0ull;
+			m_deferredMidRerunCaptures = 0ull;
 			m_holdRxDefers = 0ull;
 			m_discreteCatchups = 0ull;
 			m_slowPaceFrames = 0ull;
@@ -1183,6 +1255,8 @@ namespace Rollback
 			if (severeClamp)
 				++m_prepaidSevereClamps;
 		}
+
+		void NoteDeferredMidRerunCapture() noexcept { ++m_deferredMidRerunCaptures; }
 
 		void NoteHoldRxDefer() noexcept { ++m_holdRxDefers; }
 		void NoteDiscreteCatchup() noexcept { ++m_discreteCatchups; }
@@ -1223,6 +1297,7 @@ namespace Rollback
 			out.prepaidBursts = m_prepaidBursts;
 			out.prepaidOverruns = m_prepaidOverruns;
 			out.prepaidSevereClamps = m_prepaidSevereClamps;
+			out.deferredMidRerunCaptures = m_deferredMidRerunCaptures;
 			out.holdRxDefers = m_holdRxDefers;
 			out.discreteCatchups = m_discreteCatchups;
 			out.slowPaceFrames = m_slowPaceFrames;
@@ -1313,6 +1388,7 @@ namespace Rollback
 		uint64_t m_prepaidBursts = 0ull;
 		uint64_t m_prepaidOverruns = 0ull;
 		uint64_t m_prepaidSevereClamps = 0ull;
+		uint64_t m_deferredMidRerunCaptures = 0ull;
 		uint64_t m_holdRxDefers = 0ull;
 		uint64_t m_discreteCatchups = 0ull;
 		uint64_t m_slowPaceFrames = 0ull;
@@ -1449,6 +1525,13 @@ namespace Rollback
 		bool IsEarlyHookArmed() const noexcept { return m_earlyHookArmed.load(std::memory_order_acquire); }
 		bool IsPrepaidRollbackPending() const noexcept { return m_prepaidRollbackPending.load(std::memory_order_acquire); }
 		bool HasPendingPrepaidLiveWait() const noexcept { return m_prepaidResimActive && m_pendingLiveDueUs > 0u; }
+		void ArmDeferredLocalInput(uint64_t targetFrame, uint64_t dueUs) noexcept;
+		bool IsDeferredLocalInputArmed() const noexcept { return m_deferredLocal.armed; }
+		bool HasCapturedDeferredLocalInput() const noexcept { return m_deferredLocal.armed && m_deferredLocal.captured; }
+		bool ShouldCaptureDeferredLocalInputNow(uint64_t nowUs, uint64_t* outTargetFrame = nullptr) const noexcept;
+		bool CaptureDeferredLocalInput(const PadInput& input, uint64_t nowUs) noexcept;
+		bool TakeDeferredLocalInput(uint64_t expectedFrame, PadInput& outInput) noexcept;
+		void ClearDeferredLocalInput() noexcept { m_deferredLocal.Clear(); }
 		uint64_t AsyncEarlyInputsSent() const noexcept { return m_asyncEarlyInputsSent.load(std::memory_order_acquire); }
 		void SetPacingTimerModeForTest(PacingTimerMode mode) noexcept { m_pacingTimer.Reconfigure(mode); }
 		bool IsPacingTimerHighResolution() const noexcept { return m_pacingTimer.IsHighResolution(); }
@@ -1669,6 +1752,7 @@ namespace Rollback
 		int32_t m_pendingLivePaceDeltaUs = 0;
 		uint64_t m_prepaidResimStartUs = 0u;
 		uint32_t m_prepaidResimFrames = 0u;
+		DeferredLocalInputState m_deferredLocal{};
 		uint64_t m_lastLiveSubmitUs = 0u;
 		uint64_t m_lastLiveFrameBoundaryUs = 0u;
 		RollbackPerfTracker m_perf{};
