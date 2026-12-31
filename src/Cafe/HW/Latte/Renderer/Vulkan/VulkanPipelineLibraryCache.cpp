@@ -797,16 +797,22 @@ VkResult VulkanPipelineLibraryCache::LinkLibraries(
 {
 	outPipeline = VK_NULL_HANDLE;
 	ActiveCallGuard guard(this);
-	if (!guard.active || m_device == VK_NULL_HANDLE || !libs || libCount == 0 || libCount > 4u)
+	if (!guard.active || m_device == VK_NULL_HANDLE || !libs)
 		return VK_ERROR_INITIALIZATION_FAILED;
 
 	std::array<VkPipeline, 4> rawLibs{};
-	for (uint32_t i = 0; i < libCount; ++i)
+	bool allLibsNonNull = (libCount > 0u && libCount <= 4u);
+	for (uint32_t i = 0; i < libCount && allLibsNonNull; ++i)
 	{
 		if (!libs[i] || libs[i]->pipeline == VK_NULL_HANDLE)
-			return VK_ERROR_INITIALIZATION_FAILED;
+		{
+			allLibsNonNull = false;
+			break;
+		}
 		rawLibs[i] = libs[i]->pipeline;
 	}
+	if (!VulkanGpl::ValidateLinkLibrariesInputs(libCount, allLibsNonNull, layout, renderPass))
+		return VK_ERROR_INITIALIZATION_FAILED;
 
 	VkPipelineLibraryCreateInfoKHR libraryInfo{};
 	libraryInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR;

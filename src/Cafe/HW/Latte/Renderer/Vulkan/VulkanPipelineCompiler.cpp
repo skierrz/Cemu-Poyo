@@ -736,6 +736,7 @@ void PipelineCompiler::InitDescriptorSetLayouts(VulkanRenderer* vkRenderer, Pipe
 		layoutInfo.pBindings = nullptr;
 		if (vkCreateDescriptorSetLayout(vkRenderer->m_logicalDevice, &layoutInfo, nullptr, &descriptorSetLayout[descriptorSetLayoutCount]) != VK_SUCCESS)
 			vkRenderer->UnrecoverableError(fmt::format("Failed to create placeholder descriptor set layout for shader {0:#x}", geometryShader->baseHash).c_str());
+		vkObjPipeline->m_pixelDSL = descriptorSetLayout[descriptorSetLayoutCount];
 		descriptorSetLayoutCount++;
 	}
 
@@ -880,6 +881,11 @@ bool PipelineCompiler::InitFromCurrentGPUState(PipelineInfo* pipelineInfo, const
 	m_vkrObjPipeline = pipelineInfo->m_vkrObjPipeline;
 	m_renderPassObj = renderPassObj;
 	m_requestRobustBufferAccess = requireRobustBufferAccess;
+	// Acquire refs immediately upon binding so any early error return pairs cleanly with ~PipelineCompiler().
+	if (m_vkrObjPipeline)
+		m_vkrObjPipeline->incRef();
+	if (m_renderPassObj)
+		m_renderPassObj->incRef();
 
 	// if required generate RECT emulation geometry shader
 	if (isPrimitiveRect && vkRenderer->m_featureControl.geometryShader && !vkRenderer->m_featureControl.deviceExtensions.nv_fill_rectangle)
@@ -943,10 +949,6 @@ bool PipelineCompiler::InitFromCurrentGPUState(PipelineInfo* pipelineInfo, const
 	// ##########################################################################################################################################
 
 	pipelineInfo->m_vkrObjPipeline->m_pipelineLayout = m_pipelineLayout;
-
-	// increment ref counter for vkrObjPipeline and renderpass object to make sure they dont get released while we are using them
-	m_vkrObjPipeline->incRef();
-	m_renderPassObj->incRef();
 	return true;
 }
 
@@ -1454,29 +1456,35 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 		libs[libCount++] = std::move(fragOutRes.handle);
 	}
 
+	const bool ltoEnabled = vkRenderer->IsGraphicsPipelineLibraryLtoEnabled();
+
 	// Startup transferable cache preload (showInOverlay == false):
 	// Libraries are now warmed in VulkanPipelineLibraryCache; link directly with LTO
-	// to warm the driver VkPipelineCache without spawning background LTO tasks.
+	// when enabled (or fast-link when CEMU_VK_GPL_LTO=0) to warm the driver VkPipelineCache
+	// without spawning background LTO tasks.
 	if (!showInOverlay)
 	{
-		VkPipeline ltoPipeline = VK_NULL_HANDLE;
-		VkResult ltoRes = gplCache->LinkLibraries(
+		VkPipeline preloadPipeline = VK_NULL_HANDLE;
+		VkResult preloadRes = gplCache->LinkLibraries(
 			libs.data(), libCount, m_pipelineLayout, canonicalRp->renderPass, 0u,
-			true, false, nullptr, vkRenderer, ltoPipeline);
-		if (ltoRes != VK_SUCCESS || ltoPipeline == VK_NULL_HANDLE)
+			ltoEnabled, false, nullptr, vkRenderer, preloadPipeline);
+		if (preloadRes != VK_SUCCESS || preloadPipeline == VK_NULL_HANDLE)
 		{
 			gplCache->RecordMonolithicFallback();
 			return false;
 		}
-		m_vkrObjPipeline->SetPipeline(ltoPipeline);
+		m_vkrObjPipeline->SetPipeline(preloadPipeline);
 		vkRenderer->m_pipeline_cache_semaphore.notify();
-		gplCache->RecordLtoCompiled();
+		if (ltoEnabled)
+			gplCache->RecordLtoCompiled();
+		else
+			gplCache->RecordFastLink();
 		handledByGpl = true;
 		return true;
 	}
 
 	// Check if the driver pipeline cache already holds the LTO-optimized pipeline.
-	if (vkRenderer->m_featureControl.deviceExtensions.pipeline_creation_cache_control)
+	if (ltoEnabled && vkRenderer->m_featureControl.deviceExtensions.pipeline_creation_cache_control)
 	{
 		VkPipeline cachedLtoPipeline = VK_NULL_HANDLE;
 		VkResult probeRes = gplCache->LinkLibraries(
@@ -1508,14 +1516,17 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 	vkRenderer->m_pipeline_cache_semaphore.notify();
 	gplCache->RecordFastLink();
 
-	m_gplLibraries = std::move(libs);
-	m_gplLibraryCount = libCount;
-	m_gplRenderPass = std::move(canonicalRp);
+	if (ltoEnabled)
+	{
+		m_gplLibraries = std::move(libs);
+		m_gplLibraryCount = libCount;
+		m_gplRenderPass = std::move(canonicalRp);
 
-	// Schedule LTO optimization on the low-priority queue for both render-thread
-	// and worker-thread fast-links so high-priority async fast-links never starve
-	// behind synchronous inline LTO work.
-	m_needsBackgroundLto = true;
+		// Schedule LTO optimization on the low-priority queue for both render-thread
+		// and worker-thread fast-links so high-priority async fast-links never starve
+		// behind synchronous inline LTO work.
+		m_needsBackgroundLto = true;
+	}
 
 	const uint64_t elapsedUs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
 		std::chrono::steady_clock::now() - compileStart).count());
@@ -1547,7 +1558,7 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 
 void PipelineCompiler::CompileLtoOptimization()
 {
-	if (m_gplLibraryCount == 0 || !m_gplRenderPass || !m_vkrObjPipeline)
+	if (m_gplLibraryCount == 0 || !m_gplRenderPass || !m_vkrObjPipeline || m_pipelineLayout == VK_NULL_HANDLE)
 		return;
 	if (s_compileThreadsShutdownSignal.load(std::memory_order_acquire))
 		return;
@@ -1555,6 +1566,8 @@ void PipelineCompiler::CompileLtoOptimization()
 		return;
 
 	VulkanRenderer* vkRenderer = VulkanRenderer::GetInstance();
+	if (!vkRenderer->IsGraphicsPipelineLibraryLtoEnabled())
+		return;
 	auto gplCache = vkRenderer->AcquirePipelineLibraryCache();
 	if (!gplCache || gplCache->IsShuttingDown())
 		return;
@@ -1571,11 +1584,19 @@ void PipelineCompiler::CompileLtoOptimization()
 		nullptr,
 		vkRenderer,
 		ltoPipeline);
-	if (res == VK_SUCCESS && ltoPipeline != VK_NULL_HANDLE)
+	const VulkanGpl::CompletedLtoAction action = VulkanGpl::ClassifyCompletedLtoPipeline(
+		res, ltoPipeline, m_vkrObjPipeline->IsOrphaned());
+	if (action == VulkanGpl::CompletedLtoAction::Submit)
 	{
 		m_vkrObjPipeline->SubmitLtoPipeline(ltoPipeline);
 		vkRenderer->m_pipeline_cache_semaphore.notify();
 		gplCache->RecordLtoCompiled();
+	}
+	else if (action == VulkanGpl::CompletedLtoAction::DestroyImmediately)
+	{
+		const VkDevice device = vkRenderer->GetLogicalDevice();
+		if (device != VK_NULL_HANDLE)
+			vkDestroyPipeline(device, ltoPipeline, nullptr);
 	}
 }
 

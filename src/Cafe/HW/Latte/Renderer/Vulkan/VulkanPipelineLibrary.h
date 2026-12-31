@@ -111,7 +111,9 @@ namespace VulkanGpl
 		bool fastLinking = false;
 		bool independentInterpolationDecoration = false;
 		bool driverAllowed = false;
+		bool ltoEnabled = false;
 		EnvToggle envToggle = EnvToggle::Auto;
+		EnvToggle ltoEnvToggle = EnvToggle::Auto;
 	};
 
 	// Allowlists Vulkan drivers verified safe for fast-linked GPL with
@@ -126,6 +128,16 @@ namespace VulkanGpl
 			driverId == VK_DRIVER_ID_MESA_RADV;
 	}
 
+	// Evaluates whether background/startup GPL link-time optimization (LTO) is active.
+	// Default (unset / "auto") enables LTO whenever GPL is enabled; explicit
+	// CEMU_VK_GPL_LTO=0/false/off/no isolates fast-link-only mode without disabling GPL.
+	inline bool EvaluateLtoEnabled(bool gplEnabled, const char* ltoEnvValue) noexcept
+	{
+		if (!gplEnabled)
+			return false;
+		return ParseEnvToggle(ltoEnvValue) != EnvToggle::ForceOff;
+	}
+
 	// Evaluates whether VK_EXT_graphics_pipeline_library should be active.
 	// Under auto, requires device extensions, graphicsPipelineLibrary feature,
 	// fastLinking property, and an allowlisted driver (NVIDIA proprietary or
@@ -137,10 +149,12 @@ namespace VulkanGpl
 		bool fastLinkingProp,
 		bool independentInterpolationDecorationProp,
 		const char* envValue,
-		VkDriverId driverId) noexcept
+		VkDriverId driverId,
+		const char* ltoEnvValue = nullptr) noexcept
 	{
 		CapabilityResult res{};
 		res.envToggle = ParseEnvToggle(envValue);
+		res.ltoEnvToggle = ParseEnvToggle(ltoEnvValue);
 		const bool hwGpl = extensionsSupported && graphicsPipelineLibraryFeature;
 		res.fastLinking = hwGpl && fastLinkingProp;
 		res.independentInterpolationDecoration = hwGpl && independentInterpolationDecorationProp;
@@ -149,15 +163,55 @@ namespace VulkanGpl
 		if (res.envToggle == EnvToggle::ForceOff)
 		{
 			res.enabled = false;
+			res.ltoEnabled = false;
 			return res;
 		}
 		if (res.envToggle == EnvToggle::ForceOn)
 		{
 			res.enabled = hwGpl && fastLinkingProp;
+			res.ltoEnabled = EvaluateLtoEnabled(res.enabled, ltoEnvValue);
 			return res;
 		}
 		res.enabled = hwGpl && fastLinkingProp && res.driverAllowed;
+		res.ltoEnabled = EvaluateLtoEnabled(res.enabled, ltoEnvValue);
 		return res;
+	}
+
+	// Validates required handles and library count before entering vkCreateGraphicsPipelines
+	// for GPL linking (VUID-VkGraphicsPipelineCreateInfo-layout-06602 / 06603).
+	inline bool ValidateLinkLibrariesInputs(
+		uint32_t libCount,
+		bool allLibsNonNull,
+		VkPipelineLayout layout,
+		VkRenderPass renderPass) noexcept
+	{
+		return libCount > 0u &&
+			libCount <= 4u &&
+			allLibsNonNull &&
+			layout != VK_NULL_HANDLE &&
+			renderPass != VK_NULL_HANDLE;
+	}
+
+	enum class CompletedLtoAction : uint8_t
+	{
+		None = 0,
+		Submit = 1,
+		DestroyImmediately = 2,
+	};
+
+	// Decides how to handle the VkPipeline returned from background LTO linking so
+	// pipelines orphaned mid-link (or non-null handles from error paths) are destroyed
+	// immediately instead of being queued onto a dying VKRObjectPipeline.
+	inline CompletedLtoAction ClassifyCompletedLtoPipeline(
+		VkResult vkResult,
+		VkPipeline ltoPipeline,
+		bool isOrphaned) noexcept
+	{
+		if (ltoPipeline == VK_NULL_HANDLE)
+			return CompletedLtoAction::None;
+		if (vkResult == VK_SUCCESS && !isOrphaned)
+			return CompletedLtoAction::Submit;
+		return CompletedLtoAction::DestroyImmediately;
 	}
 
 	// Classifies whether creating a shader-bearing GPL sub-library

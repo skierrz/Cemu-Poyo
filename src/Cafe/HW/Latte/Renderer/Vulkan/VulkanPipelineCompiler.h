@@ -59,7 +59,7 @@ public:
 	bool NeedsBackgroundLto() const noexcept { return m_needsBackgroundLto; }
 	void CompileLtoOptimization();
 
-	VkPipelineLayout m_pipelineLayout;
+	VkPipelineLayout m_pipelineLayout{ VK_NULL_HANDLE };
 	VKRObjectRenderPass* m_renderPassObj{};
 	bool m_requestRobustBufferAccess{false};
 
@@ -89,7 +89,7 @@ public:
 	VkPipelineColorBlendStateCreateInfo colorBlending{};
 
 	/* descriptor set layouts */
-	VkDescriptorSetLayout descriptorSetLayout[3];
+	VkDescriptorSetLayout descriptorSetLayout[3]{ VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
 	sint32 descriptorSetLayoutCount = 0;
 
 	/* depth stencil state */

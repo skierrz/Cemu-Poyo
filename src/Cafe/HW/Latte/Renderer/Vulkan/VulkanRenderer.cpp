@@ -571,11 +571,13 @@ void VulkanRenderer::GetDeviceFeatures()
 	vkGetPhysicalDeviceProperties2(m_physicalDevice, &prop2);
 
 	const auto gplEnvOpt = ReadProcessEnvVar("CEMU_VK_GPL");
+	const auto gplLtoEnvOpt = ReadProcessEnvVar("CEMU_VK_GPL_LTO");
 	VulkanDeviceConfig::QueriedFeatureSupport queried{};
 	queried.instanceApiVersion = m_featureControl.instanceApiVersion;
 	queried.deviceApiVersion = m_featureControl.deviceApiVersion;
 	queried.driverId = m_featureControl.driverId;
 	queried.gplEnvValue = gplEnvOpt ? gplEnvOpt->c_str() : nullptr;
+	queried.gplLtoEnvValue = gplLtoEnvOpt ? gplLtoEnvOpt->c_str() : nullptr;
 	queried.pipelineCreationCacheControlFeature = canQueryPcc && (pcc.pipelineCreationCacheControl == VK_TRUE);
 	queried.customBorderColorsFeature = extAvail.custom_border_color && (bcf.customBorderColors == VK_TRUE);
 	queried.customBorderColorWithoutFormatFeature = extAvail.custom_border_color && (bcf.customBorderColorWithoutFormat == VK_TRUE);
@@ -618,6 +620,7 @@ void VulkanRenderer::GetDeviceFeatures()
 	m_featureControl.deviceExtensions.graphics_pipeline_library = resolved.graphics_pipeline_library;
 	m_featureControl.graphicsPipelineLibrary.fastLinking = resolved.gplCap.fastLinking;
 	m_featureControl.graphicsPipelineLibrary.independentInterpolationDecoration = resolved.gplCap.independentInterpolationDecoration;
+	m_featureControl.graphicsPipelineLibrary.ltoEnabled = resolved.gplCap.ltoEnabled;
 	m_featureControl.shaderFloatControls.shaderRoundingModeRTEFloat32 = resolved.shader_rounding_mode_rte_float32;
 
 	if (resolved.present_wait)
@@ -663,15 +666,17 @@ void VulkanRenderer::GetDeviceFeatures()
 		cemuLog_log(LogType::Force, "VK_EXT_attachment_feedback_loop_layout(_dynamic_state) not supported");
 
 	cemuLog_log(LogType::Force,
-		"Vulkan: VK_EXT_graphics_pipeline_library: {} (ext={}, feature={}, fastLinking={}, independentInterp={}, driverId={}, driverAllowed={}, CEMU_VK_GPL={})",
+		"Vulkan: VK_EXT_graphics_pipeline_library: {} (ext={}, feature={}, fastLinking={}, independentInterp={}, lto={}, driverId={}, driverAllowed={}, CEMU_VK_GPL={}, CEMU_VK_GPL_LTO={})",
 		resolved.gplCap.enabled ? "enabled" : "disabled",
 		(extAvail.pipeline_library && extAvail.graphics_pipeline_library) ? 1 : 0,
 		queried.graphicsPipelineLibraryFeature ? 1 : 0,
 		resolved.gplCap.fastLinking ? 1 : 0,
 		resolved.gplCap.independentInterpolationDecoration ? 1 : 0,
+		resolved.gplCap.ltoEnabled ? 1 : 0,
 		static_cast<uint32_t>(m_featureControl.driverId),
 		resolved.gplCap.driverAllowed ? 1 : 0,
-		VulkanGpl::EnvToggleToString(resolved.gplCap.envToggle));
+		VulkanGpl::EnvToggleToString(resolved.gplCap.envToggle),
+		VulkanGpl::EnvToggleToString(resolved.gplCap.ltoEnvToggle));
 	// get limits
 	m_featureControl.limits.minUniformBufferOffsetAlignment = std::max(prop2.properties.limits.minUniformBufferOffsetAlignment, (VkDeviceSize)4);
 	m_featureControl.limits.nonCoherentAtomSize = std::max(prop2.properties.limits.nonCoherentAtomSize, (VkDeviceSize)4);
@@ -863,6 +868,7 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		cfg.gplCap.enabled = fc.deviceExtensions.graphics_pipeline_library;
 		cfg.gplCap.fastLinking = fc.graphicsPipelineLibrary.fastLinking;
 		cfg.gplCap.independentInterpolationDecoration = fc.graphicsPipelineLibrary.independentInterpolationDecoration;
+		cfg.gplCap.ltoEnabled = fc.graphicsPipelineLibrary.ltoEnabled;
 		return cfg;
 	};
 
@@ -890,6 +896,7 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		fc.deviceExtensions.graphics_pipeline_library = cfg.graphics_pipeline_library;
 		fc.graphicsPipelineLibrary.fastLinking = cfg.gplCap.fastLinking;
 		fc.graphicsPipelineLibrary.independentInterpolationDecoration = cfg.gplCap.independentInterpolationDecoration;
+		fc.graphicsPipelineLibrary.ltoEnabled = cfg.gplCap.ltoEnabled;
 	};
 
 	VkSurfaceKHR surface = VK_NULL_HANDLE;
@@ -3562,7 +3569,10 @@ void VulkanRenderer::ImguiInit()
 	info.Device = m_logicalDevice;
 	info.QueueFamily = m_indices.presentFamily;
 	info.Queue = m_presentQueue;
-	info.PipelineCache = m_pipeline_cache;
+	// Keep ImGui's single UI pipeline detached from m_pipeline_cache so ImGui can
+	// never call vkCreateGraphicsPipelines against m_pipeline_cache without holding
+	// m_pipeline_cache_save_mutex while PipelineCacheSaveThread runs vkGetPipelineCacheData.
+	info.PipelineCache = VK_NULL_HANDLE;
 	info.DescriptorPool = m_descriptorPool;
 	info.MinImageCount = m_mainDecoupledPresent ? DecoupledPresentState::kRingSize : m_mainSwapchainInfo->m_swapchainImages.size();
 	info.ImageCount = info.MinImageCount;

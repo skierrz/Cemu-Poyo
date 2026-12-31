@@ -958,6 +958,66 @@ namespace
 		GPL_CHECK(!VulkanGpl::ClassifyMonolithicPipelineCacheHit(true, true, 0));
 		GPL_CHECK(!VulkanGpl::ClassifyMonolithicPipelineCacheHit(true, false, kAppHit));
 	}
+
+	void TestGplLtoToggleAndLinkValidation()
+	{
+		// CEMU_VK_GPL_LTO toggle matrix: default auto enables LTO whenever GPL is enabled,
+		// explicit 0/false/off/no isolates fast-link-only mode without disabling GPL,
+		// and LTO is always off whenever GPL itself is disabled.
+		const auto capAuto = VulkanGpl::EvaluateCapability(
+			true, true, true, true, "auto", VK_DRIVER_ID_NVIDIA_PROPRIETARY, nullptr);
+		GPL_CHECK(capAuto.enabled);
+		GPL_CHECK(capAuto.ltoEnabled);
+		GPL_CHECK(capAuto.ltoEnvToggle == VulkanGpl::EnvToggle::Auto);
+
+		const auto capLtoOff = VulkanGpl::EvaluateCapability(
+			true, true, true, true, "auto", VK_DRIVER_ID_NVIDIA_PROPRIETARY, "0");
+		GPL_CHECK(capLtoOff.enabled);
+		GPL_CHECK(!capLtoOff.ltoEnabled);
+		GPL_CHECK(capLtoOff.ltoEnvToggle == VulkanGpl::EnvToggle::ForceOff);
+
+		for (const char* offVal : { "0", "false", "FALSE", "off", "no", " 0 " })
+		{
+			GPL_CHECK(!VulkanGpl::EvaluateLtoEnabled(true, offVal));
+		}
+		for (const char* onVal : { static_cast<const char*>(nullptr), "", "auto", "1", "true", "on", "yes", "unknown" })
+		{
+			GPL_CHECK(VulkanGpl::EvaluateLtoEnabled(true, onVal));
+		}
+		// Never enable LTO when GPL is disabled even if CEMU_VK_GPL_LTO=1.
+		const auto capGplOff = VulkanGpl::EvaluateCapability(
+			true, true, true, true, "0", VK_DRIVER_ID_NVIDIA_PROPRIETARY, "1");
+		GPL_CHECK(!capGplOff.enabled);
+		GPL_CHECK(!capGplOff.ltoEnabled);
+		GPL_CHECK(!VulkanGpl::EvaluateLtoEnabled(false, "1"));
+
+		// LinkLibraries input validation (VUID-VkGraphicsPipelineCreateInfo-layout-06602 / 06603):
+		// Rejects VK_NULL_HANDLE layout or renderPass, 0 or >4 libraries, or any null library handle.
+		const VkPipelineLayout validLayout = reinterpret_cast<VkPipelineLayout>(static_cast<uintptr_t>(0x1000));
+		const VkRenderPass validRp = reinterpret_cast<VkRenderPass>(static_cast<uintptr_t>(0x2000));
+		GPL_CHECK(VulkanGpl::ValidateLinkLibrariesInputs(2, true, validLayout, validRp));
+		GPL_CHECK(VulkanGpl::ValidateLinkLibrariesInputs(4, true, validLayout, validRp));
+		GPL_CHECK(!VulkanGpl::ValidateLinkLibrariesInputs(0, true, validLayout, validRp));
+		GPL_CHECK(!VulkanGpl::ValidateLinkLibrariesInputs(5, true, validLayout, validRp));
+		GPL_CHECK(!VulkanGpl::ValidateLinkLibrariesInputs(4, false, validLayout, validRp));
+		GPL_CHECK(!VulkanGpl::ValidateLinkLibrariesInputs(4, true, VK_NULL_HANDLE, validRp));
+		GPL_CHECK(!VulkanGpl::ValidateLinkLibrariesInputs(4, true, validLayout, VK_NULL_HANDLE));
+
+		// Completed LTO pipeline disposition (mid-LTO orphaning guard):
+		const VkPipeline validPipe = reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(0x3000));
+		GPL_CHECK(VulkanGpl::ClassifyCompletedLtoPipeline(VK_SUCCESS, validPipe, false) ==
+			VulkanGpl::CompletedLtoAction::Submit);
+		GPL_CHECK(VulkanGpl::ClassifyCompletedLtoPipeline(VK_SUCCESS, validPipe, true) ==
+			VulkanGpl::CompletedLtoAction::DestroyImmediately);
+		GPL_CHECK(VulkanGpl::ClassifyCompletedLtoPipeline(VK_SUCCESS, VK_NULL_HANDLE, false) ==
+			VulkanGpl::CompletedLtoAction::None);
+		GPL_CHECK(VulkanGpl::ClassifyCompletedLtoPipeline(VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_NULL_HANDLE, false) ==
+			VulkanGpl::CompletedLtoAction::None);
+		GPL_CHECK(VulkanGpl::ClassifyCompletedLtoPipeline(VK_ERROR_OUT_OF_DEVICE_MEMORY, validPipe, false) ==
+			VulkanGpl::CompletedLtoAction::DestroyImmediately);
+		GPL_CHECK(VulkanGpl::ClassifyCompletedLtoPipeline(VK_ERROR_OUT_OF_DEVICE_MEMORY, validPipe, true) ==
+			VulkanGpl::CompletedLtoAction::DestroyImmediately);
+	}
 } // namespace
 
 int main()
@@ -974,6 +1034,7 @@ int main()
 	TestDynamicAttachmentFeedbackLoopParity();
 	TestActiveCallBarrierShutdownDrain();
 	TestGplFastLinkAndMonolithicCacheAccounting();
+	TestGplLtoToggleAndLinkValidation();
 
 	if (g_failures != 0)
 	{

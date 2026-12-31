@@ -1,6 +1,8 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 
+#include <shared_mutex>
+
 struct CopyShaderPushConstantData_t
 {
 	float vertexOffsets[4 * 2];
@@ -433,7 +435,10 @@ CopySurfacePipelineInfo* VulkanRenderer::copySurface_getOrCreateGraphicsPipeline
 	copyPipeline->vkObjPipeline = vkObjPipeline;
 
 	VkPipeline pipeline = VK_NULL_HANDLE;
-	result = vkCreateGraphicsPipelines(m_logicalDevice, m_pipeline_cache, 1, &pipelineInfo, nullptr, &pipeline);
+	{
+		std::shared_lock lock(m_pipeline_cache_save_mutex);
+		result = vkCreateGraphicsPipelines(m_logicalDevice, m_pipeline_cache, 1, &pipelineInfo, nullptr, &pipeline);
+	}
 	if (result != VK_SUCCESS)
 	{
 		copyPipeline->vkObjPipeline->SetPipeline(nullptr);

@@ -528,6 +528,7 @@ private:
 		{
 			bool fastLinking{ false };
 			bool independentInterpolationDecoration{ false };
+			bool ltoEnabled{ false };
 		}graphicsPipelineLibrary;
 
 		VkDriverId driverId{ static_cast<VkDriverId>(0) };
@@ -1036,6 +1037,7 @@ public:
 	bool IsTracingToolEnabled() const { return m_featureControl.usingTracingTool; }
 	bool UseAttachmentFeedbackLoop() const { return m_featureControl.deviceExtensions.attachment_feedback_loop_dynamic_state; }
 	bool IsGraphicsPipelineLibraryEnabled() const { return m_featureControl.deviceExtensions.graphics_pipeline_library; }
+	bool IsGraphicsPipelineLibraryLtoEnabled() const { return IsGraphicsPipelineLibraryEnabled() && m_featureControl.graphicsPipelineLibrary.ltoEnabled; }
 	std::shared_ptr<VulkanPipelineLibraryCache> AcquirePipelineLibraryCache() const
 	{
 		std::lock_guard lock(m_gplCacheMutex);

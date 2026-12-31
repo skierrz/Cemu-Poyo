@@ -482,6 +482,42 @@ namespace
 			}
 		}
 	}
+
+	void TestGplLtoEnvOverrideAndSafeFallback()
+	{
+		VulkanDeviceConfig::ExtensionAvailability ext{};
+		ext.pipeline_library = true;
+		ext.graphics_pipeline_library = true;
+
+		VulkanDeviceConfig::QueriedFeatureSupport q{};
+		q.instanceApiVersion = VK_API_VERSION_1_4;
+		q.deviceApiVersion = VK_API_VERSION_1_4;
+		q.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+		q.graphicsPipelineLibraryFeature = true;
+		q.graphicsPipelineLibraryFastLinkingProp = true;
+		q.graphicsPipelineLibraryIndependentInterpProp = true;
+		q.gplEnvValue = "auto";
+		q.gplLtoEnvValue = nullptr;
+
+		const auto cfgDefault = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+		EXPECT_TRUE(cfgDefault.graphics_pipeline_library);
+		EXPECT_TRUE(cfgDefault.gplCap.enabled);
+		EXPECT_TRUE(cfgDefault.gplCap.ltoEnabled);
+		EXPECT_EQ(cfgDefault.gplCap.ltoEnvToggle, VulkanGpl::EnvToggle::Auto);
+
+		q.gplLtoEnvValue = "0";
+		const auto cfgNoLto = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+		EXPECT_TRUE(cfgNoLto.graphics_pipeline_library);
+		EXPECT_TRUE(cfgNoLto.gplCap.enabled);
+		EXPECT_FALSE(cfgNoLto.gplCap.ltoEnabled);
+		EXPECT_EQ(cfgNoLto.gplCap.ltoEnvToggle, VulkanGpl::EnvToggle::ForceOff);
+
+		const auto fallback = VulkanDeviceConfig::StripOptionalFeaturesForSafeFallback(cfgDefault);
+		EXPECT_FALSE(fallback.graphics_pipeline_library);
+		EXPECT_FALSE(fallback.gplCap.enabled);
+		EXPECT_FALSE(fallback.gplCap.ltoEnabled);
+		EXPECT_EQ(fallback.gplCap.ltoEnvToggle, VulkanGpl::EnvToggle::Auto);
+	}
 }
 
 int main()
@@ -493,6 +529,7 @@ int main()
 	TestSafeFallbackStripAndCoreFeatures();
 	TestStagedRecoveryStateMachineAndLayerDisableEnv();
 	TestExhaustiveFeatureMatrixVuidInvariants();
+	TestGplLtoEnvOverrideAndSafeFallback();
 
 	if (g_failures != 0)
 	{

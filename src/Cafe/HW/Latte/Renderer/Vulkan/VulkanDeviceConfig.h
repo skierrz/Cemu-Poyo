@@ -51,6 +51,7 @@ namespace VulkanDeviceConfig
 		uint32_t deviceApiVersion = VK_API_VERSION_1_1;
 		VkDriverId driverId = static_cast<VkDriverId>(0);
 		const char* gplEnvValue = nullptr;
+		const char* gplLtoEnvValue = nullptr;
 
 		bool pipelineCreationCacheControlFeature = false;
 		bool customBorderColorsFeature = false;
@@ -209,7 +210,8 @@ namespace VulkanDeviceConfig
 			gplExtSupported && q.graphicsPipelineLibraryFastLinkingProp,
 			gplExtSupported && q.graphicsPipelineLibraryIndependentInterpProp,
 			q.gplEnvValue,
-			q.driverId);
+			q.driverId,
+			q.gplLtoEnvValue);
 		out.graphics_pipeline_library = out.gplCap.enabled;
 		out.pipeline_library = out.gplCap.enabled;
 
@@ -224,6 +226,7 @@ namespace VulkanDeviceConfig
 		ResolvedDeviceConfig minimal{};
 		minimal.gplCap.driverAllowed = cfg.gplCap.driverAllowed;
 		minimal.gplCap.envToggle = cfg.gplCap.envToggle;
+		minimal.gplCap.ltoEnvToggle = cfg.gplCap.ltoEnvToggle;
 		return minimal;
 	}
 

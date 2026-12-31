@@ -298,18 +298,23 @@ void VulkanPipelineStableCache::LoadPipelineFromCache(std::span<uint8> fileData)
 	PipelineInfo* pipelineInfo = new PipelineInfo(0, 0, vertexShader->compatibleFetchShader, vertexShader, pixelShader, geometryShader);
 	m_pipelineIsCachedLock.unlock();
 	// compile
+	bool initOk = false;
 	{
 		PipelineCompiler pipelineCompiler;
 		bool requiresRobustBufferAccess = PipelineCompiler::CalcRobustBufferAccessRequirement(vertexShader, pixelShader, geometryShader);
-		if (!pipelineCompiler.InitFromCurrentGPUState(pipelineInfo, *lcr, renderPass, requiresRobustBufferAccess))
-		{
-			s_spinlockSharedInternal.lock();
-			delete lcr;
-			delete cachedPipeline;
-			s_spinlockSharedInternal.unlock();
-			return;
-		}
-		pipelineCompiler.Compile(true, true, false);
+		initOk = pipelineCompiler.InitFromCurrentGPUState(pipelineInfo, *lcr, renderPass, requiresRobustBufferAccess);
+		if (initOk)
+			pipelineCompiler.Compile(true, true, false);
+	}
+	if (!initOk)
+	{
+		s_spinlockSharedInternal.lock();
+		delete pipelineInfo;
+		delete lcr;
+		delete cachedPipeline;
+		VulkanRenderer::GetInstance()->ReleaseDestructibleObject(renderPass);
+		s_spinlockSharedInternal.unlock();
+		return;
 	}
 	// on success, calculate pipeline hash and flag as present in cache
 	uint64 pipelineBaseHash = vertexShader->baseHash;
