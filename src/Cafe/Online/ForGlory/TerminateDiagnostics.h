@@ -696,9 +696,13 @@ namespace ForGloryOnline::TerminateDiagnostics
 
 		[[noreturn]] inline void ChainToDefaultAbort() noexcept
 		{
+#if defined(_WIN32)
+			::TerminateProcess(::GetCurrentProcess(), 0xC0000409u);
+#else
 			std::signal(SIGABRT, SIG_DFL);
 			std::set_terminate(nullptr);
 			std::abort();
+#endif
 		}
 
 		[[noreturn]] inline void OnTerminate() noexcept
@@ -766,8 +770,8 @@ namespace ForGloryOnline::TerminateDiagnostics
 		inline void __cdecl OnSigAbrt(int /*sig*/) noexcept
 		{
 			EmitFatalDiagnosticOnce("SIGABRT", nullptr, "process abort signal", 2u);
-			std::signal(SIGABRT, SIG_DFL);
-			(void)std::raise(SIGABRT);
+			// Terminate directly with 0xC0000409 rather than re-raising SIG_DFL SIGABRT,
+			// which causes MSVC UCRT to exit with code 3 and hide aborts from crash telemetry.
 			::TerminateProcess(::GetCurrentProcess(), 0xC0000409u);
 		}
 #endif

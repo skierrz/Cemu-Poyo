@@ -6,13 +6,14 @@
 #include "Cafe/HW/Espresso/Debugger/GDBStub.h"
 #include "ExceptionHandler.h"
 
-bool crashLogCreated = false;
+#include <atomic>
+
+std::atomic<bool> crashLogCreated{ false };
 
 bool CrashLog_Create()
 {
-    if (crashLogCreated)
+    if (crashLogCreated.exchange(true, std::memory_order_acq_rel))
         return false; // only create one crashlog
-    crashLogCreated = true;
     cemuLog_createLogFile(true);
     CrashLog_SetOutputChannels(true, true);
     return true;

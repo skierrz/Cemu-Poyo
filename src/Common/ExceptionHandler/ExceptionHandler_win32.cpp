@@ -96,7 +96,7 @@ bool CreateMiniDump(CrashDump dump, EXCEPTION_POINTERS* pep)
 	return result != FALSE;
 }
 
-void DumpThreadStackTrace(const CONTEXT* context)
+void DumpThreadStackTrace(const CONTEXT* context, HANDLE hThread = GetCurrentThread())
 {
 	HANDLE process = GetCurrentProcess();
 	SymInitialize(process, NULL, TRUE);
@@ -111,7 +111,7 @@ void DumpThreadStackTrace(const CONTEXT* context)
 	frame.AddrStack = {unwindContext.Rsp, 0, AddrModeFlat};
 	frame.AddrFrame = {unwindContext.Rbp, 0, AddrModeFlat};
 	uint64 previousStackPointer = 0;
-	while (frameCount < std::size(stack) && StackWalk64(IMAGE_FILE_MACHINE_AMD64, process, GetCurrentThread(), &frame, &unwindContext, nullptr, SymFunctionTableAccess64, SymGetModuleBase64, nullptr))
+	while (frameCount < std::size(stack) && StackWalk64(IMAGE_FILE_MACHINE_AMD64, process, hThread, &frame, &unwindContext, nullptr, SymFunctionTableAccess64, SymGetModuleBase64, nullptr))
 	{
 		if (!frame.AddrPC.Offset || (frameCount > 0 && stack[frameCount - 1] == frame.AddrPC.Offset && previousStackPointer == frame.AddrStack.Offset))
 			break;
@@ -199,7 +199,7 @@ namespace
 	}
 }
 
-void createCrashlog(EXCEPTION_POINTERS* e, PCONTEXT context)
+void createCrashlog(EXCEPTION_POINTERS* e, PCONTEXT context, HANDLE hThread = GetCurrentThread())
 {
     if(!CrashLog_Create())
         return; // give up if crashlog was already created
@@ -220,7 +220,7 @@ void createCrashlog(EXCEPTION_POINTERS* e, PCONTEXT context)
 	sprintf(dumpLine, "Date: %02d-%02d-%04d %02d:%02d:%02d\n\n", (sint32)sysTime.wDay, (sint32)sysTime.wMonth, (sint32)sysTime.wYear, (sint32)sysTime.wHour, (sint32)sysTime.wMinute, (sint32)sysTime.wSecond);
 	cemuLog_writePlainToLog(dumpLine);
 
-	DumpThreadStackTrace(context);
+	DumpThreadStackTrace(context, hThread);
 	// info about exception
 	bool faultOutsideModules = false;
 	if (e && e->ExceptionRecord)
@@ -356,6 +356,106 @@ LONG WINAPI VectoredExceptionHandler(PEXCEPTION_POINTERS pExceptionInfo)
 	return EXCEPTION_CONTINUE_SEARCH;
 }
 
+struct CrashlogWorkerArgs
+{
+	PEXCEPTION_POINTERS exceptionInfo;
+	HANDLE faultingThread;
+};
+
+DWORD WINAPI CrashlogWorkerThreadProc(LPVOID param)
+{
+	auto* args = static_cast<CrashlogWorkerArgs*>(param);
+	if (args && args->exceptionInfo)
+	{
+		HANDLE hThread = args->faultingThread ? args->faultingThread : GetCurrentThread();
+		createCrashlog(args->exceptionInfo, args->exceptionInfo->ContextRecord, hThread);
+	}
+	return 0;
+}
+
+void CreateCrashlogForException(PEXCEPTION_POINTERS pExceptionInfo)
+{
+	if (!pExceptionInfo || !pExceptionInfo->ExceptionRecord || !pExceptionInfo->ContextRecord)
+		return;
+	if (pExceptionInfo->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW)
+	{
+		// Run crashlog formatting/symbolization on a fresh thread stack so an exhausted
+		// faulting thread stack cannot double-fault before flushing diagnostics.
+		HANDLE realThread = nullptr;
+		if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &realThread, 0, FALSE, DUPLICATE_SAME_ACCESS))
+			realThread = nullptr;
+		CrashlogWorkerArgs args{ pExceptionInfo, realThread };
+		HANDLE worker = CreateThread(nullptr, 512u * 1024u, CrashlogWorkerThreadProc, &args, 0, nullptr);
+		if (worker)
+		{
+			WaitForSingleObject(worker, 15000);
+			CloseHandle(worker);
+			if (realThread)
+				CloseHandle(realThread);
+			TerminateProcess(GetCurrentProcess(), static_cast<UINT>(EXCEPTION_STACK_OVERFLOW));
+			return;
+		}
+		if (realThread)
+			CloseHandle(realThread);
+	}
+	createCrashlog(pExceptionInfo, pExceptionInfo->ContextRecord);
+}
+
+bool IsReadableStackAddress(DWORD64 rsp)
+{
+	if (rsp == 0)
+		return false;
+	MEMORY_BASIC_INFORMATION mbi{};
+	if (VirtualQuery(reinterpret_cast<LPCVOID>(rsp), &mbi, sizeof(mbi)) == 0)
+		return false;
+	return mbi.State == MEM_COMMIT &&
+		(mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0;
+}
+
+// Verifies whether Win64 table-based SEH unwinding can reach kernel32/ntdll thread base
+// frames (BaseThreadInitThunk / RtlUserThreadStart -> UnhandledExceptionFilter).
+// When an external DLL faults with corrupted RSP or missing .pdata, RtlDispatchException
+// aborts directly to WER without ever invoking SetUnhandledExceptionFilter.
+bool CanUnwindToThreadBase(const CONTEXT* ctx)
+{
+	if (!ctx)
+		return false;
+	CONTEXT unwind = *ctx;
+	HMODULE hKernel32 = GetModuleHandleA("kernel32.dll");
+	HMODULE hNtdll = GetModuleHandleA("ntdll.dll");
+	for (int depth = 0; depth < 128; ++depth)
+	{
+		if (unwind.Rip == 0)
+			return false;
+		HMODULE mod = nullptr;
+		if (GetModuleHandleExA(
+			GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			reinterpret_cast<LPCSTR>(unwind.Rip), &mod) != FALSE)
+		{
+			if (mod == hKernel32 || mod == hNtdll)
+				return true;
+		}
+		DWORD64 imageBase = 0;
+		PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(unwind.Rip, &imageBase, nullptr);
+		if (!rf)
+		{
+			if (depth == 0 && IsReadableStackAddress(unwind.Rsp))
+			{
+				unwind.Rip = *reinterpret_cast<const DWORD64*>(unwind.Rsp);
+				unwind.Rsp += sizeof(DWORD64);
+				continue;
+			}
+			return false;
+		}
+		PVOID handlerData = nullptr;
+		DWORD64 establisherFrame = 0;
+		RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, unwind.Rip, rf, &unwind, &handlerData, &establisherFrame, nullptr);
+	}
+	return false;
+}
+
+LONG WINAPI cemu_unhandledExceptionFilter(EXCEPTION_POINTERS* pExceptionInfo);
+
 LONG WINAPI FatalJitVectoredExceptionHandler(PEXCEPTION_POINTERS pExceptionInfo)
 {
 	if (!pExceptionInfo || !pExceptionInfo->ExceptionRecord || !pExceptionInfo->ContextRecord)
@@ -364,7 +464,8 @@ LONG WINAPI FatalJitVectoredExceptionHandler(PEXCEPTION_POINTERS pExceptionInfo)
 	if (code != EXCEPTION_ACCESS_VIOLATION &&
 		code != EXCEPTION_ILLEGAL_INSTRUCTION &&
 		code != EXCEPTION_INT_DIVIDE_BY_ZERO &&
-		code != EXCEPTION_PRIV_INSTRUCTION)
+		code != EXCEPTION_PRIV_INSTRUCTION &&
+		code != EXCEPTION_STACK_OVERFLOW)
 		return EXCEPTION_CONTINUE_SEARCH;
 	// Allow attached native debuggers to receive second-chance exceptions normally.
 	if (IsDebuggerPresent())
@@ -381,13 +482,27 @@ LONG WINAPI FatalJitVectoredExceptionHandler(PEXCEPTION_POINTERS pExceptionInfo)
 	const bool inSelfExe = inModule && (mod == GetModuleHandleA(nullptr));
 	const bool hasActivePpc = (PPCInterpreter_getCurrentInstance() != nullptr);
 	if (!inModule || inSelfExe || hasActivePpc)
-		createCrashlog(pExceptionInfo, pExceptionInfo->ContextRecord);
+	{
+		CreateCrashlogForException(pExceptionInfo);
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+	// External DLL fault (e.g. nvoglv64.dll / igvk64.dll) with no active PPC instance:
+	// 1) Re-assert our process-wide UnhandledExceptionFilter in case a graphics driver,
+	//    overlay, or runtime DLL clobbered SetUnhandledExceptionFilter after startup.
+	//    SEH-handled first-chance DLL AVs still resolve cleanly inside the DLL's __except
+	//    block without reaching cemu_unhandledExceptionFilter (zero false positives).
+	// 2) If stack overflow or broken unwind tables prevent SEH from reaching
+	//    BaseThreadInitThunk -> UnhandledExceptionFilter, capture the crashlog immediately
+	//    before Windows WER terminates the process silently.
+	SetUnhandledExceptionFilter(cemu_unhandledExceptionFilter);
+	if (code == EXCEPTION_STACK_OVERFLOW || !CanUnwindToThreadBase(pExceptionInfo->ContextRecord))
+		CreateCrashlogForException(pExceptionInfo);
 	return EXCEPTION_CONTINUE_SEARCH;
 }
 
 LONG WINAPI cemu_unhandledExceptionFilter(EXCEPTION_POINTERS* pExceptionInfo)
 {
-	createCrashlog(pExceptionInfo, pExceptionInfo->ContextRecord);
+	CreateCrashlogForException(pExceptionInfo);
 	return EXCEPTION_NONCONTINUABLE_EXCEPTION;
 }
 
@@ -441,6 +556,8 @@ LONG WINAPI cemu_unhandledExceptionFilter(EXCEPTION_POINTERS* pExceptionInfo)
 
 void ExceptionHandler_Init()
 {
+	ULONG stackGuarantee = 32768;
+	SetThreadStackGuarantee(&stackGuarantee);
 	SetUnhandledExceptionFilter(cemu_unhandledExceptionFilter);
 	std::set_terminate(cemu_terminateHandler);
 	AddVectoredExceptionHandler(1, VectoredExceptionHandler);

@@ -74,8 +74,11 @@ add_executable(CemuBin
 cemu_use_precompiled_header(CemuBin)
 
 if(MSVC)
-	# set pdb and linker options for Release builds
+	# Reserve an 8 MiB default thread stack (matching macOS/Linux) so deep SPIR-V / shader
+	# compiler recursion never hits Windows' 1 MiB default limit (0xc00000fd).
+	# Also set pdb and linker options for Release builds.
 	target_link_options(CemuBin PRIVATE
+		/STACK:8388608
 		"$<$<CONFIG:Release>:/DEBUG:FULL;/OPT:REF;/OPT:ICF;/INCREMENTAL:NO;/PDBALTPATH:%_PDB%>"
 	)
 	find_package(Python3 COMPONENTS Interpreter QUIET)

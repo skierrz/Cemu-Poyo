@@ -224,6 +224,8 @@ void LoadMainExecutable()
 		SetEntryPoint(RPLLoader_GetModuleEntrypoint(applicationRPX));
 	}
 	free(rpxData);
+	if (CafeSystem::IsLaunchShutdownRequested())
+		return;
 	// get RPX hash of game without update
 	uint32 baseRpxSize = 0;
 	uint8* baseRpxData = fsc_extractFile(!_pathToBaseExecutable.empty() ? _pathToBaseExecutable.c_str() : _pathToExecutable.c_str(), &baseRpxSize, FSC_PRIORITY_BASE);

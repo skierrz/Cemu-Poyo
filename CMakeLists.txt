@@ -1118,9 +1118,43 @@ if(CEMU_BUILD_TESTS AND WIN32)
 		set_property(TARGET CemuWin32LongPathTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuWin32LongPath COMMAND CemuWin32LongPathTest)
+
+	add_executable(CemuWin32ExceptionHandlerTest
+		tests/win32_exception_handler_test.cpp
+	)
+	target_compile_definitions(CemuWin32ExceptionHandlerTest PRIVATE
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
+	target_include_directories(CemuWin32ExceptionHandlerTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	if(MSVC)
+		set_property(TARGET CemuWin32ExceptionHandlerTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuWin32ExceptionHandler COMMAND CemuWin32ExceptionHandlerTest)
 endif()
 
 add_subdirectory(src)
+
+if(CEMU_BUILD_TESTS)
+	add_executable(CemuRplUnloadEarlyShutdownTest
+		tests/rpl_unload_early_shutdown_test.cpp
+		src/Cafe/OS/RPL/rpl.cpp
+		src/util/crypto/crc32.cpp
+	)
+	if(MSVC)
+		set_property(TARGET CemuRplUnloadEarlyShutdownTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	target_precompile_headers(CemuRplUnloadEarlyShutdownTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/Common/precompiled.h")
+	target_include_directories(CemuRplUnloadEarlyShutdownTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuRplUnloadEarlyShutdownTest PRIVATE
+		CemuCommon
+		ZLIB::ZLIB
+	)
+	add_test(NAME CemuRplUnloadEarlyShutdown COMMAND CemuRplUnloadEarlyShutdownTest)
+endif()
 
 if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 	add_executable(CemuMappedControllerSamplingTest
