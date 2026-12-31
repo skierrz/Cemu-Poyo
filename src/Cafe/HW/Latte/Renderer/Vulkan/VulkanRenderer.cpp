@@ -10,6 +10,9 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineLibrary.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineLibraryCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineStableCache.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCachePolicy.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanSwapchainFormatPolicy.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanViewportDepthPolicy.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanFormatFeatures.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanGpuSelectionPolicy.h"
 
@@ -365,6 +368,16 @@ std::vector<VulkanRenderer::DeviceInfo> VulkanRenderer::GetDevices()
 
 }
 
+static bool DetectRunningUnderWine() noexcept
+{
+#if BOOST_OS_WINDOWS
+	HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+	return ntdll != nullptr && ::GetProcAddress(ntdll, "wine_get_version") != nullptr;
+#else
+	return false;
+#endif
+}
+
 void VulkanRenderer::DetermineVendor()
 {
 	VkPhysicalDeviceProperties2 properties{};
@@ -375,6 +388,8 @@ void VulkanRenderer::DetermineVendor()
 
 	vkGetPhysicalDeviceProperties2(m_physicalDevice, &properties);
 	m_featureControl.deviceApiVersion = properties.properties.apiVersion;
+	m_featureControl.driverVersion = properties.properties.driverVersion;
+	m_featureControl.runningUnderWine = DetectRunningUnderWine();
 	m_featureControl.vendorId = properties.properties.vendorID;
 	m_featureControl.deviceId = properties.properties.deviceID;
 	switch (properties.properties.vendorID)
@@ -576,6 +591,8 @@ void VulkanRenderer::GetDeviceFeatures()
 	queried.instanceApiVersion = m_featureControl.instanceApiVersion;
 	queried.deviceApiVersion = m_featureControl.deviceApiVersion;
 	queried.driverId = m_featureControl.driverId;
+	queried.driverVersion = m_featureControl.driverVersion;
+	queried.runningUnderWine = m_featureControl.runningUnderWine;
 	queried.gplEnvValue = gplEnvOpt ? gplEnvOpt->c_str() : nullptr;
 	queried.gplLtoEnvValue = gplLtoEnvOpt ? gplLtoEnvOpt->c_str() : nullptr;
 	queried.pipelineCreationCacheControlFeature = canQueryPcc && (pcc.pipelineCreationCacheControl == VK_TRUE);
@@ -658,6 +675,10 @@ void VulkanRenderer::GetDeviceFeatures()
 			cemuLog_log(LogType::Force, "VK_EXT_custom_border_color not supported. Cannot emulate arbitrary border color");
 		}
 	}
+	if (!m_featureControl.deviceExtensions.depth_range_unrestricted)
+	{
+		cemuLog_log(LogType::Force, "VK_EXT_depth_range_unrestricted not supported; enabling shader affine Z-range emulation");
+	}
 	if (!m_featureControl.deviceExtensions.depth_clip_enable)
 	{
 		cemuLog_log(LogType::Force, "VK_EXT_depth_clip_enable not supported");
@@ -666,7 +687,7 @@ void VulkanRenderer::GetDeviceFeatures()
 		cemuLog_log(LogType::Force, "VK_EXT_attachment_feedback_loop_layout(_dynamic_state) not supported");
 
 	cemuLog_log(LogType::Force,
-		"Vulkan: VK_EXT_graphics_pipeline_library: {} (ext={}, feature={}, fastLinking={}, independentInterp={}, lto={}, driverId={}, driverAllowed={}, CEMU_VK_GPL={}, CEMU_VK_GPL_LTO={})",
+		"Vulkan: VK_EXT_graphics_pipeline_library: {} (ext={}, feature={}, fastLinking={}, independentInterp={}, lto={}, driverId={}, driverVersion={}.{}.{} (0x{:08x}), wine={}, driverAllowed={}, CEMU_VK_GPL={}, CEMU_VK_GPL_LTO={})",
 		resolved.gplCap.enabled ? "enabled" : "disabled",
 		(extAvail.pipeline_library && extAvail.graphics_pipeline_library) ? 1 : 0,
 		queried.graphicsPipelineLibraryFeature ? 1 : 0,
@@ -674,6 +695,11 @@ void VulkanRenderer::GetDeviceFeatures()
 		resolved.gplCap.independentInterpolationDecoration ? 1 : 0,
 		resolved.gplCap.ltoEnabled ? 1 : 0,
 		static_cast<uint32_t>(m_featureControl.driverId),
+		VK_API_VERSION_MAJOR(m_featureControl.driverVersion),
+		VK_API_VERSION_MINOR(m_featureControl.driverVersion),
+		VK_API_VERSION_PATCH(m_featureControl.driverVersion),
+		m_featureControl.driverVersion,
+		m_featureControl.runningUnderWine ? 1 : 0,
 		resolved.gplCap.driverAllowed ? 1 : 0,
 		VulkanGpl::EnvToggleToString(resolved.gplCap.envToggle),
 		VulkanGpl::EnvToggleToString(resolved.gplCap.ltoEnvToggle));
@@ -1430,8 +1456,11 @@ VulkanRenderer::~VulkanRenderer()
 	}
 
 	// shut down pipeline save thread
-	m_destructionRequested.store(true, std::memory_order_release);
-	m_pipeline_cache_semaphore.notify();
+	{
+		std::lock_guard wakeLock(m_pipeline_cache_wake_mutex);
+		m_destructionRequested.store(true, std::memory_order_release);
+	}
+	m_pipeline_cache_wake_cv.notify_all();
 	if (m_pipeline_cache_save_thread.joinable())
 	{
 		try
@@ -1476,7 +1505,7 @@ VulkanRenderer::~VulkanRenderer()
 	{
 		const VulkanShaderObsStats sessionObs = VulkanRenderer_GetSessionStats();
 		cemuLog_log(LogType::Force,
-			"[VulkanShader] Session summary: runtimeShaders={} pipelinesHit={} pipelinesMiss={} pipelinesAsync={} asyncDrawSkips={} syncStalls={} syncTotalUs={} maxCompileUs={} cacheSaves={} cacheBytes={} cacheSaveMs={} cacheSaveFail={}",
+			"[VulkanShader] Session summary: runtimeShaders={} pipelinesHit={} pipelinesMiss={} pipelinesAsync={} asyncDrawSkips={} syncStalls={} syncTotalUs={} maxCompileUs={} probeStalls={} probeMaxUs={} probeLockMaxUs={} cacheSaves={} cacheBytes={} cacheSaveMs={} cacheSaveFail={}",
 			sessionObs.runtimeShadersCompiled,
 			sessionObs.pipelinesCacheHit,
 			sessionObs.pipelinesCacheMiss,
@@ -1485,6 +1514,9 @@ VulkanRenderer::~VulkanRenderer()
 			sessionObs.syncCompileStalls,
 			sessionObs.syncCompileTotalUs,
 			sessionObs.maxCompileUs,
+			sessionObs.renderProbeStalls,
+			sessionObs.renderProbeMaxUs,
+			sessionObs.renderProbeLockWaitMaxUs,
 			sessionObs.pipelineCacheSaves,
 			sessionObs.pipelineCacheLastBytes,
 			sessionObs.pipelineCacheLastSaveMs,
@@ -1511,6 +1543,9 @@ VulkanRenderer::~VulkanRenderer()
 				vkDestroyDebugUtilsMessengerEXT(m_instance, m_debugCallback, nullptr);
 			m_debugCallback = nullptr;
 		}
+#if BOOST_OS_WINDOWS
+		m_dxgi_wrapper.reset();
+#endif
 		memoryManager.reset();
 		if (m_instance != VK_NULL_HANDLE)
 		{
@@ -1518,6 +1553,12 @@ VulkanRenderer::~VulkanRenderer()
 			m_instance = VK_NULL_HANDLE;
 		}
 		return;
+	}
+
+	if (m_worker_pipeline_cache != VK_NULL_HANDLE)
+	{
+		vkDestroyPipelineCache(m_logicalDevice, m_worker_pipeline_cache, nullptr);
+		m_worker_pipeline_cache = VK_NULL_HANDLE;
 	}
 
 	if (m_pipeline_cache != VK_NULL_HANDLE)
@@ -1636,6 +1677,12 @@ VulkanRenderer::~VulkanRenderer()
 		vkDestroyDescriptorPool(m_logicalDevice, m_descriptorPool, nullptr);
 		m_descriptorPool = VK_NULL_HANDLE;
 	}
+
+	// Release DXGI adapter wrapper BEFORE destroying the Vulkan device/instance so
+	// IDXGIAdapter3::Release never jumps through an unloaded GPU UMD vtable.
+#if BOOST_OS_WINDOWS
+	m_dxgi_wrapper.reset();
+#endif
 
 	// destroy memory manager
 	memoryManager.reset();
@@ -2523,6 +2570,7 @@ struct VulkanRenderer::DecoupledPresentState
 		VkFramebuffer framebuffer = VK_NULL_HANDLE;
 		VkFence renderDoneFence = VK_NULL_HANDLE;
 		VkExtent2D extent{};
+		VkFormat format = VK_FORMAT_UNDEFINED;
 		bool hasDefinedImage = false;
 		bool hasRenderFence = false;
 		bool renderFenceInFlight = false;
@@ -2532,6 +2580,7 @@ struct VulkanRenderer::DecoupledPresentState
 	};
 
 	VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
+	std::atomic<VkFormat> desiredSwapchainFormat{ VK_FORMAT_UNDEFINED };
 	VkRenderPass renderPass = VK_NULL_HANDLE;
 	Slot slots[kRingSize]{};
 
@@ -2581,6 +2630,7 @@ struct VulkanRenderer::DecoupledPresentState
 			s.memory = VK_NULL_HANDLE;
 		}
 		s.extent = { 0, 0 };
+		s.format = VK_FORMAT_UNDEFINED;
 		s.hasDefinedImage = false;
 		s.hasRenderFence = false;
 		s.renderFenceInFlight = false;
@@ -2675,6 +2725,7 @@ struct VulkanRenderer::DecoupledPresentState
 		}
 
 		s.extent = ext;
+		s.format = format;
 		s.hasDefinedImage = false;
 		s.hasRenderFence = false;
 		s.renderFenceInFlight = false;
@@ -2682,6 +2733,61 @@ struct VulkanRenderer::DecoupledPresentState
 		s.frameDueNs = 0;
 		s.cpuThrottleSlackNs = 0;
 		return true;
+	}
+
+	static VkRenderPass CreateOffscreenRenderPass(VkDevice device, VkFormat rpFormat)
+	{
+		VkAttachmentDescription colorAttachment{};
+		colorAttachment.format = rpFormat;
+		colorAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
+		colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		colorAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		colorAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+		colorAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		colorAttachment.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+
+		VkAttachmentReference colorRef{};
+		colorRef.attachment = 0;
+		colorRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+		VkSubpassDescription subpass{};
+		subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+		subpass.colorAttachmentCount = 1;
+		subpass.pColorAttachments = &colorRef;
+
+		// Ensure any prior PresentThread copy/blit reading this slot completes before LatteThread overwrites it
+		VkSubpassDependency depIn{};
+		depIn.srcSubpass = VK_SUBPASS_EXTERNAL;
+		depIn.dstSubpass = 0;
+		depIn.srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		depIn.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		depIn.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		depIn.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+		VkSubpassDependency depOut{};
+		depOut.srcSubpass = 0;
+		depOut.dstSubpass = VK_SUBPASS_EXTERNAL;
+		depOut.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		depOut.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		depOut.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		depOut.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+		VkSubpassDependency deps[2] = { depIn, depOut };
+
+		VkRenderPassCreateInfo rpInfo{};
+		rpInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+		rpInfo.attachmentCount = 1;
+		rpInfo.pAttachments = &colorAttachment;
+		rpInfo.subpassCount = 1;
+		rpInfo.pSubpasses = &subpass;
+		rpInfo.dependencyCount = 2;
+		rpInfo.pDependencies = deps;
+
+		VkRenderPass rp = VK_NULL_HANDLE;
+		if (vkCreateRenderPass(device, &rpInfo, nullptr, &rp) != VK_SUCCESS)
+			return VK_NULL_HANDLE;
+		return rp;
 	}
 };
 
@@ -2701,56 +2807,12 @@ void VulkanRenderer::InitDecoupledPresent()
 
 	auto state = std::make_unique<DecoupledPresentState>();
 	state->format = m_mainSwapchainInfo->m_surfaceFormat.format;
+	state->desiredSwapchainFormat.store(state->format, std::memory_order_release);
 	if (const char* np = std::getenv("CEMU_VK_NULL_PRESENT"); np && np[0] && np[0] != '0')
 		state->nullPresent = true;
 
-	VkAttachmentDescription colorAttachment{};
-	colorAttachment.format = state->format;
-	colorAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-	colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-	colorAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	colorAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	colorAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	colorAttachment.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-
-	VkAttachmentReference colorRef{};
-	colorRef.attachment = 0;
-	colorRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-
-	VkSubpassDescription subpass{};
-	subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-	subpass.colorAttachmentCount = 1;
-	subpass.pColorAttachments = &colorRef;
-
-	// Ensure any prior PresentThread copy/blit reading this slot completes before LatteThread overwrites it
-	VkSubpassDependency depIn{};
-	depIn.srcSubpass = VK_SUBPASS_EXTERNAL;
-	depIn.dstSubpass = 0;
-	depIn.srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-	depIn.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-	depIn.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-	depIn.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-
-	VkSubpassDependency depOut{};
-	depOut.srcSubpass = 0;
-	depOut.dstSubpass = VK_SUBPASS_EXTERNAL;
-	depOut.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-	depOut.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-	depOut.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-	depOut.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-
-	VkSubpassDependency deps[2] = { depIn, depOut };
-
-	VkRenderPassCreateInfo rpInfo{};
-	rpInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-	rpInfo.attachmentCount = 1;
-	rpInfo.pAttachments = &colorAttachment;
-	rpInfo.subpassCount = 1;
-	rpInfo.pSubpasses = &subpass;
-	rpInfo.dependencyCount = 2;
-	rpInfo.pDependencies = deps;
-	if (vkCreateRenderPass(m_logicalDevice, &rpInfo, nullptr, &state->renderPass) != VK_SUCCESS)
+	state->renderPass = DecoupledPresentState::CreateOffscreenRenderPass(m_logicalDevice, state->format);
+	if (state->renderPass == VK_NULL_HANDLE)
 	{
 		cemuLog_log(LogType::Force, "[Vulkan] Failed to create offscreen present renderpass; falling back to direct present");
 		return;
@@ -2869,9 +2931,13 @@ bool VulkanRenderer::AcquireOffscreenSlot()
 	if (width > 0 && height > 0)
 		desiredExt = { (uint32)width, (uint32)height };
 
-	if (desiredExt.width != st.slots[0].extent.width || desiredExt.height != st.slots[0].extent.height)
+	const VkFormat desiredFormat = st.desiredSwapchainFormat.load(std::memory_order_acquire);
+	const bool needRebuild = VulkanSwapchainFormatPolicy::ShouldRebuildDecoupledOffscreenRing(
+		st.slots[0].extent, desiredExt, st.format, desiredFormat);
+	if (needRebuild)
 	{
-		// Window resized: drain in-flight work cleanly and resize all 3 offscreen slots
+		// Window resized or swapchain surface format changed: drain in-flight work cleanly
+		// and rebuild the offscreen render pass (if format changed) plus all 3 offscreen slots.
 		SubmitCommandBuffer();
 		{
 			std::unique_lock<std::mutex> lock(st.stateMutex);
@@ -2879,6 +2945,26 @@ bool VulkanRenderer::AcquireOffscreenSlot()
 			st.latestReadyAtomic.store(false, std::memory_order_release);
 			st.stateCv.wait(lock, [&] { return st.presentingSlot == -1 || st.stopRequested; });
 			WaitDeviceIdle();
+			if (desiredFormat != VK_FORMAT_UNDEFINED && desiredFormat != st.format)
+			{
+				const VkFormat oldFormat = st.format;
+				VkRenderPass newRp = DecoupledPresentState::CreateOffscreenRenderPass(m_logicalDevice, desiredFormat);
+				if (newRp != VK_NULL_HANDLE)
+				{
+					if (st.renderPass != VK_NULL_HANDLE)
+					{
+						EvictBackbufferBlitPipelinesForRenderPass(st.renderPass);
+						vkDestroyRenderPass(m_logicalDevice, st.renderPass, nullptr);
+					}
+					st.renderPass = newRp;
+					st.format = desiredFormat;
+					cemuLog_log(LogType::Force,
+						"[Vulkan] Rebuilt decoupled offscreen present ring for format change ({}({}) -> {}({}), {}x{})",
+						VulkanSwapchainFormatPolicy::FormatName(oldFormat), static_cast<sint32>(oldFormat),
+						VulkanSwapchainFormatPolicy::FormatName(desiredFormat), static_cast<sint32>(desiredFormat),
+						desiredExt.width, desiredExt.height);
+				}
+			}
 			for (int i = 0; i < DecoupledPresentState::kRingSize; ++i)
 				st.CreateSlot(*this, st.slots[i], desiredExt);
 			st.drawingSlot = 0;
@@ -3023,6 +3109,8 @@ bool VulkanRenderer::UpdatePresentSwapchain()
 		}
 		chainInfo.m_shouldRecreate = false;
 		chainInfo.m_vsyncState = configValue;
+		if (m_mainDecoupledPresent && chainInfo.IsValid())
+			m_mainDecoupledPresent->desiredSwapchainFormat.store(chainInfo.m_surfaceFormat.format, std::memory_order_release);
 	}
 	return chainInfo.IsValid();
 }
@@ -3097,6 +3185,7 @@ void VulkanRenderer::DecoupledPresentThreadLoop()
 	{
 		VkImage srcImage = VK_NULL_HANDLE;
 		VkExtent2D srcExtent{};
+		VkFormat srcFormat = VK_FORMAT_UNDEFINED;
 		VkFence srcRenderFence = VK_NULL_HANDLE;
 		bool srcWasLiveRollback = false;
 		int64_t srcFrameDueNs = 0;
@@ -3114,6 +3203,7 @@ void VulkanRenderer::DecoupledPresentThreadLoop()
 			curPublishedSeq = st.publishedSeq;
 			srcImage = st.slots[st.presentingSlot].image;
 			srcExtent = st.slots[st.presentingSlot].extent;
+			srcFormat = st.slots[st.presentingSlot].format;
 			srcRenderFence = st.slots[st.presentingSlot].hasRenderFence
 				? st.slots[st.presentingSlot].renderDoneFence
 				: VK_NULL_HANDLE;
@@ -3308,7 +3398,10 @@ void VulkanRenderer::DecoupledPresentThreadLoop()
 			VK_PIPELINE_STAGE_TRANSFER_BIT,
 			0, 0, nullptr, 0, nullptr, 2, preBarriers);
 
-		if (srcExtent.width == dstExtent.width && srcExtent.height == dstExtent.height)
+		const VkFormat dstFormat = chainInfo.m_surfaceFormat.format;
+		const auto transferMode = VulkanSwapchainFormatPolicy::SelectDecoupledPresentTransferMode(
+			srcExtent, dstExtent, srcFormat, dstFormat);
+		if (transferMode == VulkanSwapchainFormatPolicy::PresentTransferMode::Copy)
 		{
 			VkImageCopy copyRegion{};
 			copyRegion.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
@@ -3318,6 +3411,22 @@ void VulkanRenderer::DecoupledPresentThreadLoop()
 		}
 		else
 		{
+			if (srcFormat != dstFormat)
+			{
+				st.desiredSwapchainFormat.store(dstFormat, std::memory_order_release);
+				static std::atomic<uint64> s_lastFmtMismatchLogNs{ 0 };
+				const uint64 nowNs = static_cast<uint64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
+				uint64 prevNs = s_lastFmtMismatchLogNs.load(std::memory_order_relaxed);
+				if (nowNs - prevNs >= 2'000'000'000ULL &&
+					s_lastFmtMismatchLogNs.compare_exchange_strong(prevNs, nowNs, std::memory_order_relaxed))
+				{
+					cemuLog_log(LogType::Force,
+						"[Vulkan] DecoupledPresent format mismatch (offscreen={}({}) vs swapchain={}({})); using vkCmdBlitImage until offscreen ring rebuilds",
+						VulkanSwapchainFormatPolicy::FormatName(srcFormat), static_cast<sint32>(srcFormat),
+						VulkanSwapchainFormatPolicy::FormatName(dstFormat), static_cast<sint32>(dstFormat));
+				}
+			}
 			VkImageBlit blitRegion{};
 			blitRegion.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 			blitRegion.srcOffsets[1] = { (sint32)srcExtent.width, (sint32)srcExtent.height, 1 };
@@ -4251,6 +4360,24 @@ void VulkanRenderer::WaitCommandBufferFinished(uint64 commandBufferId)
 
 static constexpr size_t kMaxVkPipelineCacheBytes = 1024ull * 1024ull * 1024ull;
 
+bool VulkanRenderer::IsIntelWindowsVulkanDriver() const
+{
+	return VulkanPipelineCachePolicy::IsIntelWindowsVulkanDriver(
+		m_featureControl.vendorId,
+		m_featureControl.driverId);
+}
+
+void VulkanRenderer::NotifyPipelineCacheDirty(bool fromWorkerCache)
+{
+	if (fromWorkerCache)
+		m_worker_pipeline_cache_dirty.store(true, std::memory_order_release);
+	if (!m_pipeline_cache_dirty.exchange(true, std::memory_order_acq_rel))
+	{
+		std::lock_guard wakeLock(m_pipeline_cache_wake_mutex);
+		m_pipeline_cache_wake_cv.notify_one();
+	}
+}
+
 void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 {
 	SetThreadName("vkDriverPlCache");
@@ -4272,55 +4399,192 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 	const auto filename = dir / fmt::format(L"{:016x}.bin", CafeSystem::GetForegroundTitleId());
 	const auto tmpFilename = dir / fmt::format(L"{:016x}.bin.tmp", CafeSystem::GetForegroundTitleId());
 
+	auto steadyNowMs = []() noexcept -> uint64_t {
+		return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count());
+	};
+	auto isInActiveMatch = []() noexcept -> bool {
+		return Rollback::IsActive() || VulkanShaderObs::IsInMatchCombatWindow();
+	};
+
+	VulkanPipelineCachePolicy::PipelineCacheSaveScheduler scheduler{};
+	VulkanPipelineCachePolicy::PersistentScratchBuffer scratchBuffer{};
+
 	while (true)
 	{
-		if (!m_destructionRequested.load(std::memory_order_acquire))
-			m_pipeline_cache_semaphore.wait();
-		const bool shuttingDown = m_destructionRequested.load(std::memory_order_acquire);
-		if (!shuttingDown)
 		{
-			for (sint32 i = 0; i < 15 * 4; i++)
+			std::unique_lock wakeLock(m_pipeline_cache_wake_mutex);
+			if (!m_destructionRequested.load(std::memory_order_acquire) &&
+				!m_pipeline_cache_dirty.load(std::memory_order_acquire) &&
+				!scheduler.IsDirty() &&
+				!scheduler.HasPendingMatchEndFlush())
 			{
-				if (m_destructionRequested.load(std::memory_order_acquire))
-					break;
-				std::this_thread::sleep_for(std::chrono::milliseconds(250));
+				m_pipeline_cache_wake_cv.wait(wakeLock, [this]() {
+					return m_destructionRequested.load(std::memory_order_acquire) ||
+						m_pipeline_cache_dirty.load(std::memory_order_acquire);
+				});
 			}
 		}
 
-		// always prioritize the compiler threads over this thread
-		// avoid calling stalling lock() since it will block other threads from entering even when the lock is currently held in shared mode
-		while (!m_pipeline_cache_save_mutex.try_lock())
-			std::this_thread::sleep_for(std::chrono::milliseconds(m_destructionRequested.load(std::memory_order_acquire) ? 10 : 250));
+		if (m_pipeline_cache_dirty.exchange(false, std::memory_order_acq_rel))
+			scheduler.OnDirtyNotification(steadyNowMs());
 
+		const bool shuttingDown = m_destructionRequested.load(std::memory_order_acquire);
+		const uint64_t nowMs = steadyNowMs();
+		if (!scheduler.ShouldFlush(nowMs, isInActiveMatch(), shuttingDown))
+		{
+			if (shuttingDown)
+				return;
+			std::unique_lock wakeLock(m_pipeline_cache_wake_mutex);
+			m_pipeline_cache_wake_cv.wait_for(wakeLock, std::chrono::milliseconds(250), [this]() {
+				return m_destructionRequested.load(std::memory_order_acquire);
+			});
+			continue;
+		}
+
+		// Never take exclusive m_pipeline_cache_save_mutex or call vkGetPipelineCacheData
+		// during active gameplay. Always prioritize compiler/render threads over saves.
+		bool locked = false;
+		bool deferredForMatch = false;
+		while (!locked)
+		{
+			const bool sdNow = m_destructionRequested.load(std::memory_order_acquire);
+			if (!sdNow && isInActiveMatch())
+			{
+				deferredForMatch = true;
+				break;
+			}
+			if (m_pipeline_cache_save_mutex.try_lock())
+			{
+				locked = true;
+				break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(sdNow ? 10 : 250));
+		}
+		if (deferredForMatch)
+			continue;
+
+		const bool sdLocked = m_destructionRequested.load(std::memory_order_acquire);
+		if (!sdLocked && isInActiveMatch())
+		{
+			m_pipeline_cache_save_mutex.unlock();
+			continue;
+		}
+
+		// Merge decoupled background worker VkPipelineCache into main cache only when
+		// outside active matches (or on clean shutdown).
+		if (m_worker_pipeline_cache != VK_NULL_HANDLE &&
+			m_worker_pipeline_cache_dirty.exchange(false, std::memory_order_acq_rel))
+		{
+			std::unique_lock workerLock(m_worker_pipeline_cache_mutex, std::try_to_lock);
+			if (!workerLock.owns_lock())
+			{
+				if (sdLocked)
+					workerLock.lock();
+				else
+					m_worker_pipeline_cache_dirty.store(true, std::memory_order_release);
+			}
+			if (workerLock.owns_lock())
+			{
+				const VkResult mergeRes = vkMergePipelineCaches(m_logicalDevice, m_pipeline_cache, 1, &m_worker_pipeline_cache);
+				if (mergeRes != VK_SUCCESS)
+					cemuLog_log(LogType::Force, "Vulkan: vkMergePipelineCaches(worker -> main) failed: {}", static_cast<sint32>(mergeRes));
+			}
+		}
+
+		const auto saveStart = std::chrono::steady_clock::now();
 		size_t size = 0;
 		VkResult res = vkGetPipelineCacheData(m_logicalDevice, m_pipeline_cache, &size, nullptr);
 		if (res == VK_SUCCESS && size > kMaxVkPipelineCacheBytes)
 		{
-			m_pipeline_cache_semaphore.reset();
 			m_pipeline_cache_save_mutex.unlock();
 			std::error_code rmEc;
 			fs::remove(tmpFilename, rmEc);
 			cache_size = size;
+			scheduler.OnFlushComplete(steadyNowMs(), false);
 			cemuLog_log(LogType::Force, "Vulkan pipeline cache exceeded {} MiB cap ({} MiB); skipping mid-session save (keeping existing valid disk cache)",
 				kMaxVkPipelineCacheBytes / (1024ull * 1024ull), size / (1024ull * 1024ull));
 		}
 		else if (res == VK_SUCCESS && size > 0 && size != cache_size)
 		{
-			const auto saveStart = std::chrono::steady_clock::now();
-			std::vector<uint8_t> cacheData(size);
-			res = vkGetPipelineCacheData(m_logicalDevice, m_pipeline_cache, &size, cacheData.data());
-			m_pipeline_cache_semaphore.reset();
-			m_pipeline_cache_save_mutex.unlock();
-
-			if (res == VK_SUCCESS && size > 0 && size <= kMaxVkPipelineCacheBytes)
+			size_t writtenSize = 0;
+			bool abortedForMatch = false;
+			bool capExceeded = false;
+			for (int attempt = 0; attempt < 3; ++attempt)
 			{
-				cacheData.resize(size);
+				if (size > scratchBuffer.Capacity())
+				{
+					// Release exclusive lock BEFORE growing the persistent scratch buffer so
+					// LatteThread never waits on a 100-285 MB allocation.
+					m_pipeline_cache_save_mutex.unlock();
+					if (!scratchBuffer.EnsureCapacity(size, kMaxVkPipelineCacheBytes))
+					{
+						capExceeded = true;
+						break;
+					}
+					bool relocked = false;
+					while (!relocked)
+					{
+						const bool sdRetry = m_destructionRequested.load(std::memory_order_acquire);
+						if (!sdRetry && isInActiveMatch())
+						{
+							abortedForMatch = true;
+							break;
+						}
+						if (m_pipeline_cache_save_mutex.try_lock())
+						{
+							relocked = true;
+							break;
+						}
+						std::this_thread::sleep_for(std::chrono::milliseconds(sdRetry ? 10 : 250));
+					}
+					if (abortedForMatch)
+						break;
+					if (!m_destructionRequested.load(std::memory_order_acquire) && isInActiveMatch())
+					{
+						m_pipeline_cache_save_mutex.unlock();
+						abortedForMatch = true;
+						break;
+					}
+				}
+
+				size_t dataSize = scratchBuffer.Capacity();
+				res = vkGetPipelineCacheData(m_logicalDevice, m_pipeline_cache, &dataSize, scratchBuffer.Data());
+				if (res == VK_INCOMPLETE)
+				{
+					size_t nextSize = 0;
+					const VkResult szRes = vkGetPipelineCacheData(m_logicalDevice, m_pipeline_cache, &nextSize, nullptr);
+					if (szRes == VK_SUCCESS && nextSize > 0)
+					{
+						size = nextSize;
+						continue;
+					}
+				}
+				m_pipeline_cache_save_mutex.unlock();
+				writtenSize = dataSize;
+				break;
+			}
+
+			if (abortedForMatch)
+				continue;
+
+			if (capExceeded)
+			{
+				std::error_code rmEc;
+				fs::remove(tmpFilename, rmEc);
+				cache_size = size;
+				scheduler.OnFlushComplete(steadyNowMs(), false);
+				cemuLog_log(LogType::Force, "Vulkan pipeline cache exceeded {} MiB cap ({} MiB); skipping mid-session save",
+					kMaxVkPipelineCacheBytes / (1024ull * 1024ull), size / (1024ull * 1024ull));
+			}
+			else if (res == VK_SUCCESS && writtenSize > 0 && writtenSize <= kMaxVkPipelineCacheBytes)
+			{
 				bool writeOk = false;
 				{
 					auto file = std::ofstream(tmpFilename, std::ios::out | std::ios::binary | std::ios::trunc);
 					if (file.is_open())
 					{
-						file.write(reinterpret_cast<const char*>(cacheData.data()), static_cast<std::streamsize>(cacheData.size()));
+						file.write(reinterpret_cast<const char*>(scratchBuffer.Data()), static_cast<std::streamsize>(writtenSize));
 						file.flush();
 						writeOk = file.good();
 						file.close();
@@ -4341,11 +4605,12 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 					{
 						const uint64_t elapsedMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
 							std::chrono::steady_clock::now() - saveStart).count());
-						cache_size = size;
-						VulkanShaderObs::RecordPipelineCacheSave(size, elapsedMs);
+						cache_size = writtenSize;
+						VulkanShaderObs::RecordPipelineCacheSave(writtenSize, elapsedMs);
+						scheduler.OnFlushComplete(steadyNowMs(), true);
 						if (shuttingDown || m_destructionRequested.load(std::memory_order_acquire))
 						{
-							cemuLog_log(LogType::Force, "[VulkanShader] Pipeline cache flushed on shutdown: bytes={} elapsedMs={}", size, elapsedMs);
+							cemuLog_log(LogType::Force, "[VulkanShader] Pipeline cache flushed on shutdown: bytes={} elapsedMs={}", writtenSize, elapsedMs);
 						}
 						else
 						{
@@ -4355,6 +4620,7 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 					else
 					{
 						VulkanShaderObs::RecordPipelineCacheSaveFailure();
+						scheduler.OnFlushComplete(steadyNowMs(), false);
 						std::error_code rmEc;
 						fs::remove(tmpFilename, rmEc);
 						cemuLog_log(LogType::Force, "can't replace pipeline cache on disk: {}", renEc.message());
@@ -4363,6 +4629,7 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 				else
 				{
 					VulkanShaderObs::RecordPipelineCacheSaveFailure();
+					scheduler.OnFlushComplete(steadyNowMs(), false);
 					std::error_code rmEc;
 					fs::remove(tmpFilename, rmEc);
 					cemuLog_log(LogType::Force, "can't write pipeline cache to disk");
@@ -4371,13 +4638,18 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 			else if (res != VK_SUCCESS)
 			{
 				VulkanShaderObs::RecordPipelineCacheSaveFailure();
+				scheduler.OnFlushComplete(steadyNowMs(), false);
 				cemuLog_log(LogType::Force, "can't retrieve pipeline cache data: 0x{:x}", res);
+			}
+			else
+			{
+				scheduler.OnFlushComplete(steadyNowMs(), false);
 			}
 		}
 		else
 		{
-			m_pipeline_cache_semaphore.reset();
 			m_pipeline_cache_save_mutex.unlock();
+			scheduler.OnFlushComplete(steadyNowMs(), false);
 		}
 		if (shuttingDown || m_destructionRequested.load(std::memory_order_acquire))
 			return;
@@ -4468,6 +4740,16 @@ void VulkanRenderer::CreatePipelineCache()
 		result = vkCreatePipelineCache(m_logicalDevice, &createInfo, nullptr, &m_pipeline_cache);
 		if (result != VK_SUCCESS)
 			UnrecoverableError(fmt::format("Failed to create new Vulkan pipeline cache: {}", result).c_str());
+	}
+
+	VkPipelineCacheCreateInfo workerCacheCreateInfo{};
+	workerCacheCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+	workerCacheCreateInfo.initialDataSize = 0;
+	workerCacheCreateInfo.pInitialData = nullptr;
+	if (vkCreatePipelineCache(m_logicalDevice, &workerCacheCreateInfo, nullptr, &m_worker_pipeline_cache) != VK_SUCCESS)
+	{
+		m_worker_pipeline_cache = VK_NULL_HANDLE;
+		cemuLog_log(LogType::Force, "Vulkan: failed to create background worker pipeline cache; falling back to shared pipeline cache");
 	}
 
 	size_t cache_size = 0;
@@ -4977,7 +5259,7 @@ VkPipeline VulkanRenderer::backbufferBlit_createGraphicsPipeline(VkDescriptorSet
 		vkDestroyPipeline(m_logicalDevice, pipeline, nullptr);
 		return m_backbufferBlitPipelineCache.Find(cacheKey);
 	}
-	m_pipeline_cache_semaphore.notify();
+	NotifyPipelineCacheDirty(false);
 
 	return pipeline;
 }
@@ -5600,12 +5882,22 @@ void VulkanRenderer::renderTarget_setViewport(float x, float y, float width, flo
 {
 	// the Vulkan renderer handles halfZ in the vertex shader
 
+	const auto depthXf = VulkanViewportDepthPolicy::ComputeViewportDepthRangeTransform(
+		nearZ, farZ, m_featureControl.deviceExtensions.depth_range_unrestricted);
+	m_state.viewportDepthRangeTransform[0] = depthXf.shaderZScale;
+	m_state.viewportDepthRangeTransform[1] = depthXf.shaderZOffset;
+
 	float vpNewX = x;
 	float vpNewY = y + height;
 	float vpNewWidth = width;
 	float vpNewHeight = -height;
 
-	if (m_state.currentViewport.x == vpNewX && m_state.currentViewport.y == vpNewY && m_state.currentViewport.width == vpNewWidth && m_state.currentViewport.height == vpNewHeight && m_state.currentViewport.minDepth == nearZ && m_state.currentViewport.maxDepth == farZ)
+	if (m_state.currentViewport.x == vpNewX &&
+		m_state.currentViewport.y == vpNewY &&
+		m_state.currentViewport.width == vpNewWidth &&
+		m_state.currentViewport.height == vpNewHeight &&
+		m_state.currentViewport.minDepth == depthXf.vkMinDepth &&
+		m_state.currentViewport.maxDepth == depthXf.vkMaxDepth)
 		return; // viewport did not change
 
 	m_state.currentViewport.x = vpNewX;
@@ -5613,8 +5905,8 @@ void VulkanRenderer::renderTarget_setViewport(float x, float y, float width, flo
 	m_state.currentViewport.width = vpNewWidth;
 	m_state.currentViewport.height = vpNewHeight;
 
-	m_state.currentViewport.minDepth = nearZ;
-	m_state.currentViewport.maxDepth = farZ;
+	m_state.currentViewport.minDepth = depthXf.vkMinDepth;
+	m_state.currentViewport.maxDepth = depthXf.vkMaxDepth;
 
 	vkCmdSetViewport(m_state.currentCommandBuffer, 0, 1, &m_state.currentViewport);
 }

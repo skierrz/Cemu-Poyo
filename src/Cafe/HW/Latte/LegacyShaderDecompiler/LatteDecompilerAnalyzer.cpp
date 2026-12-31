@@ -4,6 +4,7 @@
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.h"
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerInternal.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanViewportDepthPolicy.h"
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerInstructions.h"
 #include "Cafe/HW/Latte/Core/FetchShader.h"
 #include "Cafe/HW/Latte/Core/LatteShader.h"
@@ -584,6 +585,13 @@ namespace LatteDecompiler
 			(decompilerContext->shaderType == LatteConst::ShaderType::Geometry))
 		{
 			decompilerContext->hasUniformVarBlock = true; // uf_verticesPerInstance and uf_streamoutBufferBase*
+		}
+		if (VulkanViewportDepthPolicy::ShouldEmitViewportDepthRangeUniform(
+				decompilerContext->shaderType == LatteConst::ShaderType::Vertex || decompilerContext->shaderType == LatteConst::ShaderType::Geometry,
+				decompilerContext->shaderType == LatteConst::ShaderType::Vertex && decompilerContext->options->usesGeometryShader,
+				decompilerContext->options->emulateUnrestrictedDepthRange))
+		{
+			decompilerContext->hasUniformVarBlock = true; // uf_viewportDepthRange
 		}
 #ifdef ENABLE_METAL
 		if (g_renderer->GetType() == RendererAPI::Metal)

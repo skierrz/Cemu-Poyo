@@ -58,6 +58,10 @@ public:
 
 	void apply_game_profile();
 	void on_device_changed();
+	// Lock-free async hotplug trigger processed on InputManager::update_thread().
+	// Safe to call from Win32 WndProc / MainThread_UI and SDL event threads without
+	// blocking on HIDAPI/Bluetooth controller connect() calls.
+	void request_device_rescan() noexcept;
 	void sync_sdl_configured_guids() const;
 
 
@@ -93,6 +97,7 @@ private:
 
 	std::thread m_update_thread;
 	std::atomic<bool> m_update_thread_shutdown{false};
+	std::atomic<bool> m_device_rescan_requested{false};
 	std::mutex m_update_pacer_mtx;
 	InputPollPacer* m_update_pacer{nullptr};
 

@@ -313,6 +313,31 @@ namespace
 			EXPECT_TRUE(cfg.UseAttachmentFeedbackLoop());
 			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
 		}
+
+		// Steam Deck Wine 11.0 + Mesa RADV 26.0.0-devel disables auto GPL cleanly.
+		{
+			VulkanDeviceConfig::QueriedFeatureSupport q{};
+			q.instanceApiVersion = VK_API_VERSION_1_4;
+			q.deviceApiVersion = VK_API_VERSION_1_4;
+			q.driverId = VK_DRIVER_ID_MESA_RADV;
+			q.driverVersion = VK_MAKE_VERSION(26, 0, 0);
+			q.runningUnderWine = true;
+			q.graphicsPipelineLibraryFeature = true;
+			q.graphicsPipelineLibraryFastLinkingProp = true;
+			q.graphicsPipelineLibraryIndependentInterpProp = true;
+
+			const auto cfgAuto = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_TRUE(!cfgAuto.graphics_pipeline_library);
+			EXPECT_TRUE(!cfgAuto.pipeline_library);
+			EXPECT_TRUE(!cfgAuto.gplCap.driverAllowed);
+			VerifyVuidConsistency(cfgAuto, q.instanceApiVersion, q.deviceApiVersion);
+
+			q.gplEnvValue = "1";
+			const auto cfgForce = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_TRUE(cfgForce.graphics_pipeline_library);
+			EXPECT_TRUE(cfgForce.pipeline_library);
+			VerifyVuidConsistency(cfgForce, q.instanceApiVersion, q.deviceApiVersion);
+		}
 	}
 
 	void TestSafeFallbackStripAndCoreFeatures()

@@ -116,16 +116,41 @@ namespace VulkanGpl
 		EnvToggle ltoEnvToggle = EnvToggle::Auto;
 	};
 
+	// Returns true for Mesa RADV driver versions inside the broken shader/pipeline
+	// window [25.3.0, 26.0.4] (< 26.0.5), including 26.0.0-devel.
+	inline constexpr bool IsBrokenMesaRadvVersion(uint32_t driverVersion) noexcept
+	{
+		if (driverVersion == 0u)
+			return false;
+		const uint32_t major = VK_API_VERSION_MAJOR(driverVersion);
+		const uint32_t minor = VK_API_VERSION_MINOR(driverVersion);
+		const uint32_t patch = VK_API_VERSION_PATCH(driverVersion);
+		const bool atOrAbove25_3_0 = (major > 25u) || (major == 25u && minor >= 3u);
+		const bool below26_0_5 = (major < 26u) || (major == 26u && minor == 0u && patch < 5u);
+		return atOrAbove25_3_0 && below26_0_5;
+	}
+
 	// Allowlists Vulkan drivers verified safe for fast-linked GPL with
 	// VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT under CEMU_VK_GPL=auto.
-	// AMD proprietary Windows drivers (VK_DRIVER_ID_AMD_PROPRIETARY) suffer
-	// immediate VK_ERROR_DEVICE_LOST on fast-linked sparse independent-set
-	// layouts, and Intel/AMDVLK drivers regress sync shader compile latency.
+	// - Excludes Windows-under-Wine (wine_get_version detected), where winevulkan
+	//   GPL independent-sets / background LTO translation regresses rendering.
+	// - Excludes Mesa RADV 25.3.0..26.0.4 (< 26.0.5) broken pipeline window.
+	// - AMD proprietary Windows drivers suffer immediate VK_ERROR_DEVICE_LOST on
+	//   fast-linked sparse independent-set layouts, and Intel/AMDVLK drivers regress
+	//   sync shader compile latency.
 	// Explicit CEMU_VK_GPL=1 remains available for manual testing.
-	inline bool IsDriverAllowedForAutoGpl(VkDriverId driverId) noexcept
+	inline bool IsDriverAllowedForAutoGpl(
+		VkDriverId driverId,
+		uint32_t driverVersion = 0u,
+		bool runningUnderWine = false) noexcept
 	{
-		return driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY ||
-			driverId == VK_DRIVER_ID_MESA_RADV;
+		if (runningUnderWine)
+			return false;
+		if (driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY)
+			return true;
+		if (driverId == VK_DRIVER_ID_MESA_RADV)
+			return !IsBrokenMesaRadvVersion(driverVersion);
+		return false;
 	}
 
 	// Evaluates whether background/startup GPL link-time optimization (LTO) is active.
@@ -140,9 +165,10 @@ namespace VulkanGpl
 
 	// Evaluates whether VK_EXT_graphics_pipeline_library should be active.
 	// Under auto, requires device extensions, graphicsPipelineLibrary feature,
-	// fastLinking property, and an allowlisted driver (NVIDIA proprietary or
-	// Mesa RADV). CEMU_VK_GPL=0 always forces legacy monolithic pipelines;
-	// CEMU_VK_GPL=1 bypasses the driver allowlist if hardware supports fastLinking.
+	// fastLinking property, and an allowlisted driver (native NVIDIA proprietary or
+	// Mesa RADV outside 25.3.0..26.0.4, never under Wine). CEMU_VK_GPL=0 always
+	// forces legacy monolithic pipelines; CEMU_VK_GPL=1 bypasses the driver/Wine
+	// allowlist if hardware supports fastLinking.
 	inline CapabilityResult EvaluateCapability(
 		bool extensionsSupported,
 		bool graphicsPipelineLibraryFeature,
@@ -150,7 +176,9 @@ namespace VulkanGpl
 		bool independentInterpolationDecorationProp,
 		const char* envValue,
 		VkDriverId driverId,
-		const char* ltoEnvValue = nullptr) noexcept
+		const char* ltoEnvValue = nullptr,
+		uint32_t driverVersion = 0u,
+		bool runningUnderWine = false) noexcept
 	{
 		CapabilityResult res{};
 		res.envToggle = ParseEnvToggle(envValue);
@@ -158,7 +186,7 @@ namespace VulkanGpl
 		const bool hwGpl = extensionsSupported && graphicsPipelineLibraryFeature;
 		res.fastLinking = hwGpl && fastLinkingProp;
 		res.independentInterpolationDecoration = hwGpl && independentInterpolationDecorationProp;
-		res.driverAllowed = IsDriverAllowedForAutoGpl(driverId);
+		res.driverAllowed = IsDriverAllowedForAutoGpl(driverId, driverVersion, runningUnderWine);
 
 		if (res.envToggle == EnvToggle::ForceOff)
 		{

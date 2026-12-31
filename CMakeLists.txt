@@ -1025,6 +1025,50 @@ if(CEMU_BUILD_TESTS AND ENABLE_VULKAN)
 		set_property(TARGET CemuVkrDeferredImguiDeleteTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuVkrDeferredImguiDelete COMMAND CemuVkrDeferredImguiDeleteTest)
+
+	add_executable(CemuVulkanPipelineCachePolicyTest
+		tests/vulkan_pipeline_cache_policy_test.cpp
+	)
+	target_compile_definitions(CemuVulkanPipelineCachePolicyTest PRIVATE
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
+	target_include_directories(CemuVulkanPipelineCachePolicyTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/dependencies/Vulkan-Headers/include
+	)
+	if(MSVC)
+		set_property(TARGET CemuVulkanPipelineCachePolicyTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuVulkanPipelineCachePolicy COMMAND CemuVulkanPipelineCachePolicyTest)
+
+	add_executable(CemuVulkanViewportDepthRangeTest
+		tests/vulkan_viewport_depth_range_test.cpp
+	)
+	target_compile_definitions(CemuVulkanViewportDepthRangeTest PRIVATE
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
+	target_include_directories(CemuVulkanViewportDepthRangeTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	if(MSVC)
+		set_property(TARGET CemuVulkanViewportDepthRangeTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuVulkanViewportDepthRange COMMAND CemuVulkanViewportDepthRangeTest)
+
+	add_executable(CemuVulkanSwapchainAndTeardownTest
+		tests/vulkan_swapchain_and_teardown_test.cpp
+	)
+	target_compile_definitions(CemuVulkanSwapchainAndTeardownTest PRIVATE
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
+	target_include_directories(CemuVulkanSwapchainAndTeardownTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/dependencies/Vulkan-Headers/include
+	)
+	if(MSVC)
+		set_property(TARGET CemuVulkanSwapchainAndTeardownTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuVulkanSwapchainAndTeardown COMMAND CemuVulkanSwapchainAndTeardownTest)
 endif()
 
 add_subdirectory(src)
@@ -1092,6 +1136,46 @@ if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 		pugixml::pugixml
 	)
 	add_test(NAME CemuInputControllerRemoval COMMAND CemuInputControllerRemovalTest)
+
+	add_executable(CemuInputAsyncDeviceRescanTest
+		tests/input_async_device_rescan_test.cpp
+		src/input/InputManager.cpp
+		src/input/api/Controller.cpp
+		src/input/api/ControllerState.cpp
+		src/input/emulated/EmulatedController.cpp
+		src/input/emulated/WPADController.cpp
+		src/input/emulated/ProController.cpp
+		src/input/emulated/ClassicController.cpp
+		src/input/emulated/WiimoteController.cpp
+		src/input/emulated/VPADController.cpp
+	)
+	target_compile_definitions(CemuInputAsyncDeviceRescanTest PRIVATE
+		ENABLE_4GLORY_PLUGIN=1
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+		HAS_KEYBOARD=0
+		HAS_XINPUT=0
+		HAS_DSU=0
+	)
+	if(MSVC)
+		target_compile_options(CemuInputAsyncDeviceRescanTest PRIVATE
+			/UHAS_SDL /UHAS_WIIMOTE /UHAS_GAMECUBE /UHAS_LIBUSB /UHAS_DIRECTINPUT /DHAS_DIRECTINPUT=0)
+		set_property(TARGET CemuInputAsyncDeviceRescanTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	else()
+		target_compile_options(CemuInputAsyncDeviceRescanTest PRIVATE
+			-UHAS_SDL -UHAS_WIIMOTE -UHAS_GAMECUBE -UHAS_LIBUSB -UHAS_DIRECTINPUT -DHAS_DIRECTINPUT=0)
+	endif()
+	target_precompile_headers(CemuInputAsyncDeviceRescanTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/Common/precompiled.h")
+	target_include_directories(CemuInputAsyncDeviceRescanTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/src/gui/interface
+		${CMAKE_CURRENT_SOURCE_DIR}/src/input
+	)
+	target_link_libraries(CemuInputAsyncDeviceRescanTest PRIVATE
+		CemuCommon
+		glm::glm
+		pugixml::pugixml
+	)
+	add_test(NAME CemuInputAsyncDeviceRescan COMMAND CemuInputAsyncDeviceRescanTest)
 
 	add_executable(CemuTitleListMandatoryScanTest
 		tests/titlelist_mandatory_scan_test.cpp

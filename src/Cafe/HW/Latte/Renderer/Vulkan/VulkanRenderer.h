@@ -446,6 +446,9 @@ private:
 		bool colorBufferSyncPending{false}; // guest color-buffer sync since the previous draw; survives command-buffer resets
 		bool requestFlush{ false }; // flush after every draw operation. The renderpass dependencies dont handle dependencies across multiple drawcalls inside a single renderpass
 
+		// affine viewport depth range emulation uniform vec2(scale, offset)
+		float viewportDepthRangeTransform[2]{ 1.0f, 0.0f };
+
 		// draw sequence
 		bool drawSequenceSkip; // if true, skip draw_execute()
 		bool drawSequenceExecuted{ false }; // true if at least one draw emitted in the current sequence
@@ -532,6 +535,8 @@ private:
 		}graphicsPipelineLibrary;
 
 		VkDriverId driverId{ static_cast<VkDriverId>(0) };
+		uint32_t driverVersion{ 0 };
+		bool runningUnderWine{ false };
 		uint32_t instanceApiVersion{ VK_API_VERSION_1_1 };
 		uint32_t deviceApiVersion{ VK_API_VERSION_1_1 };
 		uint32_t vendorId{ 0 };
@@ -670,10 +675,15 @@ private:
 
 	QueueFamilyIndices m_indices{};
 
-	Semaphore m_pipeline_cache_semaphore;
+	std::mutex m_pipeline_cache_wake_mutex;
+	std::condition_variable m_pipeline_cache_wake_cv;
+	std::atomic<bool> m_pipeline_cache_dirty{ false };
+	std::atomic<bool> m_worker_pipeline_cache_dirty{ false };
 	std::shared_mutex m_pipeline_cache_save_mutex;
+	std::shared_mutex m_worker_pipeline_cache_mutex;
 	std::thread m_pipeline_cache_save_thread;
 	VkPipelineCache m_pipeline_cache{ nullptr };
+	VkPipelineCache m_worker_pipeline_cache{ VK_NULL_HANDLE };
 	mutable std::mutex m_gplCacheMutex;
 	std::shared_ptr<VulkanPipelineLibraryCache> m_gplCache;
 	void ShutdownPipelineLibraryCache();
@@ -1033,6 +1043,10 @@ private:
 public:
 	bool GetDisableMultithreadedCompilation() const { return m_featureControl.disableMultithreadedCompilation; }
 	bool HasSPRIVRoundingModeRTE32() const { return m_featureControl.shaderFloatControls.shaderRoundingModeRTEFloat32; }
+	bool HasDepthRangeUnrestricted() const { return m_featureControl.deviceExtensions.depth_range_unrestricted; }
+	bool HasDepthClipEnable() const { return m_featureControl.deviceExtensions.depth_clip_enable; }
+	bool IsIntelWindowsVulkanDriver() const;
+	void NotifyPipelineCacheDirty(bool fromWorkerCache = false);
 	bool IsDebugMarkersEnabled() const { return m_featureControl.usingDebugMarkerTool; }
 	bool IsTracingToolEnabled() const { return m_featureControl.usingTracingTool; }
 	bool UseAttachmentFeedbackLoop() const { return m_featureControl.deviceExtensions.attachment_feedback_loop_dynamic_state; }

@@ -737,6 +737,7 @@ static void InitUniformLayoutFromDecompiler(
         shader->uniform.loc_streamoutBufferBase[t] = offsets.offset_streamoutBufferBase[t];
     }
 
+    shader->uniform.loc_viewportDepthRange = offsets.offset_viewportDepthRange;
     shader->uniform.uniformRangeSize = offsets.offset_endOfBlock;
 }
 
@@ -797,10 +798,13 @@ void LatteShader_GetDecompilerOptions(LatteDecompilerOptions& options, LatteCons
 	options.usesGeometryShader = geometryShaderEnabled;
 	options.spirvInstrinsics.hasRoundingModeRTEFloat32 = false;
 	options.useTFViaSSBO = g_renderer->UseTFViaSSBO();
+	options.emulateUnrestrictedDepthRange = false;
 #ifdef ENABLE_VULKAN
 	if (g_renderer->GetType() == RendererAPI::Vulkan)
 	{
-		options.spirvInstrinsics.hasRoundingModeRTEFloat32 = VulkanRenderer::GetInstance()->HasSPRIVRoundingModeRTE32();
+		VulkanRenderer* vkRenderer = VulkanRenderer::GetInstance();
+		options.spirvInstrinsics.hasRoundingModeRTEFloat32 = vkRenderer->HasSPRIVRoundingModeRTE32();
+		options.emulateUnrestrictedDepthRange = !vkRenderer->HasDepthRangeUnrestricted();
 	}
 #endif
 	options.strictMul = g_current_game_profile->GetAccurateShaderMul() != AccurateShaderMulOption::False;

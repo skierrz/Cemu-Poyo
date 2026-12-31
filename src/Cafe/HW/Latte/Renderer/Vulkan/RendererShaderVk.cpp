@@ -445,6 +445,8 @@ void RendererShaderVk::ShaderCacheLoading_begin(uint64 cacheTitleId)
 		s_spirvCache = nullptr;
 	}
 	uint32 spirvCacheMagic = GeneratePrecompiledCacheId();
+	if (VulkanRenderer* vkRenderer = VulkanRenderer::GetInstance(); vkRenderer && !vkRenderer->HasDepthRangeUnrestricted())
+		spirvCacheMagic ^= 0x4E7D9A13u; // distinct SPIR-V cache key when uf_viewportDepthRange emulation is emitted
 	const std::string cacheFilename = fmt::format("{:016x}_spirv.bin", cacheTitleId);
 	const fs::path cachePath = ActiveSettings::GetCachePath("shaderCache/precompiled/{}", cacheFilename);
 	s_spirvCache = FileCache::Open(cachePath, true, spirvCacheMagic);
