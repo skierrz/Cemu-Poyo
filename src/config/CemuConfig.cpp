@@ -1,5 +1,6 @@
 #include "config/CemuConfig.h"
 #include "config/GammaSanitizer.h"
+#include "config/GraphicPackConfigXml.h"
 #include "config/LaunchSettings.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/PresentHold.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
@@ -142,40 +143,8 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 	}
 	_lock.unlock();
 
-	graphic_pack_entries.clear();
 	auto graphic_pack_parser = parser.get("GraphicPack");
-	for (auto element = graphic_pack_parser.get("Entry"); element.valid(); element = graphic_pack_parser.get("Entry", element))
-	{
-		std::string filename = element.get_attribute("filename", "");
-		if(filename.empty()) // legacy loading
-		{
-			filename = element.get("filename", "");
-			fs::path path = fs::path(filename).lexically_normal();
-			graphic_pack_entries.try_emplace(path);
-			const std::string category = element.get("category", "");
-			const std::string preset = element.get("preset", "");
-			graphic_pack_entries[filename].try_emplace(category, preset);
-		}
-		else
-		{
-			fs::path path = fs::path(filename).lexically_normal();
-			graphic_pack_entries.try_emplace(path);
-
-			const bool disabled = element.get_attribute("disabled", false);
-			if (disabled)
-			{
-				graphic_pack_entries[path].try_emplace("_disabled", "true");
-			}
-
-			for (auto preset = element.get("Preset"); preset.valid(); preset = element.get("Preset", preset))
-			{
-				const std::string category = preset.get("category", "");
-				const std::string active_preset = preset.get("preset", "");
-				graphic_pack_entries[path].try_emplace(category, active_preset);
-			}
-		}
-
-	}
+	CemuConfigGraphicPackXml::LoadGraphicPackEntriesFromXml(graphic_pack_parser, graphic_pack_entries);
 
 	// graphics
 	auto graphic = parser.get("Graphic");

@@ -166,15 +166,23 @@ namespace VulkanPipelineCachePolicy
 			return true;
 		}
 
-		void OnFlushComplete(uint64_t nowMs, bool savedToDisk) noexcept
+		void OnFlushComplete(uint64_t nowMs, bool savedToDisk, bool keepDirty = false) noexcept
 		{
-			m_dirty = false;
 			m_pendingMatchEndFlush = false;
-			m_dirtySinceMs = 0ull;
 			if (savedToDisk)
 			{
 				m_hasSavedOnce = true;
 				m_lastSaveMs = nowMs;
+			}
+			if (keepDirty)
+			{
+				m_dirty = true;
+				m_dirtySinceMs = nowMs;
+			}
+			else
+			{
+				m_dirty = false;
+				m_dirtySinceMs = 0ull;
 			}
 		}
 

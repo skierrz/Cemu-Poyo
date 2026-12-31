@@ -1455,6 +1455,17 @@ VulkanRenderer::~VulkanRenderer()
 			m_numSubmittedCmdBuffers, m_countCommandBufferFinished);
 	}
 
+	// Stop preload threads and background compile workers BEFORE flushing and joining
+	// the final pipeline cache save thread so late worker compiles are merged cleanly.
+	try
+	{
+		VulkanPipelineStableCache::GetInstance().EndLoading();
+		PipelineCompiler::CompileThreadPool_Stop();
+	}
+	catch (...)
+	{
+	}
+
 	// shut down pipeline save thread
 	{
 		std::lock_guard wakeLock(m_pipeline_cache_wake_mutex);
@@ -1489,12 +1500,9 @@ VulkanRenderer::~VulkanRenderer()
 		}
 	}
 
-	// ensure preload threads, worker threads, and GPL cached libraries are torn down
-	// cleanly before pipeline cache / device destruction
+	// tear down GPL cached libraries cleanly before pipeline cache / device destruction
 	try
 	{
-		VulkanPipelineStableCache::GetInstance().EndLoading();
-		PipelineCompiler::CompileThreadPool_Stop();
 		ShutdownPipelineLibraryCache();
 	}
 	catch (...)
@@ -2938,6 +2946,7 @@ bool VulkanRenderer::AcquireOffscreenSlot()
 		// Window resized or swapchain surface format changed: drain in-flight work cleanly
 		// and rebuild the offscreen render pass (if format changed) plus all 3 offscreen slots.
 		SubmitCommandBuffer();
+		bool formatChanged = false;
 		{
 			std::unique_lock<std::mutex> lock(st.stateMutex);
 			st.latestSlot = -1;
@@ -2957,6 +2966,7 @@ bool VulkanRenderer::AcquireOffscreenSlot()
 					}
 					st.renderPass = newRp;
 					st.format = desiredFormat;
+					formatChanged = true;
 					cemuLog_log(LogType::Force,
 						"[Vulkan] Rebuilt decoupled offscreen present ring for format change ({}({}) -> {}({}), {}x{})",
 						VulkanSwapchainFormatPolicy::FormatName(oldFormat), static_cast<sint32>(oldFormat),
@@ -2967,6 +2977,14 @@ bool VulkanRenderer::AcquireOffscreenSlot()
 			for (int i = 0; i < DecoupledPresentState::kRingSize; ++i)
 				st.CreateSlot(*this, st.slots[i], desiredExt);
 			st.drawingSlot = 0;
+		}
+		if (formatChanged)
+		{
+			// Rebuild ImGui render pass & Vulkan pipeline against the new offscreen slot format
+			// (matching RecreateSwapchain) so m_imguiRenderPass stays compatible with slot framebuffers.
+			ProcessDeferredImguiTextureDeletes(/*forceDrainAfterIdle=*/true);
+			ImGui_ImplVulkan_Shutdown();
+			ImguiInit();
 		}
 		return st.slots[0].image != VK_NULL_HANDLE;
 	}
@@ -4415,18 +4433,23 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 			std::unique_lock wakeLock(m_pipeline_cache_wake_mutex);
 			if (!m_destructionRequested.load(std::memory_order_acquire) &&
 				!m_pipeline_cache_dirty.load(std::memory_order_acquire) &&
+				!m_worker_pipeline_cache_dirty.load(std::memory_order_acquire) &&
 				!scheduler.IsDirty() &&
 				!scheduler.HasPendingMatchEndFlush())
 			{
 				m_pipeline_cache_wake_cv.wait(wakeLock, [this]() {
 					return m_destructionRequested.load(std::memory_order_acquire) ||
-						m_pipeline_cache_dirty.load(std::memory_order_acquire);
+						m_pipeline_cache_dirty.load(std::memory_order_acquire) ||
+						m_worker_pipeline_cache_dirty.load(std::memory_order_acquire);
 				});
 			}
 		}
 
-		if (m_pipeline_cache_dirty.exchange(false, std::memory_order_acq_rel))
+		if (m_pipeline_cache_dirty.exchange(false, std::memory_order_acq_rel) ||
+			m_worker_pipeline_cache_dirty.load(std::memory_order_acquire))
+		{
 			scheduler.OnDirtyNotification(steadyNowMs());
+		}
 
 		const bool shuttingDown = m_destructionRequested.load(std::memory_order_acquire);
 		const uint64_t nowMs = steadyNowMs();
@@ -4442,141 +4465,145 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 		}
 
 		// Never take exclusive m_pipeline_cache_save_mutex or call vkGetPipelineCacheData
-		// during active gameplay. Always prioritize compiler/render threads over saves.
-		bool locked = false;
-		bool deferredForMatch = false;
-		while (!locked)
-		{
-			const bool sdNow = m_destructionRequested.load(std::memory_order_acquire);
-			if (!sdNow && isInActiveMatch())
-			{
-				deferredForMatch = true;
-				break;
-			}
-			if (m_pipeline_cache_save_mutex.try_lock())
-			{
-				locked = true;
-				break;
-			}
-			std::this_thread::sleep_for(std::chrono::milliseconds(sdNow ? 10 : 250));
-		}
-		if (deferredForMatch)
-			continue;
-
-		const bool sdLocked = m_destructionRequested.load(std::memory_order_acquire);
-		if (!sdLocked && isInActiveMatch())
-		{
-			m_pipeline_cache_save_mutex.unlock();
-			continue;
-		}
-
-		// Merge decoupled background worker VkPipelineCache into main cache only when
-		// outside active matches (or on clean shutdown).
-		if (m_worker_pipeline_cache != VK_NULL_HANDLE &&
-			m_worker_pipeline_cache_dirty.exchange(false, std::memory_order_acq_rel))
-		{
-			std::unique_lock workerLock(m_worker_pipeline_cache_mutex, std::try_to_lock);
-			if (!workerLock.owns_lock())
-			{
-				if (sdLocked)
-					workerLock.lock();
-				else
-					m_worker_pipeline_cache_dirty.store(true, std::memory_order_release);
-			}
-			if (workerLock.owns_lock())
-			{
-				const VkResult mergeRes = vkMergePipelineCaches(m_logicalDevice, m_pipeline_cache, 1, &m_worker_pipeline_cache);
-				if (mergeRes != VK_SUCCESS)
-					cemuLog_log(LogType::Force, "Vulkan: vkMergePipelineCaches(worker -> main) failed: {}", static_cast<sint32>(mergeRes));
-			}
-		}
-
-		const auto saveStart = std::chrono::steady_clock::now();
+		// during active gameplay. Always prioritize compiler/render threads over saves, and
+		// hold m_pipeline_cache_save_mutex strictly via RAII std::unique_lock<std::shared_mutex>
+		// so no early return, VK_INCOMPLETE retry exit, or exception can ever leak the lock.
+		bool abortedForMatch = false;
+		bool capExceeded = false;
+		bool workerMergeDeferred = false;
+		bool needWrite = false;
 		size_t size = 0;
-		VkResult res = vkGetPipelineCacheData(m_logicalDevice, m_pipeline_cache, &size, nullptr);
-		if (res == VK_SUCCESS && size > kMaxVkPipelineCacheBytes)
+		size_t writtenSize = 0;
+		VkResult res = VK_SUCCESS;
+		auto saveStart = std::chrono::steady_clock::now();
 		{
-			m_pipeline_cache_save_mutex.unlock();
+			std::unique_lock<std::shared_mutex> saveLock(m_pipeline_cache_save_mutex, std::defer_lock);
+			while (!saveLock.owns_lock())
+			{
+				const bool sdNow = m_destructionRequested.load(std::memory_order_acquire);
+				if (!sdNow && isInActiveMatch())
+				{
+					abortedForMatch = true;
+					break;
+				}
+				if (saveLock.try_lock())
+					break;
+				std::this_thread::sleep_for(std::chrono::milliseconds(sdNow ? 10 : 250));
+			}
+
+			if (!abortedForMatch)
+			{
+				const bool sdLocked = m_destructionRequested.load(std::memory_order_acquire);
+				if (!sdLocked && isInActiveMatch())
+				{
+					abortedForMatch = true;
+				}
+				else
+				{
+					// Merge decoupled background worker VkPipelineCache into main cache only when
+					// outside active matches (or on clean shutdown).
+					if (m_worker_pipeline_cache != VK_NULL_HANDLE &&
+						m_worker_pipeline_cache_dirty.exchange(false, std::memory_order_acq_rel))
+					{
+						std::unique_lock workerLock(m_worker_pipeline_cache_mutex, std::try_to_lock);
+						if (!workerLock.owns_lock())
+						{
+							if (sdLocked)
+							{
+								workerLock.lock();
+							}
+							else
+							{
+								m_worker_pipeline_cache_dirty.store(true, std::memory_order_release);
+								workerMergeDeferred = true;
+							}
+						}
+						if (workerLock.owns_lock())
+						{
+							const VkResult mergeRes = vkMergePipelineCaches(m_logicalDevice, m_pipeline_cache, 1, &m_worker_pipeline_cache);
+							if (mergeRes != VK_SUCCESS)
+								cemuLog_log(LogType::Force, "Vulkan: vkMergePipelineCaches(worker -> main) failed: {}", static_cast<sint32>(mergeRes));
+						}
+					}
+
+					saveStart = std::chrono::steady_clock::now();
+					res = vkGetPipelineCacheData(m_logicalDevice, m_pipeline_cache, &size, nullptr);
+					if (res == VK_SUCCESS && size > kMaxVkPipelineCacheBytes)
+					{
+						capExceeded = true;
+					}
+					else if (res == VK_SUCCESS && size > 0 && size != cache_size)
+					{
+						needWrite = true;
+						for (int attempt = 0; attempt < 3; ++attempt)
+						{
+							if (size > scratchBuffer.Capacity())
+							{
+								// Release exclusive lock BEFORE growing the persistent scratch buffer so
+								// LatteThread never waits on a 100-285 MB allocation.
+								saveLock.unlock();
+								if (!scratchBuffer.EnsureCapacity(size, kMaxVkPipelineCacheBytes))
+								{
+									capExceeded = true;
+									break;
+								}
+								while (!saveLock.owns_lock())
+								{
+									const bool sdRetry = m_destructionRequested.load(std::memory_order_acquire);
+									if (!sdRetry && isInActiveMatch())
+									{
+										abortedForMatch = true;
+										break;
+									}
+									if (saveLock.try_lock())
+										break;
+									std::this_thread::sleep_for(std::chrono::milliseconds(sdRetry ? 10 : 250));
+								}
+								if (abortedForMatch)
+									break;
+								if (!m_destructionRequested.load(std::memory_order_acquire) && isInActiveMatch())
+								{
+									abortedForMatch = true;
+									break;
+								}
+							}
+
+							size_t dataSize = scratchBuffer.Capacity();
+							res = vkGetPipelineCacheData(m_logicalDevice, m_pipeline_cache, &dataSize, scratchBuffer.Data());
+							if (res == VK_INCOMPLETE)
+							{
+								size_t nextSize = 0;
+								const VkResult szRes = vkGetPipelineCacheData(m_logicalDevice, m_pipeline_cache, &nextSize, nullptr);
+								if (szRes == VK_SUCCESS && nextSize > 0)
+								{
+									size = nextSize;
+									continue;
+								}
+							}
+							writtenSize = dataSize;
+							break;
+						}
+					}
+				}
+			}
+		} // saveLock is unconditionally released here by RAII
+
+		if (abortedForMatch)
+			continue;
+
+		const bool keepDirty = workerMergeDeferred || m_worker_pipeline_cache_dirty.load(std::memory_order_acquire);
+		if (capExceeded)
+		{
 			std::error_code rmEc;
 			fs::remove(tmpFilename, rmEc);
 			cache_size = size;
-			scheduler.OnFlushComplete(steadyNowMs(), false);
+			scheduler.OnFlushComplete(steadyNowMs(), false, keepDirty);
 			cemuLog_log(LogType::Force, "Vulkan pipeline cache exceeded {} MiB cap ({} MiB); skipping mid-session save (keeping existing valid disk cache)",
 				kMaxVkPipelineCacheBytes / (1024ull * 1024ull), size / (1024ull * 1024ull));
 		}
-		else if (res == VK_SUCCESS && size > 0 && size != cache_size)
+		else if (needWrite)
 		{
-			size_t writtenSize = 0;
-			bool abortedForMatch = false;
-			bool capExceeded = false;
-			for (int attempt = 0; attempt < 3; ++attempt)
-			{
-				if (size > scratchBuffer.Capacity())
-				{
-					// Release exclusive lock BEFORE growing the persistent scratch buffer so
-					// LatteThread never waits on a 100-285 MB allocation.
-					m_pipeline_cache_save_mutex.unlock();
-					if (!scratchBuffer.EnsureCapacity(size, kMaxVkPipelineCacheBytes))
-					{
-						capExceeded = true;
-						break;
-					}
-					bool relocked = false;
-					while (!relocked)
-					{
-						const bool sdRetry = m_destructionRequested.load(std::memory_order_acquire);
-						if (!sdRetry && isInActiveMatch())
-						{
-							abortedForMatch = true;
-							break;
-						}
-						if (m_pipeline_cache_save_mutex.try_lock())
-						{
-							relocked = true;
-							break;
-						}
-						std::this_thread::sleep_for(std::chrono::milliseconds(sdRetry ? 10 : 250));
-					}
-					if (abortedForMatch)
-						break;
-					if (!m_destructionRequested.load(std::memory_order_acquire) && isInActiveMatch())
-					{
-						m_pipeline_cache_save_mutex.unlock();
-						abortedForMatch = true;
-						break;
-					}
-				}
-
-				size_t dataSize = scratchBuffer.Capacity();
-				res = vkGetPipelineCacheData(m_logicalDevice, m_pipeline_cache, &dataSize, scratchBuffer.Data());
-				if (res == VK_INCOMPLETE)
-				{
-					size_t nextSize = 0;
-					const VkResult szRes = vkGetPipelineCacheData(m_logicalDevice, m_pipeline_cache, &nextSize, nullptr);
-					if (szRes == VK_SUCCESS && nextSize > 0)
-					{
-						size = nextSize;
-						continue;
-					}
-				}
-				m_pipeline_cache_save_mutex.unlock();
-				writtenSize = dataSize;
-				break;
-			}
-
-			if (abortedForMatch)
-				continue;
-
-			if (capExceeded)
-			{
-				std::error_code rmEc;
-				fs::remove(tmpFilename, rmEc);
-				cache_size = size;
-				scheduler.OnFlushComplete(steadyNowMs(), false);
-				cemuLog_log(LogType::Force, "Vulkan pipeline cache exceeded {} MiB cap ({} MiB); skipping mid-session save",
-					kMaxVkPipelineCacheBytes / (1024ull * 1024ull), size / (1024ull * 1024ull));
-			}
-			else if (res == VK_SUCCESS && writtenSize > 0 && writtenSize <= kMaxVkPipelineCacheBytes)
+			if (res == VK_SUCCESS && writtenSize > 0 && writtenSize <= kMaxVkPipelineCacheBytes)
 			{
 				bool writeOk = false;
 				{
@@ -4606,7 +4633,7 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 							std::chrono::steady_clock::now() - saveStart).count());
 						cache_size = writtenSize;
 						VulkanShaderObs::RecordPipelineCacheSave(writtenSize, elapsedMs);
-						scheduler.OnFlushComplete(steadyNowMs(), true);
+						scheduler.OnFlushComplete(steadyNowMs(), true, keepDirty);
 						if (shuttingDown || m_destructionRequested.load(std::memory_order_acquire))
 						{
 							cemuLog_log(LogType::Force, "[VulkanShader] Pipeline cache flushed on shutdown: bytes={} elapsedMs={}", writtenSize, elapsedMs);
@@ -4619,7 +4646,7 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 					else
 					{
 						VulkanShaderObs::RecordPipelineCacheSaveFailure();
-						scheduler.OnFlushComplete(steadyNowMs(), false);
+						scheduler.OnFlushComplete(steadyNowMs(), false, keepDirty);
 						std::error_code rmEc;
 						fs::remove(tmpFilename, rmEc);
 						cemuLog_log(LogType::Force, "can't replace pipeline cache on disk: {}", renEc.message());
@@ -4628,7 +4655,7 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 				else
 				{
 					VulkanShaderObs::RecordPipelineCacheSaveFailure();
-					scheduler.OnFlushComplete(steadyNowMs(), false);
+					scheduler.OnFlushComplete(steadyNowMs(), false, keepDirty);
 					std::error_code rmEc;
 					fs::remove(tmpFilename, rmEc);
 					cemuLog_log(LogType::Force, "can't write pipeline cache to disk");
@@ -4637,21 +4664,28 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 			else if (res != VK_SUCCESS)
 			{
 				VulkanShaderObs::RecordPipelineCacheSaveFailure();
-				scheduler.OnFlushComplete(steadyNowMs(), false);
+				scheduler.OnFlushComplete(steadyNowMs(), false, keepDirty);
 				cemuLog_log(LogType::Force, "can't retrieve pipeline cache data: 0x{:x}", res);
 			}
 			else
 			{
-				scheduler.OnFlushComplete(steadyNowMs(), false);
+				scheduler.OnFlushComplete(steadyNowMs(), false, keepDirty);
 			}
 		}
 		else
 		{
-			m_pipeline_cache_save_mutex.unlock();
-			scheduler.OnFlushComplete(steadyNowMs(), false);
+			scheduler.OnFlushComplete(steadyNowMs(), false, keepDirty);
 		}
-		if (shuttingDown || m_destructionRequested.load(std::memory_order_acquire))
+
+		if (shuttingDown)
 			return;
+		if (m_destructionRequested.load(std::memory_order_acquire) &&
+			!scheduler.IsDirty() &&
+			!m_pipeline_cache_dirty.load(std::memory_order_acquire) &&
+			!m_worker_pipeline_cache_dirty.load(std::memory_order_acquire))
+		{
+			return;
+		}
 	}
 }
 

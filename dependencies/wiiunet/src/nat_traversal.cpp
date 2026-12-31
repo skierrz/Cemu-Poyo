@@ -1741,10 +1741,14 @@ bool apply_chosen_adapter(uintptr_t native_sock, const NetworkAdapterInfo& adapt
                    static_cast<socklen_t>(adapter.name.size() + 1u)) == 0) {
         return true;
     }
+#if defined(IP_UNICAST_IF) && defined(IPV6_UNICAST_IF)
     const uint32_t value = htonl(index);
     return setsockopt(sock, ipv6 ? IPPROTO_IPV6 : IPPROTO_IP,
                       ipv6 ? IPV6_UNICAST_IF : IP_UNICAST_IF,
                       &value, sizeof(value)) == 0;
+#else
+    return false;
+#endif
 #else
     (void)ipv6;
     return false;

@@ -1290,10 +1290,15 @@ struct RelayClient::Impl {
     size_t active_relay_idx = 0;
     uint32_t next_probe_seq = 1u;
 
+    static constexpr uint64_t kDefaultRelayTokenTtlS = 3600ull;
+    static constexpr uint64_t kRelayTokenExpiryGraceS = 30ull;
+
     bool has_relay = false;
     bool relay_registered = false;
     bool menu_load_grace = false;
     uint32_t wall_epoch_s_override = 0u;
+    uint64_t relay_token_issued_mono_us = 0u;
+    uint64_t relay_token_deadline_mono_us = 0u;
     uint32_t observed_ipv4_be = 0;
     uint16_t observed_port = 0;
 
@@ -1804,10 +1809,24 @@ struct RelayClient::Impl {
         return (t > 0) ? static_cast<uint32_t>(t) : 0u;
     }
 
-    bool is_relay_token_expired_locked() const noexcept {
-        if (cfg.relay_expiry_s == 0u) return false;
-        const uint32_t now_s = wall_epoch_s_now_locked();
-        return now_s != 0u && uint64_t(now_s) > (uint64_t(cfg.relay_expiry_s) + 30ull);
+    void arm_relay_token_expiry_locked(uint64_t issued_mono_us, uint32_t expiry_s) noexcept {
+        relay_token_issued_mono_us = issued_mono_us;
+        if (expiry_s == 0u) {
+            relay_token_deadline_mono_us = 0u;
+            return;
+        }
+        const uint32_t ingest_wall_s = wall_epoch_s_now_locked();
+        uint64_t ttl_s = kDefaultRelayTokenTtlS;
+        if (ingest_wall_s != 0u && uint64_t(expiry_s) > uint64_t(ingest_wall_s)) {
+            const uint64_t delta_s = uint64_t(expiry_s) - uint64_t(ingest_wall_s);
+            ttl_s = std::clamp<uint64_t>(delta_s, 60ull, kDefaultRelayTokenTtlS);
+        }
+        relay_token_deadline_mono_us = issued_mono_us + (ttl_s + kRelayTokenExpiryGraceS) * 1'000'000ull;
+    }
+
+    bool is_relay_token_expired_locked(uint64_t now_us) const noexcept {
+        if (cfg.relay_expiry_s == 0u || relay_token_deadline_mono_us == 0u) return false;
+        return now_us > relay_token_deadline_mono_us;
     }
 
     static uint32_t next_reg_backoff_ms(uint32_t cur_ms) noexcept {
@@ -1877,7 +1896,7 @@ struct RelayClient::Impl {
 
     void send_register_to_relay_locked(size_t idx, uint64_t now_us) {
         if (idx >= relays.size()) return;
-        if (is_relay_token_expired_locked()) {
+        if (is_relay_token_expired_locked(now_us)) {
             relays[idx].token_expired = true;
             return;
         }
@@ -3419,7 +3438,7 @@ struct RelayClient::Impl {
             // 1a. Active relay registration or liveness check + backup failover.
             {
                 RelayEndpointState& active = relays[active_relay_idx];
-                const bool token_expired = is_relay_token_expired_locked();
+                const bool token_expired = is_relay_token_expired_locked(now_us);
                 if (token_expired) {
                     active.token_expired = true;
                 }
@@ -3550,7 +3569,7 @@ struct RelayClient::Impl {
             }
 
             // 1b. Pre-warm backup relays so mid-match failover completes in 0 RTT.
-            const bool backup_token_expired = is_relay_token_expired_locked();
+            const bool backup_token_expired = is_relay_token_expired_locked(now_us);
             for (size_t i = 0u; i < relays.size(); ++i) {
                 if (i == active_relay_idx) continue;
                 RelayEndpointState& bk = relays[i];
@@ -4220,6 +4239,7 @@ bool RelayClient::open(const RelayConfig& cfg, std::string& err) {
     }
 
     impl_->open_us = steady_now_us();
+    impl_->arm_relay_token_expiry_locked(impl_->open_us, cfg.relay_expiry_s);
     const uint64_t v4_headstart_ms = (cfg.policy == RelayPolicy::kDirectOnly)
                                          ? uint64_t(cfg.ipv4_first_ms)
                                          : uint64_t(std::min(cfg.happy_eyeballs_v4_headstart_ms, cfg.ipv4_first_ms));
@@ -4671,6 +4691,7 @@ bool RelayClient::refresh_relay_token(uint64_t new_token, uint32_t new_expiry_s)
     impl_->prev_token_grace_until_us = now_us + 5'000'000ull;
     impl_->cfg.relay_token = new_token;
     impl_->cfg.relay_expiry_s = new_expiry_s;
+    impl_->arm_relay_token_expiry_locked(now_us, new_expiry_s);
     ++impl_->stats.relay_token_refreshes;
     for (size_t i = 0u; i < impl_->relays.size(); ++i) {
         impl_->relays[i].token_expired = false;

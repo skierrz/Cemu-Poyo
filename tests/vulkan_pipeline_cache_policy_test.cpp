@@ -130,6 +130,17 @@ namespace
 
 		// Clean state on shutdown does not force a redundant write.
 		PC_CHECK(!sched.ShouldFlush(107'000, false, true));
+
+		// P2 regression: when worker pipeline cache merge is deferred (try_to_lock failed),
+		// OnFlushComplete(..., keepDirty=true) MUST preserve dirty state so shutdown flushes it.
+		sched.OnDirtyNotification(110'000);
+		PC_CHECK(sched.ShouldFlush(200'000, false, false));
+		sched.OnFlushComplete(200'000, /*savedToDisk=*/true, /*keepDirty=*/true);
+		PC_CHECK(sched.IsDirty());
+		PC_CHECK(!sched.ShouldFlush(250'000, false, false)); // still respects 90s menu cooldown
+		PC_CHECK(sched.ShouldFlush(250'000, false, /*shuttingDown=*/true)); // shutdown MUST flush deferred worker cache!
+		sched.OnFlushComplete(250'000, /*savedToDisk=*/true, /*keepDirty=*/false);
+		PC_CHECK(!sched.IsDirty());
 	}
 
 	void TestPersistentScratchBufferReuse()
@@ -225,6 +236,26 @@ namespace
 		PC_CHECK(saveThreadBody.find("Rollback::IsActive()") != std::string::npos);
 		PC_CHECK(saveThreadBody.find("std::vector<uint8_t> cacheData(size)") == std::string::npos);
 		PC_CHECK(saveThreadBody.find("vkMergePipelineCaches") != std::string::npos);
+
+		// P0 regression: PipelineCacheSaveThread MUST manage m_pipeline_cache_save_mutex strictly
+		// via RAII std::unique_lock<std::shared_mutex> (zero raw lock/try_lock/unlock calls) so
+		// attempt==2 VK_INCOMPLETE continue or any early return can NEVER leak the exclusive lock.
+		PC_CHECK(saveThreadBody.find("std::unique_lock<std::shared_mutex>") != std::string::npos);
+		PC_CHECK(saveThreadBody.find("m_pipeline_cache_save_mutex.try_lock()") == std::string::npos);
+		PC_CHECK(saveThreadBody.find("m_pipeline_cache_save_mutex.lock()") == std::string::npos);
+		PC_CHECK(saveThreadBody.find("m_pipeline_cache_save_mutex.unlock()") == std::string::npos);
+
+		// P2 regression: deferred non-shutdown worker cache merge MUST keep scheduler dirty and
+		// never exit on mid-write shutdown flip while dirty worker/main state remains unflushed.
+		PC_CHECK(saveThreadBody.find("workerMergeDeferred") != std::string::npos);
+
+		// P2 regression: ~VulkanRenderer() MUST stop CompileThreadPool_Stop() BEFORE joining
+		// m_pipeline_cache_save_thread so late worker compiles are flushed cleanly on exit.
+		const std::string dtorBody = ExtractFunctionBody(vkRendererSrc, "VulkanRenderer::~VulkanRenderer()");
+		PC_CHECK(!dtorBody.empty());
+		const size_t stopWorkersPos = dtorBody.find("PipelineCompiler::CompileThreadPool_Stop()");
+		const size_t joinSavePos = dtorBody.find("m_pipeline_cache_save_thread.join()");
+		PC_CHECK(stopWorkersPos != std::string::npos && joinSavePos != std::string::npos && stopWorkersPos < joinSavePos);
 
 		const std::string compilerSrc = ReadWholeFile(repoRoot / "src/Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.cpp");
 		const std::string compileBody = ExtractFunctionBody(compilerSrc, "bool PipelineCompiler::Compile(");

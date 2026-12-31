@@ -779,6 +779,34 @@ namespace
 
 		std::filesystem::remove_all(tmpDir, ec);
 	}
+
+	void TestParallelCore2AudioActiveAndReplayExitWiring()
+	{
+		const std::filesystem::path rollbackCppPath =
+			std::filesystem::path(CEMU_REPO_ROOT_DIR) / "src/Cafe/Rollback/Rollback.cpp";
+		std::ifstream ifs(rollbackCppPath, std::ios::binary);
+		CHECK(ifs.is_open());
+		std::ostringstream oss;
+		oss << ifs.rdbuf();
+		const std::string src = oss.str();
+
+		// P2 regression: SetParallelCore2AudioActive(...) MUST actually be called (not dead code)
+		// when engaging/disengaging rollback so g_matchPerf.ArmForMatch observes the live Core 2 state.
+		const size_t defPos = src.find("void SetParallelCore2AudioActive(");
+		CHECK(defPos != std::string::npos);
+		const bool calledBeforeDef = (src.find("SetParallelCore2AudioActive(") < defPos);
+		const bool calledAfterDef = (src.find("SetParallelCore2AudioActive(", defPos + 40) != std::string::npos);
+		CHECK(calledBeforeDef || calledAfterDef);
+
+		// P2 regression: replay exit (doCleanExit / doReturnToCss) MUST rebuild Core 2 run-queue
+		// counts under ScopedParallelCore2Pause when clearing g_replayPlaybackActiveAtomic while
+		// g_sessionRunning may still be true.
+		const size_t exitPos = src.find("if (doCleanExit");
+		CHECK(exitPos != std::string::npos);
+		const std::string exitBlock = src.substr(exitPos, std::min<size_t>(1200u, src.size() - exitPos));
+		CHECK(exitBlock.find("Rollback_RebuildCoreRunQueueCounts()") != std::string::npos);
+		CHECK(exitBlock.find("ScopedParallelCore2Pause") != std::string::npos);
+	}
 } // namespace
 
 int main()
@@ -791,6 +819,7 @@ int main()
 	TestSpeculativeKoRollbackRewindKeepsCombatTelemetryArmed();
 	TestHardwareSanitizationPerfModeAndJsonPayload();
 	TestAtomicGameStatusFileWrite();
+	TestParallelCore2AudioActiveAndReplayExitWiring();
 
 	if (g_failures > 0)
 	{

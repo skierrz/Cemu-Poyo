@@ -8,6 +8,8 @@
 
 #include "Cafe/Online/OnlinePlugin.h"
 #include "config/GammaSanitizer.h"
+#include "config/GraphicPackConfigXml.h"
+#include "util/tinyxml2/tinyxml2.h"
 
 #include <array>
 #include <atomic>
@@ -20,6 +22,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 namespace
 {
@@ -313,6 +316,156 @@ namespace
 		RG_CHECK(onFrame.find("UpdateOutputShaderStageFlagsFromGuest()") != std::string::npos);
 		RG_CHECK(onShutdown.find("ClearOutputShaderStageFlags()") != std::string::npos);
 		RG_CHECK(s4PluginCpp.find("GetOutputShaderStageFlags() const noexcept override") != std::string::npos);
+
+		// P1 regression: CemuConfig.cpp legacy <Entry><filename>...</filename></Entry> loader MUST
+		// honor disabled="true" so legacy syntax can never bypass online graphic-pack sanitization.
+		const std::string configCpp = ReadWholeFile(repoRoot / "src/config/CemuConfig.cpp");
+		const std::string loadBody = ExtractFunctionBody(configCpp, "XMLConfigParser CemuConfig::Load(");
+		RG_CHECK(!loadBody.empty());
+		const bool usesSharedHelper = loadBody.find("LoadGraphicPackEntriesFromXml(") != std::string::npos;
+		if (usesSharedHelper)
+		{
+			const std::string helperH = ReadWholeFile(repoRoot / "src/config/GraphicPackConfigXml.h");
+			RG_CHECK(helperH.find("filename.empty()") != std::string::npos);
+			const size_t legPos = helperH.find("filename.empty()");
+			const size_t elsePos = helperH.find("else", legPos);
+			RG_CHECK(legPos != std::string::npos && elsePos != std::string::npos);
+			const std::string legacyBranch = helperH.substr(legPos, elsePos - legPos);
+			RG_CHECK(legacyBranch.find("\"_disabled\"") != std::string::npos);
+		}
+		else
+		{
+			const size_t legPos = loadBody.find("if(filename.empty())");
+			const size_t elsePos = loadBody.find("else", legPos);
+			RG_CHECK(legPos != std::string::npos && elsePos != std::string::npos);
+			const std::string legacyBranch = loadBody.substr(legPos, elsePos - legPos);
+			RG_CHECK(legacyBranch.find("\"_disabled\"") != std::string::npos);
+		}
+	}
+
+	struct TinyXmlParserAdapter
+	{
+		tinyxml2::XMLElement* el = nullptr;
+
+		bool valid() const noexcept { return el != nullptr; }
+
+		TinyXmlParserAdapter get(const char* name) const noexcept
+		{
+			return TinyXmlParserAdapter{ el ? el->FirstChildElement(name) : nullptr };
+		}
+
+		TinyXmlParserAdapter get(const char* name, TinyXmlParserAdapter prev) const noexcept
+		{
+			return TinyXmlParserAdapter{ prev.el ? prev.el->NextSiblingElement(name) : nullptr };
+		}
+
+		std::string get(const char* name, const std::string& def) const
+		{
+			const auto* child = el ? el->FirstChildElement(name) : nullptr;
+			const char* txt = child ? child->GetText() : nullptr;
+			return txt ? std::string(txt) : def;
+		}
+
+		bool get(const char* name, bool def) const noexcept
+		{
+			const auto* child = el ? el->FirstChildElement(name) : nullptr;
+			return child ? child->BoolText(def) : def;
+		}
+
+		std::string get_attribute(const char* name, const std::string& def) const
+		{
+			const char* attr = el ? el->Attribute(name) : nullptr;
+			return attr ? std::string(attr) : def;
+		}
+
+		bool get_attribute(const char* name, bool def) const noexcept
+		{
+			return el ? el->BoolAttribute(name, def) : def;
+		}
+	};
+
+	void TestLegacyGraphicPackDisabledXmlRuntime()
+	{
+		const char* xml = R"(<?xml version="1.0" encoding="UTF-8"?>
+<content>
+  <GraphicPack>
+    <Entry disabled="true">
+      <filename>graphicPacks\Mods\cheat\rules.txt</filename>
+      <category>Speed</category>
+      <preset>2x</preset>
+    </Entry>
+    <Entry>
+      <filename>graphicPacks\Mods\child_disabled\rules.txt</filename>
+      <disabled>true</disabled>
+    </Entry>
+    <Entry>
+      <filename>graphicPacks/Mods/enabled_legacy/rules.txt</filename>
+      <category>Mode</category>
+      <preset>A</preset>
+    </Entry>
+    <Entry filename="graphicPacks\Mods\modern_disabled\rules.txt" disabled="true" />
+    <Entry><filename></filename></Entry>
+  </GraphicPack>
+</content>)";
+
+		tinyxml2::XMLDocument doc;
+		RG_CHECK(doc.Parse(xml) == tinyxml2::XML_SUCCESS);
+		auto* content = doc.FirstChildElement("content");
+		RG_CHECK(content != nullptr);
+		TinyXmlParserAdapter gp{ content ? content->FirstChildElement("GraphicPack") : nullptr };
+		RG_CHECK(gp.valid());
+
+		struct PathHash
+		{
+			size_t operator()(const std::filesystem::path& p) const noexcept
+			{
+				return std::filesystem::hash_value(p);
+			}
+		};
+		std::unordered_map<std::filesystem::path, std::unordered_map<std::string, std::string>, PathHash> entries;
+		CemuConfigGraphicPackXml::LoadGraphicPackEntriesFromXml(gp, entries);
+
+		// Empty legacy filename entry MUST be skipped (only 4 valid entries).
+		RG_CHECK(entries.size() == 4u);
+
+		// Legacy <Entry disabled="true"><filename>...</filename></Entry> MUST be marked _disabled=true
+		// on the normalized path while preserving legacy category/preset!
+		const auto cheatPath = std::filesystem::path("graphicPacks\\Mods\\cheat\\rules.txt").lexically_normal();
+		auto itCheat = entries.find(cheatPath);
+		RG_CHECK(itCheat != entries.end());
+		if (itCheat != entries.end())
+		{
+			RG_CHECK(itCheat->second.count("_disabled") == 1u && itCheat->second["_disabled"] == "true");
+			RG_CHECK(itCheat->second["Speed"] == "2x");
+		}
+
+		// Legacy child <disabled>true</disabled> MUST also mark _disabled=true!
+		const auto childDisPath = std::filesystem::path("graphicPacks\\Mods\\child_disabled\\rules.txt").lexically_normal();
+		auto itChildDis = entries.find(childDisPath);
+		RG_CHECK(itChildDis != entries.end());
+		if (itChildDis != entries.end())
+		{
+			RG_CHECK(itChildDis->second.count("_disabled") == 1u && itChildDis->second["_disabled"] == "true");
+		}
+
+		// Enabled legacy entry keeps normalized path and preset without _disabled.
+		const auto enabledPath = std::filesystem::path("graphicPacks/Mods/enabled_legacy/rules.txt").lexically_normal();
+		auto itEnabled = entries.find(enabledPath);
+		RG_CHECK(itEnabled != entries.end());
+		if (itEnabled != entries.end())
+		{
+			RG_CHECK(itEnabled->second.count("_disabled") == 0u);
+			RG_CHECK(itEnabled->second["Mode"] == "A");
+		}
+
+		// Modern attribute syntax disabled="true" remains marked _disabled=true.
+		const auto modernPath = std::filesystem::path("graphicPacks\\Mods\\modern_disabled\\rules.txt").lexically_normal();
+		auto itModern = entries.find(modernPath);
+		RG_CHECK(itModern != entries.end());
+		if (itModern != entries.end())
+		{
+			RG_CHECK(itModern->second.count("_disabled") == 1u && itModern->second["_disabled"] == "true");
+		}
 	}
 } // namespace
 
@@ -321,6 +474,7 @@ int main()
 	const std::filesystem::path repoRoot(CEMU_REPO_ROOT_DIR);
 	TestGammaSanitizerRuntime();
 	TestOnlinePluginStageFlagsDispatchRuntime();
+	TestLegacyGraphicPackDisabledXmlRuntime();
 	TestPart1RendererAndConfigInvariants(repoRoot);
 	TestPart2StageFlagsWiringInvariants(repoRoot);
 

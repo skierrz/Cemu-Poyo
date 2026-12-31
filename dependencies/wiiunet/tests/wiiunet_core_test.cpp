@@ -6686,10 +6686,11 @@ static void test_wave_e_port_block_relay_storm_split_route_and_adapter() {
             cfg.peers.push_back(RelayPeerTarget{1});
 
             RelayClient rc;
+            // Set synchronized wall clock BEFORE open() -> relative TTL = 500s (+ 30s grace = 530s monotonic).
+            rc.set_wall_epoch_s_override_for_test(1'899'999'500u);
             std::string err;
             CHECK(rc.open(cfg, err));
             // Start with valid non-expired token: poll 3s without ACK -> exponential backoff sends <= 6 regs.
-            rc.set_wall_epoch_s_override_for_test(1'899'999'500u);
             const uint64_t t0 = rc.opened_at_us();
             for (uint64_t ms = 0u; ms <= 3000u; ms += 50u) {
                 rc.poll_once(t0 + ms * 1000ull);
@@ -6697,16 +6698,63 @@ static void test_wave_e_port_block_relay_storm_split_route_and_adapter() {
             const uint64_t regs_valid = rc.stats().relay_register_tx_packets;
             CHECK(regs_valid >= 3u && regs_valid <= 7u);
 
-            // Advance wall clock past relay_expiry_s + 30s -> ZERO further kRelayRegister retries!
+            // Jumping wall clock forward mid-session MUST NOT falsely expire active monotonic TTL.
             rc.set_wall_epoch_s_override_for_test(1'900'000'100u);
-            for (uint64_t ms = 3100u; ms <= 15'000u; ms += 100u) {
-                rc.poll_once(t0 + ms * 1000ull);
+            rc.poll_once(t0 + 10'000'000ull);
+            const uint64_t regs_after_wall_jump = rc.stats().relay_register_tx_packets;
+            CHECK(regs_after_wall_jump == regs_valid + 1u);
+
+            // Advance monotonic clock past relative TTL (500s) + 30s grace -> ZERO further kRelayRegister retries!
+            for (uint64_t sec = 531u; sec <= 545u; ++sec) {
+                rc.poll_once(t0 + sec * 1'000'000ull);
             }
-            CHECK(rc.stats().relay_register_tx_packets == regs_valid);
+            CHECK(rc.stats().relay_register_tx_packets == regs_after_wall_jump);
 
             // update_relay_token() with fresh expiry re-arms immediately!
             CHECK(rc.update_relay_token(0x99999999AAAAAAAAull, 1'900'003'600u));
-            CHECK(rc.stats().relay_register_tx_packets == regs_valid + 1u);
+            CHECK(rc.stats().relay_register_tx_packets == regs_after_wall_jump + 1u);
+            rc.close();
+        }
+
+        // 2c. P1 regression: +2h forward-skewed PC wall clock MUST NOT brick kRelayRegister!
+        //     Monotonic TTL fallback (3600s + 30s grace) still registers immediately at t=0,
+        //     stops retrying once monotonic TTL+grace elapses, and re-arms on update_relay_token().
+        {
+            RelayConfig cfg{};
+            cfg.relay_host = "198.51.100.43";
+            cfg.relay_port = 43200u;
+            cfg.match_id = 0xE203u;
+            cfg.relay_token = 0x2222222233333333ull;
+            cfg.relay_expiry_s = 1'900'000'000u; // server expiry
+            cfg.connect_token = 0x4444444455555555ull;
+            cfg.local_slot = 0;
+            cfg.num_players = 2;
+            cfg.policy = RelayPolicy::kRelayOnly;
+            cfg.enable_upnp_natpmp = false;
+            cfg.enable_qos = false;
+            cfg.peers.push_back(RelayPeerTarget{1});
+
+            RelayClient rc;
+            // Local PC wall clock is +2h (+7200s) fast relative to server expiry at open() time!
+            rc.set_wall_epoch_s_override_for_test(1'900'007'200u);
+            std::string err;
+            CHECK(rc.open(cfg, err));
+            const uint64_t t0 = rc.opened_at_us();
+            // Must send initial kRelayRegister immediately despite +2h forward wall-clock skew.
+            rc.poll_once(t0 + 10'000ull);
+            CHECK(rc.stats().relay_register_tx_packets == 1u);
+            // Still active at +3600s monotonic (within 3600s + 30s grace).
+            rc.poll_once(t0 + 3'600'000'000ull);
+            const uint64_t regs_before_mono_expiry = rc.stats().relay_register_tx_packets;
+            CHECK(regs_before_mono_expiry >= 2u);
+            // Once monotonic elapsed exceeds 3630s, retries MUST stop cleanly.
+            for (uint64_t sec = 3631u; sec <= 3645u; ++sec) {
+                rc.poll_once(t0 + sec * 1'000'000ull);
+            }
+            CHECK(rc.stats().relay_register_tx_packets == regs_before_mono_expiry);
+            // Refreshing token even while wall clock remains +2h fast re-arms immediately.
+            CHECK(rc.update_relay_token(0xABCDEF0123456789ull, 1'900'003'600u));
+            CHECK(rc.stats().relay_register_tx_packets == regs_before_mono_expiry + 1u);
             rc.close();
         }
     }

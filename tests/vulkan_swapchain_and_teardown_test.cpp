@@ -230,6 +230,26 @@ namespace
 
 		const std::string presentLoopBody = ExtractFunctionBody(vkRendererSrc, "void VulkanRenderer::DecoupledPresentThreadLoop()");
 		ST_CHECK(presentLoopBody.find("SelectDecoupledPresentTransferMode") != std::string::npos);
+
+		// P1 regression: AcquireOffscreenSlot() MUST rebuild ImGui (ProcessDeferredImguiTextureDeletes,
+		// ImGui_ImplVulkan_Shutdown, ImguiInit) after WaitDeviceIdle() and st.format = desiredFormat
+		// whenever the offscreen ring format changes, so m_imguiRenderPass matches slot framebuffers.
+		const std::string acquireOffscreenBody = ExtractFunctionBody(vkRendererSrc, "bool VulkanRenderer::AcquireOffscreenSlot()");
+		ST_CHECK(!acquireOffscreenBody.empty());
+		const size_t waitIdlePos = acquireOffscreenBody.find("WaitDeviceIdle()");
+		const size_t formatAssignPos = acquireOffscreenBody.find("st.format = desiredFormat");
+		const size_t drainImguiPos = acquireOffscreenBody.find("ProcessDeferredImguiTextureDeletes(");
+		const size_t shutdownImguiPos = acquireOffscreenBody.find("ImGui_ImplVulkan_Shutdown()");
+		const size_t initImguiPos = acquireOffscreenBody.find("ImguiInit()");
+		ST_CHECK(waitIdlePos != std::string::npos &&
+		         formatAssignPos != std::string::npos &&
+		         drainImguiPos != std::string::npos &&
+		         shutdownImguiPos != std::string::npos &&
+		         initImguiPos != std::string::npos &&
+		         waitIdlePos < formatAssignPos &&
+		         formatAssignPos < drainImguiPos &&
+		         drainImguiPos < shutdownImguiPos &&
+		         shutdownImguiPos < initImguiPos);
 	}
 }
 

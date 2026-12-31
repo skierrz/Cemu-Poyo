@@ -601,7 +601,10 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		tests/nat_traversal_wiring_test.cpp
 		$<TARGET_OBJECTS:CemuTestCoreBackendObj>
 	)
-	target_compile_definitions(CemuNatTraversalWiringTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_compile_definitions(CemuNatTraversalWiringTest PRIVATE
+		ENABLE_4GLORY_PLUGIN=1
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
 	target_include_directories(CemuNatTraversalWiringTest PRIVATE
 		${CMAKE_CURRENT_SOURCE_DIR}/src
 	)
@@ -682,7 +685,10 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		tests/perf_hitch_telemetry_test.cpp
 		$<TARGET_OBJECTS:CemuTestCoreBackendObj>
 	)
-	target_compile_definitions(CemuPerfHitchTelemetryTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_compile_definitions(CemuPerfHitchTelemetryTest PRIVATE
+		ENABLE_4GLORY_PLUGIN=1
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
 	target_include_directories(CemuPerfHitchTelemetryTest PRIVATE
 		${CMAKE_CURRENT_SOURCE_DIR}/src
 	)
@@ -776,6 +782,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 	add_executable(CemuRendererGammaAndStageFlagsTest
 		tests/renderer_gamma_and_stage_flags_test.cpp
 		src/Cafe/Online/OnlinePlugin.cpp
+		src/util/tinyxml2/tinyxml2.cpp
 	)
 	target_compile_definitions(CemuRendererGammaAndStageFlagsTest PRIVATE
 		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"

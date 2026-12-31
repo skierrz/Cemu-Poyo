@@ -2631,6 +2631,150 @@ namespace
 			stopSrv.store(true, std::memory_order_release);
 			srvThread.join();
 			wiiunet::udp::close_sock(mockSrv);
+
+			// P2 regression: kProbePong with matching probe_id from a DIFFERENT source port (spoofed)
+			// MUST be rejected (must verify from == dst IP & port).
+			{
+				wiiunet::udp::UdpSock targetSrv = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+				wiiunet::udp::UdpSock spoofSock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+				NAT_CHECK(targetSrv != wiiunet::udp::kBadSock && spoofSock != wiiunet::udp::kBadSock);
+				wiiunet::udp::set_nonblocking(targetSrv);
+				sockaddr_in tsa{};
+				tsa.sin_family = AF_INET;
+				tsa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+				tsa.sin_port = 0;
+				NAT_CHECK(::bind(targetSrv, reinterpret_cast<const sockaddr*>(&tsa), sizeof(tsa)) == 0);
+				wiiunet::udp::SockLen tsl = sizeof(tsa);
+				NAT_CHECK(::getsockname(targetSrv, reinterpret_cast<sockaddr*>(&tsa), &tsl) == 0);
+				const uint16_t targetPort = ntohs(tsa.sin_port);
+
+				sockaddr_in ssa{};
+				ssa.sin_family = AF_INET;
+				ssa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+				ssa.sin_port = 0;
+				NAT_CHECK(::bind(spoofSock, reinterpret_cast<const sockaddr*>(&ssa), sizeof(ssa)) == 0);
+
+				std::atomic<bool> stopSpoof{ false };
+				std::atomic<int> spoofSent{ 0 };
+				std::thread spoofThread([&]() {
+					uint8_t rx[512]{};
+					std::vector<uint8_t> tx;
+					while (!stopSpoof.load(std::memory_order_acquire))
+					{
+						sockaddr_in from{};
+						wiiunet::udp::SockLen fl = sizeof(from);
+						const int n = ::recvfrom(targetSrv, reinterpret_cast<char*>(rx), sizeof(rx), 0,
+						                         reinterpret_cast<sockaddr*>(&from), &fl);
+						if (n > 0)
+						{
+							wiiunet::RelayPacket ping{};
+							if (wiiunet::decode_relay_packet(rx, static_cast<size_t>(n), ping) &&
+							    ping.type == wiiunet::RelayMsgType::kProbePing)
+							{
+								wiiunet::RelayPacket pong{};
+								pong.type = wiiunet::RelayMsgType::kProbePong;
+								pong.probe_id = ping.probe_id;
+								pong.client_send_us = ping.client_send_us;
+								pong.region_id = "spoof";
+								if (wiiunet::encode_relay_packet(pong, tx))
+								{
+									// Send valid probe_id reply from DIFFERENT UDP port (spoofSock != targetSrv)!
+									(void)::sendto(spoofSock, reinterpret_cast<const char*>(tx.data()),
+									               static_cast<int>(tx.size()), 0,
+									               reinterpret_cast<const sockaddr*>(&from), fl);
+									spoofSent.fetch_add(1, std::memory_order_relaxed);
+								}
+							}
+						}
+						else
+						{
+							std::this_thread::sleep_for(std::chrono::milliseconds(5));
+						}
+					}
+				});
+
+				std::atomic<bool> spoofCancel{ false };
+				NAT_CHECK(!ProbeAdapterReachesServer(dummyAdapter, "127.0.0.1", targetPort, 200u, spoofCancel, true));
+				NAT_CHECK(spoofSent.load(std::memory_order_relaxed) >= 1);
+
+				stopSpoof.store(true, std::memory_order_release);
+				spoofThread.join();
+				wiiunet::udp::close_sock(spoofSock);
+				wiiunet::udp::close_sock(targetSrv);
+			}
+
+			// P1 regression: MaybeStartChosenAdapterProbeUnlocked MUST loop while draining
+			// m_chosenAdapterThread.joinable() before assigning a new std::thread (preventing
+			// std::terminate() when concurrent SetChosenNetworkCidr / UpdateEndpoint / Poll race).
+			{
+				const std::filesystem::path srcPath =
+					std::filesystem::path(CEMU_REPO_ROOT_DIR) / "src/Cafe/Online/ForGlory/CoreBackendNatTraversal.cpp";
+				std::ifstream ifs(srcPath, std::ios::binary);
+				NAT_CHECK(ifs.is_open());
+				std::ostringstream oss;
+				oss << ifs.rdbuf();
+				const std::string src = oss.str();
+				const size_t fnPos = src.find("void NatTraversalManager::MaybeStartChosenAdapterProbeUnlocked(");
+				NAT_CHECK(fnPos != std::string::npos);
+				const size_t nextFn = src.find("void NatTraversalManager::SetChosenNetworkCidr(", fnPos);
+				NAT_CHECK(nextFn != std::string::npos && nextFn > fnPos);
+				const std::string fnBody = src.substr(fnPos, nextFn - fnPos);
+				const bool hasDrainLoop =
+					(fnBody.find("while (m_chosenAdapterThread.joinable())") != std::string::npos) ||
+					(fnBody.find("for (;;)") != std::string::npos &&
+					 fnBody.find("if (m_chosenAdapterThread.joinable())") != std::string::npos);
+				NAT_CHECK(hasDrainLoop);
+
+				// Concurrent stress test across SetChosenNetworkCidr / UpdateEndpoint / Poll / Shutdown.
+				NatTraversalManager mgr;
+				NatTraversalConfig cfg{};
+				cfg.mmHost = "198.51.100.1";
+				cfg.mmPort = 44444u;
+				cfg.relayOnly = false;
+				cfg.disableSharedBootDiscovery = true;
+				mgr.Init(cfg);
+				std::vector<std::thread> racers;
+				for (int tid = 0; tid < 4; ++tid)
+				{
+					racers.emplace_back([&, tid]() {
+						for (int i = 0; i < 15; ++i)
+						{
+							if ((tid + i) % 3 == 0)
+								mgr.SetChosenNetworkCidr((i % 2 == 0) ? "127.0.0.1/8" : "192.0.2.10/24");
+							else if ((tid + i) % 3 == 1)
+								mgr.UpdateEndpoint("198.51.100.1", static_cast<uint16_t>(44444u + (i % 2)), false);
+							else
+								mgr.Poll();
+						}
+					});
+				}
+				for (auto& r : racers)
+					r.join();
+				mgr.Shutdown();
+			}
+
+			// P1 regression: Linux apply_chosen_adapter MUST NOT reference unguarded
+			// IP_UNICAST_IF / IPV6_UNICAST_IF (absent from Linux <netinet/in.h>).
+			{
+				const std::filesystem::path natSrcPath =
+					std::filesystem::path(CEMU_REPO_ROOT_DIR) / "dependencies/wiiunet/src/nat_traversal.cpp";
+				std::ifstream ifs(natSrcPath, std::ios::binary);
+				NAT_CHECK(ifs.is_open());
+				std::ostringstream oss;
+				oss << ifs.rdbuf();
+				const std::string src = oss.str();
+				const size_t fnPos = src.find("bool apply_chosen_adapter(");
+				NAT_CHECK(fnPos != std::string::npos);
+				const size_t linuxPos = src.find("#elif defined(__linux__)", fnPos);
+				const size_t nextElse = src.find("\n#else", linuxPos);
+				NAT_CHECK(linuxPos != std::string::npos && nextElse != std::string::npos && nextElse > linuxPos);
+				const std::string linuxBranch = src.substr(linuxPos, nextElse - linuxPos);
+				if (linuxBranch.find("IP_UNICAST_IF") != std::string::npos ||
+				    linuxBranch.find("IPV6_UNICAST_IF") != std::string::npos)
+				{
+					NAT_CHECK(linuxBranch.find("#if defined(IP_UNICAST_IF) && defined(IPV6_UNICAST_IF)") != std::string::npos);
+				}
+			}
 		}
 
 		std::printf("  [PASS] 11. Wave E PortBlock, Room Port Preservation, Frame0 Liveness, IPv6 Backup & ChosenAdapter\n");

@@ -2140,6 +2140,7 @@ namespace Rollback
 		g_replayPlaybackPortsMaskAtomic.store(0u, std::memory_order_release);
 		g_replayPlaybackGcMaskAtomic.store(0u, std::memory_order_release);
 		SetSpectatePlayback(false, 0u, 0u, {});
+		SetParallelCore2AudioActive(false);
 		SetPreFrameZeroRollbackIsolationActive(false);
 		g_resimulating.store(false, std::memory_order_release);
 		if (coreinit::__CemuIsParallelCore2() && coreinit::OSIsSchedulerActive())
@@ -2574,6 +2575,10 @@ namespace Rollback
 			}
 			g_gameplayLocalMatch = false;
 			g_sessionRunning.store(true, std::memory_order_release);
+			SetParallelCore2AudioActive(
+				coreinit::__CemuIsParallelCore2() &&
+				!g_replayPlaybackActiveAtomic.load(std::memory_order_acquire) &&
+				!g_spectatePlaybackActiveAtomic.load(std::memory_order_acquire));
 			if (coreinit::__CemuIsParallelCore2())
 				coreinit::Rollback_RebuildCoreRunQueueCounts();
 			VulkanShaderObs::ClearMatchResultEntered();
@@ -2669,6 +2674,10 @@ namespace Rollback
 				g_test.phase = g_fuzz.enabled ? TestPhase::FuzzLoop : TestPhase::RunA;
 				g_test.compiledAtStressStart = PoyoBridge::GetCompiledCount();
 				g_sessionRunning.store(true, std::memory_order_release);
+				SetParallelCore2AudioActive(
+					coreinit::__CemuIsParallelCore2() &&
+					!g_replayPlaybackActiveAtomic.load(std::memory_order_acquire) &&
+					!g_spectatePlaybackActiveAtomic.load(std::memory_order_acquire));
 				if (coreinit::__CemuIsParallelCore2())
 					coreinit::Rollback_RebuildCoreRunQueueCounts();
 				cemuLog_log(LogType::Force, "[RollbackTest] Activated deterministic rollback at gameplay match start (bootFrame={}, mode={}, opt={})",
@@ -2680,6 +2689,10 @@ namespace Rollback
 				g_gameplayLocalMatch = true;
 				g_gameplayLocalJustEngaged = isReplay || isSpectate;
 				g_sessionRunning.store(true, std::memory_order_release);
+				SetParallelCore2AudioActive(
+					coreinit::__CemuIsParallelCore2() &&
+					!g_replayPlaybackActiveAtomic.load(std::memory_order_acquire) &&
+					!g_spectatePlaybackActiveAtomic.load(std::memory_order_acquire));
 				if (coreinit::__CemuIsParallelCore2())
 					coreinit::Rollback_RebuildCoreRunQueueCounts();
 			}
@@ -2770,6 +2783,7 @@ namespace Rollback
 		g_gameplayLocalJustEngaged = false;
 		g_sessionRunning.store(false, std::memory_order_release);
 		SetSpectatePlayback(false, 0u, 0u, {});
+		SetParallelCore2AudioActive(false);
 		SetPreFrameZeroRollbackIsolationActive(false);
 		g_resimulating.store(false, std::memory_order_release);
 		if (coreinit::__CemuIsParallelCore2())
@@ -3007,6 +3021,11 @@ namespace Rollback
 			g_replayKeyframes.Shutdown();
 			LatteAsyncCommands_requestResetLastTvFrame();
 		}
+		SetParallelCore2AudioActive(
+			coreinit::__CemuIsParallelCore2() &&
+			g_sessionRunning.load(std::memory_order_acquire) &&
+			!effectiveActive &&
+			!g_spectatePlaybackActiveAtomic.load(std::memory_order_acquire));
 		g_replayCtrlCv.notify_all();
 	}
 
@@ -3033,10 +3052,15 @@ namespace Rollback
 				g_spectateTryGetGcInputAtomic.store(source.tryGetGcInput, std::memory_order_release);
 				g_spectateTryGetPadInputAtomic.store(source.tryGetPadInput, std::memory_order_release);
 				g_spectatePlaybackActiveAtomic.store(true, std::memory_order_release);
+				SetParallelCore2AudioActive(false);
 			}
 			else
 			{
 				g_spectatePlaybackActiveAtomic.store(false, std::memory_order_release);
+				SetParallelCore2AudioActive(
+					coreinit::__CemuIsParallelCore2() &&
+					g_sessionRunning.load(std::memory_order_acquire) &&
+					!g_replayPlaybackActiveAtomic.load(std::memory_order_acquire));
 				g_spectatePlaybackPortsMaskAtomic.store(0u, std::memory_order_release);
 				g_spectatePlaybackGcMaskAtomic.store(0u, std::memory_order_release);
 				g_spectateTryGetGcInputAtomic.store(nullptr, std::memory_order_release);
@@ -4084,9 +4108,6 @@ namespace Rollback
 					if (g_replayExitRequested)
 					{
 						g_replayPlaybackActive = false;
-						g_replayPlaybackActiveAtomic.store(false, std::memory_order_release);
-						g_replayPlaybackPortsMaskAtomic.store(0u, std::memory_order_release);
-						g_replayPlaybackGcMaskAtomic.store(0u, std::memory_order_release);
 						doCleanExit = g_replayPlaybackOpts.isCliReplay;
 						doReturnToCss = !g_replayPlaybackOpts.isCliReplay;
 					}
@@ -4123,17 +4144,11 @@ namespace Rollback
 								g_replayReachedEnd = true;
 								g_replayExitRequested = true;
 								g_replayPlaybackActive = false;
-								g_replayPlaybackActiveAtomic.store(false, std::memory_order_release);
-								g_replayPlaybackPortsMaskAtomic.store(0u, std::memory_order_release);
-								g_replayPlaybackGcMaskAtomic.store(0u, std::memory_order_release);
 								doCleanExit = true;
 							}
 							else if (!g_replayPlaybackOpts.isCliReplay)
 							{
 								g_replayPlaybackActive = false;
-								g_replayPlaybackActiveAtomic.store(false, std::memory_order_release);
-								g_replayPlaybackPortsMaskAtomic.store(0u, std::memory_order_release);
-								g_replayPlaybackGcMaskAtomic.store(0u, std::memory_order_release);
 								doReturnToCss = true;
 							}
 							else
@@ -4241,21 +4256,33 @@ namespace Rollback
 					}
 				}
 
-				if (doCleanExit)
+				if (doCleanExit || doReturnToCss)
 				{
+					auto clearReplayFlags = [&]() noexcept {
+						g_replayPlaybackActiveAtomic.store(false, std::memory_order_release);
+						g_replayPlaybackPortsMaskAtomic.store(0u, std::memory_order_release);
+						g_replayPlaybackGcMaskAtomic.store(0u, std::memory_order_release);
+						SetParallelCore2AudioActive(
+							coreinit::__CemuIsParallelCore2() &&
+							g_sessionRunning.load(std::memory_order_acquire) &&
+							!g_spectatePlaybackActiveAtomic.load(std::memory_order_acquire));
+					};
+					if (coreinit::__CemuIsParallelCore2() && coreinit::OSIsSchedulerActive())
+					{
+						coreinit::ScopedParallelCore2Pause pauseCore2;
+						clearReplayFlags();
+						coreinit::Rollback_RebuildCoreRunQueueCounts();
+					}
+					else
+					{
+						clearReplayFlags();
+					}
 					SyncHostAudioOnlineRollbackMode(false);
 					ResetReplayHostAudioMute();
 					LatteAsyncCommands_requestResetLastTvFrame();
 					g_resimulating.store(false, std::memory_order_release);
-					return;
-				}
-				if (doReturnToCss)
-				{
-					SyncHostAudioOnlineRollbackMode(false);
-					ResetReplayHostAudioMute();
-					LatteAsyncCommands_requestResetLastTvFrame();
-					g_resimulating.store(false, std::memory_order_release);
-					OnlinePlugin::RequestReturnToCss();
+					if (doReturnToCss)
+						OnlinePlugin::RequestReturnToCss();
 					return;
 				}
 
