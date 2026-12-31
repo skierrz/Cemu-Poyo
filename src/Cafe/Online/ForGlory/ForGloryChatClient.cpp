@@ -419,11 +419,25 @@ namespace
 	}
 #endif
 
+	std::string NormalizeStaffBadgeTier(const std::optional<std::string>& raw)
+	{
+		if (!raw)
+			return {};
+		std::string lower;
+		lower.reserve(raw->size());
+		for (unsigned char c : *raw)
+			lower.push_back(static_cast<char>(std::tolower(c)));
+		if (lower == "owner" || lower == "dev" || lower == "gm")
+			return lower;
+		return {};
+	}
+
 	struct ParsedMember
 	{
 		std::string uid;
 		std::string name;
 		std::string code;
+		std::string staffBadge;
 		CC::Key32 idKey{};
 		std::optional<CC::Key32> kx;
 		std::optional<CC::Sig64> kxSig;
@@ -461,6 +475,7 @@ namespace
 			m.uid = *uid;
 			m.name = CleanOr(*name, kMaxNameCodePoints, "?");
 			m.code = CleanOr(*code, kMaxNameCodePoints, "");
+			m.staffBadge = NormalizeStaffBadgeTier(GetStr(mo, "staffBadge", 16u));
 			m.idKey = *idKey;
 
 			const picojson::value* kxVal = GetField(mo, "kx");
@@ -1150,6 +1165,7 @@ bool ChatClient::OnServerMessage(const std::string& packet)
 			m.uid = p.uid;
 			m.name = p.name;
 			m.code = p.code;
+			m.staffBadge = p.staffBadge;
 			if (m.idKey != p.idKey)
 			{
 				m.kx.reset();
@@ -1308,6 +1324,7 @@ bool ChatClient::OnServerMessage(const std::string& packet)
 		l.view.sender = m->name;
 		l.view.text = std::move(*cleaned);
 		l.view.color = ColorOfLocked(m->uid);
+		l.view.staffBadge = m->staffBadge;
 		l.seq = decoded->seq;
 		l.sig = decoded->signature;
 		l.raw = decoded->text;
@@ -1569,6 +1586,7 @@ ChatClient::SendResult ChatClient::Send(const std::string& text)
 	l.view.sender = me ? me->name : std::string("You");
 	l.view.text = std::move(*cleaned);
 	l.view.color = ColorOfLocked(m_you);
+	l.view.staffBadge = me ? me->staffBadge : std::string{};
 	AddLineLocked(std::move(l));
 	ProcessPendingLocked();
 	return SendResult::Sent;
@@ -1711,6 +1729,7 @@ BrawlOnlineCore::ChatViewSnapshot ChatClient::GetView(uint64_t knownSerial, bool
 		cm.hasKey = m.kx.has_value();
 		cm.hidden = m_hidden.contains(m.uid);
 		cm.color = static_cast<int>(i % kChatColorSlots);
+		cm.staffBadge = m.staffBadge;
 		snap.members.push_back(std::move(cm));
 	}
 	snap.recentLines.reserve(m_lines.size());

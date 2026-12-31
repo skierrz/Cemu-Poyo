@@ -175,6 +175,7 @@ namespace ForGloryOnline
 			std::string uid;
 			std::string name;
 			std::string code;
+			std::string staffBadge;
 			ChatCrypto::Key32 idKey{};
 			std::optional<ChatCrypto::Key32> kx;
 			std::optional<ChatCrypto::Key32> pair;

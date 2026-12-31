@@ -504,6 +504,7 @@ namespace BrawlOnlineCore
 		bool hasKey = true;
 		bool hidden = false;
 		int color = 0;
+		std::string staffBadge;
 	};
 
 	struct ChatMessageView
@@ -514,6 +515,7 @@ namespace BrawlOnlineCore
 		std::string sender;
 		std::string text;
 		int color = 0;
+		std::string staffBadge;
 	};
 
 	struct ChatViewSnapshot
