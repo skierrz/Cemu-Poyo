@@ -1708,7 +1708,14 @@ namespace Smash4Online::Detail
 			std::string roomRuleTitle = "Room Setup";
 			const bool hideCode = rm.inviteOnly || activeVis == BrawlOnlineCore::RoomVisibility::Invite;
 			if (rm.inRoom)
-				roomRuleTitle = (!hideCode && !rm.code.empty()) ? ("Room " + rm.code) : "Room (Invite)";
+			{
+				if (hideCode || rm.code.empty())
+					roomRuleTitle = "Room (Invite)";
+				else if (IsRoomCodeHidden())
+					roomRuleTitle = "Room " + std::string(rm.code.size(), '*');
+				else
+					roomRuleTitle = "Room " + rm.code;
+			}
 			else if (rm.joining)
 				roomRuleTitle = "Joining...";
 

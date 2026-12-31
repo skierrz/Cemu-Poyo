@@ -462,6 +462,9 @@ namespace Smash4Online::Detail
 	std::string g_onlineDir;
 	std::string g_loadedPickUid;
 	bool g_loadedPickAttempted = false;
+	std::atomic<bool> g_hideRoomCode{ false };
+	std::string g_loadedHideRoomCodeUid;
+	bool g_loadedHideRoomCodeAttempted = false;
 	bool g_pendingSavePick = false;
 	uint8_t g_pendingSavePickFid = 0xFFu;
 	uint8_t g_pendingSavePickCid = 0u;
