@@ -1200,6 +1200,9 @@ namespace Smash4Online::Detail
 		}
 		if (g_inPracticeQueue.load(std::memory_order_acquire))
 			return PoyoBridge::GuestHookAction::Return;
+		if (g_state.load(std::memory_order_acquire) != State::LaunchingMatch &&
+		    g_pendingExitPracticeToCss.load(std::memory_order_acquire))
+			return PoyoBridge::GuestHookAction::Return;
 		// While waiting for CSS/SSS to finish popping after MainLoopSeam set state stack top to 2,
 		// hold MeleeLocalSequenceScene::Update so EnterState(2) runs cleanly once the pop completes.
 		const SssSceneLifecycle sssLc = g_sssLifecycle.load(std::memory_order_acquire);
@@ -1235,16 +1238,20 @@ namespace Smash4Online::Detail
 		g_sssLifecycle.store(SssSceneLifecycle::Inactive, std::memory_order_release);
 		g_sssUpdateFrames.store(0u, std::memory_order_release);
 		ResetSssAbortReturnTracker();
-		if (g_awaitingPracticeLaunch.exchange(false, std::memory_order_acq_rel))
+		const bool wasAwaitingPractice = g_awaitingPracticeLaunch.exchange(false, std::memory_order_acq_rel);
+		const bool pendingExitPractice = g_pendingExitPracticeToCss.load(std::memory_order_acquire);
+		const State curHookState = g_state.load(std::memory_order_acquire);
+		const bool isLaunchingMatchNow = (curHookState == State::LaunchingMatch);
+		if (wasAwaitingPractice || (pendingExitPractice && !isLaunchingMatchNow))
 		{
-			const State curPracticeState = g_state.load(std::memory_order_acquire);
 			const bool isRoomWaitingNow = g_waitingRoomState.isRoomWaiting.load(std::memory_order_acquire);
 			bool inRoomNow = false;
 			{
 				std::lock_guard lk(g_mtx);
 				inRoomNow = g_inRoomSessionMode;
 			}
-			bool launchAllowed = IsPracticeSceneAllowedForState(curPracticeState, inRoomNow, isRoomWaitingNow);
+			bool launchAllowed = wasAwaitingPractice &&
+				IsPracticeSceneAllowedForState(curHookState, inRoomNow, isRoomWaitingNow);
 			if (launchAllowed && isRoomWaitingNow)
 			{
 				const auto rmCheck = GetEffectiveRoomSnapshot();
@@ -1269,15 +1276,30 @@ namespace Smash4Online::Detail
 					return PoyoBridge::GuestHookAction::Return;
 				}
 			}
-			if (launchAllowed)
+			const uint32_t seqThis = ctx.gpr[3];
+			const uint32_t seqMgr = (seqThis >= 0x10000000u && memory_isAddressRangeAccessible(seqThis, 4))
+				? ReadBE32(seqThis)
+				: 0u;
+			const uint32_t sceneReqVa = VaSceneReqScratch();
+			const bool canStageGuestScene =
+				seqMgr >= 0x01000000u && memory_isAddressRangeAccessible(seqMgr, 0x134u) &&
+				sceneReqVa != 0u && memory_isAddressRangeAccessible(sceneReqVa, 72);
+			const LaunchMeleePracticeAction stagingAction = ResolveLaunchMeleePracticeStagingAction(
+				wasAwaitingPractice, pendingExitPractice, isLaunchingMatchNow, launchAllowed, canStageGuestScene);
+			if (stagingAction == LaunchMeleePracticeAction::AbortAndReturnToCss)
 			{
-				const uint32_t seqThis = ctx.gpr[3];
-				const uint32_t seqMgr = (seqThis >= 0x10000000u && memory_isAddressRangeAccessible(seqThis, 4))
-					? ReadBE32(seqThis)
-					: 0u;
-				const uint32_t sceneReqVa = VaSceneReqScratch();
-				if (seqMgr >= 0x01000000u && memory_isAddressRangeAccessible(seqMgr, 0x134u) &&
-				    sceneReqVa != 0u && memory_isAddressRangeAccessible(sceneReqVa, 72))
+				if (isRoomWaitingNow)
+					g_waitingRoomState.exitPreserveTransport.store(true, std::memory_order_release);
+				g_pendingExitPracticeToCss.store(true, std::memory_order_release);
+				cemuLog_log(LogType::Force,
+					"[Smash4Online] Aborted PracticeScene staging during CSS pop - suppressing vanilla LaunchMelee and restoring CSS (await={}, pendExit={}, allowed={}, canStage={}, state={})",
+					wasAwaitingPractice ? 1 : 0, pendingExitPractice ? 1 : 0,
+					launchAllowed ? 1 : 0, canStageGuestScene ? 1 : 0,
+					static_cast<int>(curHookState));
+				return PoyoBridge::GuestHookAction::Return;
+			}
+			if (stagingAction == LaunchMeleePracticeAction::LaunchPractice)
+			{
 				{
 					MatchSetup ps{};
 					uint32_t remMiiSlot = ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;

@@ -1517,6 +1517,8 @@ namespace Smash4Online::Detail
 			g_sssTurnDecidedAck.Reset();
 			g_sssPageSyncCrdt.Clear();
 			g_charPickActive = false;
+			g_rankedCharPickRatedCommitted = false;
+			g_rankedCharPickPreCommitMask.store(false, std::memory_order_release);
 			g_charPickMyLocked = false;
 			g_charPickPeerLocked = false;
 			g_charPickPeerSlots = {};
@@ -1679,6 +1681,8 @@ namespace Smash4Online::Detail
 			g_activeConnectCode.clear();
 			g_directRandomStagePoolKey.clear();
 			g_charPickActive = false;
+			g_rankedCharPickRatedCommitted = false;
+			g_rankedCharPickPreCommitMask.store(false, std::memory_order_release);
 		}
 		cemuLog_log(LogType::Force, "[Smash4Online] Shutdown disconnect burst sent (activeOnline={}, wasSearching={})",
 			hasActiveOnline ? 1 : 0, wasSearching ? 1 : 0);
@@ -1774,6 +1778,10 @@ namespace Smash4Online::Detail
 				g_directOpponentName = peerName;
 			}
 			g_charPickActive = true;
+			g_rankedCharPickRatedCommitted = true;
+			g_rankedCharPickArmCssFrame = g_cssUpdateFrame;
+			g_rankedCharPickArmBootSwap = Rollback::GetBootSwapCount();
+			g_rankedCharPickPreCommitMask.store(false, std::memory_order_release);
 			g_charPickMyLocked = false;
 			g_charPickPeerLocked = false;
 			g_charPickPeerSlots = {};
@@ -1877,11 +1885,18 @@ namespace Smash4Online::Detail
 		uint8_t restorePrePlacedFid = 0xFFu;
 		uint32_t restorePrePlacedMiiSlot = kMiiSlotInvalid;
 		bool restorePrePlacedAllowCustomSize = false;
+		const uint64_t armBootSwapNow = Rollback::GetBootSwapCount();
+		const bool deferRankedRatedCommit =
+			(ho.mode == BrawlOnlineCore::SearchMode::Ranked && winnerSlot < 0);
 		{
 			std::lock_guard lk(g_mtx);
 			g_activeSetup = setup;
 			g_postStrikeCharPick.active = false;
 			g_charPickActive = true;
+			g_rankedCharPickRatedCommitted = !deferRankedRatedCommit;
+			g_rankedCharPickArmCssFrame = g_cssUpdateFrame;
+			g_rankedCharPickArmBootSwap = armBootSwapNow;
+			g_rankedCharPickPreCommitMask.store(deferRankedRatedCommit, std::memory_order_release);
 			g_charPickMyLocked = preLockLocal;
 			g_charPickPeerLocked = false;
 			g_charPickPeerSlots = {};
@@ -1984,15 +1999,22 @@ namespace Smash4Online::Detail
 			}
 		}
 #endif
-		// Ranked rated-leave boundary (BrawlOnline GameBridge.cpp parity): once opponent name is shown
-		// in Game 1 Blind Pick, disconnecting is rated (no free dodge).
-		if (ho.mode == BrawlOnlineCore::SearchMode::Ranked && BrawlOnlineCore::IsAvailable() && g_coreInited)
+		// Ranked rated-leave boundary:
+		// - On Game 2+ post-strike CharPick (winnerSlot >= 0), Game 1 already passed stage select
+		//   so RankedOnStageSelect() is idempotent and opponent name stays unmasked.
+		// - On Game 1 Blind Pick (winnerSlot < 0), DO NOT call RankedOnStageSelect() here before
+		//   CSS renders: opponent's name stays masked until CSS ticks >= 5 live frames and completes
+		//   a live swap boundary in OnFrameBoundary(), then commits RankedOnStageSelect() + unmasks.
+		if (!deferRankedRatedCommit && ho.mode == BrawlOnlineCore::SearchMode::Ranked &&
+		    BrawlOnlineCore::IsAvailable() && g_coreInited)
+		{
 			BrawlOnlineCore::RankedOnStageSelect();
+		}
 		TransitionPhase(MatchLifecyclePhase::CharPick);
 		SendS4cpPacket();
 		UpdateOnlineCssMsbtOverrides();
-		cemuLog_log(LogType::Force, "[Smash4S4CP] Entered State::RankedCharPick (localSlot={}, localPort={}, winnerSlot={}, preLock={}, peer='{}')",
-			ho.localSlot, ho.localPort, winnerSlot, preLockLocal ? 1 : 0, peerName);
+		cemuLog_log(LogType::Force, "[Smash4S4CP] Entered State::RankedCharPick (localSlot={}, localPort={}, winnerSlot={}, preLock={}, deferRatedCommit={}, peer='{}')",
+			ho.localSlot, ho.localPort, winnerSlot, preLockLocal ? 1 : 0, deferRankedRatedCommit ? 1 : 0, peerName);
 	}
 
 	void StartAfterPreMatch(const BrawlOnlineCore::MatchHandover& ho, const MatchSetup& setup,
@@ -2596,7 +2618,7 @@ namespace Smash4Online::Detail
 		if (peerDisconnectedRematch)
 		{
 			const std::string opp = ResolveMaskedRankedPeerName(
-				wasRankedCharPick, IsRankedOpponentBlind(), peerNameCopy, "Opponent");
+				wasRankedCharPick, IsRankedOpponentNameMasked(), peerNameCopy, "Opponent");
 			if (!isRematch && wasRankedCharPick && BrawlOnlineCore::IsAvailable() && g_coreInited)
 				BrawlOnlineCore::RankedOnPeerGone(RankedCharPickPeerTimeoutEarlyFlag());
 			DisconnectPairedRematch(false, opp + " disconnected");
@@ -2756,6 +2778,8 @@ namespace Smash4Online::Detail
 			{
 				peerTimedOut = true;
 				g_charPickActive = false;
+				g_rankedCharPickRatedCommitted = false;
+				g_rankedCharPickPreCommitMask.store(false, std::memory_order_release);
 				g_charPickMyLocked = false;
 				g_charPickPeerLocked = false;
 				g_charPickPeerSlots = {};
@@ -3121,6 +3145,8 @@ namespace Smash4Online::Detail
 				for (auto& z : g_pairedUnlockedHoldZ)
 					z.Reset(false);
 				g_charPickActive = false;
+				g_rankedCharPickRatedCommitted = false;
+				g_rankedCharPickPreCommitMask.store(false, std::memory_order_release);
 				g_charPickMyLocked = false;
 				g_charPickPeerLocked = false;
 				g_charPickPeerSlots = {};

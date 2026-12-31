@@ -681,6 +681,24 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 	add_test(NAME CemuRollbackSev0Regression COMMAND CemuRollbackSev0RegressionTest)
 	set_tests_properties(CemuRollbackSev0Regression PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
 
+	add_executable(CemuWaitingRoomRestoreRegressionTest
+		tests/waiting_room_restore_regression_test.cpp
+	)
+	target_compile_definitions(CemuWaitingRoomRestoreRegressionTest PRIVATE
+		ENABLE_4GLORY_PLUGIN=1
+	)
+	target_include_directories(CemuWaitingRoomRestoreRegressionTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/dependencies/brawlonline
+	)
+	target_link_libraries(CemuWaitingRoomRestoreRegressionTest PRIVATE
+		smash4_online::all
+	)
+	if(MSVC)
+		set_property(TARGET CemuWaitingRoomRestoreRegressionTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuWaitingRoomRestoreRegression COMMAND CemuWaitingRoomRestoreRegressionTest)
+
 	add_executable(CemuPerfHitchTelemetryTest
 		tests/perf_hitch_telemetry_test.cpp
 		$<TARGET_OBJECTS:CemuTestCoreBackendObj>

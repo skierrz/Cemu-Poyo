@@ -15,6 +15,17 @@ void LatteAsyncCommands_waitUntilAllProcessed();
 // Returns true if completed on the Latte thread, false if Latte is inactive or timed out.
 bool LatteAsyncCommands_invalidateGpuCachesSync(uint32_t timeoutMs = 2000u);
 
+// Synchronously waits until LatteThread has completed all previously popped PM4 packets
+// (including free-running indirect command buffers, IT_MEM_WRITE, IT_EVENT_WRITE_EOP, and any
+// in-flight LatteTiming_HandleTimedVsync() call) and reached the top-level empty-ringbuffer
+// idle point in LatteCP_readU32Deprc(). Returns true if acknowledged by LatteThread, false if
+// LatteThread is inactive or timed out.
+bool LatteAsyncCommands_waitCommandProcessorIdleSync(uint32_t timeoutMs = 2000u);
+
+// Called ONLY from the top-level empty-ringbuffer idle point in LatteCP_readU32Deprc(),
+// strictly after LatteTiming_HandleTimedVsync() and LatteAsyncCommands_checkAndExecute().
+void LatteAsyncCommands_notifyCommandProcessorIdle() noexcept;
+
 // Requests a non-blocking re-present of the last TV frame + ImGui overlay on the Latte GPU thread
 // when PPC execution is paused or slow-stepping (e.g. replay pause / 0.25x-0.5x playback).
 void LatteAsyncCommands_requestOverlayRepaint() noexcept;

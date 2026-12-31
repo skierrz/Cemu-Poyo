@@ -63,6 +63,8 @@ typedef struct
 std::queue<LatteAsyncCommand_t> LatteAsyncCommandQueue;
 std::atomic<uint64_t> s_gpuCacheInvalidateQueuedGen{ 0u };
 std::atomic<uint64_t> s_gpuCacheInvalidateCompletedGen{ 0u };
+std::atomic<uint64_t> s_cpIdleFenceRequestedGen{ 0u };
+std::atomic<uint64_t> s_cpIdleFenceCompletedGen{ 0u };
 std::atomic<uint64_t> s_overlayRepaintRequestedGen{ 0u };
 std::atomic<uint64_t> s_overlayRepaintCompletedGen{ 0u };
 std::atomic<uint64_t> s_resetLastTvRequestedGen{ 0u };
@@ -163,6 +165,42 @@ bool LatteAsyncCommands_invalidateGpuCachesSync(uint32_t timeoutMs)
 		else
 			std::this_thread::sleep_for(std::chrono::microseconds(100));
 	}
+}
+
+bool LatteAsyncCommands_waitCommandProcessorIdleSync(uint32_t timeoutMs)
+{
+	if (!Latte_IsGpuThreadActive())
+		return false;
+
+	const uint64_t targetGen = s_cpIdleFenceRequestedGen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+	const auto t0 = std::chrono::steady_clock::now();
+	uint32_t spins = 0u;
+	while (true)
+	{
+		const uint64_t completedGen = s_cpIdleFenceCompletedGen.load(std::memory_order_acquire);
+		const uint64_t elapsedMs = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now() - t0).count());
+		if (!LatteAsyncCommands_shouldContinueGpuCacheInvalidateWait(
+		        completedGen, targetGen, Latte_IsGpuThreadActive(), elapsedMs, timeoutMs))
+		{
+			return completedGen >= targetGen;
+		}
+		if (++spins < 4000u)
+			_mm_pause();
+		else if (spins < 6000u)
+			std::this_thread::yield();
+		else
+			std::this_thread::sleep_for(std::chrono::microseconds(50));
+	}
+}
+
+void LatteAsyncCommands_notifyCommandProcessorIdle() noexcept
+{
+	const uint64_t req = s_cpIdleFenceRequestedGen.load(std::memory_order_acquire);
+	const uint64_t done = s_cpIdleFenceCompletedGen.load(std::memory_order_relaxed);
+	if (req != done)
+		s_cpIdleFenceCompletedGen.store(req, std::memory_order_release);
 }
 
 void LatteAsyncCommands_requestOverlayRepaint() noexcept

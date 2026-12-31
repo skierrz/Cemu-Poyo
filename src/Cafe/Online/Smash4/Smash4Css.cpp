@@ -692,7 +692,7 @@ namespace Smash4Online::Detail
 		}
 		if (panelIdx == 1)
 		{
-			const bool rankedBlind = IsRankedOpponentBlind();
+			const bool rankedBlind = IsRankedOpponentNameMasked();
 			std::lock_guard lk(g_mtx);
 			const CssBo3TransitionDisplay pendingTransP2 = ResolveCssPendingTransitionDisplay(
 				g_pendingReenterStageSelectAfterCss,
@@ -1858,7 +1858,7 @@ namespace Smash4Online::Detail
 			}
 			const CssBo3TransitionDisplay pendingTrans = ResolveCssPendingTransitionDisplay(
 				pendingReenterSss, pendingBo3Next, postStrikeActive, pendingPairedEntry);
-			const bool rankedBlindNow = IsRankedOpponentBlind();
+			const bool rankedBlindNow = IsRankedOpponentNameMasked();
 			const std::string shownCpPeerName = ResolveMaskedRankedPeerName(
 				cpIsRanked, rankedBlindNow, cpPeerName, "opponent");
 			const bool isTwosQueue = inTwos || (sm == BrawlOnlineCore::SearchMode::Twos);
@@ -7566,7 +7566,7 @@ namespace Smash4Online::Detail
 				const bool panelSettleFrame = IsCssIntroSettleCheckpoint(cssF);
 				std::string wantP1 = BuildNonRoomPanelDisplayName(0);
 				std::string wantP2 = "1v1 Opponent";
-				const bool rankedBlindCss = IsRankedOpponentBlind();
+				const bool rankedBlindCss = IsRankedOpponentNameMasked();
 				{
 					std::lock_guard lk(g_mtx);
 					const CssBo3TransitionDisplay pendingTransP2 = ResolveCssPendingTransitionDisplay(
