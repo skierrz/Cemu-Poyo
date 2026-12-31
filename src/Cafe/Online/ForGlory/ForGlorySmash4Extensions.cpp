@@ -920,6 +920,8 @@ namespace ForGloryOnline::Extensions
 
 		std::array<uint8_t, 32> ResolveActiveManifestSha256Impl() noexcept
 		{
+			if (LaunchSettings::IsTrainingModpackLaunch())
+				return {};
 			return ResolveManifestSha256FromEnv();
 		}
 

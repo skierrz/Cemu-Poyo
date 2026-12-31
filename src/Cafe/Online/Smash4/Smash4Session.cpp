@@ -7645,7 +7645,8 @@ namespace Smash4Online
 
 		// 2b. Live Spectate (--spectate / FORGLORY_SPECTATE) & In-Process RoomWatch (Phase A2)
 #if defined(ENABLE_4GLORY_PLUGIN)
-		if (IsForGloryMode() && !Smash4Spectate::IsStandaloneCliMode() &&
+		if (IsForGloryMode() && !LaunchSettings::IsForGloryOfflineOnlyLaunch() &&
+		    !Smash4Spectate::IsStandaloneCliMode() &&
 		    BrawlOnlineCore::IsAvailable() && g_coreInited)
 		{
 			bool inRoomNow = false;

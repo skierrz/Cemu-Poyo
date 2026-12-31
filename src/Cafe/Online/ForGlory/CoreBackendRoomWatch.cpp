@@ -245,6 +245,12 @@ void PollRoomWatchAvailability(const std::string& roomCode,
                                bool eligibleToPoll,
                                bool forceNow)
 {
+	if (ForGloryOnline::CoreBackend::IsOfflineOnlyLaunch() ||
+	    ForGloryOnline::CoreBackend::IsTrainingModpackLaunch())
+	{
+		ClearRoomWatchAvailability();
+		return;
+	}
 	const std::string cleanCode = Detail::TrimAscii(roomCode);
 	if (!eligibleToPoll || !IsSafeTokenAscii(cleanCode, 32u))
 	{

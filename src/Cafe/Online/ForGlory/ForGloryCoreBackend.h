@@ -109,6 +109,8 @@ namespace ForGloryOnline::CoreBackend
 	void Init(const std::string& onlineDir, const std::string& mmHost, uint16_t mmPort,
 	          const std::string& accountsUrl, BrawlOnlineCore::HostCallbacks callbacks = {});
 	void Shutdown();
+	bool IsOfflineOnlyLaunch() noexcept;
+	bool IsTrainingModpackLaunch() noexcept;
 
 	BrawlOnlineCore::AccountInfo GetAccountInfo();
 

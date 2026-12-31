@@ -606,6 +606,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern std::mutex g_mtx;
 	extern std::mutex g_cbMtx;
 	extern bool g_initialized;
+	extern bool g_offlineOnlyLaunch;
+	extern bool g_trainingModpackLaunch;
 	extern BrawlOnlineCore::HostCallbacks g_callbacks;
 
 	extern std::filesystem::path g_onlineDir;

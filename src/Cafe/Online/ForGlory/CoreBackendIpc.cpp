@@ -579,6 +579,11 @@ namespace ForGloryOnline::CoreBackend
 			g_lastIpcPollMs = now;
 			PollInputDelayIpcLocked(force);
 			PollMusicOffIpcLocked(force);
+			if (g_offlineOnlyLaunch || g_trainingModpackLaunch ||
+			    ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+			{
+				return;
+			}
 
 			std::error_code ec;
 			std::filesystem::path ipcPath = g_onlineDir / "join-room.json";

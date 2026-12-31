@@ -123,6 +123,11 @@ namespace ForGloryOnline::CoreBackend
 
 			bool ResolveReplayRecordingEnabledLocked() noexcept
 			{
+				if (Detail::g_trainingModpackLaunch ||
+				    ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+				{
+					return false;
+				}
 				if (g_replayRecordingEnabledOverride.has_value())
 					return *g_replayRecordingEnabledOverride;
 				if (const char* raw = Detail::LookupEnv4Glory("ENABLE_REPLAYS"); raw && raw[0])
@@ -524,6 +529,13 @@ namespace ForGloryOnline::CoreBackend
 	bool ReplayBeginGame(const BrawlOnlineCore::ReplaySessionMeta& meta)
 	{
 		std::lock_guard lk(Detail::g_mtx);
+		if (Detail::g_trainingModpackLaunch ||
+		    ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+		{
+			Detail::g_replayRecorder.reset();
+			Detail::g_replayRecording = false;
+			return false;
+		}
 
 		const bool recordEnabled = Detail::ResolveReplayRecordingEnabledLocked();
 		smash4_online::ReplayMatchMeta rm{};

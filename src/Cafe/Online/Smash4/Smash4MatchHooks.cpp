@@ -2876,7 +2876,7 @@ namespace Smash4Online::Detail
 				g_lastCommittedPanel.fill({});
 				g_cssCoinPosSync.ResetAll();
 			}
-			if (isOnlineCss && !g_seenCssEnterState)
+			if (isOnlineCss && !g_seenCssEnterState && !LaunchSettings::IsTrainingModpackLaunch())
 			{
 				g_seenCssEnterState = true;
 				g_cssEnteredBootFrame = Rollback::GetBootSwapCount();
@@ -4289,7 +4289,7 @@ namespace Smash4Online
 			g_logMsbtLabels = true;
 
 		g_selfTest.enabled = IsSelfTestEnvSet();
-		bool bootToOnline = true;
+		bool bootToOnline = !LaunchSettings::IsForGloryOfflineOnlyLaunch();
 		if (const char* bto = std::getenv("CEMU_SMASH4_BOOT_TO_ONLINE"); bto && bto[0] == '0' && bto[1] == '\0')
 			bootToOnline = false;
 		if (const char* fbto = std::getenv("FORGLORY_BOOT_TO_ONLINE"); fbto && fbto[0] == '0' && fbto[1] == '\0')

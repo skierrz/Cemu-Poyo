@@ -22,6 +22,8 @@ namespace ForGloryOnline::CoreBackend
 		std::mutex g_mtx;
 		std::mutex g_cbMtx;
 		bool g_initialized = false;
+		bool g_offlineOnlyLaunch = false;
+		bool g_trainingModpackLaunch = false;
 		BrawlOnlineCore::HostCallbacks g_callbacks{};
 
 		std::filesystem::path g_onlineDir;
@@ -849,7 +851,7 @@ namespace ForGloryOnline::CoreBackend
 			std::string baseUrl;
 			{
 				std::lock_guard lk(g_mtx);
-				if (!g_initialized || g_relaysFetchInFlight || g_accountsUrl.empty())
+				if (!g_initialized || g_offlineOnlyLaunch || g_trainingModpackLaunch || g_relaysFetchInFlight || g_accountsUrl.empty())
 					return;
 				const bool mmIsLoopback = NatTraversal::IsLoopbackHostString(g_mmHost);
 				const std::string accLow = ToLowerAscii(TrimAscii(g_accountsUrl));
@@ -1345,7 +1347,7 @@ namespace ForGloryOnline::CoreBackend
 
 		void TickPresenceHeartbeatLocked(bool force)
 		{
-			if (!g_initialized || g_clientId == 0ull)
+			if (!g_initialized || g_offlineOnlyLaunch || g_trainingModpackLaunch || g_clientId == 0ull)
 				return;
 			if (!g_userIdentity.present || !g_userIdentity.uuid_valid || g_userIdentity.play_key.empty())
 				return;
@@ -1376,7 +1378,7 @@ namespace ForGloryOnline::CoreBackend
 
 		void SendPresenceLeaveLocked()
 		{
-			if (!g_initialized || g_clientId == 0ull)
+			if (!g_initialized || g_offlineOnlyLaunch || g_trainingModpackLaunch || g_clientId == 0ull)
 				return;
 			if (!g_userIdentity.present || !g_userIdentity.uuid_valid || g_userIdentity.play_key.empty())
 				return;
@@ -4450,15 +4452,21 @@ namespace ForGloryOnline::CoreBackend
 		Detail::PublishKnownRelaysLeaf({});
 		Detail::PublishNetplayNetworkLeaf({});
 		Detail::g_lastRoomPlayerCount = 0u;
+		const bool trainingModpackLaunch = ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess();
 		const bool isReplayOrSpectateEnv =
-			ForGloryOnline::Hygiene::IsTruthyEnvValue(std::getenv("FORGLORY_SPECTATE")) ||
-			ForGloryOnline::Hygiene::IsTruthyEnvValue(std::getenv("FORGLORY_REPLAY_FILE")) ||
-			ForGloryOnline::Hygiene::IsTruthyEnvValue(std::getenv("SM4SHNET_REPLAY_FILE"));
+			!trainingModpackLaunch &&
+			(ForGloryOnline::Hygiene::IsTruthyEnvValue(std::getenv("FORGLORY_SPECTATE")) ||
+			 ForGloryOnline::Hygiene::IsTruthyEnvValue(std::getenv("FORGLORY_REPLAY_FILE")) ||
+			 ForGloryOnline::Hygiene::IsTruthyEnvValue(std::getenv("SM4SHNET_REPLAY_FILE")));
 		const bool offlineOnlyLaunch = ForGloryOnline::Hygiene::IsExplicitOfflineOnlyLaunchEnv(
 			isReplayOrSpectateEnv,
 			std::getenv("FORGLORY_ONLINE"),
 			std::getenv("FORGLORY_MATCHMAKING"),
-			std::getenv("FORGLORY_BOOT_TO_ONLINE"));
+			std::getenv("FORGLORY_BOOT_TO_ONLINE"),
+			ForGloryOnline::Hygiene::IsTrainingModpackCliFlagSet(),
+			std::getenv("FORGLORY_OFFLINE_TRAINING_MODPACK"));
+		Detail::g_trainingModpackLaunch = trainingModpackLaunch;
+		Detail::g_offlineOnlyLaunch = offlineOnlyLaunch;
 		if (!offlineOnlyLaunch)
 		{
 			(void)Detail::g_mmSock.ConfigureEndpoint(Detail::g_mmHost, Detail::g_mmPort);
@@ -4576,7 +4584,21 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_mmHostExplicit = false;
 		Detail::g_mmPortExplicit = false;
 		Detail::g_roomScreen = 1u;
+		Detail::g_offlineOnlyLaunch = false;
+		Detail::g_trainingModpackLaunch = false;
 		Detail::g_initialized = false;
+	}
+
+	bool IsOfflineOnlyLaunch() noexcept
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		return Detail::g_offlineOnlyLaunch || ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess();
+	}
+
+	bool IsTrainingModpackLaunch() noexcept
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		return Detail::g_trainingModpackLaunch || ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess();
 	}
 
 	BrawlOnlineCore::AccountInfo GetAccountInfo()
@@ -4625,8 +4647,11 @@ namespace ForGloryOnline::CoreBackend
 	bool StartSearch(BrawlOnlineCore::SearchMode mode, const std::string& connectCode)
 	{
 		std::unique_lock lk(Detail::g_mtx);
-		if (!Detail::g_initialized)
+		if (!Detail::g_initialized || Detail::g_offlineOnlyLaunch || Detail::g_trainingModpackLaunch ||
+		    ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+		{
 			return false;
+		}
 		if (Detail::HasActiveUnfinishedRankedSetLocked())
 		{
 			Detail::EmitLog("[ForGlory:MM] Blocked StartSearch(mode=" +
@@ -4907,8 +4932,11 @@ namespace ForGloryOnline::CoreBackend
 		bool ok = false;
 		{
 			std::lock_guard lk(Detail::g_mtx);
-			if (!Detail::g_initialized)
+			if (!Detail::g_initialized || Detail::g_offlineOnlyLaunch || Detail::g_trainingModpackLaunch ||
+			    ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+			{
 				return false;
+			}
 			if (Detail::HasActiveUnfinishedRankedSetLocked())
 			{
 				Detail::EmitLog("[ForGlory:MM] Blocked RoomCreate while unfinished Ranked Bo3 set is active (matchId=" +
@@ -4977,6 +5005,12 @@ namespace ForGloryOnline::CoreBackend
 			if (!Detail::g_initialized)
 			{
 				if (errorOut) *errorOut = "4Glory backend not initialized";
+				return false;
+			}
+			if (Detail::g_offlineOnlyLaunch || Detail::g_trainingModpackLaunch ||
+			    ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+			{
+				if (errorOut) *errorOut = "Offline-only launch cannot join online rooms";
 				return false;
 			}
 			if (Detail::HasActiveUnfinishedRankedSetLocked())

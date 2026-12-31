@@ -12769,6 +12769,36 @@ namespace Smash4Online
 		return savedGlobalMode;
 	}
 
+	enum class MainMenuOnlineClickGate : uint8_t
+	{
+		AllowNormalFlow = 0,
+		BlockOfflineOnly = 1,
+		BlockTrainingModpack = 2,
+	};
+
+	inline constexpr MainMenuOnlineClickGate ResolveMainMenuOnlineClickGate(
+		uint32_t viewVtbl,
+		uint32_t globalButtonId,
+		bool offlineOnlyLaunch,
+		bool trainingModpackLaunch) noexcept
+	{
+		if (viewVtbl != kVtblMenuViewMain || globalButtonId != 1u)
+			return MainMenuOnlineClickGate::AllowNormalFlow;
+		if (trainingModpackLaunch)
+			return MainMenuOnlineClickGate::BlockTrainingModpack;
+		if (offlineOnlyLaunch)
+			return MainMenuOnlineClickGate::BlockOfflineOnly;
+		return MainMenuOnlineClickGate::AllowNormalFlow;
+	}
+
+	inline constexpr const char* ResolveOfflineMainMenuOnlineNoticeText(
+		bool trainingModpackLaunch) noexcept
+	{
+		return trainingModpackLaunch
+			? "Training Mode (Offline Only)\nSm4sh Training Modpack is offline-only and cannot connect online. Launch 4Glory normally to play online."
+			: "Launched in Offline Mode.\nStart online from the 4Glory Launcher to play online.";
+	}
+
 	// Native Main Menu -> Online ("Connect to 4Glory?" / "Connect to BrawlOnline?") Yes/No gate.
 	// Clicking Online (btnId=1) on MenuViewMainScene (vtbl=0x1010E208) presents the native
 	// PopupManager Yes/No dialog when not blocked by service maintenance.
