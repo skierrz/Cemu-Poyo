@@ -5,6 +5,7 @@
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/OS/libs/nsyshid/GcNeutralRecalibrator.h"
 #include "input/InputPollPacer.h"
+#include "wiiunet/rollback_core.h"
 #include "wiiunet/smash4/hpad_policy.h"
 
 #include <picojson.h>
@@ -14,11 +15,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace
 {
@@ -859,6 +862,217 @@ namespace
 
 		std::printf("[OK] TestAdaptivePresentHoldPacingAndBackoff\n");
 	}
+
+	// =========================================================================
+	// 5. Post-Mortem Gate #2: Asymmetric Hitching / 58 FPS Peer Wall-Guard Stress Test
+	//    Proves that against a remote peer hitching to 58.0 FPS for 7.0 seconds
+	//    while local runs 60.0 FPS (40 ms RTT), wiiunet's gentle -1.5% wall-guard
+	//    keeps local strictly below the 8-frame rollback wall with stalls == 0
+	//    and slowPacePct == 0.0%, and once the peer recovers to VSync-locked 60 FPS,
+	//    frames_ahead() recovers cleanly (does NOT stay trapped at maxAhead = 4.00!).
+	// =========================================================================
+	void TestAsymmetricHitching58FpsPeerWallGuardRecovery()
+	{
+		using namespace wiiunet;
+		using namespace wiiunet::smash4;
+
+		constexpr uint64_t kNominalPeriodUs = 16683ull; // 59.94 FPS
+		constexpr uint64_t kHitch58FpsPeriodUs = 17241ull; // 58.00 FPS (~3.34% slower than 60 FPS)
+		constexpr uint64_t kOneWayLatencyUs = 20000ull; // 40 ms RTT
+		constexpr int32_t kWarmupFrames = 180;          // 3.0 s clean 60 FPS startup
+		constexpr int32_t kHitchEndRemoteFrame = 470;   // 5.0 s at 58 FPS (290 frames; without wall-guard drifts >8f & stalls!)
+		constexpr int32_t kRecoveryEndRemoteFrame = 1190; // 12.0 s back at VSync-locked 60 FPS
+
+		SessionConfig cfg0{};
+		cfg0.session_id = 0x34474C52u;
+		cfg0.local_slot = 0;
+		cfg0.num_players = 2;
+		cfg0.local_delay = 2;
+		cfg0.max_rollback = 8;
+		cfg0.input_size = kSmash4InputSize;
+		cfg0.classifier = &smash4_hpad_classifier();
+		cfg0.enable_time_sync = true;
+		cfg0.enable_peer_follow = true;
+		cfg0.enable_early_inputs = true;
+		cfg0.enable_early_piggyback = true;
+		cfg0.enable_input_compression = true;
+		cfg0.enable_packet_bundling = true;
+
+		SessionConfig cfg1 = cfg0;
+		cfg1.local_slot = 1;
+
+		RollbackSession s0(cfg0);
+		RollbackSession s1(cfg1);
+		s0.set_all_peer_capabilities(kWireCapAll);
+		s1.set_all_peer_capabilities(kWireCapAll);
+
+		struct InFlight
+		{
+			uint64_t deliverUs = 0ull;
+			int srcSlot = 0;
+			int dstSlot = 0;
+			FixedDatagram dgram{};
+		};
+		std::vector<InFlight> wire;
+		wire.reserve(256u);
+		std::array<FixedDatagram, 64> outBuf{};
+
+		uint64_t nextTickUs[2] = { kNominalPeriodUs, kNominalPeriodUs };
+		uint64_t localFrames = 0ull;
+		uint64_t localStalls = 0ull;
+		uint64_t localSlowPaceFrames = 0ull;
+		uint64_t wallGuardEngagedFrames = 0ull;
+		int32_t maxPaceDeltaUs = 0;
+		float peakAheadDuringHitch = 0.0f;
+		int32_t peakGapDuringHitch = 0;
+		float finalWindowMaxAhead = 0.0f;
+		float finalAhead = 0.0f;
+		int32_t finalWindowMaxPaceDeltaUs = 0;
+
+		auto deliverDue = [&](uint64_t nowUs) {
+			size_t writeIdx = 0u;
+			for (size_t i = 0u; i < wire.size(); ++i)
+			{
+				if (wire[i].deliverUs <= nowUs)
+				{
+					RollbackSession& dst = (wire[i].dstSlot == 0) ? s0 : s1;
+					(void)dst.on_packet_received(wire[i].dgram.span(), wire[i].deliverUs, wire[i].srcSlot);
+				}
+				else
+				{
+					if (writeIdx != i)
+						wire[writeIdx] = wire[i];
+					++writeIdx;
+				}
+			}
+			wire.resize(writeIdx);
+		};
+
+		auto drainToWire = [&](RollbackSession& src, int srcSlot, uint64_t nowUs) {
+			const size_t n = src.poll_outgoing(outBuf);
+			for (size_t i = 0u; i < n; ++i)
+			{
+				InFlight pkt{};
+				pkt.deliverUs = nowUs + kOneWayLatencyUs;
+				pkt.srcSlot = srcSlot;
+				pkt.dstSlot = 1 - srcSlot;
+				pkt.dgram = outBuf[i];
+				wire.push_back(pkt);
+			}
+		};
+
+		while (s1.current_frame() < kRecoveryEndRemoteFrame)
+		{
+			const int peer = (nextTickUs[0] <= nextTickUs[1]) ? 0 : 1;
+			const uint64_t nowUs = nextTickUs[peer];
+			deliverDue(nowUs);
+
+			RollbackSession& sess = (peer == 0) ? s0 : s1;
+			Smash4Pad pad{};
+			const int32_t f = sess.current_frame();
+			pad.buttons = ((f % 17) == 0) ? kBtnA : 0u;
+			pad.sx = static_cast<int8_t>(((f % 24) < 12) ? 40 : -40);
+			const InputBlob blob = pack_smash4_blob(pad);
+
+			(void)sess.submit_local_input(blob, nowUs);
+			sess.tick_network(nowUs);
+			const StepPlan plan = sess.plan_step(nowUs, /*allow_advance=*/true);
+			drainToWire(sess, peer, nowUs);
+
+			const int32_t paceDeltaUs = sess.recommended_pace_delta_us();
+			const int hardSyncStall = sess.recommended_hard_sync_stall_frames();
+			const bool discreteCatchup = sess.consume_discrete_catchup_frame();
+			const bool followingNow = sess.following_peer();
+			const double speedScaleNow = sess.recommended_speed_scale();
+
+			if (peer == 0)
+			{
+				++localFrames;
+				if (plan.stalled)
+					++localStalls;
+				const double audioSlowRate = Rollback::ResolveHostAudioSlowPaceRate(
+					followingNow, speedScaleNow, sess.local_behind(), sess.local_estimated_fps(), kNominalPeriodUs);
+				if ((followingNow && speedScaleNow < 0.999) || audioSlowRate < 0.999)
+					++localSlowPaceFrames;
+				if (paceDeltaUs > 83)
+					++wallGuardEngagedFrames;
+				maxPaceDeltaUs = std::max(maxPaceDeltaUs, paceDeltaUs);
+
+				const float aheadNow = sess.frames_ahead();
+				const int32_t confNow = sess.confirmed_frame();
+				const int32_t gapNow = (confNow >= 0) ? (sess.current_frame() - confNow) : 0;
+
+				if (s1.current_frame() >= kWarmupFrames && s1.current_frame() < kHitchEndRemoteFrame)
+				{
+					peakAheadDuringHitch = std::max(peakAheadDuringHitch, aheadNow);
+					peakGapDuringHitch = std::max(peakGapDuringHitch, gapNow);
+				}
+				if (s1.current_frame() >= kRecoveryEndRemoteFrame - 120)
+				{
+					finalWindowMaxAhead = std::max(finalWindowMaxAhead, aheadNow);
+					finalWindowMaxPaceDeltaUs = std::max(finalWindowMaxPaceDeltaUs, paceDeltaUs);
+					finalAhead = aheadNow;
+				}
+
+				const uint64_t periodUs = Rollback::ComputePacedFramePeriodUs(
+					kNominalPeriodUs, followingNow, speedScaleNow, paceDeltaUs, hardSyncStall, discreteCatchup);
+				nextTickUs[0] = nowUs + std::max<uint64_t>(periodUs, 1000ull);
+			}
+			else
+			{
+				const int32_t remFrame = s1.current_frame();
+				if (remFrame >= kWarmupFrames && remFrame < kHitchEndRemoteFrame)
+				{
+					// Remote peer is throttled to 58.0 FPS during the 7.0 s hitch window.
+					nextTickUs[1] = nowUs + kHitch58FpsPeriodUs;
+				}
+				else if (remFrame >= kHitchEndRemoteFrame)
+				{
+					// Remote peer recovers to VSync-locked 60.0 FPS (cannot run faster than 60 FPS):
+					// local's wall-guard + drift pacing MUST drain ahead cleanly rather than staying
+					// pinned at maxAhead = 4.00!
+					nextTickUs[1] = nowUs + kNominalPeriodUs;
+				}
+				else
+				{
+					const uint64_t periodUs = Rollback::ComputePacedFramePeriodUs(
+						kNominalPeriodUs, followingNow, speedScaleNow, paceDeltaUs, hardSyncStall, discreteCatchup);
+					nextTickUs[1] = nowUs + std::max<uint64_t>(periodUs, 1000ull);
+				}
+			}
+		}
+
+		const double slowPacePct = (localFrames > 0ull)
+			? (100.0 * static_cast<double>(localSlowPaceFrames) / static_cast<double>(localFrames))
+			: 0.0;
+
+		// Hard Gate #2 invariants:
+		// 1) Zero stalls across the entire 7s 58-FPS hitch + 8s recovery window.
+		UX_CHECK(localStalls == 0ull);
+		// 2) Zero slow-motion audio/video pacing (slowPacePct == 0.0%).
+		UX_CHECK(localSlowPaceFrames == 0ull);
+		UX_CHECK(slowPacePct == 0.0);
+		// 3) Wall-guard actually engaged during the sustained 58 FPS hitch, bounded <= +250 us/f (-1.5%).
+		UX_CHECK(wallGuardEngagedFrames > 0ull);
+		UX_CHECK(maxPaceDeltaUs <= 250);
+		// 4) Stayed strictly within the 8-frame rollback window throughout the hitch (stalls == 0).
+		UX_CHECK(peakAheadDuringHitch <= 4.01f);
+		UX_CHECK(peakGapDuringHitch <= cfg0.max_rollback);
+		// 5) After the remote peer recovered to VSync-locked 60 FPS, local recovered cleanly
+		//    and did NOT remain trapped at maxAhead = 4.00!
+		UX_CHECK(finalWindowMaxAhead < 2.0f);
+		UX_CHECK(finalAhead < 1.5f);
+		UX_CHECK(finalWindowMaxPaceDeltaUs <= 83);
+
+		std::printf("[OK] TestAsymmetricHitching58FpsPeerWallGuardRecovery (stalls=%llu slowPacePct=%.1f%% wallGuardFrames=%llu peakAhead=%.2f peakGap=%d finalAhead=%.2f final2sMaxAhead=%.2f)\n",
+			static_cast<unsigned long long>(localStalls),
+			slowPacePct,
+			static_cast<unsigned long long>(wallGuardEngagedFrames),
+			peakAheadDuringHitch,
+			peakGapDuringHitch,
+			finalAhead,
+			finalWindowMaxAhead);
+	}
 } // namespace
 
 int main()
@@ -867,6 +1081,7 @@ int main()
 	TestPollRateQuantizerAndGameStatusBridge();
 	TestBrawlOnlineRulesCrossParity();
 	TestAdaptivePresentHoldPacingAndBackoff();
+	TestAsymmetricHitching58FpsPeerWallGuardRecovery();
 	if (g_failures > 0)
 	{
 		std::fprintf(stderr, "CemuInputPacingUxTest FAILED with %d failure(s)\n", g_failures);

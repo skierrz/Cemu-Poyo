@@ -756,7 +756,10 @@ namespace Smash4Online::Detail
 					localLrasAbort,
 					g_lrasAbortSimFrame,
 					static_cast<int32_t>(g_desyncTrack.desyncFrame));
-			desyncDetected = (g_desyncDetectedInGame && !inGameDesyncSuppressedByLras) || rawNetDesync;
+			const bool inGameDesyncSuppressedByPostKo =
+				g_desyncDetectedInGame && g_desyncTrack.hasDesyncFrame &&
+				IsMatchEndPostKoDesyncSuppressedLocked(static_cast<int32_t>(g_desyncTrack.desyncFrame));
+			desyncDetected = (g_desyncDetectedInGame && !inGameDesyncSuppressedByLras && !inGameDesyncSuppressedByPostKo) || rawNetDesync;
 			peerDisconnected = g_peerDisconnectedLatched || netHud.peerDisconnected;
 			confirmedLrasAbort = IsManualLrasAllowedForMatch(rankedMode) &&
 				(g_remoteLrasAbortLatched || (localLrasAbort && g_lrasAbortSimFrame >= 0));
@@ -7089,6 +7092,10 @@ namespace Smash4Online
 					else if (remoteDesyncAbort && remoteDesyncAbortFrame >= 0)
 						latchedFrame = remoteDesyncAbortFrame;
 #endif
+					// Flush any confirmed match-end candidate (including 300% Sudden Death 0-stock finishes)
+					// before evaluating the post-KO desync fence so asymmetric autoSkipResults peers
+					// never emit a false post-KO desync report (#449/#450).
+					CommitConfirmedMatchResultIfReadyLocked(/*forceOnExit=*/false);
 					// Keep post-KO desync suppression strict even for remoteDesyncAbort so a losing
 					// opponent cannot spoof kSetupActionDesyncAbort after final-stock KO to void a win.
 					const bool suppressPostKoDesync =

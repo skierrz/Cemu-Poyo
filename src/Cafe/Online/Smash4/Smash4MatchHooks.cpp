@@ -2395,6 +2395,14 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::Return;
 	}
 
+	namespace
+	{
+		// Tracks the active BattleController* during BattleController::OnMatchEnd (0x02FD6420)
+		// so nested HookFinalizeWinner (0x02FD5158) observes live MatchRuleSetup+0x58
+		// (inSuddenDeath) instead of stale pre-HookOnMatchEnd gate state (#449/#450).
+		thread_local uint32_t g_activeOnMatchEndBcPtr = 0u;
+	}
+
 	PoyoBridge::GuestHookAction HookFinalizeWinner(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		const uint32_t mrPtr = ctx.gpr[3];
@@ -2403,6 +2411,7 @@ namespace Smash4Online::Detail
 		{
 			const int32_t curSim = static_cast<int32_t>(Rollback::GetSimFrame());
 			const bool isResim = Rollback::IsResimulating();
+			const bool guestInSuddenDeath = ReadGuestInSuddenDeath(g_activeOnMatchEndBcPtr);
 			bool deferForSuddenDeath = false;
 			bool hasMatchResultFields = false;
 			uint8_t endReason = 0u;
@@ -2422,12 +2431,13 @@ namespace Smash4Online::Detail
 			}
 			const bool inMelee = g_inMeleeScene.load(std::memory_order_acquire);
 			std::lock_guard lk(g_mtx);
+			const bool inSuddenDeathNow = guestInSuddenDeath || IsMatchEndInSuddenDeathLocked();
 			if (hasMatchResultFields)
 			{
 				deferForSuddenDeath = ShouldDeferMatchResultLatch(
 					endReason, numWinners, isTeam, inMelee,
 					IsMatchEndResultEnteredLocked(), false, numWinTeams,
-					IsMatchEndInSuddenDeathLocked());
+					inSuddenDeathNow);
 			}
 			if (deferForSuddenDeath)
 			{
@@ -2437,7 +2447,7 @@ namespace Smash4Online::Detail
 			{
 				g_finalizeWinnerSeen = true;
 				g_matchEndGateRuntime.gate.on_sim_frame_observed(curSim);
-				g_matchEndGateRuntime.gate.on_finalize_winner(curSim, isResim);
+				g_matchEndGateRuntime.gate.on_finalize_winner(curSim, isResim, inSuddenDeathNow);
 				CommitConfirmedMatchResultIfReadyLocked(/*forceOnExit=*/false);
 			}
 		}
@@ -2447,7 +2457,10 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookOnMatchEnd(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		const uint32_t bcPtr = ctx.gpr[3];
+		const uint32_t prevBcPtr = g_activeOnMatchEndBcPtr;
+		g_activeOnMatchEndBcPtr = bcPtr;
 		PoyoBridge::CallOriginal(ctx);
+		g_activeOnMatchEndBcPtr = prevBcPtr;
 		if (g_state.load(std::memory_order_relaxed) == State::InMatchRollback)
 		{
 			const int32_t curSim = static_cast<int32_t>(Rollback::GetSimFrame());
