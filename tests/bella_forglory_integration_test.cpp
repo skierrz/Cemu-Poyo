@@ -24716,7 +24716,7 @@ namespace
 			BFG_CHECK(roomPill.isRoomPill);
 			BFG_CHECK(roomPill.modeLabel == "PUBLIC ROOM");
 			BFG_CHECK(roomPill.statusLine == "Waiting for player");
-			BFG_CHECK(std::string(roomPill.cancelTail) == " for lobby");
+			BFG_CHECK(std::string(roomPill.cancelTail) == " for room");
 
 			const auto queuePill = Smash4Online::ResolveWaitingRoomPillCopy(false, "RANKED 1V1", "Searching for opponent (0:12)");
 			BFG_CHECK(!queuePill.isRoomPill);

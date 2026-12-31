@@ -83,6 +83,7 @@ namespace Smash4SpectateOverlay
 	// Pure layout, copy & input-gating helpers exposed for headless unit tests.
 	PillTextPlan BuildPillTextPlan(const Smash4Spectate::OverlaySnapshot& snap);
 	std::string FormatGoLiveButtonId(const std::string& badgeLabel);
+	std::string BuildExitButtonText(bool isRoomWatch);
 	std::string BuildEndCountdownText(const Smash4Spectate::OverlaySnapshot& snap);
 	std::string BuildDlcStageStandbyText(const Smash4Spectate::OverlaySnapshot& snap);
 	std::string BuildBetweenGamesText(const Smash4Spectate::OverlaySnapshot& snap);

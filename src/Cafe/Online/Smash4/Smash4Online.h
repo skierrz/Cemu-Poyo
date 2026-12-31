@@ -5086,10 +5086,11 @@ namespace Smash4Online
 		return out;
 	}
 
-	// Computes collision-free 16:9 safe-zone layout for the 8P Room CSS Bench Strip.
-	// Hidden automatically in plain 1v1/2v2/4P Manual rooms (rotationPolicy==0 && entries==0),
-	// during live gameplay, RoomWatch, and modal prompts; lifts cleanly above BottomTickerFallback
-	// on custom CSS mods so zero overlap ever occurs.
+	// Computes collision-free full-width flush-bottom 16:9 layout for the unified 8P Room CSS
+	// Ticker Bar (Bench Strip on left + optional RoomWatch offer on right).
+	// Hidden automatically in plain 1v1/2v2/4P Manual rooms when no bench/sit-out or RoomWatch
+	// offer is active, during live gameplay, RoomWatch, and modal prompts; lifts cleanly above
+	// BottomTickerFallback on custom CSS mods so zero overlap ever occurs.
 	inline RoomBenchStripLayout ComputeRoomBenchStripLayout(
 		bool onOnlineCss,
 		bool inRoomMode,
@@ -5103,20 +5104,23 @@ namespace Smash4Online
 		float gy,
 		float gw,
 		float gh,
-		float sc) noexcept
+		float sc,
+		bool showRoomWatchOffer = false) noexcept
 	{
 		RoomBenchStripLayout lay{};
 		if (!onOnlineCss || !inRoomMode || !inRoom || inMatchOrWatch || modalOrChatOpen)
 			return lay;
-		if (rotationPolicy == 0u && benchEntryCount == 0u)
+		if (rotationPolicy == 0u && benchEntryCount == 0u && !showRoomWatchOffer)
 			return lay;
 
 		lay.visible = true;
 		lay.liftedAboveBottomTicker = (chromeMode == CssChromePlacementMode::BottomTickerFallback);
-		const float safeMarginX = 24.0f * sc;
-		const float barH = std::clamp(30.0f * sc, 22.0f, 56.0f);
-		lay.barX0 = gx + safeMarginX;
-		lay.barX1 = gx + gw - safeMarginX;
+		// Full-width flush-bottom 40px ticker bar at 1080p (y = 1040..1080, x = 0..1920):
+		// starts strictly below all 4 native card corner icons and ends flush at viewport bottom
+		// with zero card bleed underneath and zero left/right overhang.
+		const float barH = std::clamp(std::round(gh * (40.0f / 1080.0f)), 26.0f, 64.0f);
+		lay.barX0 = gx;
+		lay.barX1 = gx + gw;
 		if (lay.liftedAboveBottomTicker)
 		{
 			lay.barY1 = gy + 0.946f * gh;
@@ -5124,12 +5128,12 @@ namespace Smash4Online
 		}
 		else
 		{
-			lay.barY1 = gy + 0.994f * gh;
+			lay.barY1 = gy + gh;
 			lay.barY0 = lay.barY1 - barH;
 		}
 		const float barW = std::max(120.0f, lay.barX1 - lay.barX0);
-		lay.modeTagW = std::clamp(168.0f * sc, 110.0f, barW * 0.28f);
-		const float availChipsW = std::max(0.0f, barW - lay.modeTagW - 22.0f * sc);
+		lay.modeTagW = std::clamp(176.0f * sc, 116.0f, barW * 0.28f);
+		const float availChipsW = std::max(0.0f, barW - lay.modeTagW - 24.0f * sc);
 		const float minChipW = std::clamp(124.0f * sc, 88.0f, 220.0f);
 		const size_t fitCount = (availChipsW > 0.0f) ? static_cast<size_t>(availChipsW / minChipW) : 0u;
 		const size_t capChips = std::clamp<size_t>(fitCount, 1u, 6u);
@@ -8352,7 +8356,7 @@ namespace Smash4Online
 			out.isRoomPill = true;
 			out.modeLabel = "PUBLIC ROOM";
 			out.statusLine = "Waiting for player";
-			out.cancelTail = " for lobby";
+			out.cancelTail = " for room";
 			return out;
 		}
 		out.isRoomPill = false;
@@ -10543,13 +10547,13 @@ namespace Smash4Online
 	// Clearance below the native CSS top-left circular "B Go Back (Hold)" corner icon so
 	// collapsed "> Chat (T)" (and expanded chat) sits cleanly in the upper-left corner with
 	// zero icon overlap and never drops down to ~31% height over CSS rows 3-5 or the P1 card:
-	// - Vanilla Smash 4 CSS: ~10.5% safeH (just below "(Hold)" at ~10%, clear of P1 card & banner).
+	// - Vanilla Smash 4 CSS: ~11.4% safeH (~123px at 1080p, clear breathing room below "(Hold)" at ~108px, left of Row 1).
 	// - 4xM compact CSS: centered in the dark band strictly under the back arrow and above Row 1 (~9.0% safeH).
 	inline float ComputeCssChatTopOffsetPx(float safeH, bool compact4xmCss = false) noexcept
 	{
 		if (!std::isfinite(safeH) || safeH <= 0.0f)
 			return 0.0f;
-		return std::round(safeH * (compact4xmCss ? 0.090f : 0.105f));
+		return std::round(safeH * (compact4xmCss ? 0.090f : 0.114f));
 	}
 
 	// Gate Stage Select cursor reticles cleanly:

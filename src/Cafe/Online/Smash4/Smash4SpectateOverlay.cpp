@@ -96,6 +96,11 @@ namespace Smash4SpectateOverlay
 		return std::string(buf);
 	}
 
+	std::string BuildExitButtonText(bool isRoomWatch)
+	{
+		return isRoomWatch ? std::string("Hold (B) Return to Room") : std::string("Exit");
+	}
+
 	std::string BuildDlcStageStandbyText(const Smash4Spectate::OverlaySnapshot& snap)
 	{
 		if (snap.endCountdownActive || snap.phase != Smash4Spectate::UiPillPhase::kDlcStageStandby)
@@ -424,7 +429,14 @@ namespace Smash4SpectateOverlay
 			: (plan.viewersLabel + " watching");
 		const float viewerSlotW = viewerText.empty() ? 0.0f : (gap + std::ceil(ImGui::CalcTextSize(viewerText.c_str()).x));
 		const char* exitLabel = snap.isRoomWatch ? "Return to Room" : "Exit";
-		const float exitBtnW = std::ceil(ImGui::CalcTextSize(exitLabel).x) + 2.0f * exitBtnPadX;
+		const char* rwHoldPrefix = "Hold ";
+		const float rwBadgeDia = std::round(std::max(14.0f, ImGui::GetFontSize() * 1.06f));
+		const float rwBadgeGap = std::round(4.0f * sc);
+		const float rwHoldW = snap.isRoomWatch ? std::ceil(ImGui::CalcTextSize(rwHoldPrefix).x) : 0.0f;
+		const float rwTailW = std::ceil(ImGui::CalcTextSize(exitLabel).x);
+		const float exitBtnW = snap.isRoomWatch
+			? (2.0f * exitBtnPadX + rwHoldW + rwBadgeGap + rwBadgeDia + rwBadgeGap + rwTailW)
+			: (rwTailW + 2.0f * exitBtnPadX);
 		const float totalW = 2.0f * padX + dotSlotW + badgeSlotW + viewerSlotW + gap + exitBtnW;
 		const float rowH = std::max(1.0f, ImGui::GetFontSize()) + 2.0f * exitBtnPadY;
 		const float pillH = rowH + 2.0f * padY;
@@ -524,8 +536,42 @@ namespace Smash4SpectateOverlay
 			const float alignedExitX = ImGui::GetWindowWidth() - padX - exitBtnW;
 			if (alignedExitX > ImGui::GetCursorPosX())
 				ImGui::SetCursorPosX(alignedExitX);
-			if (ImGui::Button(exitLabel, ImVec2(exitBtnW, frameH)))
-				Smash4Spectate::RequestExitSpectate();
+			if (snap.isRoomWatch)
+			{
+				const ImVec2 btnMin = ImGui::GetCursorScreenPos();
+				if (ImGui::Button("##RoomWatchReturnBtn", ImVec2(exitBtnW, frameH)))
+					Smash4Spectate::RequestExitSpectate();
+				if (ImGui::IsItemHovered())
+					ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+				const float btnMidY = btnMin.y + frameH * 0.5f;
+				const ImVec2 holdSz = ImGui::CalcTextSize(rwHoldPrefix);
+				const ImVec2 tailSz = ImGui::CalcTextSize(exitLabel);
+				const ImVec2 bGlyphSz = ImGui::CalcTextSize("B");
+				float curX = btnMin.x + exitBtnPadX;
+				dl->AddText(
+					ImVec2(std::round(curX), std::round(btnMidY - holdSz.y * 0.5f)),
+					IM_COL32(216, 222, 234, 255),
+					rwHoldPrefix);
+				curX += rwHoldW + rwBadgeGap;
+				const float badgeR = rwBadgeDia * 0.5f;
+				const ImVec2 badgeCenter(std::round(curX + badgeR), std::round(btnMidY));
+				dl->AddCircleFilled(badgeCenter, badgeR, IM_COL32(214, 48, 56, 255), 18);
+				dl->AddCircle(badgeCenter, badgeR, IM_COL32(255, 255, 255, 130), 18, 1.0f);
+				dl->AddText(
+					ImVec2(std::round(badgeCenter.x - bGlyphSz.x * 0.5f), std::round(badgeCenter.y - bGlyphSz.y * 0.5f)),
+					IM_COL32(255, 255, 255, 255),
+					"B");
+				curX += rwBadgeDia + rwBadgeGap;
+				dl->AddText(
+					ImVec2(std::round(curX), std::round(btnMidY - tailSz.y * 0.5f)),
+					IM_COL32(242, 244, 248, 255),
+					exitLabel);
+			}
+			else
+			{
+				if (ImGui::Button(exitLabel, ImVec2(exitBtnW, frameH)))
+					Smash4Spectate::RequestExitSpectate();
+			}
 		}
 		ImGui::End();
 

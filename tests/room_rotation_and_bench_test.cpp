@@ -111,7 +111,8 @@ namespace
 
 	void TestBenchStripGeometrySafeZonesAndLiveHide()
 	{
-		// Standard 1080p Vanilla CSS: grounded bottom bar inside 16:9 safe frame, below portrait bottom (0.8574).
+		// Standard 1080p Vanilla CSS: full-width flush-bottom 40px ticker bar (x=0..1920, y=1040..1080),
+		// strictly below all 4 native card corner icons with zero bottom bleed or overhang.
 		const auto lay1080 = Smash4Online::ComputeRoomBenchStripLayout(
 			true, true, true, false, false,
 			1u, 6u,
@@ -119,9 +120,20 @@ namespace
 			0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f);
 		CHECK(lay1080.visible);
 		CHECK(!lay1080.liftedAboveBottomTicker);
-		CHECK(lay1080.barX0 >= 0.0f && lay1080.barX1 <= 1920.0f);
-		CHECK(lay1080.barY0 > 1080.0f * 0.86f && lay1080.barY1 <= 1080.0f);
+		CHECK(lay1080.barX0 == 0.0f && lay1080.barX1 == 1920.0f);
+		CHECK(lay1080.barY0 == 1040.0f && lay1080.barY1 == 1080.0f);
 		CHECK(lay1080.maxVisibleChips + lay1080.overflowCount == 6u);
+
+		// Manual room with active RoomWatch offer still displays the unified bottom ticker bar.
+		const auto layOfferOnly = Smash4Online::ComputeRoomBenchStripLayout(
+			true, true, true, false, false,
+			0u, 0u,
+			Smash4Online::CssChromePlacementMode::NativeBtn08,
+			0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f,
+			/*showRoomWatchOffer=*/true);
+		CHECK(layOfferOnly.visible);
+		CHECK(layOfferOnly.barX0 == 0.0f && layOfferOnly.barX1 == 1920.0f);
+		CHECK(layOfferOnly.barY0 == 1040.0f && layOfferOnly.barY1 == 1080.0f);
 
 		// BottomTickerFallback (custom mod CSS ticker occupies 0.950..1.000): strip lifts cleanly above 0.946.
 		const auto layTicker = Smash4Online::ComputeRoomBenchStripLayout(
@@ -138,15 +150,15 @@ namespace
 		CHECK(!Smash4Online::ComputeRoomBenchStripLayout(
 			true, true, true, true, false, 1u, 4u,
 			Smash4Online::CssChromePlacementMode::NativeBtn08,
-			0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f).visible);
+			0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f, true).visible);
 		CHECK(!Smash4Online::ComputeRoomBenchStripLayout(
 			true, true, true, false, true, 1u, 4u,
 			Smash4Online::CssChromePlacementMode::NativeBtn08,
-			0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f).visible);
+			0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f, true).visible);
 		CHECK(!Smash4Online::ComputeRoomBenchStripLayout(
 			false, true, true, false, false, 1u, 4u,
 			Smash4Online::CssChromePlacementMode::NativeBtn08,
-			0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f).visible);
+			0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f, true).visible);
 	}
 
 	void TestOutcomeResolutionAndWireCodecs()

@@ -2160,11 +2160,11 @@ namespace
 			}
 
 			const float cssChatOff1080 = ComputeCssChatTopOffsetPx(1080.0f, /*compact4xmCss=*/false);
-			CHECK(cssChatOff1080 >= 105.0f && cssChatOff1080 <= 120.0f,
-				"Collapsed > Chat (T) on 1080p Vanilla CSS sits cleanly below top-left Back icon (never ~31% height)");
+			CHECK(cssChatOff1080 >= 118.0f && cssChatOff1080 <= 128.0f,
+				"Collapsed > Chat (T) on 1080p Vanilla CSS clears top-left Back (Hold) icon with breathing room");
 			const float cssChatOff720 = ComputeCssChatTopOffsetPx(720.0f, /*compact4xmCss=*/false);
-			CHECK(cssChatOff720 >= 70.0f && cssChatOff720 <= 82.0f,
-				"Collapsed > Chat (T) on 720p Vanilla CSS sits cleanly below top-left Back icon");
+			CHECK(cssChatOff720 >= 76.0f && cssChatOff720 <= 86.0f,
+				"Collapsed > Chat (T) on 720p Vanilla CSS clears top-left Back (Hold) icon with breathing room");
 			const float cssChatOff4xm1080 = ComputeCssChatTopOffsetPx(1080.0f, /*compact4xmCss=*/true);
 			CHECK(cssChatOff4xm1080 >= 90.0f && cssChatOff4xm1080 <= 106.0f,
 				"Collapsed > Chat (T) on 1080p 4xM CSS clears back arrow and stays strictly above Row 1");

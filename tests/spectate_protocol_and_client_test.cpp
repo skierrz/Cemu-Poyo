@@ -6300,6 +6300,8 @@ namespace
 				CHECK(ov.phase == Smash4Spectate::UiPillPhase::kDlcStageStandby);
 				CHECK(Smash4SpectateOverlay::BuildEndCountdownText(ov).empty());
 				CHECK(Smash4SpectateOverlay::BuildDlcStageStandbyText(ov).find("return to room") != std::string::npos);
+				CHECK(Smash4SpectateOverlay::BuildExitButtonText(true) == "Hold (B) Return to Room");
+				CHECK(Smash4SpectateOverlay::BuildExitButtonText(false) == "Exit");
 			}
 			// Early exit via RequestExitSpectate -> arms RoomWatch exit WITHOUT closing Cemu!
 			Smash4Spectate::RequestExitSpectate();
