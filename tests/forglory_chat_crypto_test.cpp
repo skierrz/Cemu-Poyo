@@ -1112,6 +1112,203 @@ namespace
 			static_cast<long long>(shutdownMs));
 	}
 #endif
+
+	// 8. Post-set Ranked chat grace window (#361): match-ID keying, E2EE GG exchange during grace,
+	//    immediate leave on search/disconnect, zero cross-opponent leak, and deterministic expiry.
+	void TestPostSetRankedChatGraceAndZeroCrossOpponentLeak()
+	{
+		const auto rootTmp = std::filesystem::temp_directory_path() / "forglory_postset_ranked_chat_test";
+		const auto dirA = rootTmp / "alice";
+		const auto dirB = rootTmp / "bob";
+		const auto dirC = rootTmp / "charlie";
+		std::error_code ec;
+		std::filesystem::remove_all(rootTmp, ec);
+		std::filesystem::create_directories(dirA, ec);
+		std::filesystem::create_directories(dirB, ec);
+		std::filesystem::create_directories(dirC, ec);
+
+		const std::string uidA = "11111111-1111-4111-8111-111111111111";
+		const std::string uidB = "22222222-2222-4222-8222-222222222222";
+		const std::string uidC = "33333333-3333-4333-8333-333333333333";
+		const std::string match1 = "m-361-1111222233334444";
+		const std::string match2 = "m-362-5555666677778888";
+
+		ForGloryOnline::ChatClient alice, bob, charlie;
+		alice.ResetForTesting(dirA, uidA);
+		bob.ResetForTesting(dirB, uidB);
+		charlie.ResetForTesting(dirC, uidC);
+
+		const std::string keyA = alice.IdentityPublicKeyHex();
+		const std::string keyB = bob.IdentityPublicKeyHex();
+		const std::string keyC = charlie.IdentityPublicKeyHex();
+
+		CRYPTO_CHECK(alice.OnServerMessage(
+			R"({"type":"chat-hello-ok","connId":1,"connToken":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","uid":"11111111-1111-4111-8111-111111111111","chatEnabled":true})"));
+		CRYPTO_CHECK(bob.OnServerMessage(
+			R"({"type":"chat-hello-ok","connId":2,"connToken":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","uid":"22222222-2222-4222-8222-222222222222","chatEnabled":true})"));
+		CRYPTO_CHECK(charlie.OnServerMessage(
+			R"({"type":"chat-hello-ok","connId":3,"connToken":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","uid":"33333333-3333-4333-8333-333333333333","chatEnabled":true})"));
+
+		auto makePairGroupJson = [&](const std::string& group, const std::string& kind,
+		                             const std::string& you,
+		                             const std::string& u1, const std::string& n1, const std::string& c1,
+		                             const std::string& ik1, const std::string& kx1, const std::string& s1,
+		                             const std::string& u2, const std::string& n2, const std::string& c2,
+		                             const std::string& ik2, const std::string& kx2, const std::string& s2) {
+			picojson::object m1, m2;
+			m1["uid"] = picojson::value(u1);
+			m1["displayName"] = picojson::value(n1);
+			m1["connectCode"] = picojson::value(c1);
+			m1["idKey"] = picojson::value(ik1);
+			m1["kx"] = kx1.empty() ? picojson::value() : picojson::value(kx1);
+			m1["kxSig"] = s1.empty() ? picojson::value() : picojson::value(s1);
+
+			m2["uid"] = picojson::value(u2);
+			m2["displayName"] = picojson::value(n2);
+			m2["connectCode"] = picojson::value(c2);
+			m2["idKey"] = picojson::value(ik2);
+			m2["kx"] = kx2.empty() ? picojson::value() : picojson::value(kx2);
+			m2["kxSig"] = s2.empty() ? picojson::value() : picojson::value(s2);
+
+			picojson::object g;
+			g["type"] = picojson::value("chat-group");
+			g["group"] = picojson::value(group);
+			g["kind"] = picojson::value(kind);
+			g["you"] = picojson::value(you);
+			g["members"] = picojson::value(picojson::array{ picojson::value(m1), picojson::value(m2) });
+			return picojson::value(g).serialize();
+		};
+
+		// Room groups must reject BeginPostSetGrace.
+		CRYPTO_CHECK(alice.OnServerMessage(makePairGroupJson(
+			"room-ABCD-1", "room", uidA, uidA, "Alice", "ALIC#1", keyA, "", "",
+			uidB, "Bob", "BOB#2", keyB, "", "")));
+		CRYPTO_CHECK(!alice.BeginPostSetGrace("room-ABCD-1", std::chrono::seconds(60)));
+		CRYPTO_CHECK(!alice.HasActiveMatchGroup());
+		(void)alice.TakeOutbox();
+
+		// Enter Ranked match1 and establish E2EE keys between Alice and Bob.
+		CRYPTO_CHECK(alice.OnServerMessage(makePairGroupJson(
+			match1, "match", uidA, uidA, "Alice", "ALIC#1", keyA, "", "",
+			uidB, "Bob", "BOB#2", keyB, "", "")));
+		CRYPTO_CHECK(bob.OnServerMessage(makePairGroupJson(
+			match1, "match", uidB, uidA, "Alice", "ALIC#1", keyA, "", "",
+			uidB, "Bob", "BOB#2", keyB, "", "")));
+		const auto kOutA = alice.TakeOutbox();
+		const auto kOutB = bob.TakeOutbox();
+		CRYPTO_CHECK(kOutA.size() == 1u && kOutB.size() == 1u);
+		picojson::value kvA, kvB;
+		CRYPTO_CHECK(picojson::parse(kvA, kOutA[0]).empty() && picojson::parse(kvB, kOutB[0]).empty());
+		const std::string kxA = kvA.get<picojson::object>().at("kx").get<std::string>();
+		const std::string sigA = kvA.get<picojson::object>().at("sig").get<std::string>();
+		const std::string kxB = kvB.get<picojson::object>().at("kx").get<std::string>();
+		const std::string sigB = kvB.get<picojson::object>().at("sig").get<std::string>();
+		CRYPTO_CHECK(alice.OnServerMessage(makePairGroupJson(
+			match1, "match", uidA, uidA, "Alice", "ALIC#1", keyA, kxA, sigA,
+			uidB, "Bob", "BOB#2", keyB, kxB, sigB)));
+		CRYPTO_CHECK(bob.OnServerMessage(makePairGroupJson(
+			match1, "match", uidB, uidA, "Alice", "ALIC#1", keyA, kxA, sigA,
+			uidB, "Bob", "BOB#2", keyB, kxB, sigB)));
+		CRYPTO_CHECK(alice.TakeOutbox().empty() && bob.TakeOutbox().empty());
+
+		// Arm post-set grace strictly keyed to match1.
+		CRYPTO_CHECK(!alice.BeginPostSetGrace("", std::chrono::seconds(60)));
+		CRYPTO_CHECK(!alice.BeginPostSetGrace(match2, std::chrono::seconds(60)));
+		CRYPTO_CHECK(!alice.BeginPostSetGrace(match1, std::chrono::seconds(0)));
+		CRYPTO_CHECK(alice.BeginPostSetGrace(match1, std::chrono::seconds(60)));
+		CRYPTO_CHECK(bob.BeginPostSetGrace(match1, std::chrono::seconds(60)));
+		CRYPTO_CHECK(alice.HasActiveMatchGroup(match1));
+		CRYPTO_CHECK(!alice.HasActiveMatchGroup(match2));
+		CRYPTO_CHECK(alice.IsPostSetGraceActive(match1));
+		CRYPTO_CHECK(!alice.IsPostSetGraceActive(match2));
+
+		// Exchange E2EE GGs during post-set grace.
+		CRYPTO_CHECK(alice.Send("GGs! Nice Fox!") == ForGloryOnline::ChatClient::SendResult::Sent);
+		const auto ggOutA = alice.TakeOutbox();
+		CRYPTO_CHECK(ggOutA.size() == 1u);
+		picojson::value svA;
+		CRYPTO_CHECK(picojson::parse(svA, ggOutA[0]).empty());
+		const std::string boxAtoB = svA.get<picojson::object>().at("boxes").get<picojson::object>().at(uidB).get<std::string>();
+		picojson::object relayAtoB;
+		relayAtoB["type"] = picojson::value("chat-msg");
+		relayAtoB["group"] = picojson::value(match1);
+		relayAtoB["from"] = picojson::value(uidA);
+		relayAtoB["box"] = picojson::value(boxAtoB);
+		CRYPTO_CHECK(bob.OnServerMessage(picojson::value(relayAtoB).serialize()));
+
+		bool changed = false;
+		const auto bobView = bob.GetView(0u, changed);
+		CRYPTO_CHECK(bobView.active && bobView.recentLines.size() == 1u &&
+		             bobView.recentLines[0].text == "GGs! Nice Fox!");
+
+		// Bob replies "ggs gl next" -> we hold the wire box to simulate a delayed packet arriving
+		// after Alice starts a new Ranked search and matches with Charlie!
+		CRYPTO_CHECK(bob.Send("ggs gl next") == ForGloryOnline::ChatClient::SendResult::Sent);
+		const auto ggOutB = bob.TakeOutbox();
+		CRYPTO_CHECK(ggOutB.size() == 1u);
+		picojson::value svB;
+		CRYPTO_CHECK(picojson::parse(svB, ggOutB[0]).empty());
+		const std::string boxBtoA = svB.get<picojson::object>().at("boxes").get<picojson::object>().at(uidA).get<std::string>();
+		picojson::object relayBtoA;
+		relayBtoA["type"] = picojson::value("chat-msg");
+		relayBtoA["group"] = picojson::value(match1);
+		relayBtoA["from"] = picojson::value(uidB);
+		relayBtoA["box"] = picojson::value(boxBtoA);
+		const std::string delayedBobMsg = picojson::value(relayBtoA).serialize();
+
+		// Alice starts a new Ranked search -> LeaveMatchGroup immediately queues chat-leave and wipes state.
+		alice.LeaveMatchGroup();
+		CRYPTO_CHECK(!alice.HasActiveGroup());
+		CRYPTO_CHECK(!alice.IsPostSetGraceActive());
+		const auto leaveOutA = alice.TakeOutbox();
+		CRYPTO_CHECK(leaveOutA.size() == 1u);
+		picojson::value lvA;
+		CRYPTO_CHECK(picojson::parse(lvA, leaveOutA[0]).empty());
+		CRYPTO_CHECK(lvA.get<picojson::object>().at("type").get<std::string>() == "chat-leave");
+		CRYPTO_CHECK(lvA.get<picojson::object>().at("group").get<std::string>() == match1);
+
+		// Alice matches with Charlie in match2; delayed match1 message from Bob MUST be dropped with zero leak!
+		CRYPTO_CHECK(alice.OnServerMessage(makePairGroupJson(
+			match2, "match", uidA, uidA, "Alice", "ALIC#1", keyA, "", "",
+			uidC, "Charlie", "CHAR#3", keyC, "", "")));
+		(void)alice.TakeOutbox();
+		const uint64_t dropsBefore = alice.GetCounters().dropMember;
+		CRYPTO_CHECK(alice.OnServerMessage(delayedBobMsg));
+		CRYPTO_CHECK(alice.GetCounters().dropMember == dropsBefore + 1u);
+		const auto aliceM2View = alice.GetView(0u, changed);
+		CRYPTO_CHECK(aliceM2View.active && aliceM2View.recentLines.empty());
+
+		// Bob's post-set grace timer expires -> queues chat-leave, wipes keys/lines, and refuses sends.
+		bob.ExpirePostSetGraceTimerForTest();
+		CRYPTO_CHECK(!bob.HasActiveGroup());
+		CRYPTO_CHECK(!bob.IsPostSetGraceActive());
+		CRYPTO_CHECK(bob.TickPostSetGrace());
+		const auto expOutB = bob.TakeOutbox();
+		CRYPTO_CHECK(expOutB.size() == 1u);
+		picojson::value lvB;
+		CRYPTO_CHECK(picojson::parse(lvB, expOutB[0]).empty());
+		CRYPTO_CHECK(lvB.get<picojson::object>().at("type").get<std::string>() == "chat-leave");
+		CRYPTO_CHECK(lvB.get<picojson::object>().at("group").get<std::string>() == match1);
+		CRYPTO_CHECK(bob.Send("too late") == ForGloryOnline::ChatClient::SendResult::NoGroup);
+		const auto bobAfterExp = bob.GetView(0u, changed);
+		CRYPTO_CHECK(!bobAfterExp.active && bobAfterExp.recentLines.empty());
+
+		// Connection loss after grace expiry must NOT queue a stale chat-rejoin.
+		CRYPTO_CHECK(charlie.OnServerMessage(makePairGroupJson(
+			match2, "match", uidC, uidA, "Alice", "ALIC#1", keyA, "", "",
+			uidC, "Charlie", "CHAR#3", keyC, "", "")));
+		(void)charlie.TakeOutbox();
+		CRYPTO_CHECK(charlie.BeginPostSetGrace(match2, std::chrono::seconds(60)));
+		charlie.ExpirePostSetGraceTimerForTest();
+		charlie.OnConnectionLost();
+		CRYPTO_CHECK(!charlie.HasActiveGroup());
+		CRYPTO_CHECK(charlie.OnServerMessage(
+			R"({"type":"chat-hello-ok","connId":4,"connToken":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","uid":"33333333-3333-4333-8333-333333333333","chatEnabled":true})"));
+		CRYPTO_CHECK(charlie.TakeOutbox().empty());
+
+		std::filesystem::remove_all(rootTmp, ec);
+		std::printf("[PASS] TestPostSetRankedChatGraceAndZeroCrossOpponentLeak\n");
+	}
 } // namespace
 
 int main()
@@ -1124,9 +1321,11 @@ int main()
 	TestV0315ChatDeliveryResilienceAndDiagnostics();
 #ifdef _WIN32
 	TestWinHttpChunkedStreamLoopback();
-	std::printf("ALL ForGloryChatCrypto TESTS PASSED (7/7)\n");
+	TestPostSetRankedChatGraceAndZeroCrossOpponentLeak();
+	std::printf("ALL ForGloryChatCrypto TESTS PASSED (8/8)\n");
 #else
-	std::printf("ALL ForGloryChatCrypto TESTS PASSED (6/6)\n");
+	TestPostSetRankedChatGraceAndZeroCrossOpponentLeak();
+	std::printf("ALL ForGloryChatCrypto TESTS PASSED (7/7)\n");
 #endif
 	return 0;
 }

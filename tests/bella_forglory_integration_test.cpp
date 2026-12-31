@@ -24106,6 +24106,111 @@ namespace
 		fs::remove_all(tmpDir, ec);
 		std::printf("  [PASS] Suite 102: Bug #419 6-Code Room Join Lobby Rules Sync (SM4M 0x28 + S4RL) & Live CSS Refresh\n");
 	}
+
+	// Suite 99: Bug #361 Post-Set Ranked Chat grace window, strict match_id keying, and zero cross-opponent leak.
+	void TestV0331PostSetRankedChatGraceAndIsolation()
+	{
+		// 1) Pure PostSetRankedChatGrace state machine: arm, idempotent non-extending re-arm,
+		//    strict matchId keying, exact boundary expiry, and clear.
+		Smash4Online::PostSetRankedChatGrace grace{};
+		BFG_CHECK(!grace.IsOpen(1000u));
+		BFG_CHECK(!grace.Arm("", 1000u));
+		BFG_CHECK(!grace.Arm("m-361-aaaaaaaaaaaaaaaa", 1000u, 0u));
+
+		BFG_CHECK(grace.Arm("m-361-aaaaaaaaaaaaaaaa", 1000u, 60000u));
+		BFG_CHECK(grace.IsOpen(1000u, "m-361-aaaaaaaaaaaaaaaa"));
+		BFG_CHECK(grace.IsOpen(60999u, "m-361-aaaaaaaaaaaaaaaa"));
+		BFG_CHECK(!grace.IsOpen(60999u, "m-362-bbbbbbbbbbbbbbbb"));
+		// Re-arming for the same completed set (e.g. Results detach -> Return-to-CSS) MUST NOT extend expiry.
+		BFG_CHECK(grace.Arm("m-361-aaaaaaaaaaaaaaaa", 25000u, 60000u));
+		BFG_CHECK(grace.expiresAtMs == 61000u);
+		BFG_CHECK(!grace.IsOpen(61000u, "m-361-aaaaaaaaaaaaaaaa"));
+		BFG_CHECK(grace.ExpireIfElapsed(61000u));
+		BFG_CHECK(!grace.active && grace.matchId.empty());
+		BFG_CHECK(!grace.ExpireIfElapsed(62000u));
+
+		// 2) ShouldArmPostSetRankedChatGrace truth table across Ranked, Unranked, Room, Bo3, abort, desync, and undecided exits.
+		// Normal Ranked set completion (decided result, not aborted) -> arm.
+		BFG_CHECK(Smash4Online::ShouldArmPostSetRankedChatGrace(true, false, false, false, false, false, true, true));
+		// Undecided Ranked exit (even without peer disconnect!) -> MUST NOT arm (never unmask Blind opponent on aborted G1!).
+		BFG_CHECK(!Smash4Online::ShouldArmPostSetRankedChatGrace(true, false, false, false, false, false, false, true));
+		// Local abort (wasAborted=true, even if gameResultDecided=true) -> MUST NOT arm.
+		BFG_CHECK(!Smash4Online::ShouldArmPostSetRankedChatGrace(true, false, false, false, true, false, true, true));
+		// Ranked mid-set Bo3 next game -> do NOT arm (handover stays active).
+		BFG_CHECK(!Smash4Online::ShouldArmPostSetRankedChatGrace(true, false, true, false, false, false, true, true));
+		// Ranked desync abort -> do NOT arm.
+		BFG_CHECK(!Smash4Online::ShouldArmPostSetRankedChatGrace(true, false, false, false, false, true, true, true));
+		// Room or Unranked/Direct stayPaired -> do NOT arm.
+		BFG_CHECK(!Smash4Online::ShouldArmPostSetRankedChatGrace(true, true, false, false, false, false, true, true));
+		BFG_CHECK(!Smash4Online::ShouldArmPostSetRankedChatGrace(false, false, false, false, false, false, true, true));
+		BFG_CHECK(!Smash4Online::ShouldArmPostSetRankedChatGrace(true, false, false, true, false, false, true, true));
+		// Empty matchId -> do NOT arm.
+		BFG_CHECK(!Smash4Online::ShouldArmPostSetRankedChatGrace(true, false, false, false, false, false, true, false));
+
+		// 3) ResolveOnlineChatActive keeps solo Ranked CSS closed when grace is false,
+		//    and opens ONLY when postSetRankedGraceActive is true.
+		BFG_CHECK(!Smash4Online::ResolveOnlineChatActive(false, false, false, false, false));
+		BFG_CHECK(Smash4Online::ResolveOnlineChatActive(false, false, false, false, true));
+
+		// 4) CoreBackend grace lifecycle: strict match-ID keying, clean leave, AND zero fake local-echo
+		//    fallthrough when post-set grace expires mid-ChatSend / mid-ChatAddNotice.
+		const fs::path tmpDir = fs::temp_directory_path() / "forglory_suite99_postset_chat";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+		{
+			auto& chat = ForGloryOnline::GlobalChatClient();
+			const std::string uidA = "11111111-1111-4111-8111-111111111111";
+			const std::string uidB = "22222222-2222-4222-8222-222222222222";
+			const std::string mid = "m-361-abcdef0123456789";
+			chat.ResetForTesting(tmpDir / "chat", uidA);
+			const std::string keyA = chat.IdentityPublicKeyHex();
+			const std::string keyB(64u, '2');
+			BFG_CHECK(chat.OnServerMessage(
+				R"({"type":"chat-hello-ok","connId":1,"connToken":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","uid":"11111111-1111-4111-8111-111111111111","chatEnabled":true})"));
+			const std::string grp = std::string(R"({"type":"chat-group","group":")") + mid +
+				R"(","kind":"match","you":")" + uidA + R"(","members":[{"uid":")" + uidA +
+				R"(","displayName":"Javi","connectCode":"JAVI#1","idKey":")" + keyA +
+				R"(","kx":null,"kxSig":null},{"uid":")" + uidB +
+				R"(","displayName":"Rival","connectCode":"RIVL#2","idKey":")" + keyB +
+				R"(","kx":null,"kxSig":null}]})";
+			BFG_CHECK(chat.OnServerMessage(grp));
+			(void)chat.TakeOutbox();
+			BFG_CHECK(ForGloryOnline::CoreBackend::ChatBeginPostSetGrace(mid, 60u));
+			BFG_CHECK(ForGloryOnline::CoreBackend::ChatIsMatchGroupActive(mid));
+			BFG_CHECK(!ForGloryOnline::CoreBackend::ChatIsMatchGroupActive("m-999-0000000000000000"));
+
+			// Leaving via CoreBackend tears down the grace group immediately and queues chat-leave.
+			ForGloryOnline::CoreBackend::ChatLeaveMatchGroup();
+			BFG_CHECK(!ForGloryOnline::CoreBackend::ChatIsMatchGroupActive(mid));
+			const auto outLeave = chat.TakeOutbox();
+			BFG_CHECK(outLeave.size() == 1u && outLeave[0].find("chat-leave") != std::string::npos &&
+			          outLeave[0].find(mid) != std::string::npos);
+
+			// Grace expiring right before CoreBackend::ChatSend / ChatAddNotice MUST bail cleanly
+			// without falling through into legacy Detail::g_chatLines local echo!
+			BFG_CHECK(chat.OnServerMessage(grp));
+			(void)chat.TakeOutbox();
+			BFG_CHECK(ForGloryOnline::CoreBackend::ChatBeginPostSetGrace(mid, 60u));
+			chat.ExpirePostSetGraceTimerForTest();
+			BFG_CHECK(!ForGloryOnline::CoreBackend::ChatSend("too late echo"));
+			bool changed = false;
+			auto viewAfterSend = ForGloryOnline::CoreBackend::ChatGetView(0u, changed);
+			BFG_CHECK(!viewAfterSend.active && viewAfterSend.recentLines.empty());
+
+			BFG_CHECK(chat.OnServerMessage(grp));
+			(void)chat.TakeOutbox();
+			BFG_CHECK(ForGloryOnline::CoreBackend::ChatBeginPostSetGrace(mid, 60u));
+			chat.ExpirePostSetGraceTimerForTest();
+			ForGloryOnline::CoreBackend::ChatAddNotice("stale notice after expiry");
+			auto viewAfterNotice = ForGloryOnline::CoreBackend::ChatGetView(0u, changed);
+			BFG_CHECK(!viewAfterNotice.active && viewAfterNotice.recentLines.empty());
+			chat.Shutdown();
+		}
+		fs::remove_all(tmpDir, ec);
+
+		std::printf("  [PASS] Suite 99: 0.3.31 Post-Set Ranked Chat Grace Window & Zero Cross-Opponent Leak (#361)\n");
+	}
 } // namespace
 
 int main()
@@ -24589,6 +24694,9 @@ int main()
 			relayThread.join();
 			wiiunet::udp::close_sock(relaySock);
 		}
+		std::printf("[post-set-chat] TestV0331PostSetRankedChatGraceAndIsolation...\n");
+		std::fflush(stdout);
+		TestV0331PostSetRankedChatGraceAndIsolation();
 		std::printf("CemuBellaForGloryIntegrationTest: ALL 103 SUITES PASSED\n");
 		return 0;
 	}

@@ -2836,6 +2836,8 @@ namespace ForGloryOnline::CoreBackend
 			return false;
 
 		auto& chat = ForGloryOnline::GlobalChatClient();
+		if (chat.TickPostSetGrace())
+			return false;
 		if (chat.HasActiveGroup())
 		{
 			const auto res = chat.Send(text);
@@ -2928,6 +2930,7 @@ namespace ForGloryOnline::CoreBackend
 	BrawlOnlineCore::ChatViewSnapshot ChatGetView(uint64_t knownSerial, bool& changedOut)
 	{
 		auto& chat = ForGloryOnline::GlobalChatClient();
+		chat.TickPostSetGrace();
 		if (chat.HasActiveGroup())
 			return chat.GetView(knownSerial, changedOut);
 
@@ -2980,6 +2983,8 @@ namespace ForGloryOnline::CoreBackend
 		if (text.empty())
 			return;
 		auto& chat = ForGloryOnline::GlobalChatClient();
+		if (chat.TickPostSetGrace())
+			return;
 		if (chat.HasActiveGroup())
 		{
 			chat.AddNotice(text);
@@ -3006,6 +3011,19 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_chatLines.clear();
 		Detail::g_chatLastMessageMs = 0u;
 		++Detail::g_chatSerial;
+	}
+
+	bool ChatBeginPostSetGrace(const std::string& matchId, uint32_t graceSec)
+	{
+		return ForGloryOnline::GlobalChatClient().BeginPostSetGrace(
+			matchId, std::chrono::seconds(graceSec));
+	}
+
+	bool ChatIsMatchGroupActive(const std::string& matchId)
+	{
+		auto& chat = ForGloryOnline::GlobalChatClient();
+		chat.TickPostSetGrace();
+		return chat.HasActiveMatchGroup(matchId);
 	}
 
 	bool ChatReport(const std::string& uid, const std::string& reason)

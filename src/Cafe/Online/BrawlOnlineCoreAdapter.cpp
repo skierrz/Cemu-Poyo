@@ -1980,6 +1980,21 @@ namespace BrawlOnlineCore
 #endif
 	}
 
+	bool ChatBeginPostSetGrace(const std::string& matchId, uint32_t graceSec)
+	{
+		FORGLORY_DELEGATE_RET(ChatBeginPostSetGrace, matchId, graceSec);
+		(void)matchId;
+		(void)graceSec;
+		return false;
+	}
+
+	bool ChatIsMatchGroupActive(const std::string& matchId)
+	{
+		FORGLORY_DELEGATE_RET(ChatIsMatchGroupActive, matchId);
+		(void)matchId;
+		return false;
+	}
+
 	bool ChatReport(const std::string& uid, const std::string& reason)
 	{
 		FORGLORY_DELEGATE_RET(ChatReport, uid, reason);

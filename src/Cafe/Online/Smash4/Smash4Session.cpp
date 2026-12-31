@@ -1128,6 +1128,7 @@ namespace Smash4Online::Detail
 		std::atomic<bool> g_chatCacheDirty{ false };
 		std::atomic<bool> g_chatHasLinesOrActive{ false };
 		std::atomic<bool> g_quickChatOpenCached{ false };
+		PostSetRankedChatGrace g_postSetRankedChat{};
 
 		uint64_t NowMonotonicMs() noexcept
 		{
@@ -1166,6 +1167,83 @@ namespace Smash4Online::Detail
 			mixStr(activeMatchId);
 			return h;
 		}
+
+		void ClearPostSetRankedChatAndLeave(bool leaveServerGroup = true)
+		{
+			bool hadGrace = false;
+			{
+				std::lock_guard lk(g_mtx);
+				hadGrace = g_postSetRankedChat.active;
+				g_postSetRankedChat.Clear();
+			}
+			if (hadGrace || leaveServerGroup)
+			{
+				g_chatCacheDirty.store(true, std::memory_order_release);
+				if (leaveServerGroup && BrawlOnlineCore::IsAvailable() && g_coreInited)
+					BrawlOnlineCore::ChatLeaveMatchGroup();
+				if (hadGrace)
+				{
+					g_chatHasLinesOrActive.store(false, std::memory_order_release);
+					if (ForGloryOnline::OnlineChatUi::IsShown())
+						ForGloryOnline::OnlineChatUi::SetForceOpen(false);
+				}
+			}
+		}
+
+		bool EvaluatePostSetRankedChatOpen(uint64_t nowMs, std::string& graceMatchIdOut)
+		{
+			graceMatchIdOut.clear();
+			bool expiredOrLeftCss = false;
+			{
+				std::lock_guard lk(g_mtx);
+				if (!g_postSetRankedChat.active)
+					return false;
+				if (g_inRoomSessionMode || g_hasActiveHandover)
+				{
+					g_postSetRankedChat.Clear();
+					return false;
+				}
+				const MatchLifecyclePhase phaseNow = GetMatchLifecyclePhase();
+				const bool onRankedGraceSurface =
+					g_onlineCssSession || (phaseNow == MatchLifecyclePhase::ReturningToCss);
+				if (!onRankedGraceSurface || g_postSetRankedChat.ExpireIfElapsed(nowMs))
+				{
+					g_postSetRankedChat.Clear();
+					expiredOrLeftCss = true;
+				}
+				else
+				{
+					graceMatchIdOut = g_postSetRankedChat.matchId;
+				}
+			}
+			if (expiredOrLeftCss)
+			{
+				g_chatCacheDirty.store(true, std::memory_order_release);
+				g_chatHasLinesOrActive.store(false, std::memory_order_release);
+				if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+					BrawlOnlineCore::ChatLeaveMatchGroup();
+				if (ForGloryOnline::OnlineChatUi::IsShown())
+					ForGloryOnline::OnlineChatUi::SetForceOpen(false);
+				return false;
+			}
+			if (graceMatchIdOut.empty() || !BrawlOnlineCore::IsAvailable() || !g_coreInited)
+				return false;
+			if (!BrawlOnlineCore::ChatIsMatchGroupActive(graceMatchIdOut))
+			{
+				{
+					std::lock_guard lk(g_mtx);
+					if (g_postSetRankedChat.matchId == graceMatchIdOut)
+						g_postSetRankedChat.Clear();
+				}
+				graceMatchIdOut.clear();
+				g_chatCacheDirty.store(true, std::memory_order_release);
+				g_chatHasLinesOrActive.store(false, std::memory_order_release);
+				if (ForGloryOnline::OnlineChatUi::IsShown())
+					ForGloryOnline::OnlineChatUi::SetForceOpen(false);
+				return false;
+			}
+			return true;
+		}
 	} // namespace
 
 	bool HasActiveChatFast() noexcept
@@ -1180,13 +1258,27 @@ namespace Smash4Online::Detail
 		        Rollback::IsReplayPlaybackActive(), IsCliReplayModeEnabled(), false))
 			return false;
 		const State st = g_state.load(std::memory_order_acquire);
-		std::lock_guard lk(g_mtx);
-		const bool inChatSession = ResolveOnlineChatActive(
-			g_inRoomSessionMode || g_mockRoomActive,
-			g_hasActiveHandover,
-			st == State::InMatchRollback && g_activeSetup.startNetSession,
-			st == State::InMatchRollback && g_inMeleeScene.load(std::memory_order_acquire));
-		return inChatSession;
+		const uint64_t nowMs = NowMonotonicMs();
+		bool baseActive = false;
+		std::string graceMatchId;
+		{
+			std::lock_guard lk(g_mtx);
+			baseActive = ResolveOnlineChatActive(
+				g_inRoomSessionMode || g_mockRoomActive,
+				g_hasActiveHandover,
+				st == State::InMatchRollback && g_activeSetup.startNetSession,
+				st == State::InMatchRollback && g_inMeleeScene.load(std::memory_order_acquire));
+			if (!baseActive && !g_inRoomSessionMode && !g_hasActiveHandover &&
+			    (g_onlineCssSession || GetMatchLifecyclePhase() == MatchLifecyclePhase::ReturningToCss) &&
+			    g_postSetRankedChat.IsOpen(nowMs))
+			{
+				graceMatchId = g_postSetRankedChat.matchId;
+			}
+		}
+		if (baseActive)
+			return true;
+		return !graceMatchId.empty() && BrawlOnlineCore::IsAvailable() && g_coreInited &&
+		       BrawlOnlineCore::ChatIsMatchGroupActive(graceMatchId);
 	}
 
 	bool WantsOverlayRenderFast() noexcept
@@ -1209,7 +1301,8 @@ namespace Smash4Online::Detail
 		const State st = g_state.load(std::memory_order_acquire);
 		const auto now = std::chrono::steady_clock::now();
 		std::lock_guard lk(g_mtx);
-		if (g_desyncDetectedInGame || g_inRoomSessionMode || g_hasActiveHandover || g_mockRoomActive)
+		if (g_desyncDetectedInGame || g_inRoomSessionMode || g_hasActiveHandover || g_mockRoomActive ||
+		    g_postSetRankedChat.active)
 			return true;
 		if (g_codePrompt == CodePromptKind::WithFriendsMenu ||
 		    g_codePrompt == CodePromptKind::DirectConnectCode ||
@@ -1599,6 +1692,7 @@ namespace Smash4Online
 		}
 		if (deferred)
 		{
+			ClearPostSetRankedChatAndLeave(/*leaveServerGroup=*/true);
 			TransitionPhase(MatchLifecyclePhase::Searching);
 			g_resetInputEdgesMask.store(0x07u, std::memory_order_release);
 			BumpFilterSnapEpoch();
@@ -1615,6 +1709,7 @@ namespace Smash4Online
 			SetTransientCssErrorLocked("Could not start matchmaking (sign in via launcher)");
 			return false;
 		}
+		ClearPostSetRankedChatAndLeave(/*leaveServerGroup=*/false);
 		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
 		TransitionPhase(MatchLifecyclePhase::Searching);
 		g_resetInputEdgesMask.store(0x07u, std::memory_order_release);
@@ -1706,6 +1801,7 @@ namespace Smash4Online
 				BrawlOnlineCore::StageSetupEnd();
 				BrawlOnlineCore::NotifyMatchSessionEnded();
 			}
+			ClearPostSetRankedChatAndLeave(/*leaveServerGroup=*/true);
 		}
 		else
 		{
@@ -1722,6 +1818,7 @@ namespace Smash4Online
 				BrawlOnlineCore::StageSetupEnd();
 				BrawlOnlineCore::NotifyMatchSessionEnded();
 			}
+			ClearPostSetRankedChatAndLeave(/*leaveServerGroup=*/true);
 		}
 
 		g_practiceQueueAck.awaiting.store(false, std::memory_order_release);
@@ -2611,7 +2708,14 @@ namespace Smash4Online
 			{
 				const uint64_t frameNow = Rollback::GetBootSwapCount();
 				const uint64_t nowMs = NowMonotonicMs();
-				const uint64_t ctxSig = ComputeChatContextSig(out.inRoomMode, out.roomSnapshot, activeMatchId, out.inMatchNet);
+				std::string postSetGraceMatchId;
+				const bool postSetGraceOpen =
+					activeMatchId.empty() && !out.inRoomMode && !out.roomSnapshot.inRoom &&
+					EvaluatePostSetRankedChatOpen(nowMs, postSetGraceMatchId);
+				const std::string& chatContextMatchId =
+					!activeMatchId.empty() ? activeMatchId : postSetGraceMatchId;
+				const uint64_t ctxSig = ComputeChatContextSig(
+					out.inRoomMode, out.roomSnapshot, chatContextMatchId, out.inMatchNet);
 				const bool forceDirty = g_chatCacheDirty.exchange(false, std::memory_order_acq_rel);
 
 				BrawlOnlineCore::ChatViewSnapshot cv{};
@@ -2653,10 +2757,14 @@ namespace Smash4Online
 					out.inRoomMode || out.roomSnapshot.inRoom,
 					!activeMatchId.empty(),
 					out.inMatchNet,
-					out.state == State::InMatchRollback && out.matchHudPlayerCount > 0u);
+					out.state == State::InMatchRollback && out.matchHudPlayerCount > 0u,
+					postSetGraceOpen);
+				if (postSetGraceOpen && activeMatchId.empty() && out.state != State::InMatchRollback)
+					out.rankedBlindActive = false;
 				out.chatActive = chatSessionOpen;
-				out.matchEnding = g_matchEndedSeen ||
-				                  IsCurrentGameResultDecided(g_activeGameNumber, g_recordedResultForGame);
+				out.matchEnding = (!postSetGraceOpen) &&
+				                  (g_matchEndedSeen ||
+				                   IsCurrentGameResultDecided(g_activeGameNumber, g_recordedResultForGame));
 				g_chatHasLinesOrActive.store(chatSessionOpen && (cv.active || !cv.recentLines.empty()), std::memory_order_release);
 				if (chatSessionOpen)
 				{
@@ -2743,8 +2851,8 @@ namespace Smash4Online
 				};
 				if (out.chatIsRoom && !out.roomSnapshot.code.empty())
 					mixStr("room:" + out.roomSnapshot.code);
-				else if (!activeMatchId.empty())
-					mixStr("match:" + activeMatchId);
+				else if (!chatContextMatchId.empty())
+					mixStr("match:" + chatContextMatchId);
 				else if (!out.chatCode.empty())
 					mixStr("code:" + out.chatCode);
 				else if (out.chatActive)
@@ -3127,6 +3235,7 @@ namespace Smash4Online
 			g_returningFromRoomMatch = false;
 			g_onlineCssSession = true;
 			ResetRoomRulesOverridesLocked();
+			g_postSetRankedChat.Clear();
 			g_roomMatchSeq = 0u;
 			g_roomLocalSessionWins.fill(0u);
 			g_roomLocalSessionWinNames.fill({});
@@ -3169,6 +3278,7 @@ namespace Smash4Online
 			g_returningFromRoomMatch = false;
 			g_onlineCssSession = true;
 			ResetRoomRulesOverridesLocked();
+			g_postSetRankedChat.Clear();
 			g_roomMatchSeq = 0u;
 			g_roomLocalSessionWins.fill(0u);
 			g_roomLocalSessionWinNames.fill({});
@@ -3218,6 +3328,10 @@ namespace Smash4Online
 		g_chatHasLinesOrActive.store(false, std::memory_order_release);
 		g_chatCacheDirty.store(true, std::memory_order_release);
 		ForGloryOnline::OnlineChatUi::SetForceOpen(false);
+		{
+			std::lock_guard lk(g_mtx);
+			g_postSetRankedChat.Clear();
+		}
 		if (BrawlOnlineCore::IsAvailable())
 		{
 			BrawlOnlineCore::ChatLeaveMatchGroup();
@@ -5032,6 +5146,10 @@ namespace Smash4Online
 					cemuLog_log(LogType::Force, "[Smash4Online] Returned to menus - leaving active {} room", BrandName());
 					RoomLeave();
 				}
+				else
+				{
+					ClearPostSetRankedChatAndLeave(/*leaveServerGroup=*/true);
+				}
 #if defined(ENABLE_4GLORY_PLUGIN)
 				if (IsForGloryMode())
 					ForGloryOnline::Extensions::SetModRulesetSuspendedForOnlineRoom(false);
@@ -5247,6 +5365,7 @@ namespace Smash4Online
 					{
 						std::lock_guard lk(g_mtx);
 						ClearMatchSessionHandoverStateLocked();
+						g_postSetRankedChat.Clear();
 						// CoreBackendIpc already created/joined the room on mm, so clear stale Searching
 						// lifecycle/search state structurally WITHOUT calling BrawlOnlineCore::CancelSearch().
 						ApplySearchStateClearForModeSwitchLocked(/*targetInRoomMode=*/true, BrawlOnlineCore::SearchMode::Teams);
@@ -5337,6 +5456,7 @@ namespace Smash4Online
 								g_pairedRematchState != PairedRematchState::Idle ||
 								g_charPickActive || g_directPeerConnected;
 							ClearMatchSessionHandoverStateLocked();
+							g_postSetRankedChat.Clear();
 							ApplySearchStateClearForModeSwitchLocked(/*targetInRoomMode=*/false, lmode);
 							g_onlineCssSession = true;
 							g_roomBarFocused = false;
@@ -5408,6 +5528,7 @@ namespace Smash4Online
 								BrawlOnlineCore::NotifyMatchSessionEnded();
 							}
 						}
+						ClearPostSetRankedChatAndLeave(/*leaveServerGroup=*/true);
 						BumpFilterSnapEpoch();
 						UpdateOnlineCssMsbtOverrides();
 						SaveOfflineRulesIfNeeded();
@@ -5502,6 +5623,8 @@ namespace Smash4Online
 
 			// Poll Online::Chat / QuickChat wire messages for toast banner.
 			{
+				std::string unusedGraceId;
+				(void)EvaluatePostSetRankedChatOpen(NowMonotonicMs(), unusedGraceId);
 				uint64_t pollSerial = g_lastChatSerial;
 				bool needInitialCache = false;
 				{
@@ -5700,6 +5823,7 @@ namespace Smash4Online
 					g_lastMatchResult = {};
 					g_activeHandover = ho;
 					g_hasActiveHandover = true;
+					g_postSetRankedChat.Clear();
 					g_pendingBo3NextGame = false;
 					g_pairedRematchState = PairedRematchState::Idle;
 					g_pairedRematchCount = 0u;
@@ -5816,6 +5940,7 @@ namespace Smash4Online
 #endif
 					BrawlOnlineCore::StageSetupEnd();
 					BrawlOnlineCore::NotifyMatchSessionEnded();
+					ClearPostSetRankedChatAndLeave(/*leaveServerGroup=*/true);
 					TransitionPhase(MatchLifecyclePhase::CssInteractive);
 					UpdateOnlineCssMsbtOverrides();
 					return;
@@ -6027,6 +6152,7 @@ namespace Smash4Online
 #endif
 						BrawlOnlineCore::StageSetupEnd();
 						BrawlOnlineCore::NotifyMatchSessionEnded();
+						ClearPostSetRankedChatAndLeave(/*leaveServerGroup=*/true);
 						TransitionPhase(MatchLifecyclePhase::CssInteractive);
 						UpdateOnlineCssMsbtOverrides();
 					}
@@ -6185,9 +6311,22 @@ namespace Smash4Online
 			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
 			Rollback::SetPreFrameZeroRollbackIsolationActive(false);
 			StopMatchDriveKeepAwake();
+			bool armPostSetRankedChat = false;
+			std::string endedRankedMatchId;
 			if (!bo3Next && !stayPaired)
 			{
 				std::lock_guard lk(g_mtx);
+				const bool wasRankedSet = g_activeSetup.rankedMode ||
+					(g_activeHandover.mode == BrawlOnlineCore::SearchMode::Ranked);
+				const bool gameResultDecided =
+					IsCurrentGameResultDecided(g_activeGameNumber, g_recordedResultForGame);
+				endedRankedMatchId = !g_activeHandover.matchId.empty()
+					? g_activeHandover.matchId
+					: g_activeMatchId;
+				armPostSetRankedChat = ShouldArmPostSetRankedChatGrace(
+					wasRankedSet, g_inRoomSessionMode, bo3Next, stayPaired,
+					/*wasAborted=*/false, /*wasDesyncAbort=*/false, gameResultDecided,
+					!endedRankedMatchId.empty());
 				if (detachedOnPeerDisc)
 				{
 					ClearMatchSessionHandoverStateLocked();
@@ -6197,6 +6336,10 @@ namespace Smash4Online
 					g_hasActiveHandover = false;
 					g_activeHandover = {};
 				}
+				if (armPostSetRankedChat)
+					(void)g_postSetRankedChat.Arm(endedRankedMatchId, NowMonotonicMs());
+				else
+					g_postSetRankedChat.Clear();
 				g_desyncTrack.ResetAll();
 				ForGloryOnline::TerminateDiagnostics::UpdateMatchId("", 0u);
 			}
@@ -6204,6 +6347,23 @@ namespace Smash4Online
 			{
 				BrawlOnlineCore::StageSetupEnd();
 				BrawlOnlineCore::NotifyMatchSessionEnded();
+				if (armPostSetRankedChat)
+				{
+					if (!BrawlOnlineCore::ChatBeginPostSetGrace(endedRankedMatchId, kPostSetRankedChatGraceSec))
+					{
+						std::lock_guard lk(g_mtx);
+						if (g_postSetRankedChat.matchId == endedRankedMatchId)
+							g_postSetRankedChat.Clear();
+					}
+					else
+					{
+						g_chatCacheDirty.store(true, std::memory_order_release);
+					}
+				}
+				else
+				{
+					BrawlOnlineCore::ChatLeaveMatchGroup();
+				}
 #if defined(ENABLE_4GLORY_PLUGIN)
 				if (IsForGloryMode())
 					ForGloryOnline::Extensions::ClearRankedSssSet();
@@ -7465,6 +7625,7 @@ namespace Smash4Online
 					BrawlOnlineCore::StageSetupEnd();
 					BrawlOnlineCore::NotifyMatchSessionEnded();
 				}
+				ClearPostSetRankedChatAndLeave(/*leaveServerGroup=*/true);
 #if defined(ENABLE_4GLORY_PLUGIN)
 				if (IsForGloryMode())
 					ForGloryOnline::Extensions::ClearRankedSssSet();
@@ -7500,6 +7661,7 @@ namespace Smash4Online
 		bool stayPairedNext = false;
 		bool clearHandover = false;
 		bool wasDesyncAbort = false;
+		bool wasAbortedRet = false;
 		{
 			std::lock_guard lk(g_mtx);
 			if (g_pendingReturnToCss)
@@ -7508,6 +7670,7 @@ namespace Smash4Online
 				doReturn = true;
 				wasDesyncAbort = g_desyncDetectedInGame;
 				const bool abortingNow = g_abortingToCss.load(std::memory_order_relaxed);
+				wasAbortedRet = abortingNow;
 				const bool stayOnAbort = abortingNow && ShouldStayPairedAfterMatch(
 					g_activeSetup.rankedMode, g_inRoomSessionMode,
 					g_activeHandover.mode, g_hasActiveHandover,
@@ -7558,6 +7721,9 @@ namespace Smash4Online
 			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
 			Rollback::SetPreFrameZeroRollbackIsolationActive(false);
 			StopMatchDriveKeepAwake();
+			bool keepPostSetRankedChat = false;
+			bool armPostSetRankedChatOnRet = false;
+			std::string endedRankedMatchIdRet;
 			{
 				std::lock_guard lk(g_mtx);
 				g_roomLocalReady = false;
@@ -7587,8 +7753,25 @@ namespace Smash4Online
 				else if (clearHandover)
 				{
 					const bool showDesyncNotice = wasDesyncAbort && !g_peerDisconnectedLatched;
+					const bool alreadyArmed = g_postSetRankedChat.active && !wasAbortedRet && !wasDesyncAbort;
+					const bool wasRankedSet = g_activeSetup.rankedMode ||
+						(g_activeHandover.mode == BrawlOnlineCore::SearchMode::Ranked);
+					const bool gameResultDecided =
+						IsCurrentGameResultDecided(g_activeGameNumber, g_recordedResultForGame);
+					endedRankedMatchIdRet = !g_activeHandover.matchId.empty()
+						? g_activeHandover.matchId
+						: g_activeMatchId;
+					armPostSetRankedChatOnRet = !alreadyArmed && ShouldArmPostSetRankedChatGrace(
+						wasRankedSet, g_inRoomSessionMode, bo3NextGame, stayPairedNext,
+						wasAbortedRet, wasDesyncAbort, gameResultDecided,
+						!endedRankedMatchIdRet.empty());
+					keepPostSetRankedChat = alreadyArmed || armPostSetRankedChatOnRet;
 					g_desyncTrack.ResetAll();
 					ClearMatchSessionHandoverStateLocked();
+					if (armPostSetRankedChatOnRet)
+						(void)g_postSetRankedChat.Arm(endedRankedMatchIdRet, NowMonotonicMs());
+					else if (!keepPostSetRankedChat)
+						g_postSetRankedChat.Clear();
 					if (showDesyncNotice)
 						SetTransientCssErrorLocked("Match ended due to desync", 5);
 				}
@@ -7610,6 +7793,23 @@ namespace Smash4Online
 			{
 				BrawlOnlineCore::StageSetupEnd();
 				BrawlOnlineCore::NotifyMatchSessionEnded();
+				if (armPostSetRankedChatOnRet)
+				{
+					if (!BrawlOnlineCore::ChatBeginPostSetGrace(endedRankedMatchIdRet, kPostSetRankedChatGraceSec))
+					{
+						std::lock_guard lk(g_mtx);
+						if (g_postSetRankedChat.matchId == endedRankedMatchIdRet)
+							g_postSetRankedChat.Clear();
+					}
+					else
+					{
+						g_chatCacheDirty.store(true, std::memory_order_release);
+					}
+				}
+				else if (!keepPostSetRankedChat)
+				{
+					BrawlOnlineCore::ChatLeaveMatchGroup();
+				}
 			}
 #if defined(ENABLE_4GLORY_PLUGIN)
 			if (!bo3NextGame && !stayPairedNext && clearHandover && IsForGloryMode())
@@ -7741,6 +7941,10 @@ namespace Smash4Online
 		}
 		g_chatCacheDirty.store(false, std::memory_order_release);
 		g_chatHasLinesOrActive.store(false, std::memory_order_release);
+		{
+			std::lock_guard lk(g_mtx);
+			g_postSetRankedChat.Clear();
+		}
 		g_quickChatOpenCached.store(false, std::memory_order_release);
 		g_launcherSeqInitialized = false;
 		g_lastLauncherJoinSeq = 0u;

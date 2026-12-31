@@ -618,6 +618,8 @@ void ChatClient::ResetForTesting(const std::filesystem::path& onlineDir, const s
 	m_lastMessageMs = 0;
 	m_rejoinDue = false;
 	m_rejoinSentAt.reset();
+	m_postSetGraceGroup.clear();
+	m_postSetGraceExpiresAt.reset();
 	m_hiddenLoaded = false;
 	m_hidden.clear();
 	m_hiddenStamp = {};
@@ -785,6 +787,8 @@ void ChatClient::WipeKeysLocked()
 
 void ChatClient::LeaveLocked()
 {
+	m_postSetGraceGroup.clear();
+	m_postSetGraceExpiresAt.reset();
 	if (m_kind == GroupKind::None)
 		return;
 	WipeKeysLocked();
@@ -799,6 +803,44 @@ void ChatClient::LeaveLocked()
 	m_rejoinDue = false;
 	m_rejoinSentAt.reset();
 	++m_serial;
+}
+
+void ChatClient::LeaveMatchGroupLocked()
+{
+	m_postSetGraceGroup.clear();
+	m_postSetGraceExpiresAt.reset();
+	if (m_kind != GroupKind::Match)
+		return;
+	picojson::object o;
+	o["type"] = picojson::value("chat-leave");
+	o["group"] = picojson::value(m_group);
+	QueueOutboxLocked(picojson::value(o).serialize());
+	LeaveLocked();
+}
+
+bool ChatClient::IsPostSetGraceExpiredLocked(Clock::time_point now) const noexcept
+{
+	if (!m_postSetGraceExpiresAt)
+		return false;
+	if (m_kind != GroupKind::Match || m_group != m_postSetGraceGroup)
+		return false;
+	return now >= *m_postSetGraceExpiresAt;
+}
+
+bool ChatClient::TickPostSetGraceLocked(Clock::time_point now)
+{
+	if (!m_postSetGraceExpiresAt)
+		return false;
+	if (m_kind != GroupKind::Match || m_group != m_postSetGraceGroup)
+	{
+		m_postSetGraceGroup.clear();
+		m_postSetGraceExpiresAt.reset();
+		return false;
+	}
+	if (now < *m_postSetGraceExpiresAt)
+		return false;
+	LeaveMatchGroupLocked();
+	return true;
 }
 
 void ChatClient::AwaitRejoinLocked()
@@ -1308,6 +1350,7 @@ done_on_server_msg:;
 std::vector<std::string> ChatClient::TakeOutboxAt(Clock::time_point now)
 {
 	std::lock_guard lk(m_mtx);
+	(void)TickPostSetGraceLocked(now);
 	if ((now - m_hiddenChecked) >= kIgnorePollInterval)
 	{
 		m_hiddenChecked = now;
@@ -1352,6 +1395,13 @@ void ChatClient::ExpireKeyResendTimerForTest()
 	std::lock_guard lk(m_mtx);
 	if (m_keySentAt)
 		*m_keySentAt = Clock::now() - kKeyResendInterval - std::chrono::seconds(1);
+}
+
+void ChatClient::ExpirePostSetGraceTimerForTest()
+{
+	std::lock_guard lk(m_mtx);
+	if (m_postSetGraceExpiresAt)
+		*m_postSetGraceExpiresAt = Clock::now() - std::chrono::seconds(1);
 }
 
 size_t ChatClient::DispatchOutboxBatch(const std::vector<std::string>& batch,
@@ -1410,19 +1460,82 @@ size_t ChatClient::FlushOutboxWithSenderForTest(std::function<bool(const std::st
 
 void ChatClient::OnConnectionLost()
 {
+	const auto now = Clock::now();
 	std::lock_guard lk(m_mtx);
 	m_streamReady = false;
 	WipeString(m_connToken);
 	m_outbox.clear();
 	m_outboxHeadFailCount = 0u;
+	if (IsPostSetGraceExpiredLocked(now))
+	{
+		LeaveLocked();
+		return;
+	}
 	if (m_kind != GroupKind::None)
 		AwaitRejoinLocked();
 }
 
 bool ChatClient::HasActiveGroup() const
 {
+	const auto now = Clock::now();
 	std::lock_guard lk(m_mtx);
-	return m_kind != GroupKind::None;
+	return m_kind != GroupKind::None && !IsPostSetGraceExpiredLocked(now);
+}
+
+bool ChatClient::HasActiveMatchGroup(std::string_view expectedGroupId) const
+{
+	const auto now = Clock::now();
+	std::lock_guard lk(m_mtx);
+	if (m_kind != GroupKind::Match || IsPostSetGraceExpiredLocked(now))
+		return false;
+	return expectedGroupId.empty() || m_group == expectedGroupId;
+}
+
+std::string ChatClient::ActiveGroupId() const
+{
+	const auto now = Clock::now();
+	std::lock_guard lk(m_mtx);
+	if (m_kind == GroupKind::None || IsPostSetGraceExpiredLocked(now))
+		return {};
+	return m_group;
+}
+
+bool ChatClient::BeginPostSetGrace(std::string_view matchId, std::chrono::seconds duration)
+{
+	if (matchId.empty() || duration.count() <= 0)
+		return false;
+	const auto now = Clock::now();
+	std::lock_guard lk(m_mtx);
+	if (m_kind != GroupKind::Match || m_group != matchId)
+		return false;
+	const auto deadline = now + duration;
+	if (m_postSetGraceExpiresAt && m_postSetGraceGroup == m_group)
+	{
+		if (deadline < *m_postSetGraceExpiresAt)
+			*m_postSetGraceExpiresAt = deadline;
+		return now < *m_postSetGraceExpiresAt;
+	}
+	m_postSetGraceGroup = m_group;
+	m_postSetGraceExpiresAt = deadline;
+	return true;
+}
+
+bool ChatClient::IsPostSetGraceActive(std::string_view expectedMatchId) const
+{
+	const auto now = Clock::now();
+	std::lock_guard lk(m_mtx);
+	if (!m_postSetGraceExpiresAt || m_kind != GroupKind::Match || m_group != m_postSetGraceGroup)
+		return false;
+	if (now >= *m_postSetGraceExpiresAt)
+		return false;
+	return expectedMatchId.empty() || m_group == expectedMatchId;
+}
+
+bool ChatClient::TickPostSetGrace()
+{
+	const auto now = Clock::now();
+	std::lock_guard lk(m_mtx);
+	return TickPostSetGraceLocked(now);
 }
 
 ChatClient::SendResult ChatClient::Send(const std::string& text)
@@ -1432,6 +1545,7 @@ ChatClient::SendResult ChatClient::Send(const std::string& text)
 		return SendResult::Empty;
 	const auto now = Clock::now();
 	std::lock_guard lk(m_mtx);
+	(void)TickPostSetGraceLocked(now);
 	if (m_kind == GroupKind::None || !m_identity)
 		return SendResult::NoGroup;
 	if (!AnyReaderLocked())
@@ -1470,13 +1584,7 @@ void ChatClient::AddNotice(std::string_view text)
 void ChatClient::LeaveMatchGroup()
 {
 	std::lock_guard lk(m_mtx);
-	if (m_kind != GroupKind::Match)
-		return;
-	picojson::object o;
-	o["type"] = picojson::value("chat-leave");
-	o["group"] = picojson::value(m_group);
-	QueueOutboxLocked(picojson::value(o).serialize());
-	LeaveLocked();
+	LeaveMatchGroupLocked();
 }
 
 void ChatClient::SetHidden(const std::string& uid, bool hidden)
@@ -1576,7 +1684,9 @@ bool ChatClient::Report(const std::string& uid, const std::string& reason)
 
 BrawlOnlineCore::ChatViewSnapshot ChatClient::GetView(uint64_t knownSerial, bool& changedOut)
 {
+	const auto now = Clock::now();
 	std::lock_guard lk(m_mtx);
+	(void)TickPostSetGraceLocked(now);
 	LoadHiddenLocked();
 	changedOut = (m_serial != knownSerial);
 	BrawlOnlineCore::ChatViewSnapshot snap{};
@@ -1840,10 +1950,13 @@ void ChatClient::OutboxThreadMain()
 			});
 			if (m_stopRequested.load(std::memory_order_acquire))
 				break;
+			if (!m_streamReady || m_connToken.empty())
+			{
+				(void)TickPostSetGraceLocked(Clock::now());
+				continue;
+			}
 			baseUrl = m_baseUrl;
 			token = m_connToken;
-			if (!m_streamReady || token.empty())
-				continue;
 		}
 
 		batch = TakeOutbox();

@@ -4158,6 +4158,12 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_hasStoredAssignment = false;
 		Detail::g_hasStoredHandoverPlan = false;
 		Detail::g_handoverConsumed = false;
+		// Immediately leave any prior post-set match E2EE chat group before entering queue so
+		// messages from a previous opponent can never leak across searches or matches.
+		ForGloryOnline::GlobalChatClient().LeaveMatchGroup();
+		Detail::g_chatLines.clear();
+		Detail::g_chatLastMessageMs = 0u;
+		++Detail::g_chatSerial;
 
 		if (Detail::g_mmClient.state() != smash4_online::MatchmakingState::kIdle)
 			Detail::g_mmClient.reset();
