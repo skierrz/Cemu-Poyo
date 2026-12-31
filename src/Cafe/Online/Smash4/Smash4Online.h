@@ -501,7 +501,17 @@ namespace Smash4Online
 		p.customSpecials = { 0u, 0u, 0u, 0u };
 	}
 
-	// Unconditional START/B cancel predicate while State::Searching (works even with 0 QueueAcks).
+	// Bounded PlayIn cross-mod switch timeout (20s): prevents permanent softlock if launcher refuses/fails switchTo.
+	inline constexpr uint64_t kPlayInSwitchTimeoutMs = 20000ull;
+
+	inline constexpr bool ShouldTimeoutPlayInSwitch(MatchLifecyclePhase phase,
+	                                                uint64_t elapsedMs,
+	                                                uint64_t timeoutMs = kPlayInSwitchTimeoutMs) noexcept
+	{
+		return phase == MatchLifecyclePhase::PlayInSwitching && elapsedMs >= timeoutMs;
+	}
+
+	// Unconditional START/B cancel predicate while State::Searching or State::PlayInSwitching (works even with 0 QueueAcks).
 	inline constexpr bool CanCancelSearchingByButton(MatchLifecyclePhase phase,
 	                                                 bool inRoom,
 	                                                 bool pairedRematchLocked,
@@ -510,7 +520,9 @@ namespace Smash4Online
 	                                                 bool hasQueueAck) noexcept
 	{
 		(void)hasQueueAck;
-		if (inRoom || pairedRematchLocked || phase != MatchLifecyclePhase::Searching)
+		if (inRoom || pairedRematchLocked)
+			return false;
+		if (phase != MatchLifecyclePhase::Searching && phase != MatchLifecyclePhase::PlayInSwitching)
 			return false;
 		return startEdgePress || bShortRelease;
 	}

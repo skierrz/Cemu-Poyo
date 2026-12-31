@@ -3102,19 +3102,24 @@ namespace
 
 		const float headSz = std::clamp(v.bigSz * 0.88f, 18.0f, 52.0f);
 		const float subSz = std::clamp(v.smallSz * 0.96f, 13.0f, 34.0f);
+		const float hintSz = std::clamp(v.smallSz * 0.82f, 12.0f, 26.0f);
+		const char* const cancelHint = "Press B or START to cancel";
 		ImFont* const headFont = v.pickFolk(headSz);
 		ImFont* const subFont = v.pickGothic(subSz);
+		ImFont* const hintFont = v.pickGothic(hintSz);
 		const ImVec2 hSz = headFont->CalcTextSizeA(headSz, FLT_MAX, 0.0f, headline.c_str());
 		const ImVec2 sSz = subline.empty()
 			? ImVec2(0.0f, 0.0f)
 			: subFont->CalcTextSizeA(subSz, FLT_MAX, 0.0f, subline.c_str());
+		const ImVec2 cSz = hintFont->CalcTextSizeA(hintSz, FLT_MAX, 0.0f, cancelHint);
 
 		const float padX = std::round(36.0f * v.sc);
 		const float padY = std::round(24.0f * v.sc);
 		const float gapY = subline.empty() ? 0.0f : std::round(10.0f * v.sc);
-		const float maxW = std::min(v.gw * 0.86f, std::max(hSz.x, sSz.x) + padX * 2.0f);
+		const float hintGapY = std::round(14.0f * v.sc);
+		const float maxW = std::min(v.gw * 0.86f, std::max({ hSz.x, sSz.x, cSz.x }) + padX * 2.0f);
 		const float boxW = std::round(std::max(380.0f * v.sc, maxW));
-		const float boxH = std::round(hSz.y + gapY + sSz.y + padY * 2.0f);
+		const float boxH = std::round(hSz.y + gapY + sSz.y + hintGapY + cSz.y + padY * 2.0f);
 		const float bx0 = std::round(v.px(0.50f) - boxW * 0.5f);
 		const float by0 = std::round(v.py(0.50f) - boxH * 0.5f);
 		const float bx1 = bx0 + boxW;
@@ -3135,12 +3140,17 @@ namespace
 		const float hx = std::round(bx0 + (boxW - hSz.x) * 0.5f);
 		const float hy = std::round(by0 + padY);
 		AddShadowText(v.dl, headFont, headSz, ImVec2(hx, hy), IM_COL32(248, 250, 255, 255), headline.c_str(), nullptr, 240);
+		float nextY = hy + hSz.y;
 		if (!subline.empty())
 		{
 			const float sx = std::round(bx0 + (boxW - sSz.x) * 0.5f);
-			const float sy = std::round(hy + hSz.y + gapY);
+			const float sy = std::round(nextY + gapY);
 			AddShadowText(v.dl, subFont, subSz, ImVec2(sx, sy), IM_COL32(198, 208, 224, 245), subline.c_str(), nullptr, 210);
+			nextY = sy + sSz.y;
 		}
+		const float cx = std::round(bx0 + (boxW - cSz.x) * 0.5f);
+		const float cy = std::round(nextY + hintGapY);
+		AddShadowText(v.dl, hintFont, hintSz, ImVec2(cx, cy), IM_COL32(154, 166, 184, 220), cancelHint, nullptr, 190);
 	}
 
 	void RenderBootJoinCurtain(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)

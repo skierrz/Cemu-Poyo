@@ -740,6 +740,7 @@ namespace Smash4Online::Detail
 	extern bool g_pendingOnlineMenuIntent;
 	extern bool g_pendingDirectPromptOnCss;
 	extern std::chrono::steady_clock::time_point g_searchStartedAt;
+	extern std::atomic<uint64_t> g_playInSwitchEnteredMs;
 	extern CodePromptKind g_codePrompt;
 
 	// Arms per-channel release draining across all VPAD/KPAD/GC channels BEFORE clearing

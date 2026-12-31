@@ -1982,6 +1982,25 @@ namespace Smash4Online
 				return false;
 			};
 
+			// ---- PRIORITY 3b: PlayInSwitching full-screen curtain (B or START cancels cleanly) ----
+			if (curState == State::PlayInSwitching)
+			{
+				if (newFrame && CanCancelSearchingByButton(
+						GetMatchLifecyclePhase(),
+						inRoom,
+						false,
+						(edgePress & kBtnPlus) != 0u,
+						(edgePress & kBtnB) != 0u,
+						true))
+				{
+					st.practiceBlockCssStart = true;
+					g_pendingCssSfx.store(2u, std::memory_order_release);
+					CancelMatchmaking();
+				}
+				zeroAll();
+				return true;
+			}
+
 			// ---- PRIORITY 4: Locked / Searching State on Online CSS ----
 			if (onCss && locked)
 			{

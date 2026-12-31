@@ -25999,8 +25999,54 @@ int main()
 				BFG_CHECK(swObj.at("opponentTag").get<std::string>() == "RIVAL#7");
 			}
 
-			// 4. CSS "Only this mod" toggle persists onlyThis=true and suppresses alt_manifests.
+			// 4. P1-1: CancelSearch() while in PlayInSwitching MUST emit MmMsgType::kQueueCancel on wire
+			//    and clear switchTo from game-status.json; CanCancelSearchingByButton & ShouldTimeoutPlayInSwitch
+			//    must allow B/START cancel escape and bounded timeout recovery!
+			BFG_CHECK(Smash4Online::CanCancelSearchingByButton(
+				Smash4Online::MatchLifecyclePhase::PlayInSwitching, false, false, true, false, true));
+			BFG_CHECK(Smash4Online::CanCancelSearchingByButton(
+				Smash4Online::MatchLifecyclePhase::PlayInSwitching, false, false, false, true, false));
+			BFG_CHECK(!Smash4Online::CanCancelSearchingByButton(
+				Smash4Online::MatchLifecyclePhase::PlayInSwitching, false, false, false, false, true));
+			BFG_CHECK(!Smash4Online::ShouldTimeoutPlayInSwitch(
+				Smash4Online::MatchLifecyclePhase::PlayInSwitching, Smash4Online::kPlayInSwitchTimeoutMs - 1ull));
+			BFG_CHECK(Smash4Online::ShouldTimeoutPlayInSwitch(
+				Smash4Online::MatchLifecyclePhase::PlayInSwitching, Smash4Online::kPlayInSwitchTimeoutMs));
+			BFG_CHECK(!Smash4Online::ShouldTimeoutPlayInSwitch(
+				Smash4Online::MatchLifecyclePhase::Searching, Smash4Online::kPlayInSwitchTimeoutMs + 5000ull));
+
 			ForGloryOnline::CoreBackend::CancelSearch();
+			{
+				bool sawQueueCancel = false;
+				const auto cancelDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+				while (std::chrono::steady_clock::now() < cancelDeadline && !sawQueueCancel)
+				{
+					uint8_t buf[2048]{};
+					sockaddr_in from{};
+					wiiunet::udp::SockLen flen = sizeof(from);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+						reinterpret_cast<sockaddr*>(&from), &flen);
+					if (n > 0)
+					{
+						smash4_online::MmPacket pkt{};
+						if (smash4_online::decode_mm_packet(buf, static_cast<size_t>(n), pkt) &&
+						    pkt.type == smash4_online::MmMsgType::kQueueCancel)
+						{
+							sawQueueCancel = true;
+						}
+					}
+					else
+					{
+						std::this_thread::sleep_for(std::chrono::milliseconds(10));
+					}
+				}
+				BFG_CHECK(sawQueueCancel);
+				const auto afterCancel = ForGloryOnline::CoreBackend::GetSearchStatus();
+				BFG_CHECK(afterCancel.state == BrawlOnlineCore::SearchState::Idle);
+				BFG_CHECK(!afterCancel.playIn.has_value());
+			}
+
+			// 4b. CSS "Only this mod" toggle persists onlyThis=true and suppresses alt_manifests.
 			BFG_CHECK(ForGloryOnline::CoreBackend::SetMultiModSearchOnlyThis(true));
 			BFG_CHECK(ForGloryOnline::CoreBackend::StartSearch(BrawlOnlineCore::SearchMode::Unranked));
 			smash4_online::MmPacket onlyThisPkt{};

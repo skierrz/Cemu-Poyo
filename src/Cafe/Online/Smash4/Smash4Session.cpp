@@ -1842,7 +1842,9 @@ namespace Smash4Online
 			g_pairedCssLocalReady = false;
 			g_onlineCssTransientError.clear();
 		}
-		if (GetMatchLifecyclePhase() == MatchLifecyclePhase::Searching)
+		g_playInSwitchEnteredMs.store(0ull, std::memory_order_release);
+		const MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
+		if (curPhase == MatchLifecyclePhase::Searching || curPhase == MatchLifecyclePhase::PlayInSwitching)
 			TransitionPhase(Rollback::HasBaseSnapshot() ? MatchLifecyclePhase::CssInteractive : MatchLifecyclePhase::Booting);
 		BumpFilterSnapEpoch();
 		UpdateOnlineCssMsbtOverrides();
@@ -6310,6 +6312,7 @@ namespace Smash4Online
 			{
 				g_practiceQueueAck.awaiting.store(false, std::memory_order_release);
 				g_pendingEnterPractice.store(false, std::memory_order_release);
+				g_playInSwitchEnteredMs.store(SteadyNowMs(), std::memory_order_release);
 				TransitionPhase(MatchLifecyclePhase::PlayInSwitching, ExitDisposition::None);
 				g_pendingCssSfx.store(1u, std::memory_order_release);
 				BumpFilterSnapEpoch();
@@ -6319,6 +6322,27 @@ namespace Smash4Online
 					playInSt.playIn->modName,
 					playInSt.playIn->mode,
 					playInSt.playIn->opponentTag);
+			}
+		}
+		else if (curState == State::PlayInSwitching)
+		{
+			const uint64_t nowMs = SteadyNowMs();
+			const uint64_t enteredMs = g_playInSwitchEnteredMs.load(std::memory_order_acquire);
+			const uint64_t elapsedMs = (enteredMs > 0ull && nowMs >= enteredMs) ? (nowMs - enteredMs) : 0ull;
+			bool coreNoLongerSwitching = false;
+			if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+			{
+				const auto playInSt = BrawlOnlineCore::GetSearchStatus();
+				coreNoLongerSwitching = (playInSt.state != BrawlOnlineCore::SearchState::PlayInSwitching);
+			}
+			if (ShouldTimeoutPlayInSwitch(GetMatchLifecyclePhase(), elapsedMs) || coreNoLongerSwitching)
+			{
+				cemuLog_log(LogType::Force,
+					"[Smash4Online] PlayInSwitching recovery -> cancelling back to LocalCssIdle (elapsedMs={}, coreCleared={})",
+					elapsedMs, coreNoLongerSwitching ? 1 : 0);
+				g_pendingCssSfx.store(2u, std::memory_order_release);
+				CancelMatchmaking();
+				curState = GetState();
 			}
 		}
 

@@ -556,6 +556,7 @@ namespace Smash4Online::Detail
 	bool g_pendingOnlineMenuIntent = false;
 	bool g_pendingDirectPromptOnCss = false;
 	std::chrono::steady_clock::time_point g_searchStartedAt{};
+	std::atomic<uint64_t> g_playInSwitchEnteredMs{ 0ull };
 	CodePromptKind g_codePrompt = CodePromptKind::None;
 	std::string g_codePromptError;
 	std::string g_quickChatBanner;
