@@ -828,6 +828,7 @@ namespace coreinit
 				else
 					std::this_thread::sleep_for(std::chrono::milliseconds(10));
 			}
+			IPC_MarkExcludedAudioCallbackDelivered(memory_getVirtualOffsetFromPointer(fsCmdBlockBody));
 		}
 		else
 		{
@@ -844,26 +845,42 @@ namespace coreinit
 		ppcDefineParamU32(iosResult, 0);
 		ppcDefineParamPtr(cmd, FSCmdBlockBody, 1);
 
-		FSA_RESULT fsaStatus = _FSIosErrorToFSAStatus((IOS_ERROR)iosResult);
-
-		cmd->statusCode = _swapEndianU32(FSA_CMD_STATUS_CODE_D900A26);
-		cmd->lastFSAStatus = fsaStatus;
-
-		// translate error code to FSStatus
-		FS_RESULT fsStatus = _FSAStatusToFSStatus(fsaStatus);
-
-		// On actual hardware this delegates the processing to the AppIO threads, but for now we just run it directly from the IPC thread
-		FSClientBody_t* client = cmd->fsClientBody;
-		FSCmdQueue& cmdQueue = client->fsCmdQueue;
-		FSLockMutex();
-		cmdQueue.numCommandsInFlight -= 1;
-		cmdQueue.queueFlags = cmdQueue.queueFlags & ~FSCmdQueue::QUEUE_FLAG::IS_FULL;
-		FSUnlockMutex();
-
-		if (cmd->cmdFinishFuncMPTR)
+		const auto cbAction = ResolveFsaResponseCallbackAction(_swapEndianU32(cmd->statusCode));
+		if (cbAction == FsaResponseCallbackAction::SkipAlreadyDone)
 		{
-			if (cmd->cmdFinishFuncMPTR != FS_CB_PLACEHOLDER_FINISHCMD)
-				PPCCoreCallback(MEMPTR<void>(cmd->cmdFinishFuncMPTR), cmd, fsStatus);
+			osLib_returnFromFunction(hCPU, 0);
+			return;
+		}
+
+		FSClientBody_t* client = cmd->fsClientBody;
+		FS_RESULT fsStatus = FS_RESULT::SUCCESS;
+		if (cbAction == FsaResponseCallbackAction::RunFull)
+		{
+			FSA_RESULT fsaStatus = _FSIosErrorToFSAStatus((IOS_ERROR)iosResult);
+
+			cmd->statusCode = _swapEndianU32(FSA_CMD_STATUS_CODE_D900A26);
+			cmd->lastFSAStatus = fsaStatus;
+
+			// translate error code to FSStatus
+			fsStatus = _FSAStatusToFSStatus(fsaStatus);
+
+			// On actual hardware this delegates the processing to the AppIO threads, but for now we just run it directly from the IPC thread
+			FSCmdQueue& cmdQueue = client->fsCmdQueue;
+			FSLockMutex();
+			if (cmdQueue.numCommandsInFlight > 0)
+				cmdQueue.numCommandsInFlight -= 1;
+			cmdQueue.queueFlags = cmdQueue.queueFlags & ~FSCmdQueue::QUEUE_FLAG::IS_FULL;
+			FSUnlockMutex();
+
+			if (cmd->cmdFinishFuncMPTR)
+			{
+				if (cmd->cmdFinishFuncMPTR != FS_CB_PLACEHOLDER_FINISHCMD)
+					PPCCoreCallback(MEMPTR<void>(cmd->cmdFinishFuncMPTR), cmd, fsStatus);
+			}
+		}
+		else
+		{
+			fsStatus = _FSAStatusToFSStatus(cmd->lastFSAStatus);
 		}
 
 		__FSCmdSubmitResult(cmd, fsStatus);

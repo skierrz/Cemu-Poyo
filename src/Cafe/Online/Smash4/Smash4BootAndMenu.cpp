@@ -92,6 +92,11 @@ namespace Smash4Online::Detail
 				g_currentScene = "MenuButtonSequenceScene";
 			}
 		}
+		if (menuBtnSeq >= 0x10000000u &&
+		    g_sceneReplaceFadeState.restoreMenuBgmOnCssPush.load(std::memory_order_acquire))
+		{
+			EnsureMenuBgmRestoredIfNeeded(ctx);
+		}
 		// After MenuButtonSequenceScene::switchView(kMenuViewIdOnlineWifi) finishes its async
 		// load (state 0x029AD518 -> 0x029AD050 commits +0x90=2, +0x94=-1 and restores update
 		// handler 0x029AD320), run retail FadeInFast (0x03023ACC) to match openView (0x029ACE38)

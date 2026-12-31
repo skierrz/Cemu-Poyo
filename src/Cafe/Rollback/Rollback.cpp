@@ -1,5 +1,6 @@
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/BrawlOnlineBridge.h"
+#include "Cafe/Rollback/ReplayKeyframeRing.h"
 #include "Cafe/Rollback/RollbackCow.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
 #include "Cafe/Rollback/RollbackHarness.h"
@@ -563,526 +564,26 @@ namespace Rollback
 		uint64_t g_replayMaxSavedFrame = 0;
 		bool g_replayHaveSaved = false;
 
-		// Bounded in-memory replay keyframe ring (512 MiB cap, 300f = 5s interval,
-		// background ZSTD-level-1 XOR-delta compression + oldest-even thinning).
-		class ReplayKeyframeRing
+		uint64_t FrameSnapshotApproxBytes(const FrameSnapshot& hle) noexcept
 		{
-		public:
-			static constexpr uint64_t kMaxBytes = 512ULL * 1024ULL * 1024ULL;
-			static constexpr uint64_t kBackpressureWatermarkBytes = (kMaxBytes * 3u) / 4u;
-			static constexpr size_t kMaxPendingJobs = 2u;
-			static constexpr int32_t kIntervalFrames = 300;
-			static constexpr size_t kPageSize = CowTracker::kPageSize;
-			static constexpr size_t kDeltaEntryBytes = sizeof(uint32_t) + kPageSize;
+			return hle.alarmsBlob.capacity() +
+			       hle.gx2Blob.capacity() +
+			       hle.audioBlob.capacity() +
+			       hle.vpadBlob.capacity() +
+			       hle.padscoreBlob.capacity() +
+			       hle.hidBlob.capacity() +
+			       hle.hpadBlob.capacity() +
+			       hle.latteTimingBlob.capacity() +
+			       hle.tclBlob.capacity() +
+			       coreinit::Rollback_GetThreadsSnapshotBytes(hle.threadsSnap);
+		}
 
-			struct Key
-			{
-				int32_t frame = 0;
-				bool isBase = false;
-				bool ready = false;
-				FrameSnapshot hle{};
+		void LogReplayKeyframeError(const char* msg)
+		{
+			cemuLog_log(LogType::Force, "{}", msg ? msg : "[Smash4Replay] Keyframe error");
+		}
 
-				// Base keyframe (frame 0): sparse non-zero 4 KiB pages.
-				std::vector<uint32_t> basePageIndices;
-				std::vector<uint8_t> baseData;
-				std::vector<int32_t> pageToSlot;
-
-				// Delta keyframe (frame > 0): {uint32_t pageIdx, uint8_t xorBytes[4096]} entries.
-				std::vector<uint8_t> rawDelta;
-				std::vector<uint8_t> packedDelta;
-				uint32_t rawDeltaBytes = 0u;
-				uint32_t deltaPageCount = 0u;
-
-				uint64_t ApproxBytes() const noexcept
-				{
-					uint64_t n = basePageIndices.capacity() * sizeof(uint32_t) +
-						baseData.capacity() +
-						pageToSlot.capacity() * sizeof(int32_t) +
-						rawDelta.capacity() +
-						packedDelta.capacity() +
-						hle.alarmsBlob.capacity() +
-						hle.gx2Blob.capacity() +
-						hle.audioBlob.capacity() +
-						hle.vpadBlob.capacity() +
-						hle.padscoreBlob.capacity() +
-						hle.hidBlob.capacity() +
-						hle.hpadBlob.capacity() +
-						hle.latteTimingBlob.capacity() +
-						hle.tclBlob.capacity() +
-						coreinit::Rollback_GetThreadsSnapshotBytes(hle.threadsSnap);
-					return n;
-				}
-			};
-
-			~ReplayKeyframeRing() { Shutdown(); }
-
-			void Reset(std::vector<WritableSpan> spans, std::function<void(int32_t)> onEvict = {})
-			{
-				Shutdown();
-				std::lock_guard lk(m_mtx);
-				m_quit = false;
-				m_spans = std::move(spans);
-				m_onEvict = std::move(onEvict);
-				m_keys.clear();
-				m_base.reset();
-				m_jobs.clear();
-			}
-
-			void Clear()
-			{
-				std::lock_guard lk(m_mtx);
-				m_keys.clear();
-				m_base.reset();
-				m_jobs.clear();
-			}
-
-			void Shutdown()
-			{
-				{
-					std::lock_guard lk(m_mtx);
-					m_quit = true;
-					m_jobs.clear();
-				}
-				m_cv.notify_all();
-				m_doneCv.notify_all();
-				if (m_worker.joinable())
-					m_worker.join();
-				std::lock_guard lk(m_mtx);
-				m_keys.clear();
-				m_base.reset();
-				m_spans.clear();
-				m_onEvict = {};
-			}
-
-			bool Has(int32_t frame) const
-			{
-				std::lock_guard lk(m_mtx);
-				return m_keys.count(frame) != 0;
-			}
-
-			size_t Count() const
-			{
-				std::lock_guard lk(m_mtx);
-				return m_keys.size();
-			}
-
-			uint64_t Bytes() const
-			{
-				std::lock_guard lk(m_mtx);
-				return ComputeBytesLocked();
-			}
-
-			int32_t NearestAtOrBefore(int32_t frame) const
-			{
-				std::lock_guard lk(m_mtx);
-				if (m_keys.empty())
-					return 0;
-				auto it = m_keys.upper_bound(frame);
-				if (it == m_keys.begin())
-					return m_keys.begin()->first;
-				--it;
-				return it->first;
-			}
-
-			bool IsOverBackpressureBudget() const
-			{
-				std::lock_guard lk(m_mtx);
-				return m_jobs.size() >= kMaxPendingJobs ||
-					(!m_jobs.empty() && ComputeBytesLocked() >= kBackpressureWatermarkBytes);
-			}
-
-			bool Capture(int32_t frame, uint8_t* memBase, FrameSnapshot&& hle)
-			{
-				if (!memBase)
-					return false;
-				std::vector<WritableSpan> spansCopy;
-				std::shared_ptr<Key> baseCopy;
-				{
-					std::unique_lock lk(m_mtx);
-					if (m_spans.empty() || m_keys.count(frame))
-						return false;
-					// Backpressure: wait for pending ZSTD-1 worker jobs before allocating another
-					// uncompressed rawDelta so fast-forward / 4x playback cannot bypass the 512 MiB cap.
-					if (m_base && (m_jobs.size() >= kMaxPendingJobs ||
-					               (!m_jobs.empty() && ComputeBytesLocked() >= kBackpressureWatermarkBytes)))
-					{
-						m_doneCv.wait(lk, [this] {
-							return m_quit ||
-								(m_jobs.size() < kMaxPendingJobs &&
-								 (m_jobs.empty() || ComputeBytesLocked() < kBackpressureWatermarkBytes));
-						});
-						if (m_quit || m_spans.empty() || m_keys.count(frame))
-							return false;
-					}
-					spansCopy = m_spans;
-					baseCopy = m_base;
-				}
-
-				auto key = std::make_shared<Key>();
-				key->frame = frame;
-				key->hle = std::move(hle);
-
-				if (!baseCopy)
-				{
-					key->isBase = true;
-					key->pageToSlot.assign(CowTracker::kTotalPages, -1);
-					for (const auto& sp : spansCopy)
-					{
-						const uint32_t firstPg = sp.base >> 12;
-						const uint32_t count = sp.size >> 12;
-						for (uint32_t k = 0; k < count; ++k)
-						{
-							const uint32_t pg = firstPg + k;
-							if (pg >= CowTracker::kTotalPages)
-								continue;
-							const uint8_t* p = memBase + (static_cast<size_t>(pg) << 12);
-							if (IsPageZero(p))
-								continue;
-							const int32_t slot = static_cast<int32_t>(key->basePageIndices.size());
-							key->pageToSlot[pg] = slot;
-							key->basePageIndices.push_back(pg);
-							const size_t prevSz = key->baseData.size();
-							key->baseData.resize(prevSz + kPageSize);
-							std::memcpy(key->baseData.data() + prevSz, p, kPageSize);
-						}
-					}
-					key->ready = true;
-					std::lock_guard lk(m_mtx);
-					m_base = key;
-					m_keys[frame] = key;
-					return true;
-				}
-
-				// Delta keyframe against Frame 0 base image.
-				key->isBase = false;
-				std::array<uint8_t, kPageSize> xorBuf{};
-				for (const auto& sp : spansCopy)
-				{
-					const uint32_t firstPg = sp.base >> 12;
-					const uint32_t count = sp.size >> 12;
-					for (uint32_t k = 0; k < count; ++k)
-					{
-						const uint32_t pg = firstPg + k;
-						if (pg >= CowTracker::kTotalPages)
-							continue;
-						const uint8_t* live = memBase + (static_cast<size_t>(pg) << 12);
-						const int32_t baseSlot = baseCopy->pageToSlot[pg];
-						if (baseSlot >= 0)
-						{
-							const uint8_t* bp = baseCopy->baseData.data() + static_cast<size_t>(baseSlot) * kPageSize;
-							if (std::memcmp(live, bp, kPageSize) == 0)
-								continue;
-							XorPage64(xorBuf.data(), live, bp);
-						}
-						else
-						{
-							if (IsPageZero(live))
-								continue;
-							std::memcpy(xorBuf.data(), live, kPageSize);
-						}
-						const size_t off = key->rawDelta.size();
-						key->rawDelta.resize(off + kDeltaEntryBytes);
-						std::memcpy(key->rawDelta.data() + off, &pg, sizeof(uint32_t));
-						std::memcpy(key->rawDelta.data() + off + sizeof(uint32_t), xorBuf.data(), kPageSize);
-						++key->deltaPageCount;
-					}
-				}
-				key->rawDeltaBytes = static_cast<uint32_t>(key->rawDelta.size());
-
-				// If adding uncompressed rawDelta would exceed the hard 512 MiB budget,
-				// drain pending worker jobs, trim ready keyframes, and compress synchronously if needed.
-				bool needSyncCompress = false;
-				std::vector<int32_t> preEvicted;
-				{
-					std::unique_lock lk(m_mtx);
-					if (m_quit || m_base != baseCopy)
-						return false;
-					if (!key->rawDelta.empty() && (ComputeBytesLocked() + key->ApproxBytes()) > kMaxBytes)
-					{
-						TrimLocked(preEvicted);
-						if (!m_jobs.empty() && (ComputeBytesLocked() + key->ApproxBytes()) > kMaxBytes)
-						{
-							m_doneCv.wait(lk, [this] { return m_quit || m_jobs.empty(); });
-							if (m_quit || m_base != baseCopy)
-								return false;
-							TrimLocked(preEvicted);
-						}
-						if ((ComputeBytesLocked() + key->ApproxBytes()) > kMaxBytes)
-							needSyncCompress = true;
-					}
-				}
-				NotifyEvicted(preEvicted);
-
-				if (needSyncCompress && !key->rawDelta.empty())
-				{
-					const size_t bound = ZSTD_compressBound(key->rawDelta.size());
-					std::vector<uint8_t> tmp(bound);
-					const size_t zsz = ZSTD_compress(tmp.data(), tmp.size(), key->rawDelta.data(), key->rawDelta.size(), 1);
-					if (!ZSTD_isError(zsz) && zsz < key->rawDelta.size())
-					{
-						std::vector<uint8_t> exact(tmp.begin(), tmp.begin() + static_cast<ptrdiff_t>(zsz));
-						std::vector<uint8_t>().swap(tmp);
-						key->packedDelta = std::move(exact);
-						std::vector<uint8_t>().swap(key->rawDelta);
-					}
-					key->ready = true;
-				}
-
-				std::vector<int32_t> evicted;
-				bool stored = false;
-				{
-					std::lock_guard lk(m_mtx);
-					if (m_quit || m_base != baseCopy)
-						return false;
-					// Respect hard 512 MiB cap strictly: never keep a new non-base keyframe that overflows even after trimming.
-					if (ComputeBytesLocked() + key->ApproxBytes() > kMaxBytes)
-						TrimLocked(evicted);
-					if (!key->ready || (ComputeBytesLocked() + key->ApproxBytes() <= kMaxBytes))
-					{
-						m_keys[frame] = key;
-						if (key->ready || key->rawDelta.empty())
-						{
-							key->ready = true;
-						}
-						else
-						{
-							m_jobs.push_back(key);
-							if (!m_worker.joinable())
-								m_worker = std::thread([this] { WorkerLoop(); });
-							m_cv.notify_one();
-						}
-						TrimLocked(evicted);
-						stored = true;
-					}
-				}
-				NotifyEvicted(evicted);
-				return stored;
-			}
-
-			bool Restore(int32_t frame, uint8_t* memBase, FrameSnapshot& outHle)
-			{
-				if (!memBase)
-					return false;
-				std::shared_ptr<Key> key;
-				std::shared_ptr<Key> base;
-				std::vector<WritableSpan> spansCopy;
-				{
-					std::unique_lock lk(m_mtx);
-					auto it = m_keys.find(frame);
-					if (it == m_keys.end() || !m_base)
-						return false;
-					key = it->second;
-					base = m_base;
-					spansCopy = m_spans;
-					m_doneCv.wait(lk, [&] { return m_quit || key->ready || m_keys.count(frame) == 0; });
-					if (m_quit || !key->ready)
-						return false;
-				}
-
-				// Decode sparse delta map if non-base keyframe.
-				std::vector<uint8_t> deltaRaw;
-				const uint8_t* deltaPtr = nullptr;
-				size_t deltaBytes = 0;
-				if (!key->isBase && key->rawDeltaBytes > 0u)
-				{
-					if (!key->packedDelta.empty())
-					{
-						deltaRaw.resize(key->rawDeltaBytes);
-						const size_t dec = ZSTD_decompress(
-							deltaRaw.data(), deltaRaw.size(),
-							key->packedDelta.data(), key->packedDelta.size());
-						if (ZSTD_isError(dec) || dec != deltaRaw.size())
-						{
-							cemuLog_log(LogType::Force, "[Smash4Replay] Keyframe {} ZSTD decompress failed", frame);
-							return false;
-						}
-						deltaPtr = deltaRaw.data();
-						deltaBytes = deltaRaw.size();
-					}
-					else if (!key->rawDelta.empty())
-					{
-						deltaPtr = key->rawDelta.data();
-						deltaBytes = key->rawDelta.size();
-					}
-				}
-
-				std::unordered_map<uint32_t, const uint8_t*> deltaMap;
-				if (deltaPtr && deltaBytes >= kDeltaEntryBytes)
-				{
-					const size_t n = deltaBytes / kDeltaEntryBytes;
-					deltaMap.reserve(n * 2u);
-					for (size_t i = 0; i < n; ++i)
-					{
-						const uint8_t* ent = deltaPtr + i * kDeltaEntryBytes;
-						uint32_t pg = 0u;
-						std::memcpy(&pg, ent, sizeof(uint32_t));
-						deltaMap[pg] = ent + sizeof(uint32_t);
-					}
-				}
-
-				std::array<uint8_t, kPageSize> recon{};
-				for (const auto& sp : spansCopy)
-				{
-					const uint32_t firstPg = sp.base >> 12;
-					const uint32_t count = sp.size >> 12;
-					for (uint32_t k = 0; k < count; ++k)
-					{
-						const uint32_t pg = firstPg + k;
-						if (pg >= CowTracker::kTotalPages)
-							continue;
-						uint8_t* live = memBase + (static_cast<size_t>(pg) << 12);
-						const int32_t baseSlot = base->pageToSlot[pg];
-						const auto dit = deltaMap.find(pg);
-						if (dit != deltaMap.end())
-						{
-							if (baseSlot >= 0)
-							{
-								const uint8_t* bp = base->baseData.data() + static_cast<size_t>(baseSlot) * kPageSize;
-								XorPage64(recon.data(), bp, dit->second);
-								if (std::memcmp(live, recon.data(), kPageSize) != 0)
-									std::memcpy(live, recon.data(), kPageSize);
-							}
-							else
-							{
-								if (std::memcmp(live, dit->second, kPageSize) != 0)
-									std::memcpy(live, dit->second, kPageSize);
-							}
-						}
-						else if (baseSlot >= 0)
-						{
-							const uint8_t* bp = base->baseData.data() + static_cast<size_t>(baseSlot) * kPageSize;
-							if (std::memcmp(live, bp, kPageSize) != 0)
-								std::memcpy(live, bp, kPageSize);
-						}
-						else
-						{
-							if (!IsPageZero(live))
-								std::memset(live, 0, kPageSize);
-						}
-					}
-				}
-
-				outHle = key->hle;
-				return true;
-			}
-
-		private:
-			static bool IsPageZero(const uint8_t* p) noexcept
-			{
-				const uint64_t* q = reinterpret_cast<const uint64_t*>(p);
-				uint64_t acc = 0u;
-				for (size_t i = 0; i < kPageSize / sizeof(uint64_t); ++i)
-					acc |= q[i];
-				return acc == 0u;
-			}
-
-			static void XorPage64(uint8_t* dst, const uint8_t* a, const uint8_t* b) noexcept
-			{
-				uint64_t* dq = reinterpret_cast<uint64_t*>(dst);
-				const uint64_t* aq = reinterpret_cast<const uint64_t*>(a);
-				const uint64_t* bq = reinterpret_cast<const uint64_t*>(b);
-				for (size_t i = 0; i < kPageSize / sizeof(uint64_t); ++i)
-					dq[i] = aq[i] ^ bq[i];
-			}
-
-			uint64_t ComputeBytesLocked() const noexcept
-			{
-				uint64_t n = 0u;
-				for (const auto& [f, k] : m_keys)
-					n += k->ApproxBytes();
-				return n;
-			}
-
-			void TrimLocked(std::vector<int32_t>& evictedOut)
-			{
-				while (ComputeBytesLocked() > kMaxBytes && m_keys.size() > 1u)
-				{
-					std::vector<int32_t> readyNonBase;
-					readyNonBase.reserve(m_keys.size());
-					for (const auto& [f, k] : m_keys)
-					{
-						if (k != m_base && k->ready)
-							readyNonBase.push_back(f);
-					}
-					if (readyNonBase.empty())
-						return;
-					if (readyNonBase.size() == 1u)
-					{
-						const int32_t dropFrame = readyNonBase[0];
-						m_keys.erase(dropFrame);
-						evictedOut.push_back(dropFrame);
-						continue;
-					}
-					// Oldest-even thinning (mirrors BrawlOnline ReplayKeyframes::Trim).
-					const size_t half = std::max<size_t>(readyNonBase.size() / 2u, 1u);
-					for (size_t i = 0; i < half; i += 2u)
-					{
-						const int32_t dropFrame = readyNonBase[i];
-						m_keys.erase(dropFrame);
-						evictedOut.push_back(dropFrame);
-					}
-				}
-			}
-
-			void NotifyEvicted(const std::vector<int32_t>& evicted)
-			{
-				std::function<void(int32_t)> cb;
-				{
-					std::lock_guard lk(m_mtx);
-					cb = m_onEvict;
-				}
-				if (cb)
-				{
-					for (int32_t f : evicted)
-						cb(f);
-				}
-			}
-
-			void WorkerLoop()
-			{
-				while (true)
-				{
-					std::shared_ptr<Key> job;
-					{
-						std::unique_lock lk(m_mtx);
-						m_cv.wait(lk, [this] { return m_quit || !m_jobs.empty(); });
-						if (m_quit)
-							return;
-						job = m_jobs.front();
-						m_jobs.pop_front();
-					}
-					const size_t bound = ZSTD_compressBound(job->rawDelta.size());
-					std::vector<uint8_t> tmp(bound);
-					const size_t zsz = ZSTD_compress(tmp.data(), tmp.size(), job->rawDelta.data(), job->rawDelta.size(), 1);
-					std::vector<int32_t> evicted;
-					{
-						std::lock_guard lk(m_mtx);
-						if (!ZSTD_isError(zsz) && zsz < job->rawDelta.size())
-						{
-							std::vector<uint8_t> exact(tmp.begin(), tmp.begin() + static_cast<ptrdiff_t>(zsz));
-							std::vector<uint8_t>().swap(tmp);
-							job->packedDelta = std::move(exact);
-							std::vector<uint8_t>().swap(job->rawDelta);
-						}
-						job->ready = true;
-						m_doneCv.notify_all();
-						TrimLocked(evicted);
-					}
-					NotifyEvicted(evicted);
-				}
-			}
-
-			mutable std::mutex m_mtx;
-			std::condition_variable m_cv;
-			std::condition_variable m_doneCv;
-			std::thread m_worker;
-			bool m_quit = false;
-			std::vector<WritableSpan> m_spans;
-			std::function<void(int32_t)> m_onEvict;
-			std::shared_ptr<Key> m_base;
-			std::map<int32_t, std::shared_ptr<Key>> m_keys;
-			std::deque<std::shared_ptr<Key>> m_jobs;
-		};
+		using ReplayKeyframeRing = ReplayKeyframeRingT<FrameSnapshot, &FrameSnapshotApproxBytes>;
 
 		enum class ReplayCtrlCmdKind : uint8_t
 		{
@@ -1137,7 +638,7 @@ namespace Rollback
 		float g_replaySpeed = 1.0f;
 		uint64_t g_replayLastPacedNs = 0;
 		std::deque<ReplayCtrlCmd> g_replayCtrlQueue;
-		ReplayKeyframeRing g_replayKeyframes;
+		ReplayKeyframeRing g_replayKeyframes{ &LogReplayKeyframeError };
 #if defined(ENABLE_4GLORY_PLUGIN)
 		smash4_online::ReplayCursor g_replayCursor;
 #endif
@@ -3023,22 +2524,33 @@ namespace Rollback
 				OnlinePlugin::ReseedMatchPrngNow();
 			if (isReplay)
 			{
-				FrameSnapshot s0 = TakeSnapshotSlot();
-				CaptureSnapshot(s0, coreIndex, false);
-				g_replayKeyframes.Reset(CollectWritableSpans(), [](int32_t droppedFrame) {
-#if defined(ENABLE_4GLORY_PLUGIN)
-					std::lock_guard lk(g_replayPlayMtx);
-					g_replayCursor.erase_keyframe(droppedFrame);
-#else
-					(void)droppedFrame;
-#endif
-				});
-				if (g_replayKeyframes.Capture(0, memory_base, std::move(s0)))
+				try
 				{
+					FrameSnapshot s0 = TakeSnapshotSlot();
+					CaptureSnapshot(s0, coreIndex, false);
+					g_replayKeyframes.Reset(CollectWritableSpans(), [](int32_t droppedFrame) {
 #if defined(ENABLE_4GLORY_PLUGIN)
-					std::lock_guard lk(g_replayPlayMtx);
-					g_replayCursor.record_keyframe(0);
+						std::lock_guard lk(g_replayPlayMtx);
+						g_replayCursor.erase_keyframe(droppedFrame);
+#else
+						(void)droppedFrame;
 #endif
+					});
+					if (g_replayKeyframes.Capture(0, memory_base, std::move(s0)))
+					{
+#if defined(ENABLE_4GLORY_PLUGIN)
+						std::lock_guard lk(g_replayPlayMtx);
+						g_replayCursor.record_keyframe(0);
+#endif
+					}
+				}
+				catch (const std::exception& e)
+				{
+					cemuLog_log(LogType::Force, "[Smash4Replay] Initial frame-0 keyframe capture degraded cleanly: {}", e.what());
+				}
+				catch (...)
+				{
+					cemuLog_log(LogType::Force, "[Smash4Replay] Initial frame-0 keyframe capture degraded cleanly (unknown exception)");
 				}
 				// Arm initial seek if --replay-start-frame > 0.
 				{
@@ -3267,6 +2779,8 @@ namespace Rollback
 	                       std::vector<ReplayPlaybackFrame> frames,
 	                       ReplayPlaybackOptions opts)
 	{
+		bool effectiveActive = active;
+		try
 		{
 			std::lock_guard lk(g_replayPlayMtx);
 			g_replayPlaybackActive = active;
@@ -3333,7 +2847,39 @@ namespace Rollback
 			g_replayPlaybackGcMaskAtomic.store(active ? gcSlotMask : 0u, std::memory_order_release);
 			g_replayPlaybackActiveAtomic.store(active, std::memory_order_release);
 		}
-		if (!active)
+		catch (const std::exception& e)
+		{
+			cemuLog_log(LogType::Force, "[Smash4Replay] SetReplayPlayback failed cleanly: {}", e.what());
+			effectiveActive = false;
+			std::lock_guard lk(g_replayPlayMtx);
+			g_replayPlaybackActive = false;
+			g_replayPlaybackPortsMask = 0u;
+			g_replayPlaybackGcMask = 0u;
+			g_replayPlaybackFrames.clear();
+#if defined(ENABLE_4GLORY_PLUGIN)
+			g_replayCursor.reset();
+#endif
+			g_replayPlaybackPortsMaskAtomic.store(0u, std::memory_order_release);
+			g_replayPlaybackGcMaskAtomic.store(0u, std::memory_order_release);
+			g_replayPlaybackActiveAtomic.store(false, std::memory_order_release);
+		}
+		catch (...)
+		{
+			cemuLog_log(LogType::Force, "[Smash4Replay] SetReplayPlayback failed cleanly (unknown exception)");
+			effectiveActive = false;
+			std::lock_guard lk(g_replayPlayMtx);
+			g_replayPlaybackActive = false;
+			g_replayPlaybackPortsMask = 0u;
+			g_replayPlaybackGcMask = 0u;
+			g_replayPlaybackFrames.clear();
+#if defined(ENABLE_4GLORY_PLUGIN)
+			g_replayCursor.reset();
+#endif
+			g_replayPlaybackPortsMaskAtomic.store(0u, std::memory_order_release);
+			g_replayPlaybackGcMaskAtomic.store(0u, std::memory_order_release);
+			g_replayPlaybackActiveAtomic.store(false, std::memory_order_release);
+		}
+		if (!effectiveActive)
 		{
 			ClearActiveRollbackSlotPadTypes();
 			padscore::OnVirtualRollbackKpadEnded();
@@ -4117,27 +3663,40 @@ namespace Rollback
 
 			// Helper: execute keyframe restore to `restoreFrame` safely off GPU & IOSU IPC.
 			auto restoreReplayKeyframe = [&](int32_t restoreFrame) -> bool {
-				TCL::Rollback_WaitGpuIdle(true);
-				g_prevRenderedHostMarker = 0;
-				(void)coreinit::IPC_QuiesceForSnapshot(std::chrono::milliseconds(50), /*advanceEpoch=*/true);
-				OnlinePlugin::OnBeforeRollbackRestore(restoreFrame);
-				FrameSnapshot restoredHle{};
-				if (!g_replayKeyframes.Restore(restoreFrame, memory_base, restoredHle))
+				try
+				{
+					TCL::Rollback_WaitGpuIdle(true);
+					g_prevRenderedHostMarker = 0;
+					(void)coreinit::IPC_QuiesceForSnapshot(std::chrono::milliseconds(50), /*advanceEpoch=*/true);
+					OnlinePlugin::OnBeforeRollbackRestore(restoreFrame);
+					FrameSnapshot restoredHle{};
+					if (!g_replayKeyframes.Restore(restoreFrame, memory_base, restoredHle))
+						return false;
+					g_simFrame = restoredHle.simFrame;
+					g_simFrameAtomic.store(g_simFrame, std::memory_order_release);
+					coreIndex = restoredHle.coreIndex;
+					g_virtualCycles.store(restoredHle.virtualCycles, std::memory_order_relaxed);
+					g_nextVsyncCycle = restoredHle.nextVsyncCycle;
+					g_nextAxCycle = restoredHle.nextAxCycle;
+					g_lastAllowedAxCycle = restoredHle.virtualCycles;
+					ppcMainThreadDECCycleStart = restoredHle.decStart;
+					ppcMainThreadDECCycleValue = restoredHle.decValue;
+					ppcCyclesSince2000TimerClock = restoredHle.cyclesSince2000Timer;
+					RestoreHleBlobsHostState(restoredHle, /*preserveAudio=*/false, {}, {});
+					coreinit::Rollback_RebuildCoreRunQueueCounts();
+					NotifyHostAudioDiscontinuity(1u);
+					return true;
+				}
+				catch (const std::exception& e)
+				{
+					cemuLog_log(LogType::Force, "[Smash4Replay] Keyframe restore {} failed cleanly: {}", restoreFrame, e.what());
 					return false;
-				g_simFrame = restoredHle.simFrame;
-				g_simFrameAtomic.store(g_simFrame, std::memory_order_release);
-				coreIndex = restoredHle.coreIndex;
-				g_virtualCycles.store(restoredHle.virtualCycles, std::memory_order_relaxed);
-				g_nextVsyncCycle = restoredHle.nextVsyncCycle;
-				g_nextAxCycle = restoredHle.nextAxCycle;
-				g_lastAllowedAxCycle = restoredHle.virtualCycles;
-				ppcMainThreadDECCycleStart = restoredHle.decStart;
-				ppcMainThreadDECCycleValue = restoredHle.decValue;
-				ppcCyclesSince2000TimerClock = restoredHle.cyclesSince2000Timer;
-				RestoreHleBlobsHostState(restoredHle, /*preserveAudio=*/false, {}, {});
-				coreinit::Rollback_RebuildCoreRunQueueCounts();
-				NotifyHostAudioDiscontinuity(1u);
-				return true;
+				}
+				catch (...)
+				{
+					cemuLog_log(LogType::Force, "[Smash4Replay] Keyframe restore {} failed cleanly (unknown exception)", restoreFrame);
+					return false;
+				}
 			};
 
 			// First boundary right after EngageGameplayMatchRollback: frame 0 has NOT simulated yet.
@@ -4206,14 +3765,25 @@ namespace Rollback
 				    !g_replayKeyframes.Has(curFrameNow) &&
 				    (!seekInFlight || !g_replayKeyframes.IsOverBackpressureBudget()))
 				{
-					FrameSnapshot kfHle = TakeSnapshotSlot();
-					CaptureSnapshot(kfHle, coreIndex, false);
-					if (g_replayKeyframes.Capture(curFrameNow, memory_base, std::move(kfHle)))
+					try
 					{
+						FrameSnapshot kfHle = TakeSnapshotSlot();
+						CaptureSnapshot(kfHle, coreIndex, false);
+						if (g_replayKeyframes.Capture(curFrameNow, memory_base, std::move(kfHle)))
+						{
 #if defined(ENABLE_4GLORY_PLUGIN)
-						std::lock_guard lk(g_replayPlayMtx);
-						g_replayCursor.record_keyframe(curFrameNow);
+							std::lock_guard lk(g_replayPlayMtx);
+							g_replayCursor.record_keyframe(curFrameNow);
 #endif
+						}
+					}
+					catch (const std::exception& e)
+					{
+						cemuLog_log(LogType::Force, "[Smash4Replay] Periodic keyframe {} capture degraded cleanly: {}", curFrameNow, e.what());
+					}
+					catch (...)
+					{
+						cemuLog_log(LogType::Force, "[Smash4Replay] Periodic keyframe {} capture degraded cleanly (unknown exception)", curFrameNow);
 					}
 				}
 			}

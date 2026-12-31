@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -246,6 +247,210 @@ namespace coreinit
 		}
 		return res;
 	}
+
+	enum class FsaResponseCallbackAction : uint8_t
+	{
+		RunFull = 0,
+		SubmitResultOnly = 1,
+		SkipAlreadyDone = 2,
+	};
+
+	// Idempotent phase classifier for __FSAIoctlResponseCallback so re-delivering an
+	// excluded-audio FSA callback interrupted mid-flight by a rollback never double-decrements
+	// FSClient::fsCmdQueue.numCommandsInFlight (0 -> 0xFFFFFFFF) or double-posts to syncTaskMsgQueue.
+	inline constexpr FsaResponseCallbackAction ResolveFsaResponseCallbackAction(uint32_t currentStatusCode) noexcept
+	{
+		if (currentStatusCode == 0xD900A24u)
+			return FsaResponseCallbackAction::SkipAlreadyDone;
+		if (currentStatusCode == 0xD900A26u)
+			return FsaResponseCallbackAction::SubmitResultOnly;
+		return FsaResponseCallbackAction::RunFull;
+	}
+
+	// Host-side per-(core, slot) broker allowing verified excluded-audio sync FSA requests
+	// submitted under Rollback::IsActive() to complete directly on the calling thread in 0 virtual
+	// cycles without posting into tracked gIPCThreadMsgQueue or waking non-excluded gIPCThread.
+	class DirectAudioCallbackBroker
+	{
+	public:
+		void Clear()
+		{
+			std::lock_guard lock(m_mtx);
+			for (auto& coreSlots : m_slots)
+			{
+				for (auto& s : coreSlots)
+					s = Slot{};
+			}
+		}
+
+		void Arm(uint32_t coreIndex, size_t slotIndex, IPCRequestToken token)
+		{
+			if (coreIndex >= IPC_QUIESCE_CORE_COUNT || slotIndex >= IPC_QUIESCE_NUM_SLOTS || !token.IsValid())
+				return;
+			std::lock_guard lock(m_mtx);
+			Slot& s = m_slots[coreIndex][slotIndex];
+			s.token = token;
+			s.armed = true;
+			s.completed = false;
+			s.msg = IpcCallbackMsg{};
+		}
+
+		bool TryComplete(uint32_t coreIndex, size_t slotIndex, IPCRequestToken token, const IpcCallbackMsg& msg)
+		{
+			if (coreIndex >= IPC_QUIESCE_CORE_COUNT || slotIndex >= IPC_QUIESCE_NUM_SLOTS || !token.IsValid())
+				return false;
+			std::lock_guard lock(m_mtx);
+			Slot& s = m_slots[coreIndex][slotIndex];
+			if (!s.armed || s.token.epoch != token.epoch || s.token.reqId != token.reqId)
+				return false;
+			s.armed = false;
+			s.completed = true;
+			s.msg = msg;
+			return true;
+		}
+
+		bool Consume(uint32_t coreIndex, size_t slotIndex, IPCRequestToken token, IpcCallbackMsg& outMsg)
+		{
+			if (coreIndex >= IPC_QUIESCE_CORE_COUNT || slotIndex >= IPC_QUIESCE_NUM_SLOTS || !token.IsValid())
+				return false;
+			std::lock_guard lock(m_mtx);
+			Slot& s = m_slots[coreIndex][slotIndex];
+			if (s.token.epoch != token.epoch || s.token.reqId != token.reqId)
+				return false;
+			const bool wasCompleted = s.completed;
+			if (wasCompleted)
+				outMsg = s.msg;
+			s = Slot{};
+			return wasCompleted;
+		}
+
+	private:
+		struct Slot
+		{
+			IPCRequestToken token{};
+			bool armed = false;
+			bool completed = false;
+			IpcCallbackMsg msg{};
+		};
+
+		std::mutex m_mtx;
+		std::array<std::array<Slot, IPC_QUIESCE_NUM_SLOTS>, IPC_QUIESCE_CORE_COUNT> m_slots{};
+	};
+
+	// Host-side tracker for excluded-audio callbacks already popped by non-excluded gIPCThread[core]
+	// (e.g. queued before rollback armed). If rollback rewinds gIPCThread before OSSendMessage reaches
+	// the excluded audio thread's syncTaskMsgQueue, CollectUndelivered rescues the callback so
+	// IPC_ReconcileExcludedAudioCallbacks re-queues it cleanly instead of deadlocking BnfaThread.
+	class ActiveExcludedAudioCallbackTracker
+	{
+	public:
+		bool HasAnyActiveFast() const noexcept
+		{
+			return m_activeCount.load(std::memory_order_acquire) != 0u;
+		}
+
+		void Begin(uint32_t coreIndex, const IpcCallbackMsg& msg)
+		{
+			if (coreIndex >= IPC_QUIESCE_CORE_COUNT)
+				return;
+			std::lock_guard lock(m_mtx);
+			m_active[coreIndex].push_back(Entry{ msg, false });
+			m_activeCount.fetch_add(1u, std::memory_order_release);
+		}
+
+		void MarkDeliveredByCmdBody(uint32_t cmdBodyVa)
+		{
+			if (cmdBodyVa == 0u || !HasAnyActiveFast())
+				return;
+			std::lock_guard lock(m_mtx);
+			for (auto& coreVec : m_active)
+			{
+				for (auto it = coreVec.rbegin(); it != coreVec.rend(); ++it)
+				{
+					if (!it->delivered && it->msg.data2 == 1u && it->msg.data1 == cmdBodyVa)
+					{
+						it->delivered = true;
+						return;
+					}
+				}
+			}
+		}
+
+		void End(uint32_t coreIndex, const IpcCallbackMsg& msg)
+		{
+			if (coreIndex >= IPC_QUIESCE_CORE_COUNT)
+				return;
+			std::lock_guard lock(m_mtx);
+			auto& coreVec = m_active[coreIndex];
+			for (auto it = coreVec.rbegin(); it != coreVec.rend(); ++it)
+			{
+				if (it->msg.message == msg.message &&
+				    it->msg.data0 == msg.data0 &&
+				    it->msg.data1 == msg.data1 &&
+				    it->msg.data2 == msg.data2)
+				{
+					coreVec.erase(std::next(it).base());
+					const uint32_t cur = m_activeCount.load(std::memory_order_relaxed);
+					if (cur > 0u)
+						m_activeCount.store(cur - 1u, std::memory_order_release);
+					return;
+				}
+			}
+		}
+
+		void CollectUndelivered(uint32_t coreIndex,
+		                        const ExcludedAudioRange* ranges,
+		                        size_t rangeCount,
+		                        std::vector<SavedExcludedAudioIpcCallback>& out) const
+		{
+			if (coreIndex >= IPC_QUIESCE_CORE_COUNT || !HasAnyActiveFast())
+				return;
+			std::lock_guard lock(m_mtx);
+			for (const Entry& e : m_active[coreIndex])
+			{
+				if (e.delivered || !IsExcludedAudioIpcCallbackMsg(e.msg, ranges, rangeCount))
+					continue;
+				bool dup = false;
+				for (const auto& existing : out)
+				{
+					if (existing.coreIndex == coreIndex &&
+					    existing.message == e.msg.message &&
+					    existing.data0 == e.msg.data0 &&
+					    existing.data1 == e.msg.data1 &&
+					    existing.data2 == e.msg.data2)
+					{
+						dup = true;
+						break;
+					}
+				}
+				if (!dup)
+				{
+					out.push_back(SavedExcludedAudioIpcCallback{
+						coreIndex, e.msg.message, e.msg.data0, e.msg.data1, e.msg.data2
+					});
+				}
+			}
+		}
+
+		void ClearAll()
+		{
+			std::lock_guard lock(m_mtx);
+			for (auto& coreVec : m_active)
+				coreVec.clear();
+			m_activeCount.store(0u, std::memory_order_release);
+		}
+
+	private:
+		struct Entry
+		{
+			IpcCallbackMsg msg{};
+			bool delivered = false;
+		};
+
+		mutable std::mutex m_mtx;
+		std::array<std::vector<Entry>, IPC_QUIESCE_CORE_COUNT> m_active{};
+		std::atomic<uint32_t> m_activeCount{ 0u };
+	};
 
 	struct IPCQuiesceStats
 	{
@@ -866,6 +1071,7 @@ namespace coreinit
 	                                              std::vector<SavedExcludedAudioIpcCallback>& out);
 	void IPC_ReconcileExcludedAudioCallbacks(std::span<const std::pair<uint32_t, uint32_t>> excludedRam,
 	                                         const std::vector<SavedExcludedAudioIpcCallback>& saved);
+	void IPC_MarkExcludedAudioCallbackDelivered(uint32_t cmdBodyVa) noexcept;
 
 	class IPC_ScopedRamSnapshotBarrier
 	{

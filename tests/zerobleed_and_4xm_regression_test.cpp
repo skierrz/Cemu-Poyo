@@ -3111,8 +3111,12 @@ namespace
 				"#321B: CSS -> MenuSequenceScene does not arm MeleeScene BGM restore");
 			CHECK(!ShouldArmMenuBgmRestoreOnSceneReplace("MenuButtonSequenceScene", kVaMeleeLocalSeqSceneName),
 				"#321B: Menu -> CSS does not arm MeleeScene BGM restore");
-			CHECK(!ShouldArmMenuBgmRestoreOnSceneReplace("MeleeScene", kVaMenuSequenceSceneName),
-				"#321B: MeleeScene -> MenuSequenceScene lets MenuSequenceScene handle BGM natively");
+			CHECK(ShouldArmMenuBgmRestoreOnSceneReplace("MeleeScene", kVaMenuSequenceSceneName),
+				"#321B: MeleeScene -> MenuSequenceScene SceneReplace must arm menu BGM restore");
+			CHECK(ShouldArmMenuBgmRestoreOnSceneReplace("PracticeScene", kVaMenuSequenceSceneName),
+				"#321B: PracticeScene -> MenuSequenceScene SceneReplace must arm menu BGM restore");
+			CHECK(ShouldArmMenuBgmRestoreOnSceneReplace("MeleeScene", kVaMenuButtonSeqSceneNameConst),
+				"#321B: MeleeScene -> sanitized MenuButtonSequenceScene must arm menu BGM restore");
 
 			bool foundSetBgmFlag = false;
 			bool foundPlayBgmGroup = false;
@@ -5427,6 +5431,122 @@ namespace
 		CHECK(!backoff.RecordFailure(UINT64_MAX - 10u), "Near-UINT64_MAX failure 1 does not wrap around");
 		CHECK(backoff.nextRetryBootFrame == UINT64_MAX, "Cooldown saturates at UINT64_MAX without overflow");
 	}
+
+	// Suite 37: 0.3.33 Bug #393 - PrepareSlotEntry92 / InitSlotEntry92Base preserves non-Mii
+	// custom specials (+0x0C..+0x0F) and custom set IDs (+0x38..+0x43) when Room Custom Fighters
+	// is ON across slot swaps, host promotions, X/Y team-shade, and START commits.
+	void TestSuite37_V0333NonMiiCustomMovesPreservation()
+	{
+		using namespace Smash4Online;
+
+		// Seed a live Mario (fid=4) CSS slot with custom specials 2-3-2-3 (0-based {1, 2, 1, 2})
+		// and custom set IDs (setIdx=3, slotId=5, saveSlot=2) at +0x38..+0x43.
+		uint8_t srcEntry[92]{};
+		InitSlotEntry92Base(srcEntry, /*slotIdx=*/0, /*isLocalHeldEmpty=*/false,
+			/*kind=*/2u, /*fid=*/4u, /*cid=*/2u, /*team=*/1u, /*handicap=*/0u);
+		srcEntry[0x0Cu] = 1u;
+		srcEntry[0x0Du] = 2u;
+		srcEntry[0x0Eu] = 1u;
+		srcEntry[0x0Fu] = 2u;
+		const std::array<uint8_t, 12> expectedSetIds = {{
+			0x00u, 0x00u, 0x00u, 0x03u, // setIdx = 3
+			0x00u, 0x00u, 0x00u, 0x05u, // slotId = 5
+			0x00u, 0x00u, 0x00u, 0x02u  // saveSlot = 2
+		}};
+		std::memcpy(srcEntry + 0x38u, expectedSetIds.data(), expectedSetIds.size());
+
+		// 1. Custom Fighters ON + same Human non-Mii fighter -> MUST preserve specials + set IDs!
+		{
+			const NonMiiCustomMoveFields preserved =
+				ExtractPreservedNonMiiCustomMoveFieldsFromEntry92(srcEntry, /*customFightersEnabled=*/true, 2u, 4u);
+			CHECK(preserved.active, "#393: customFighters=true + same Human non-Mii extracts active custom moves");
+			const std::array<uint8_t, 4> expectedSpecials = { 1u, 2u, 1u, 2u };
+			CHECK(preserved.specials == expectedSpecials,
+				"#393: extracted specials match 2-3-2-3");
+			CHECK(preserved.customSetIds == expectedSetIds, "#393: extracted set IDs match +0x38..+0x43");
+
+			// Simulate host promotion oldLocalSlot=0 -> newSlot=2 or X/Y team-shade rewrite:
+			uint8_t dstEntry[92]{};
+			InitSlotEntry92Base(dstEntry, /*slotIdx=*/2, /*isLocalHeldEmpty=*/false,
+				/*kind=*/2u, /*fid=*/4u, /*cid=*/3u, /*team=*/2u, /*handicap=*/4u, &preserved);
+			CHECK(dstEntry[0x00u] == 4u, "#393: handicap still applied alongside preserved customs");
+			CHECK(dstEntry[0x02u] == 4u && dstEntry[0x04u] == 3u && dstEntry[0x05u] == 2u,
+				"#393: fighter/costume/team updated cleanly");
+			CHECK(dstEntry[0x0Cu] == 1u && dstEntry[0x0Du] == 2u && dstEntry[0x0Eu] == 1u && dstEntry[0x0Fu] == 2u,
+				"#393: InitSlotEntry92Base preserves non-Mii custom specials (+0x0C..+0x0F)");
+			CHECK(std::memcmp(dstEntry + 0x38u, expectedSetIds.data(), 12u) == 0,
+				"#393: InitSlotEntry92Base preserves non-Mii custom set IDs (+0x38..+0x43)");
+		}
+
+		// 2. Out-of-range raw specials (>2) sanitize safely back to default special 0.
+		{
+			uint8_t dirtySrc[92]{};
+			std::memcpy(dirtySrc, srcEntry, 92u);
+			dirtySrc[0x0Cu] = 9u;
+			dirtySrc[0x0Du] = 0xFFu;
+			const NonMiiCustomMoveFields sanitized =
+				ExtractPreservedNonMiiCustomMoveFieldsFromEntry92(dirtySrc, true, 2u, 4u);
+			CHECK(sanitized.active && sanitized.specials[0] == 0u && sanitized.specials[1] == 0u &&
+			      sanitized.specials[2] == 1u && sanitized.specials[3] == 2u,
+				"#393: hostile raw special indices sanitize safely to default 0 while valid indices remain");
+		}
+
+		// 3. Custom Fighters OFF -> MUST wipe back to 1111 + default {0x40, -1, -1}!
+		{
+			const NonMiiCustomMoveFields disabled =
+				ExtractPreservedNonMiiCustomMoveFieldsFromEntry92(srcEntry, /*customFightersEnabled=*/false, 2u, 4u);
+			CHECK(!disabled.active, "#393: customFighters=false does not preserve custom moves");
+			uint8_t dstEntry[92]{};
+			InitSlotEntry92Base(dstEntry, 0, false, 2u, 4u, 2u, 1u, 0u, &disabled);
+			CHECK(dstEntry[0x0Cu] == 0u && dstEntry[0x0Du] == 0u && dstEntry[0x0Eu] == 0u && dstEntry[0x0Fu] == 0u,
+				"#393: customFighters=false resets specials to 1111");
+			CHECK(dstEntry[0x3Bu] == 0x40u && dstEntry[0x3Cu] == 0xFFu && dstEntry[0x43u] == 0xFFu,
+				"#393: customFighters=false resets +0x38..+0x43 to retail default {0x40, -1, -1}");
+		}
+
+		// 4. Different fighter, Empty slot, or Mii fighter (fid 1..3) -> NEVER cross-contaminates!
+		{
+			CHECK(!ExtractPreservedNonMiiCustomMoveFieldsFromEntry92(srcEntry, true, 2u, 5u).active,
+				"#393: fighter change clears prior fighter custom moves");
+			CHECK(!ExtractPreservedNonMiiCustomMoveFieldsFromEntry92(srcEntry, true, 1u, 4u).active,
+				"#393: Empty slot clears custom moves");
+			uint8_t miiSrc[92]{};
+			std::memcpy(miiSrc, srcEntry, 92u);
+			miiSrc[0x02u] = 2u; // Mii Swordfighter
+			CHECK(!ExtractPreservedNonMiiCustomMoveFieldsFromEntry92(miiSrc, true, 2u, 2u).active,
+				"#393: Mii fighters keep dedicated Mii loadout path (not non-Mii extractor)");
+		}
+
+		// 5. Structural source audit: Smash4LumenBridge::PrepareSlotEntry92 extracts & passes custom moves,
+		//    and Smash4Css host promotion passes oldLocalSlot as customSourceSlot.
+		{
+			std::error_code ec;
+			std::filesystem::path repoRoot;
+			for (const auto& cand : {
+			         std::filesystem::path(__FILE__).parent_path().parent_path(),
+			         std::filesystem::current_path(ec),
+			         std::filesystem::current_path(ec).parent_path() })
+			{
+				if (!cand.empty() &&
+				    std::filesystem::exists(cand / "src" / "Cafe" / "Online" / "Smash4" / "Smash4LumenBridge.cpp", ec))
+				{
+					repoRoot = cand;
+					break;
+				}
+			}
+			CHECK(!repoRoot.empty(), "#393: located repo root for structural audit");
+			std::ifstream lbIn(repoRoot / "src" / "Cafe" / "Online" / "Smash4" / "Smash4LumenBridge.cpp");
+			std::string lbSrc((std::istreambuf_iterator<char>(lbIn)), std::istreambuf_iterator<char>());
+			CHECK(lbSrc.find("ExtractPreservedNonMiiCustomMoveFieldsFromEntry92") != std::string::npos,
+				"#393: PrepareSlotEntry92 calls ExtractPreservedNonMiiCustomMoveFieldsFromEntry92");
+			CHECK(lbSrc.find("ResolveEffectiveRoomCustomFighters(g_inRoomSessionMode, g_roomRules.customFighters)") != std::string::npos,
+				"#393: PrepareSlotEntry92 gates preservation on effective Room customFighters");
+			std::ifstream cssIn(repoRoot / "src" / "Cafe" / "Online" / "Smash4" / "Smash4Css.cpp");
+			std::string cssSrc((std::istreambuf_iterator<char>(cssIn)), std::istreambuf_iterator<char>());
+			CHECK(cssSrc.find("oldLocalSlot)") != std::string::npos,
+				"#393: Smash4Css host promotion forwards oldLocalSlot as customSourceSlot");
+		}
+	}
 } // namespace
 
 int main()
@@ -5467,12 +5587,13 @@ int main()
 	TestSuite34_StageSyncMarioMakerAndItemsDeterminism();
 	TestSuite35_SingleStarterSssAutoDecideAndRoomBarNativeRulesFocus();
 	TestSuite36_MiiversePostFirewallAndBaseSnapshotBackoff();
+	TestSuite37_V0333NonMiiCustomMovesPreservation();
 
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "zerobleed_and_4xm_regression_test FAILED (%d failures)\n", g_failures);
 		return 1;
 	}
-	std::printf("zerobleed_and_4xm_regression_test PASSED (36/36 suites)\n");
+	std::printf("zerobleed_and_4xm_regression_test PASSED (37/37 suites)\n");
 	return 0;
 }

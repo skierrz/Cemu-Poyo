@@ -1032,6 +1032,100 @@ namespace
 		REACHED("audio_ipc_callback_exact_reconciliation");
 		std::printf("[OK] TestExactExcludedAudioCallbackQueueReconciliation\n");
 	}
+
+	// =========================================================================
+	// Test 10: 0.3.33 Gap 1A - DirectAudioCallbackBroker (bypassing tracked
+	// gIPCThread for excluded-audio sync FSA reads), ActiveExcludedAudioCallbackTracker
+	// (mid-callback rewind rescue without duplicate after MarkDelivered), and
+	// ResolveFsaResponseCallbackAction phase idempotency (preventing
+	// numCommandsInFlight underflow 0 -> 0xFFFFFFFF).
+	// =========================================================================
+	void TestDirectAudioCallbackBrokerAndActiveMidCallbackRescue()
+	{
+		// Subtest 10a: DirectAudioCallbackBroker arm -> TryComplete -> Consume, stale token reject.
+		{
+			coreinit::DirectAudioCallbackBroker broker;
+			const coreinit::IPCRequestToken tok1{ 7u, 101u };
+			const coreinit::IPCRequestToken tokStale{ 6u, 101u };
+			const coreinit::IPCRequestToken tokOtherReq{ 7u, 102u };
+			const coreinit::IpcCallbackMsg msg{ 0x033F1000u, 0x00001000u, 0x103A0200u, 0x00000000u };
+
+			broker.Arm(2u, 4u, tok1);
+			// Stale epoch / wrong reqId MUST NOT complete or consume the armed slot!
+			IPC_CHECK(!broker.TryComplete(2u, 4u, tokStale, msg));
+			IPC_CHECK(!broker.TryComplete(2u, 4u, tokOtherReq, msg));
+			coreinit::IpcCallbackMsg out{};
+			IPC_CHECK(!broker.Consume(2u, 4u, tokStale, out));
+
+			// Matching token completes once and consumes exactly once.
+			IPC_CHECK(broker.TryComplete(2u, 4u, tok1, msg));
+			IPC_CHECK(!broker.TryComplete(2u, 4u, tok1, msg)); // already completed
+			IPC_CHECK(broker.Consume(2u, 4u, tok1, out));
+			IPC_CHECK(out.message == msg.message && out.data0 == msg.data0 &&
+			          out.data1 == msg.data1 && out.data2 == msg.data2);
+			IPC_CHECK(!broker.Consume(2u, 4u, tok1, out)); // consumed slot is cleared
+			REACHED("direct_audio_callback_broker_verified");
+		}
+
+		// Subtest 10b: ActiveExcludedAudioCallbackTracker rescues mid-callback gIPCThread
+		// rewind (before OSSendMessage delivers to syncTaskMsgQueue) and suppresses rescue
+		// once MarkDeliveredByCmdBody fires (zero double-delivery!).
+		{
+			constexpr uint32_t kAudioCmdVa = 0x103A0200u;
+			constexpr uint32_t kNonAudioCmdVa = 0x10900000u;
+			const std::array<coreinit::ExcludedAudioRange, 1> exclRam = {{
+				{ 0x103A0200u, 0x103A0C88u },
+			}};
+			const coreinit::IpcCallbackMsg audioMsg{ 0x033F1000u, 0x1000u, kAudioCmdVa, 1u };
+			const coreinit::IpcCallbackMsg nonAudioMsg{ 0x033F1000u, 0x2000u, kNonAudioCmdVa, 1u };
+			const coreinit::IpcCallbackMsg nonCallbackAudioAddr{ 0x033F1000u, 0x3000u, kAudioCmdVa, 0u };
+
+			coreinit::ActiveExcludedAudioCallbackTracker tracker;
+			IPC_CHECK(!tracker.HasAnyActiveFast());
+			tracker.Begin(2u, audioMsg);
+			tracker.Begin(2u, nonAudioMsg);
+			tracker.Begin(2u, nonCallbackAudioAddr);
+			IPC_CHECK(tracker.HasAnyActiveFast());
+
+			// Rollback fires mid-callback BEFORE OSSendMessage: audioMsg MUST be rescued, nonAudioMsg ignored!
+			std::vector<coreinit::SavedExcludedAudioIpcCallback> rescued;
+			tracker.CollectUndelivered(2u, exclRam.data(), exclRam.size(), rescued);
+			IPC_CHECK(rescued.size() == 1u);
+			if (rescued.size() == 1u)
+				IPC_CHECK(rescued[0].coreIndex == 2u && rescued[0].data1 == kAudioCmdVa && rescued[0].data2 == 1u);
+
+			// Calling CollectUndelivered again into the same vector MUST NOT duplicate!
+			tracker.CollectUndelivered(2u, exclRam.data(), exclRam.size(), rescued);
+			IPC_CHECK(rescued.size() == 1u);
+
+			// Once __FSCmdSubmitResult delivers to syncTaskMsgQueue, MarkDeliveredByCmdBody prevents rescue!
+			tracker.MarkDeliveredByCmdBody(kAudioCmdVa);
+			std::vector<coreinit::SavedExcludedAudioIpcCallback> rescuedAfterDeliver;
+			tracker.CollectUndelivered(2u, exclRam.data(), exclRam.size(), rescuedAfterDeliver);
+			IPC_CHECK(rescuedAfterDeliver.empty());
+
+			tracker.End(2u, nonCallbackAudioAddr);
+			tracker.End(2u, nonAudioMsg);
+			tracker.End(2u, audioMsg);
+			IPC_CHECK(!tracker.HasAnyActiveFast());
+			REACHED("active_excluded_audio_callback_rescued");
+		}
+
+		// Subtest 10c: ResolveFsaResponseCallbackAction phase idempotency prevents
+		// numCommandsInFlight underflow (0 -> 0xFFFFFFFF) if a rescued callback re-enters
+		// __FSAIoctlResponseCallback after __FSAFinishCmd already decremented numCommandsInFlight.
+		{
+			IPC_CHECK(coreinit::ResolveFsaResponseCallbackAction(0xD900A22u) ==
+			          coreinit::FsaResponseCallbackAction::RunFull);
+			IPC_CHECK(coreinit::ResolveFsaResponseCallbackAction(0xD900A26u) ==
+			          coreinit::FsaResponseCallbackAction::SubmitResultOnly);
+			IPC_CHECK(coreinit::ResolveFsaResponseCallbackAction(0xD900A24u) ==
+			          coreinit::FsaResponseCallbackAction::SkipAlreadyDone);
+			REACHED("fsa_response_callback_phase_idempotent");
+		}
+
+		std::printf("[OK] TestDirectAudioCallbackBrokerAndActiveMidCallbackRescue\n");
+	}
 }
 
 int main()
@@ -1045,6 +1139,7 @@ int main()
 	TestExcludedAudioFsExtendedDrainAndFallback();
 	TestStrictExcludedAudioFsaValidation();
 	TestExactExcludedAudioCallbackQueueReconciliation();
+	TestDirectAudioCallbackBrokerAndActiveMidCallbackRescue();
 
 	const char* requiredTags[] = {
 		"legacy_assert_tripped",
@@ -1062,6 +1157,9 @@ int main()
 		"audio_fs_no_extend_when_non_audio_hung",
 		"audio_fs_strict_buffer_validation",
 		"audio_ipc_callback_exact_reconciliation",
+		"direct_audio_callback_broker_verified",
+		"active_excluded_audio_callback_rescued",
+		"fsa_response_callback_phase_idempotent",
 	};
 	for (const char* tag : requiredTags)
 	{

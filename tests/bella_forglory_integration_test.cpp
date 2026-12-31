@@ -25016,7 +25016,49 @@ int main()
 		std::printf("[102/102] TestRoomAutoRejoinBackoffAndTimeoutParity...\n");
 		std::fflush(stdout);
 		TestRoomAutoRejoinBackoffAndTimeoutParity();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 104 SUITES PASSED\n");
+		// Suite 104: 0.3.33 Replay load exception safety (0xe06d7363 firewall)
+		{
+			std::printf("[104/105] TestV0333ReplayLoadNoThrowFirewall...\n");
+			std::fflush(stdout);
+			namespace fs = std::filesystem;
+			std::error_code ec;
+			const fs::path tmpDir = fs::temp_directory_path(ec) / "cemu_0333_replay_nothrow_test";
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+
+			const fs::path corruptPath = tmpDir / "corrupt.sm4rep";
+			{
+				std::ofstream f(corruptPath, std::ios::binary);
+				const char junk[] = "NOT_A_VALID_SM4REP_PAYLOAD_0123456789";
+				f.write(junk, sizeof(junk));
+			}
+
+			// Invalid UTF-8 byte sequence, nonexistent path, directory path, and corrupt payload
+			// MUST all fail cleanly (return false + error message) with zero uncaught C++ exceptions!
+			const std::string badUtf8Path = std::string("C:\\invalid_\xFF\xFE_replay.sm4rep");
+			const std::array<std::string, 4> hostilePaths = {{
+				badUtf8Path,
+				(tmpDir / "does_not_exist.sm4rep").string(),
+				tmpDir.string(),
+				corruptPath.string(),
+			}};
+
+			for (const std::string& p : hostilePaths)
+			{
+				smash4_online::ParsedSm4Rep parsed{};
+				std::string err1;
+				BFG_CHECK(!ForGloryOnline::CoreBackend::ReplayLoadParsed(p, parsed, err1));
+				BFG_CHECK(!err1.empty());
+
+				BrawlOnlineCore::LoadedReplay loaded{};
+				std::string err2;
+				BFG_CHECK(!ForGloryOnline::CoreBackend::ReplayLoadForPlayback(p, loaded, err2));
+				BFG_CHECK(!err2.empty());
+			}
+			fs::remove_all(tmpDir, ec);
+			std::printf("  [PASS] Suite 104: 0.3.33 Replay load exception safety (0xe06d7363 firewall)\n");
+		}
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 105 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

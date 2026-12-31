@@ -735,9 +735,10 @@ void MainWindow::OnOpenFolder(wxCommandEvent& event)
 void MainWindow::OnClearSpotPassCache(wxCommandEvent& event)
 {
 	fs::path bossPath = ActiveSettings::GetMlcPath("usr/boss");
-	fs::remove_all(bossPath);
+	std::error_code ec;
+	fs::remove_all(bossPath, ec);
 	// recreate usr/boss/
-	fs::create_directory(bossPath);
+	fs::create_directory(bossPath, ec);
 	wxMessageBox(_("SpotPass cache cleared"));
 }
 
@@ -757,9 +758,15 @@ void MainWindow::OnInstallUpdate(wxCommandEvent& event)
 			fs::path dirPath(openDirDialog.GetPath().fn_str());
 			#endif
 
+			std::error_code ec;
 			if ((dirPath.filename() == "code" || dirPath.filename() == "content" || dirPath.filename() == "meta") && dirPath.has_parent_path())
 			{
-				if (!fs::exists(dirPath.parent_path() / "code") || !fs::exists(dirPath.parent_path() / "content") || !fs::exists(dirPath.parent_path() / "meta"))
+				const bool hasCode = fs::exists(dirPath.parent_path() / "code", ec) && !ec;
+				ec.clear();
+				const bool hasContent = fs::exists(dirPath.parent_path() / "content", ec) && !ec;
+				ec.clear();
+				const bool hasMeta = fs::exists(dirPath.parent_path() / "meta", ec) && !ec;
+				if (!hasCode || !hasContent || !hasMeta)
 				{
 					wxMessageBox(formatWxString(_("The (parent) folder of the title you selected is missing at least one of the required subfolders (\"code\", \"content\" and \"meta\")\nMake sure that the files are complete."), dirPath.filename().string()));
 					continue;
@@ -768,9 +775,13 @@ void MainWindow::OnInstallUpdate(wxCommandEvent& event)
 					dirPath = dirPath.parent_path();
 			}
 
-			if (!fs::exists(dirPath))
+			ec.clear();
+			const bool dirExists = fs::exists(dirPath, ec) && !ec;
+			ec.clear();
+			const bool metaExists = dirExists && fs::exists(dirPath / "meta" / "meta.xml", ec) && !ec;
+			if (!dirExists)
 				wxMessageBox(_("The folder you have selected cannot be found on your system."));
-			else if (!fs::exists(dirPath / "meta" / "meta.xml"))
+			else if (!metaExists)
 				wxMessageBox(_("Unable to find the /meta/meta.xml file inside the selected folder."));
 			else
 			{
@@ -1946,7 +1957,8 @@ void MainWindow::UpdateNFCMenu()
 		if (entry.empty())
 			continue;
 
-		if (!fs::exists(_utf8ToPath(entry)))
+		std::error_code ec;
+		if (!fs::exists(_utf8ToPath(entry), ec) || ec)
 			continue;
 
 		if (recentFileIndex == 0)

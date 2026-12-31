@@ -1016,6 +1016,20 @@ if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 	)
 	add_test(NAME CemuTitleListMandatoryScan COMMAND CemuTitleListMandatoryScanTest)
 
+	add_executable(CemuReplayKeyframeOomTest
+		tests/replay_keyframe_oom_test.cpp
+	)
+	if(MSVC)
+		set_property(TARGET CemuReplayKeyframeOomTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	target_include_directories(CemuReplayKeyframeOomTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuReplayKeyframeOomTest PRIVATE
+		zstd::zstd
+	)
+	add_test(NAME CemuReplayKeyframeOom COMMAND CemuReplayKeyframeOomTest)
+
 	add_executable(CemuInputPacingUxTest
 		tests/input_pacing_ux_test.cpp
 		$<TARGET_OBJECTS:CemuTestCoreBackendObj>

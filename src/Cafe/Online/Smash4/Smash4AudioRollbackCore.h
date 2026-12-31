@@ -22,6 +22,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -64,6 +65,23 @@ namespace Smash4AudioRollback
 		inline constexpr uint32_t kAppBgmPlayVa = kAppBgmStreamPlayVa;
 		inline constexpr uint32_t kAppBgmStreamHandleOff = 0x08u;
 		inline constexpr uint32_t kAppBgmStreamStructSize = 0x34u;
+		// Verified USA v304 app::Stream::SetVolFade (0x033F0438), app::Stream::SetVol2 (0x033F05B8),
+		// app::BgmPlayer::Update (0x0311A048), nusc::SoundHandle::SetVol (0x03678F18, FourCC 'volu'),
+		// and nusc::LinearToDb (0x03677C5C).
+		inline constexpr uint32_t kAppStreamSetVolFadeVa = 0x033F0438u;
+		inline constexpr uint32_t kAppStreamSetVol2Va = 0x033F05B8u;
+		inline constexpr uint32_t kAppBgmPlayerUpdateVa = 0x0311A048u;
+		inline constexpr uint32_t kNuscSoundSetVolVa = 0x03678F18u;
+		inline constexpr uint32_t kNuscLinearToDbVa = 0x03677C5Cu;
+		inline constexpr uint32_t kAppStreamHandleOff = 0x04u;
+		inline constexpr uint32_t kAppStreamVol0Off = 0x20u;
+		inline constexpr uint32_t kAppStreamVol1Off = 0x24u;
+		inline constexpr uint32_t kAppStreamVol2Off = 0x28u;
+		inline constexpr uint32_t kAppStreamStructSize = 0x2Cu;
+		inline constexpr uint32_t kAppBgmPlayerActiveFlagOff = 0x2DCu;
+		inline constexpr uint32_t kAppBgmPlayerLastPosOff = 0x2E0u;
+		inline constexpr uint32_t kAppBgmPlayerLoopCountOff = 0x2E8u;
+		inline constexpr uint32_t kAppBgmPlayerStructMinSize = 0x2ECu;
 
 		inline constexpr std::array<uint32_t, 4> kSigNuscPlay = {
 			0x7C0802A6u, 0x9421FFE0u, 0x93C10018u, 0x93E1001Cu
@@ -102,8 +120,23 @@ namespace Smash4AudioRollback
 			0x7C0802A6u, 0x9421FFB8u, 0x93C10040u, 0x7CBE2B78u
 		};
 		inline constexpr std::array<uint32_t, 4> kSigAppBgmPlay = kSigAppBgmStreamPlay;
+		inline constexpr std::array<uint32_t, 4> kSigAppStreamSetVolFade = {
+			0x7C0802A6u, 0x9421FFD8u, 0xDBE10018u, 0x13FFFCA0u
+		};
+		inline constexpr std::array<uint32_t, 4> kSigAppStreamSetVol2 = {
+			0x7C0802A6u, 0x9421FFD8u, 0xDBE10018u, 0x13FFFCA0u
+		};
+		inline constexpr std::array<uint32_t, 4> kSigAppBgmPlayerUpdate = {
+			0x9421FFC0u, 0xBF61001Cu, 0x7C0802A6u, 0xDBE10030u
+		};
+		inline constexpr std::array<uint32_t, 4> kSigNuscSoundSetVol = {
+			0x9421FFD8u, 0x7C0802A6u, 0xDBE10018u, 0x13FFFCA0u
+		};
+		inline constexpr std::array<uint32_t, 4> kSigNuscLinearToDb = {
+			0x7C0802A6u, 0x90010004u, 0x3D801020u, 0x9421FFF8u
+		};
 
-		inline constexpr size_t kAudioHookCount = 12u;
+		inline constexpr size_t kAudioHookCount = 15u;
 		inline constexpr std::array<HookSpec, kAudioHookCount> kAudioHooks = {{
 			{ kNuscPlayVa, kSigNuscPlay, "nusc::Bank::Play" },
 			{ kNuscPlayExVa, kSigNuscPlayEx, "nusc::Bank::PlayEx" },
@@ -117,6 +150,14 @@ namespace Smash4AudioRollback
 			{ kNuscHandleReleaseVa, kSigNuscHandleRelease, "nusc::Handle::Release" },
 			{ kAppNusBankUnloadVa, kSigAppNusBankUnload, "app::NusBankImpl::Unload" },
 			{ kAppBgmStreamPlayVa, kSigAppBgmStreamPlay, "app::BgmStream::Play" },
+			{ kAppStreamSetVolFadeVa, kSigAppStreamSetVolFade, "app::Stream::SetVolFade" },
+			{ kAppStreamSetVol2Va, kSigAppStreamSetVol2, "app::Stream::SetVol2" },
+			{ kAppBgmPlayerUpdateVa, kSigAppBgmPlayerUpdate, "app::BgmPlayer::Update" },
+		}};
+
+		inline constexpr std::array<HookSpec, 2> kAudioAuxCalleeSpecs = {{
+			{ kNuscSoundSetVolVa, kSigNuscSoundSetVol, "nusc::SoundHandle::SetVol" },
+			{ kNuscLinearToDbVa, kSigNuscLinearToDb, "nusc::LinearToDb" },
 		}};
 
 		// Verified USA v304 app::Bgm and app::NusBankImpl struct offsets.
@@ -189,15 +230,19 @@ namespace Smash4AudioRollback
 		// app::SoundDevice::Initialize (0x033F1A14) overrides NUSound2's built-in FS callbacks with
 		// app::StreamFs{Open,Close,Seek,Read} (0x033F1520/0x033F15E8/0x033F16A4/0x033F1764) backed by:
 		//  - 0x1056E488..0x1056FB88: app::GetFsClient(0) (0x032D0F88), 0x1700 B FSClient_t
+		//    NOTE: FSClient[0] is SHARED with tracked Core 1 loaders (BgmPlayer track check 0x03116EE0
+		//    and mw::shamo 0x0344E818/0x0344F300), so FSClient[0] MUST remain tracked! Instead,
+		//    BeginMatch redirects StreamFsHandle[0..3]+0xA84 onto NUSound2's dedicated excluded
+		//    FSClient_t (kNusFsClientVa = 0x1057BA28, registered by bnfl::Init 0x0369C9AC at boot).
 		//  - 0x10576BC0..0x10576C00: 64 B DMA-aligned unaligned-read bounce buffer (0x033F17C0)
 		//  - 0x10576C00..0x10576C20: g_streamFilePool[4] ({ uint32 handleObjPtr; uint8 inUse; })
 		//  - 4x heap StreamFsHandle structs (0xA88 B each: FSCmdBlock_t [+0x000..+0xA7F],
-		//    int32 fd [+0xA80], FSClient_t* [+0xA84] == 0x1056E488).
-		// Excluding these via sub-page-safe SplitSpanFor4KiBCow stops RollbackCow from rewinding
-		// handleObj->fd -> -1 or mid-flight FSCmdBlock_t/FSClient_t state (which otherwise caused
-		// immediate or ~2s BGM EOF silence on Town & City / Smashville and mid-match cutouts, #400).
+		//    int32 fd [+0xA80], FSClient_t* [+0xA84]).
 		inline constexpr uint32_t kAppFsClient0Va = 0x1056E488u;
 		inline constexpr uint32_t kAppFsClientSize = 0x1700u;
+		inline constexpr uint32_t kNusFsClientBodySelfClientOff = 0x161Cu;
+		inline constexpr uint32_t kNusFsClientBodyAlignedVa = (kNusFsClientVa + 0x3Fu) & ~0x3Fu;
+		inline constexpr uint32_t kNusFsClientBodySelfClientVa = kNusFsClientBodyAlignedVa + kNusFsClientBodySelfClientOff;
 		inline constexpr uint32_t kAppStreamBounceBufVa = 0x10576BC0u;
 		inline constexpr uint32_t kAppStreamFilePoolVa = 0x10576C00u;
 		inline constexpr uint32_t kAppStreamFilePoolSlots = 4u;
@@ -207,12 +252,11 @@ namespace Smash4AudioRollback
 		inline constexpr uint32_t kAppStreamHandleClientPtrOff = 0xA84u;
 
 		// Static audio-only intervals (0x10491C80 stops strictly before gameplay global 0x10491CF8).
-		// All spans pass through SplitSpanFor4KiBCow so shared 4 KiB pages use byte-exact sub-page
-		// preservation and never touch adjacent gameplay globals.
-		inline constexpr std::array<std::pair<uint32_t, uint32_t>, 5> kStaticExcludedSpans = {{
+		// Shared FSClient[0] (0x1056E488) is intentionally NOT excluded so tracked Core 1 FSCmdBlocks
+		// roll back consistently with FSClient[0]->fsCmdQueue while StreamFs runs isolated on 0x1057BA28.
+		inline constexpr std::array<std::pair<uint32_t, uint32_t>, 4> kStaticExcludedSpans = {{
 			{ 0x10446600u, 0x10446C00u },
 			{ 0x104913C0u, 0x10491C80u },
-			{ kAppFsClient0Va, kAppFsClient0Va + kAppFsClientSize },
 			{ kAppStreamBounceBufVa, kAppStreamFilePoolVa + kAppStreamFilePoolSlots * kAppStreamFilePoolSlotStride },
 			{ 0x1057B4C0u, 0x1057DBC0u },
 		}};
@@ -401,6 +445,21 @@ namespace Smash4AudioRollback
 		std::memcpy(base + addr, &raw, sizeof(raw));
 	}
 
+	inline float ReadBeFloat(const uint8_t* base, uint32_t addr) noexcept
+	{
+		const uint32_t bits = ReadBe32(base, addr);
+		float val = 0.0f;
+		std::memcpy(&val, &bits, sizeof(val));
+		return val;
+	}
+
+	inline void WriteBeFloat(uint8_t* base, uint32_t addr, float val) noexcept
+	{
+		uint32_t bits = 0u;
+		std::memcpy(&bits, &val, sizeof(bits));
+		WriteBe32(base, addr, bits);
+	}
+
 	// Atomic BE32 add matching PowerPC lwarx/stwcx CAS semantics.
 	inline uint32_t AtomicAddBe32(uint8_t* base, uint32_t addr, int32_t delta) noexcept
 	{
@@ -527,6 +586,12 @@ namespace Smash4AudioRollback
 		DeferUntilConfirm = 2,
 	};
 
+	enum class VolFadeAction : uint8_t
+	{
+		AllowImmediate = 0,
+		DeferSilentUntilConfirm = 1,
+	};
+
 	struct PendingStopCmd
 	{
 		uint32_t objPtr = 0u;
@@ -536,6 +601,14 @@ namespace Smash4AudioRollback
 		bool isDeferredBgm = false;
 		bool isPause = false;
 		uint32_t handleVa = 0u;
+	};
+
+	struct PendingVolCmd
+	{
+		uint32_t objPtr = 0u;
+		float targetDb = 0.0f;
+		uint32_t fadeMs = 0u;
+		bool isRestore = false;
 	};
 
 	inline constexpr int32_t kBgmStreamRollbackWindowFrames = 8;
@@ -557,6 +630,11 @@ namespace Smash4AudioRollback
 		uint64_t bgmStopsCancelledOnKeyOn = 0u;
 		uint64_t bgmKeyOnSuppressed = 0u;
 		uint64_t bgmStopsExecuted = 0u;
+		uint64_t bgmVolFadesDeferred = 0u;
+		uint64_t bgmVolFadesCancelledOnRollback = 0u;
+		uint64_t bgmVolRestoredOnRollback = 0u;
+		uint64_t bgmVolFadesExecuted = 0u;
+		uint64_t bgmLoopWrapGuarded = 0u;
 		uint64_t bgmBankUnloadsDeferred = 0u;
 		uint64_t bgmBankUnloadsCancelledOnRollback = 0u;
 		uint64_t bgmBankUnloadsExecuted = 0u;
@@ -672,7 +750,10 @@ namespace Smash4AudioRollback
 			m_exclCount = 0u;
 			m_excludedThreadsCount = 0u;
 			m_pendingStops.clear();
+			m_pendingVolCmds.clear();
 			m_pendingBankUnloads.clear();
+			m_redirectedStreamHandles.clear();
+			m_loopGuard = BgmLoopGuard{};
 			m_postMatchPendingStops.clear();
 			m_postMatchPendingBankUnloads.clear();
 			m_postMatchSessionGen = 0u;
@@ -834,7 +915,10 @@ namespace Smash4AudioRollback
 			m_matchEndConfirmed = false;
 			m_lastConfirmedFrame = -1;
 			m_pendingStops.clear();
+			m_pendingVolCmds.clear();
 			m_pendingBankUnloads.clear();
+			m_redirectedStreamHandles.clear();
+			m_loopGuard = BgmLoopGuard{};
 			m_postMatchPendingStops.clear();
 			m_postMatchPendingBankUnloads.clear();
 			m_postMatchSessionGen = 0u;
@@ -884,6 +968,12 @@ namespace Smash4AudioRollback
 			// Discover Smash 4's 4 pre-allocated app::StreamFsHandle heap structs (0xA88 B each)
 			// from g_streamFilePool[0..3] at 0x10576C00 so BnfaThread's FSCmdBlock_t + fd stay
 			// excluded from RollbackCow AND pass IsVerifiedExcludedAudioFsaRequest() (#400).
+			// Redirect StreamFsHandle+0xA84 from shared FSClient[0] (0x1056E488) onto NUSound2's
+			// dedicated excluded FSClient_t (kNusFsClientVa = 0x1057BA28) whenever initialized so
+			// tracked Core 1 FSClient[0] operations can never wedge StreamFs across rollbacks.
+			const bool nusFsClientReady =
+				CheckMem(memValid, user, V304::kNusFsClientBodySelfClientVa, 4u) &&
+				(ReadBe32(base, V304::kNusFsClientBodySelfClientVa) == V304::kNusFsClientVa);
 			constexpr uint32_t kPoolBytes = V304::kAppStreamFilePoolSlots * V304::kAppStreamFilePoolSlotStride;
 			if (CheckMem(memValid, user, V304::kAppStreamFilePoolVa, kPoolBytes))
 			{
@@ -897,8 +987,18 @@ namespace Smash4AudioRollback
 					{
 						continue;
 					}
-					if (ReadBe32(base, handleObj + V304::kAppStreamHandleClientPtrOff) == V304::kAppFsClient0Va)
+					const uint32_t curClientVa = ReadBe32(base, handleObj + V304::kAppStreamHandleClientPtrOff);
+					if (curClientVa == V304::kAppFsClient0Va || curClientVa == V304::kNusFsClientVa)
+					{
+						if (nusFsClientReady && curClientVa == V304::kAppFsClient0Va)
+						{
+							if (m_writePrep)
+								m_writePrep(handleObj + V304::kAppStreamHandleClientPtrOff, 4u, m_writePrepUser);
+							WriteBe32(base, handleObj + V304::kAppStreamHandleClientPtrOff, V304::kNusFsClientVa);
+							m_redirectedStreamHandles.push_back(handleObj);
+						}
 						appendExcludedSpan(handleObj, handleObj + V304::kAppStreamHandleStructSize);
+					}
 				}
 			}
 
@@ -1029,6 +1129,46 @@ namespace Smash4AudioRollback
 				it = m_deferredBgmBankUnloads.erase(it);
 			}
 
+			// Cancel speculative deferred silent BGM fades on discarded frames so excluded BGM stays audible.
+			for (auto it = m_deferredBgmVolFades.lower_bound(targetFrame); it != m_deferredBgmVolFades.end();)
+			{
+				for (const PendingVolCmd& cmd : it->second)
+				{
+					ReleasePinRefLocked(base, cmd.objPtr, true);
+					++m_stats.bgmVolFadesCancelledOnRollback;
+				}
+				it = m_deferredBgmVolFades.erase(it);
+			}
+
+			// Restore excluded BGM stream volume for any immediate non-silent volume fade applied on
+			// discarded frames (earliest baseline per SoundObj wins; pin transfers into m_pendingVolCmds).
+			std::unordered_set<uint32_t> restoredVolObjs;
+			for (auto it = m_speculativeBgmVolBaselines.lower_bound(targetFrame); it != m_speculativeBgmVolBaselines.end();)
+			{
+				for (const SpeculativeVolBaseline& b : it->second)
+				{
+					if (restoredVolObjs.insert(b.objPtr).second)
+					{
+						size_t keep = 0u;
+						for (size_t i = 0u; i < m_pendingVolCmds.size(); ++i)
+						{
+							if (m_pendingVolCmds[i].objPtr == b.objPtr && !m_pendingVolCmds[i].isRestore)
+								ReleasePinRefLocked(base, m_pendingVolCmds[i].objPtr, true);
+							else
+								m_pendingVolCmds[keep++] = m_pendingVolCmds[i];
+						}
+						m_pendingVolCmds.resize(keep);
+						m_pendingVolCmds.push_back(PendingVolCmd{ b.objPtr, b.prevTotalDb, 0u, true });
+						++m_stats.bgmVolRestoredOnRollback;
+					}
+					else
+					{
+						ReleasePinRefLocked(base, b.objPtr, true);
+					}
+				}
+				it = m_speculativeBgmVolBaselines.erase(it);
+			}
+
 			m_inFrame = false;
 		}
 
@@ -1134,6 +1274,27 @@ namespace Smash4AudioRollback
 				return false;
 			outBankImpls.swap(m_pendingBankUnloads);
 			return true;
+		}
+
+		bool TakePendingVolCmds(std::vector<PendingVolCmd>& outCmds, uint32_t& outSessionGen) noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			if (m_pendingVolCmds.empty())
+				return false;
+			outCmds.swap(m_pendingVolCmds);
+			outSessionGen = m_sessionGen;
+			return true;
+		}
+
+		void ReleaseVolCmdPins(uint8_t* base, MemValidFn memValid, void* user,
+		                       const std::vector<PendingVolCmd>& cmds) noexcept
+		{
+			if (cmds.empty())
+				return;
+			std::lock_guard lk(m_mtx);
+			const bool genOk = NusGenValidLocked(base, memValid, user);
+			for (const PendingVolCmd& cmd : cmds)
+				ReleasePinRefLocked(base, cmd.objPtr, genOk);
 		}
 
 		void ReleaseStoppedPins(uint8_t* base, MemValidFn memValid, void* user,
@@ -1373,7 +1534,20 @@ namespace Smash4AudioRollback
 				std::memory_order_release);
 
 			m_pendingStops.clear();
+			m_pendingVolCmds.clear();
 			m_pendingBankUnloads.clear();
+			for (uint32_t handleObj : m_redirectedStreamHandles)
+			{
+				if (base && CheckMem(memValid, user, handleObj + V304::kAppStreamHandleClientPtrOff, 4u) &&
+				    ReadBe32(base, handleObj + V304::kAppStreamHandleClientPtrOff) == V304::kNusFsClientVa)
+				{
+					if (m_writePrep)
+						m_writePrep(handleObj + V304::kAppStreamHandleClientPtrOff, 4u, m_writePrepUser);
+					WriteBe32(base, handleObj + V304::kAppStreamHandleClientPtrOff, V304::kAppFsClient0Va);
+				}
+			}
+			m_redirectedStreamHandles.clear();
+			m_loopGuard = BgmLoopGuard{};
 			ClearTrackingLocked(base, memValid, user, genOk);
 			m_active = false;
 			m_inFrame = false;
@@ -1389,7 +1563,10 @@ namespace Smash4AudioRollback
 		{
 			std::lock_guard lk(m_mtx);
 			m_pendingStops.clear();
+			m_pendingVolCmds.clear();
 			m_pendingBankUnloads.clear();
+			m_redirectedStreamHandles.clear();
+			m_loopGuard = BgmLoopGuard{};
 			m_postMatchPendingStops.clear();
 			m_postMatchPendingBankUnloads.clear();
 			m_postMatchSessionGen = 0u;
@@ -1875,6 +2052,199 @@ namespace Smash4AudioRollback
 			}
 			m_bgmKeyOnObjs.insert(obj);
 			return StopAction::AllowImmediate;
+		}
+
+		// Evaluates app::Stream::SetVolFade (0x033F0438) / app::Stream::SetVol2 (0x033F05B8):
+		// - Speculative silent fades (linearVol <= 0.001f or dbVol <= -60.0f) on a known BGM stream
+		//   during unconfirmed frames are deferred until ConfirmFrame so a rolled-back fade-out
+		//   can never silence excluded NUSound2 stream volume while tracked streamObj+0x20 rewinds.
+		// - Audible non-silent speculative fades cancel any pending silent fade and snapshot the
+		//   pre-call total dB baseline so BeforeRestore immediately restores excluded volume on rollback.
+		VolFadeAction EvaluateStreamSetVol(uint8_t* base, MemValidFn memValid, void* user,
+		                                   uint32_t streamObjVa, float targetVolDb, uint32_t fadeFrames,
+		                                   bool isSilentTarget, uint32_t curThreadVa,
+		                                   bool inBgmStreamPlay = false) noexcept
+		{
+			if (!IsActiveFast() || !base || streamObjVa == 0u)
+				return VolFadeAction::AllowImmediate;
+			std::lock_guard lk(m_mtx);
+			if (!m_active || !m_inFrame || IsExcludedThreadLocked(curThreadVa) ||
+			    !NusGenValidLocked(base, memValid, user) ||
+			    !CheckMem(memValid, user, streamObjVa, V304::kAppStreamStructSize))
+			{
+				return VolFadeAction::AllowImmediate;
+			}
+			const uint32_t handleVa = streamObjVa + V304::kAppStreamHandleOff;
+			const uint32_t obj = ReadBe32(base, handleVa + 0u);
+			const uint32_t hgen = ReadBe32(base, handleVa + 4u);
+			const uint32_t hmagic = ReadBe32(base, handleVa + 8u);
+			if (hgen != m_sessionGen || hmagic != V304::kNusHandleMagic || !InHeapLocked(obj))
+				return VolFadeAction::AllowImmediate;
+
+			const bool isBgm = inBgmStreamPlay ||
+			                   (m_observedBgmStreamVa != 0u && handleVa == m_observedBgmStreamVa + V304::kAppBgmStreamHandleOff) ||
+			                   IsBgmTargetLocked(base, memValid, user, obj, /*isBankHandle=*/false);
+			if (!isBgm || inBgmStreamPlay)
+				return VolFadeAction::AllowImmediate;
+
+			const bool silent = isSilentTarget || !std::isfinite(targetVolDb) || targetVolDb <= -60.0f;
+			if (m_curFrame <= m_lastConfirmedFrame)
+			{
+				if (!silent)
+					CancelDeferredBgmVolFadesForObjLocked(base, obj);
+				return VolFadeAction::AllowImmediate;
+			}
+
+			const float prevVol0 = ReadBeFloat(base, streamObjVa + V304::kAppStreamVol0Off);
+			const float vol1 = ReadBeFloat(base, streamObjVa + V304::kAppStreamVol1Off);
+			const float vol2 = ReadBeFloat(base, streamObjVa + V304::kAppStreamVol2Off);
+			const float safePrev0 = std::isfinite(prevVol0) ? prevVol0 : 0.0f;
+			const float safeVol1 = std::isfinite(vol1) ? vol1 : 0.0f;
+			const float safeVol2 = std::isfinite(vol2) ? vol2 : 0.0f;
+			const float prevTotalDb = safePrev0 + safeVol1 + safeVol2;
+			const float safeTargetDb = std::isfinite(targetVolDb) ? targetVolDb : -96.0f;
+			const float newTotalDb = safeTargetDb + safeVol1 + safeVol2;
+			const uint32_t fadeMs = static_cast<uint32_t>(std::min<double>(
+				static_cast<double>(fadeFrames) * (1000.0 / 60.0), 600000.0));
+
+			if (silent)
+			{
+				auto& frameVec = m_deferredBgmVolFades[m_curFrame];
+				for (PendingVolCmd& existing : frameVec)
+				{
+					if (existing.objPtr == obj)
+					{
+						existing.targetDb = newTotalDb;
+						existing.fadeMs = fadeMs;
+						return VolFadeAction::DeferSilentUntilConfirm;
+					}
+				}
+				AcquirePinRefLocked(base, obj, true);
+				frameVec.push_back(PendingVolCmd{ obj, newTotalDb, fadeMs, false });
+				++m_stats.bgmVolFadesDeferred;
+				return VolFadeAction::DeferSilentUntilConfirm;
+			}
+
+			CancelDeferredBgmVolFadesForObjLocked(base, obj);
+			bool alreadyTracked = false;
+			for (const auto& [fIdx, vec] : m_speculativeBgmVolBaselines)
+			{
+				if (fIdx > m_curFrame)
+					break;
+				for (const SpeculativeVolBaseline& b : vec)
+				{
+					if (b.objPtr == obj)
+					{
+						alreadyTracked = true;
+						break;
+					}
+				}
+				if (alreadyTracked)
+					break;
+			}
+			if (!alreadyTracked)
+			{
+				AcquirePinRefLocked(base, obj, true);
+				m_speculativeBgmVolBaselines[m_curFrame].push_back(SpeculativeVolBaseline{ obj, prevTotalDb });
+			}
+			return VolFadeAction::AllowImmediate;
+		}
+
+		// Guards app::BgmPlayer::Update (0x0311A048 -> 0x0311A264..0x0311A38C) against rollback
+		// loop-wraparound inflation: if rollback rewinds tracked BgmPlayer+0x2E0 (lastPos) back
+		// across a loop wrap that ALREADY occurred in excluded NUSound2, sync +0x2E0/+0x2E8 to
+		// the stream's true monotonic wrap state BEFORE CallOriginal so loopCount (+0x2E8) never
+		// falsely increments and triggers premature loop-limit FadeOutBgm (0x02A616DC).
+		void OnBgmPlayerUpdateBegin(uint8_t* base, MemValidFn memValid, void* user,
+		                            uint32_t bgmPlayerVa, uint32_t curThreadVa) noexcept
+		{
+			if (!IsActiveFast() || !base || bgmPlayerVa == 0u)
+				return;
+			std::lock_guard lk(m_mtx);
+			if (!m_active || !m_inFrame || IsExcludedThreadLocked(curThreadVa) ||
+			    !NusGenValidLocked(base, memValid, user) ||
+			    !CheckMem(memValid, user, bgmPlayerVa, V304::kAppBgmPlayerStructMinSize))
+			{
+				return;
+			}
+			const uint32_t activeFlag = ReadBe32(base, bgmPlayerVa + V304::kAppBgmPlayerActiveFlagOff);
+			if (activeFlag == 0u)
+			{
+				m_loopGuard = BgmLoopGuard{};
+				return;
+			}
+			const uint32_t bgmStreamVa = bgmPlayerVa + V304::kAppBgmPlayerStreamOff;
+			const uint32_t handleVa = bgmStreamVa + V304::kAppBgmStreamHandleOff;
+			const uint32_t obj = ReadBe32(base, handleVa + 0u);
+			const uint32_t hgen = ReadBe32(base, handleVa + 4u);
+			const uint32_t hmagic = ReadBe32(base, handleVa + 8u);
+			if (hgen != m_sessionGen || hmagic != V304::kNusHandleMagic || !InHeapLocked(obj))
+				return;
+			m_observedBgmStreamVa = bgmStreamVa;
+			RecordBgmObjLocked(base, obj, m_heapBase, m_heapEnd);
+
+			const uint32_t lastPos = ReadBe32(base, bgmPlayerVa + V304::kAppBgmPlayerLastPosOff);
+			const uint32_t loopCount = ReadBe32(base, bgmPlayerVa + V304::kAppBgmPlayerLoopCountOff);
+			if (!m_loopGuard.initialized || m_loopGuard.objPtr != obj)
+			{
+				m_loopGuard = BgmLoopGuard{ true, obj, lastPos, loopCount };
+				return;
+			}
+			if (lastPos > m_loopGuard.realLastPos || loopCount != m_loopGuard.realLoopCount)
+			{
+				if (m_writePrep)
+					m_writePrep(bgmPlayerVa + V304::kAppBgmPlayerLastPosOff, 12u, m_writePrepUser);
+				WriteBe32(base, bgmPlayerVa + V304::kAppBgmPlayerLastPosOff, m_loopGuard.realLastPos);
+				WriteBe32(base, bgmPlayerVa + V304::kAppBgmPlayerLoopCountOff, m_loopGuard.realLoopCount);
+				++m_stats.bgmLoopWrapGuarded;
+			}
+		}
+
+		void OnBgmPlayerUpdateAfterOrig(uint8_t* base, MemValidFn memValid, void* user,
+		                                uint32_t bgmPlayerVa, uint32_t curThreadVa) noexcept
+		{
+			if (!IsActiveFast() || !base || bgmPlayerVa == 0u)
+				return;
+			std::lock_guard lk(m_mtx);
+			if (!m_active || !m_inFrame || !m_loopGuard.initialized || IsExcludedThreadLocked(curThreadVa) ||
+			    !NusGenValidLocked(base, memValid, user) ||
+			    !CheckMem(memValid, user, bgmPlayerVa, V304::kAppBgmPlayerStructMinSize))
+			{
+				return;
+			}
+			const uint32_t activeFlag = ReadBe32(base, bgmPlayerVa + V304::kAppBgmPlayerActiveFlagOff);
+			if (activeFlag == 0u)
+			{
+				m_loopGuard = BgmLoopGuard{};
+				return;
+			}
+			const uint32_t handleVa = bgmPlayerVa + V304::kAppBgmPlayerStreamOff + V304::kAppBgmStreamHandleOff;
+			const uint32_t obj = ReadBe32(base, handleVa + 0u);
+			const uint32_t hgen = ReadBe32(base, handleVa + 4u);
+			const uint32_t hmagic = ReadBe32(base, handleVa + 8u);
+			if (hgen != m_sessionGen || hmagic != V304::kNusHandleMagic || obj != m_loopGuard.objPtr)
+				return;
+
+			const uint32_t postPos = ReadBe32(base, bgmPlayerVa + V304::kAppBgmPlayerLastPosOff);
+			const uint32_t postLoopCount = ReadBe32(base, bgmPlayerVa + V304::kAppBgmPlayerLoopCountOff);
+			m_loopGuard.realLastPos = postPos;
+			if (postLoopCount > m_loopGuard.realLoopCount)
+			{
+				m_loopGuard.realLoopCount += 1u;
+				if (postLoopCount != m_loopGuard.realLoopCount)
+				{
+					if (m_writePrep)
+						m_writePrep(bgmPlayerVa + V304::kAppBgmPlayerLoopCountOff, 4u, m_writePrepUser);
+					WriteBe32(base, bgmPlayerVa + V304::kAppBgmPlayerLoopCountOff, m_loopGuard.realLoopCount);
+					++m_stats.bgmLoopWrapGuarded;
+				}
+			}
+			else if (postLoopCount < m_loopGuard.realLoopCount)
+			{
+				if (m_writePrep)
+					m_writePrep(bgmPlayerVa + V304::kAppBgmPlayerLoopCountOff, 4u, m_writePrepUser);
+				WriteBe32(base, bgmPlayerVa + V304::kAppBgmPlayerLoopCountOff, m_loopGuard.realLoopCount);
+			}
 		}
 		// rollback trigger shifts within kBgmStreamRollbackWindowFrames): if a recent unconfirmed
 		// frame already created a live BGM stream via unhooked nusc::Stream::Play*, re-attach the
@@ -2463,7 +2833,7 @@ namespace Smash4AudioRollback
 		size_t PendingStopCount() const noexcept
 		{
 			std::lock_guard lk(m_mtx);
-			return m_pendingStops.size() + m_pendingBankUnloads.size();
+			return m_pendingStops.size() + m_pendingVolCmds.size() + m_pendingBankUnloads.size();
 		}
 
 	private:
@@ -2932,6 +3302,64 @@ namespace Smash4AudioRollback
 				}
 				it = m_deferredBgmBankUnloads.erase(it);
 			}
+
+			for (auto it = m_speculativeBgmVolBaselines.begin(); it != m_speculativeBgmVolBaselines.end() && it->first <= upToFrame;)
+			{
+				for (const SpeculativeVolBaseline& b : it->second)
+					ReleasePinRefLocked(base, b.objPtr, true);
+				it = m_speculativeBgmVolBaselines.erase(it);
+			}
+
+			for (auto it = m_deferredBgmVolFades.begin(); it != m_deferredBgmVolFades.end() && it->first <= upToFrame;)
+			{
+				for (const PendingVolCmd& cmd : it->second)
+				{
+					if (upToFrame == INT32_MAX)
+					{
+						// Match end: drop deferred silent fade pins cleanly (BGM stops handle teardown).
+						ReleasePinRefLocked(base, cmd.objPtr, true);
+					}
+					else
+					{
+						m_pendingVolCmds.push_back(cmd);
+						++m_stats.bgmVolFadesExecuted;
+					}
+				}
+				it = m_deferredBgmVolFades.erase(it);
+			}
+		}
+
+		void CancelDeferredBgmVolFadesForObjLocked(uint8_t* base, uint32_t obj) noexcept
+		{
+			for (auto it = m_deferredBgmVolFades.begin(); it != m_deferredBgmVolFades.end() && it->first <= m_curFrame;)
+			{
+				auto& vec = it->second;
+				size_t keep = 0u;
+				for (size_t i = 0u; i < vec.size(); ++i)
+				{
+					if (vec[i].objPtr == obj)
+						ReleasePinRefLocked(base, vec[i].objPtr, true);
+					else
+						vec[keep++] = vec[i];
+				}
+				vec.resize(keep);
+				if (vec.empty())
+					it = m_deferredBgmVolFades.erase(it);
+				else
+					++it;
+			}
+			if (!m_pendingVolCmds.empty())
+			{
+				size_t keep = 0u;
+				for (size_t i = 0u; i < m_pendingVolCmds.size(); ++i)
+				{
+					if (m_pendingVolCmds[i].objPtr == obj && !m_pendingVolCmds[i].isRestore)
+						ReleasePinRefLocked(base, m_pendingVolCmds[i].objPtr, true);
+					else
+						m_pendingVolCmds[keep++] = m_pendingVolCmds[i];
+				}
+				m_pendingVolCmds.resize(keep);
+			}
 		}
 
 		size_t CancelDeferredBgmStopsForObjLocked(uint8_t* base, uint32_t obj, bool onlyPause) noexcept
@@ -3076,6 +3504,8 @@ namespace Smash4AudioRollback
 			m_bgmKeyOnObjs.clear();
 			m_lastInBgmPlayStoppedObj = 0u;
 			m_deferredBgmStops.clear();
+			m_deferredBgmVolFades.clear();
+			m_speculativeBgmVolBaselines.clear();
 			m_deferredBgmBankUnloads.clear();
 			m_stoppedMask.clear();
 			m_bgmBanks.clear();
@@ -3117,7 +3547,23 @@ namespace Smash4AudioRollback
 		std::unordered_map<uint32_t, RescuedBgmStream> m_rescuedBgmStreams;
 		std::unordered_set<uint32_t> m_bgmImmediateStoppedObjs;
 		std::unordered_set<uint32_t> m_bgmKeyOnObjs;
+		struct SpeculativeVolBaseline
+		{
+			uint32_t objPtr = 0u;
+			float prevTotalDb = 0.0f;
+		};
+
+		struct BgmLoopGuard
+		{
+			bool initialized = false;
+			uint32_t objPtr = 0u;
+			uint32_t realLastPos = 0u;
+			uint32_t realLoopCount = 0u;
+		};
+
 		std::map<int32_t, std::vector<PendingStopCmd>> m_deferredBgmStops;
+		std::map<int32_t, std::vector<PendingVolCmd>> m_deferredBgmVolFades;
+		std::map<int32_t, std::vector<SpeculativeVolBaseline>> m_speculativeBgmVolBaselines;
 		std::map<int32_t, std::vector<uint32_t>> m_deferredBgmBankUnloads;
 		std::unordered_map<uint32_t, uint32_t> m_pinRefs;
 		std::unordered_map<uint32_t, uint8_t> m_stoppedMask; // bit 0 = Stop, bit 1 = KeyOff, bit 2 = Pause
@@ -3127,7 +3573,10 @@ namespace Smash4AudioRollback
 		std::unordered_set<uint32_t> m_sessionBgmObjs;
 		std::unordered_map<uint32_t, uint32_t> m_objToBank;
 		std::vector<PendingStopCmd> m_pendingStops;
+		std::vector<PendingVolCmd> m_pendingVolCmds;
 		std::vector<uint32_t> m_pendingBankUnloads;
+		std::vector<uint32_t> m_redirectedStreamHandles;
+		BgmLoopGuard m_loopGuard{};
 		std::atomic<bool> m_hasPostMatchPendingAtomic{ false };
 		uint32_t m_postMatchSessionGen = 0u;
 		uint32_t m_postMatchHeapBase = 0u;

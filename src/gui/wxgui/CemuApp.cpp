@@ -481,7 +481,8 @@ int CemuApp::OnExit()
 	SDLControllerProvider::ShutdownSDL();
 #endif
 	// handle restart if requested
-	if (m_restartExecutable.has_value() && !m_restartExecutable->empty() && fs::exists(*m_restartExecutable))
+	std::error_code restartEc;
+	if (m_restartExecutable.has_value() && !m_restartExecutable->empty() && fs::exists(*m_restartExecutable, restartEc) && !restartEc)
 	{
 		fs::path restartPath = *m_restartExecutable;
 #if BOOST_OS_WINDOWS
