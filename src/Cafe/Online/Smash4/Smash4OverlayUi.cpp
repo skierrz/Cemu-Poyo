@@ -1321,7 +1321,7 @@ namespace
 			s4.modeLabel,
 			s4.statusLine,
 			s4.roomSnapshot.inRoom ? std::string_view(s4.roomSnapshot.code) : std::string_view{},
-			static_cast<uint8_t>(s4.roomSnapshot.visibility),
+			static_cast<uint8_t>(ToRoomCodeVisibility(s4.roomSnapshot.visibility)),
 			s4.roomSnapshot.inviteOnly,
 			s4.hideRoomCode);
 		const bool copiedFlash = IsRoomCodeCopiedFlashActive();
@@ -1421,6 +1421,7 @@ namespace
 			tx += sepW;
 
 			const bool allowMouse = !ForGloryOnline::OnlineChatUi::IsTyping() &&
+				!s4.quickChatOpen &&
 				s4.codePrompt == Smash4Online::CodePromptKind::None;
 			const ImVec2 mp = ImGui::GetMousePos();
 			const float actH = std::round(std::min(pillH - 12.0f * v.sc, actionSz + 8.0f * v.sc));
@@ -3701,6 +3702,7 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	// Allow Ctrl+C on Online CSS, Room Rules, and Room Waiting Room (outside Keypad & Chat typing)
 	// to copy the active Room Code (blocked on Invite-only rooms) or own Connect Code cleanly.
 	const bool allowCodeCopyShortcut =
+		(s4.state != Smash4Online::State::InMatchRollback && !s4.roomWatchActive) &&
 		(s4.onOnlineCss ||
 		 (s4.inRoomMode && (s4.inNativeRoomRules || s4.inPracticeQueue))) &&
 		(s4.codePrompt == Smash4Online::CodePromptKind::None ||
