@@ -446,9 +446,15 @@ void cemu_initForGame()
 		ppcCyclesSince2000TimerClock = ppcCyclesSince2000 / 20ULL;
 	}
 	PPCTimer_start();
+	if (CafeSystem::IsLaunchShutdownRequested())
+		return;
 	// coreinit is bootstrapped first and then the main game executable is loaded
 	RPLLoader_LoadCoreinit();
+	if (CafeSystem::IsLaunchShutdownRequested())
+		return;
 	LoadMainExecutable();
+	if (CafeSystem::IsLaunchShutdownRequested())
+		return;
 	// log info for launched title
 	InfoLog_TitleLoaded();
 	// link all modules
@@ -456,8 +462,12 @@ void cemu_initForGame()
 	RPLLoader_UpdateDependencies();
 	RPLLoader_Link();
 	RollbackGameOpt::ApplyBootPatches();
+	if (CafeSystem::IsLaunchShutdownRequested())
+		return;
 	if (Rollback::IsNetEnabled() && PoyoBridge::IsEnabled())
 		PoyoBridge::WaitForPrecompile();
+	if (CafeSystem::IsLaunchShutdownRequested())
+		return;
 	RPLLoader_NotifyControlPassedToApplication();
 	uint32 linkTime = GetTickCount() - linkTimeStart;
 	cemuLog_log(LogType::Force, "RPL link time: {}ms", linkTime);
@@ -472,6 +482,8 @@ void cemu_initForGame()
 		// replace any known function signatures with our HLE implementations and patch bugs in the games
 		GamePatch_scan();
 	}
+	if (CafeSystem::IsLaunchShutdownRequested())
+		return;
 	LatteGPUState.isDRCPrimary = ActiveSettings::DisplayDRCEnabled();
 	InfoLog_PrintActiveSettings();
 	Latte_Start();
@@ -490,10 +502,15 @@ void cemu_initForGame()
 	IAudioInputAPI::PrintLogging();
 	// everything initialized
 	cemuLog_log(LogType::Force, "------- Run title -------");
-	// wait till GPU thread is initialized
-	while (g_isGPUInitFinished == false) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	// wait till GPU thread is initialized (abort promptly if early window close requested shutdown)
+	while (g_isGPUInitFinished == false && !CafeSystem::IsLaunchShutdownRequested())
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	if (CafeSystem::IsLaunchShutdownRequested())
+		return;
 	// run coreinit rpl_entry
 	RPLLoader_CallCoreinitEntrypoint();
+	if (CafeSystem::IsLaunchShutdownRequested())
+		return;
 	// init AX and start AX I/O thread
 	snd_core::AXOut_init();
 }
@@ -511,7 +528,27 @@ namespace CafeSystem
 	std::optional<sint32> s_foregroundReturnStatus;
 
 	bool sSystemRunning = false;
+	static std::atomic<bool> s_launchShutdownRequested{ false };
+	static std::mutex s_launchThreadMtx;
+	static std::thread s_launchTitleThread;
 	TitleId sForegroundTitleId = 0;
+
+	bool IsLaunchShutdownRequested() noexcept
+	{
+		return s_launchShutdownRequested.load(std::memory_order_acquire);
+	}
+
+	static void JoinLaunchTitleThread()
+	{
+		std::thread toJoin;
+		{
+			std::lock_guard lk(s_launchThreadMtx);
+			if (s_launchTitleThread.joinable() && s_launchTitleThread.get_id() != std::this_thread::get_id())
+				toJoin = std::move(s_launchTitleThread);
+		}
+		if (toJoin.joinable())
+			toJoin.join();
+	}
 	static TitleCompatibility s_foregroundTitleCompatibility = TitleCompatibility::Default;
 
 	GameInfo2 sGameInfo_ForegroundTitle;
@@ -1031,8 +1068,16 @@ namespace CafeSystem
 	void _LaunchTitleThread()
 	{
 		for(auto& module : s_iosuModules)
+		{
+			if (IsLaunchShutdownRequested())
+				return;
 			module->TitleStart();
+		}
+		if (IsLaunchShutdownRequested())
+			return;
 		cemu_initForGame();
+		if (IsLaunchShutdownRequested())
+			return;
 		// enter scheduler
 		if ((ActiveSettings::GetCPUMode() == CPUMode::MulticoreRecompiler || LaunchSettings::ForceMultiCoreInterpreter()) && !LaunchSettings::ForceInterpreter())
 			coreinit::OSSchedulerBegin(3);
@@ -1043,12 +1088,14 @@ namespace CafeSystem
 	void LaunchForegroundTitle()
 	{
 		PPCTimer_waitForInit();
+		JoinLaunchTitleThread();
+		s_launchShutdownRequested.store(false, std::memory_order_release);
 		Rollback::OnTitleStarted();
 		// start system
 		sSystemRunning = true;
 		WindowSystem::NotifyGameLoaded();
-		std::thread t(_LaunchTitleThread);
-		t.detach();
+		std::lock_guard lk(s_launchThreadMtx);
+		s_launchTitleThread = std::thread(_LaunchTitleThread);
 	}
 
 	bool IsTitleRunning()
@@ -1197,6 +1244,8 @@ namespace CafeSystem
 	{
 		if(!sSystemRunning)
 			return;
+		s_launchShutdownRequested.store(true, std::memory_order_release);
+		JoinLaunchTitleThread();
 		coreinit::OSSchedulerEnd();
 		Latte_Stop();
 		Rollback::OnTitleStopped();

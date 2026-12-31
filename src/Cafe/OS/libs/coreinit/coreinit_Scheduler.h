@@ -69,4 +69,5 @@ namespace coreinit
 	uint32 OSEnableInterrupts();
 
 	void InitializeSchedulerLock();
+	bool IsSchedulerLockInitialized() noexcept;
 }
