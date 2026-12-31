@@ -1,4 +1,5 @@
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#include "Cafe/Online/Smash4/Smash4OverlayUi.h"
 
 #include "Cafe/CafeSystem.h"
 #include "Cafe/Filesystem/fsc.h"
@@ -1070,6 +1071,10 @@ namespace ForGloryOnline::Extensions
 		{
 			State().soundSettings.set_mute_music_enabled(muted);
 		}
+		void OnCoreBackendClipSavedToast() noexcept
+		{
+			Smash4Online::TriggerClipSavedToast(2);
+		}
 		bool IsGcTriggerStockEmulationRequested(const ExtensionsHost& host) noexcept
 		{
 			if (LaunchSettings::IsGcTriggerStockEmulationRequested())
@@ -1358,6 +1363,7 @@ namespace ForGloryOnline::Extensions
 		st.soundSettings.refresh_from_env();
 		const bool soundSettingsHooksOk = st.soundSettings.install_hooks();
 		CoreBackend::SetMuteMusicChangedCallback(&OnCoreBackendMuteMusicChanged);
+		CoreBackend::SetClipSavedToastCallback(&OnCoreBackendClipSavedToast);
 
 		StopAndJoinVfsPrewarmWorker(st);
 		st.vfsPrewarmStop.store(false, std::memory_order_release);
@@ -1390,6 +1396,7 @@ namespace ForGloryOnline::Extensions
 		st.roomSuspendedModRuleset.store(false, std::memory_order_release);
 		CoreBackend::SetOfflineDelayChangedCallback(nullptr);
 		CoreBackend::SetMuteMusicChangedCallback(nullptr);
+		CoreBackend::SetClipSavedToastCallback(nullptr);
 		st.soundSettings.uninstall_hooks();
 		st.soundSettings.set_internal_audio_guard(nullptr, nullptr, nullptr);
 		st.soundSettings.reset_state();

@@ -953,6 +953,9 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern std::string g_lastIpcMsg;
 	extern std::string g_lastDelayIpcReqId;
 	extern std::string g_lastMusicOffIpcReqId;
+	extern std::string g_lastClipHotkeyIpcReqId;
+	extern smash4_online::ClipHotkeyConfig g_clipHotkeyConfig;
+	extern ClipSavedToastFn g_clipSavedToastCb;
 	extern bool g_requestUpdateLatched;
 	extern std::string g_requestUpdateVersion;
 	extern bool g_seenLauncherIpcThisRun;
@@ -1226,6 +1229,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	void PollJoinRoomIpcLocked(bool force);
 	void PollInputDelayIpcLocked(bool force);
 	void PollMusicOffIpcLocked(bool force);
+	void PollClipHotkeyIpcLocked(bool force);
 	OfflineDelayRuntimeState CurrentOfflineDelayRuntimeLocked() noexcept;
 	void NotifyOfflineDelayPolicyChangedLocked(OfflineDelayChangedFn& cbOut,
 	                                           OfflineDelayPolicyConfig& offlineOut,

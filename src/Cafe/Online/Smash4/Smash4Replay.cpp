@@ -808,6 +808,14 @@ namespace Smash4Online
 				PackPadSlot(rec.padSlots[s].data(), (gcSlotMask & (1u << s)) != 0u, inputs[s], gcInputs[s]);
 		}
 		BrawlOnlineCore::ReplayRecordFrame(rec);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			smash4_online::ReplayFighterTelemetryFrame tf{};
+			if (LookupFighterTelemetryForFrame(static_cast<int32_t>(frame), tf))
+				ForGloryOnline::CoreBackend::ReplayRecordFighterTelemetry(tf);
+		}
+#endif
 	}
 
 	namespace
