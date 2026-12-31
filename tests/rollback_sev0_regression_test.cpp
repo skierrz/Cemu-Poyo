@@ -2788,6 +2788,174 @@ namespace
 
 		std::printf("[OK] TestV0333StuckSecondaryPadRisingEdgeAndJsonNestingGuards\n");
 	}
+
+	// Defense-in-depth FlushConfirmedChecksums rollback guard:
+	// Verify that when a rollback is pending (PendingRollbackTargetFrame() >= 0),
+	// FlushConfirmedChecksums strictly caps submission below PendingRollbackTargetFrame()
+	// so no PollNetwork() caller can ever flush a speculative digest for frames >= target.
+	void TestV0336FlushConfirmedChecksumsPendingRollbackGuard()
+	{
+		// Probe two free ephemeral loopback UDP ports.
+		uint16_t port0 = 0u;
+		uint16_t port1 = 0u;
+		{
+			wiiunet::RollbackTransport probe0;
+			wiiunet::RollbackTransport probe1;
+			std::string perr;
+			SEV0_CHECK(probe0.open("127.0.0.1", 0u, {}, {}, perr));
+			SEV0_CHECK(probe1.open("127.0.0.1", 0u, {}, {}, perr));
+			port0 = probe0.bound_port();
+			port1 = probe1.bound_port();
+			probe0.close();
+			probe1.close();
+		}
+		SEV0_CHECK(port0 != 0u && port1 != 0u && port0 != port1);
+
+		auto makeHandover = [&](int localSlot, uint16_t selfPort, uint16_t peerPort) {
+			BrawlOnlineCore::MatchHandover ho{};
+			ho.matchId = "51003360";
+			ho.relayRoomId = 51003360u;
+			ho.localSlot = localSlot;
+			ho.localPort = selfPort;
+			ho.directOnly = true;
+			ho.relayOnly = false;
+			ho.players.resize(2u);
+			ho.players[0].slot = 0;
+			ho.players[0].isLocal = (localSlot == 0);
+			ho.players[0].displayName = "P1";
+			ho.players[0].connectCode = "P1#0001";
+			ho.players[0].endpointIp = "127.0.0.1";
+			ho.players[0].endpointPort = (localSlot == 0) ? selfPort : peerPort;
+			ho.players[1].slot = 1;
+			ho.players[1].isLocal = (localSlot == 1);
+			ho.players[1].displayName = "P2";
+			ho.players[1].connectCode = "P2#0002";
+			ho.players[1].endpointIp = "127.0.0.1";
+			ho.players[1].endpointPort = (localSlot == 1) ? selfPort : peerPort;
+			return ho;
+		};
+
+		std::array<uint8_t, 32> manifest{};
+		manifest.fill(0x36u);
+
+		ForGloryOnline::CoreBackend::Detail::WiiuNetCoreTransport t0;
+		ForGloryOnline::CoreBackend::Detail::WiiuNetCoreTransport t1;
+		t0.SetInputDelay(0);
+		t1.SetInputDelay(0);
+
+		std::string err0;
+		std::string err1;
+		SEV0_CHECK(t0.ConfigureFromHandover(makeHandover(0, port0, port1), manifest, 0x03u, nullptr, &err0));
+		SEV0_CHECK(t1.ConfigureFromHandover(makeHandover(1, port1, port0), manifest, 0x03u, nullptr, &err1));
+
+		bool ok0 = false;
+		bool ok1 = false;
+		std::thread th0([&]() { ok0 = t0.ConnectPreMatch(4000u); });
+		std::thread th1([&]() { ok1 = t1.ConnectPreMatch(4000u); });
+		th0.join();
+		th1.join();
+		SEV0_CHECK(ok0 && ok1);
+		SEV0_CHECK(t0.IsConnected() && t1.IsConnected());
+		if (!ok0 || !ok1)
+		{
+			t0.Shutdown();
+			t1.Shutdown();
+			return;
+		}
+
+		auto onSaveNoop = [](int32_t, uint32_t* c) {
+			if (c)
+				*c = 0x12345678u;
+		};
+		auto onLoadOk = [](int32_t) -> bool { return true; };
+
+		std::vector<Rollback::GekkoAdvanceOp> ops0;
+		std::vector<Rollback::GekkoAdvanceOp> ops1;
+
+		// 1. Advance frames 0..2 cleanly in lockstep with neutral inputs so baseline confirmed
+		//    checksums flush normally when no rollback is pending.
+		for (int f = 0; f <= 2; ++f)
+		{
+			SEV0_CHECK(t0.StepSession(MakeButtonInput(0u), onSaveNoop, onLoadOk, ops0));
+			SEV0_CHECK(t1.StepSession(MakeButtonInput(0u), onSaveNoop, onLoadOk, ops1));
+			for (const auto& op : ops0)
+				t0.OnFrameChecksum(op.saveFrame, 0xAA00ull + static_cast<uint64_t>(op.frame), 0x100u + static_cast<uint32_t>(op.frame));
+			for (const auto& op : ops1)
+				t1.OnFrameChecksum(op.saveFrame, 0xAA00ull + static_cast<uint64_t>(op.frame), 0x100u + static_cast<uint32_t>(op.frame));
+			for (int p = 0; p < 10; ++p)
+			{
+				t0.PollNetwork();
+				t1.PollNetwork();
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+		}
+		SEV0_CHECK(t0.PendingRollbackTargetFrame() == -1);
+		SEV0_CHECK(t0.ConfirmedFrame() >= 2);
+		t0.FlushConfirmedChecksumsForTest(2, Rollback::WiiuNetAdapter::NowUs());
+		SEV0_CHECK(t0.LastSubmittedChecksumFrameForTest() == 2);
+
+		// 2. Let t0 advance speculatively across frames 3, 4, 5 while t1 has NOT sent them yet.
+		//    t0 predicts neutral (0u) for slot 1 and records speculative digests for frames 3, 4, 5.
+		for (int f = 3; f <= 5; ++f)
+		{
+			SEV0_CHECK(t0.StepSession(MakeButtonInput(0u), onSaveNoop, onLoadOk, ops0));
+			for (const auto& op : ops0)
+				t0.OnFrameChecksum(op.saveFrame, 0xBAD000ull + static_cast<uint64_t>(op.frame), 0xBAD0u + static_cast<uint32_t>(op.frame));
+		}
+		SEV0_CHECK(t0.LastSubmittedChecksumFrameForTest() == 2);
+
+		// 3. Now t1 advances frames 3 (neutral - matches prediction), 4 (button A - MISPREDICTION!),
+		//    and 5 (button B) and transmits them to t0.
+		const uint16_t p1Inputs[3] = { 0u, 0x0100u, 0x0200u };
+		for (int i = 0; i < 3; ++i)
+		{
+			SEV0_CHECK(t1.StepSession(MakeButtonInput(p1Inputs[i]), onSaveNoop, onLoadOk, ops1));
+			for (const auto& op : ops1)
+				t1.OnFrameChecksum(op.saveFrame, 0x900000ull + static_cast<uint64_t>(op.frame), 0x9000u + static_cast<uint32_t>(op.frame));
+		}
+
+		// 4. PollNetwork ONLY on t0 (do NOT call StepSession yet):
+		//    ConfirmedFrame() advances to >= 5, while PendingRollbackTargetFrame() becomes 4.
+		for (int p = 0; p < 50; ++p)
+		{
+			t0.PollNetwork();
+			if (t0.ConfirmedFrame() >= 5 && t0.PendingRollbackTargetFrame() >= 0)
+				break;
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
+		const int32_t pendingRbTarget = t0.PendingRollbackTargetFrame();
+		SEV0_CHECK(t0.ConfirmedFrame() >= 5);
+		SEV0_CHECK(pendingRbTarget == 4);
+
+		// 5. RED-BEFORE-FIX / GREEN-AFTER-FIX:
+		//    Calling FlushConfirmedChecksums(5, nowUs) while rollback to frame 4 is pending
+		//    MUST cap strictly below PendingRollbackTargetFrame() (flushing at most frame 3,
+		//    NEVER flushing speculative frames 4 or 5!).
+		const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+		t0.FlushConfirmedChecksumsForTest(5, nowUs);
+		SEV0_CHECK(t0.LastSubmittedChecksumFrameForTest() < pendingRbTarget);
+		SEV0_CHECK(t0.LastSubmittedChecksumFrameForTest() == 3);
+
+		// Calling OnFrameChecksum(6, ...) while rollback is still pending must likewise never flush >= 4.
+		t0.OnFrameChecksum(6, 0xBAD005ull, 0xBAD5u);
+		SEV0_CHECK(t0.LastSubmittedChecksumFrameForTest() < pendingRbTarget);
+		SEV0_CHECK(t0.LastSubmittedChecksumFrameForTest() == 3);
+		REACHED("v0336_flush_confirmed_checksums_capped_below_pending_rb");
+
+		// 6. Execute StepSession on t0 to resolve the rollback to frame 4, re-simulate frames 4..6
+		//    with authoritative inputs, and confirm frames 4..5 now flush cleanly once rollback clears.
+		SEV0_CHECK(t0.StepSession(MakeButtonInput(0u), onSaveNoop, onLoadOk, ops0));
+		SEV0_CHECK(!ops0.empty() && ops0.front().rollingBack && ops0.front().frame == 4);
+		SEV0_CHECK(t0.PendingRollbackTargetFrame() == -1);
+		for (const auto& op : ops0)
+			t0.OnFrameChecksum(op.saveFrame, 0x900000ull + static_cast<uint64_t>(op.frame), 0x9000u + static_cast<uint32_t>(op.frame));
+		SEV0_CHECK(t0.LastSubmittedChecksumFrameForTest() >= 5);
+		REACHED("v0336_flush_confirmed_checksums_resumes_after_rollback");
+
+		t0.Shutdown();
+		t1.Shutdown();
+		std::printf("[OK] TestV0336FlushConfirmedChecksumsPendingRollbackGuard\n");
+	}
 }
 
 int main()
@@ -2809,6 +2977,7 @@ int main()
 	TestV0323MiiHudBustPostState6AFrame0Sync();
 	TestV0330SpectatorChatAndNonRoomS4rmGuards();
 	TestV0333StuckSecondaryPadRisingEdgeAndJsonNestingGuards();
+	TestV0336FlushConfirmedChecksumsPendingRollbackGuard();
 
 	// Deep-path reachability gate: ensure every critical fix path actually executed!
 	static constexpr const char* kRequiredTags[] = {
@@ -2873,6 +3042,8 @@ int main()
 		"v0333_stuck_secondary_never_steals_focus",
 		"v0333_p1_reclaims_from_stuck_secondary_no_deadlock",
 		"v0333_all_picojson_parse_sites_depth_guarded",
+		"v0336_flush_confirmed_checksums_capped_below_pending_rb",
+		"v0336_flush_confirmed_checksums_resumes_after_rollback",
 	};
 	for (const char* tag : kRequiredTags)
 	{

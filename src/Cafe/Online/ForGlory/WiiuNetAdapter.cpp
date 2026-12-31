@@ -1446,6 +1446,7 @@ namespace Rollback
 	{
 		m_cachedCurrentFrame.store(m_session.current_frame(), std::memory_order_release);
 		m_cachedConfirmedFrame.store(m_session.confirmed_frame(), std::memory_order_release);
+		m_cachedPendingRollbackTargetFrame.store(m_session.pending_rollback_target_frame(), std::memory_order_release);
 	}
 
 	wiiunet::SessionStats WiiuNetAdapter::SessionStats() const noexcept
@@ -1507,6 +1508,7 @@ namespace Rollback
 			m_stallWaits = 0u;
 			m_cachedCurrentFrame.store(0, std::memory_order_release);
 			m_cachedConfirmedFrame.store(-1, std::memory_order_release);
+			m_cachedPendingRollbackTargetFrame.store(-1, std::memory_order_release);
 		}
 		std::shared_ptr<wiiunet::RelayClient> relayToClose;
 		{
