@@ -127,17 +127,43 @@ namespace H264
 			m_codecCtx = nullptr;
 		}
 
+		void PushNoFrameResult(DecodedSlice& decodedSlice)
+		{
+			std::unique_lock _l(m_decodeQueueMtx);
+			if (decodedSlice.result.isDecoded)
+				return;
+			const size_t sliceIndex = static_cast<size_t>(std::distance(m_decodedSliceArray.data(), &decodedSlice));
+			if (sliceIndex >= m_decodedSliceArray.size())
+			{
+				cemuLog_log(LogType::Force, "H264AVC: Out-of-range slice index {} in PushNoFrameResult", sliceIndex);
+				return;
+			}
+			cemu_assert_debug(decodedSlice.isUsed);
+			m_stateVersion++;
+			decodedSlice.result.isDecoded = true;
+			decodedSlice.result.hasFrame = false;
+			m_displayQueue.push_back(static_cast<uint32>(sliceIndex));
+			_l.unlock();
+			coreinit::OSSignalEvent(m_displayQueueEvt);
+		}
+
 		void PushDecodedFrame(ivd_video_decode_op_t& s_dec_op)
 		{
+			if (s_dec_op.u4_ts >= m_decodedSliceArray.size())
+			{
+				cemuLog_log(LogType::Force, "H264AVC: Out-of-range output slice index {} (max {}) in PushDecodedFrame", s_dec_op.u4_ts, m_decodedSliceArray.size());
+				return;
+			}
 			// copy image data outside of lock since its an expensive operation
-			CopyImageToResultBuffer((uint8*)s_dec_op.s_disp_frm_buf.pv_y_buf, (uint8*)s_dec_op.s_disp_frm_buf.pv_u_buf, (uint8*)m_decodedSliceArray[s_dec_op.u4_ts].result.imageOutput, s_dec_op);
+			if (m_decodedSliceArray[s_dec_op.u4_ts].result.imageOutput != nullptr)
+				CopyImageToResultBuffer((uint8*)s_dec_op.s_disp_frm_buf.pv_y_buf, (uint8*)s_dec_op.s_disp_frm_buf.pv_u_buf, (uint8*)m_decodedSliceArray[s_dec_op.u4_ts].result.imageOutput, s_dec_op);
 
 			std::unique_lock _l(m_decodeQueueMtx);
-			cemu_assert(s_dec_op.u4_ts < m_decodedSliceArray.size());
 			auto& result = m_decodedSliceArray[s_dec_op.u4_ts];
 			cemu_assert_debug(result.isUsed);
 			cemu_assert_debug(s_dec_op.u4_output_present != 0);
 
+			m_stateVersion++;
 			result.result.isDecoded = true;
 			result.result.hasFrame = s_dec_op.u4_output_present != 0;
 			result.result.frameWidth = s_dec_op.u4_pic_wd;
@@ -156,7 +182,7 @@ namespace H264
 		}
 
 		// called from async worker thread
-		void Decode(DecodedSlice& decodedSlice)
+		void Decode(DecodedSlice& decodedSlice, bool allowResChangeRetry = true)
 		{
 			if (!m_hasBufferSizeInfo)
 			{
@@ -164,15 +190,19 @@ namespace H264
 				if (!DetermineBufferSizes(decodedSlice.dataToDecode.m_data, decodedSlice.dataToDecode.m_length, numByteConsumed))
 				{
 					cemuLog_log(LogType::Force, "H264AVC: Unable to determine picture size. Ignoring decode input");
-					std::unique_lock _l(m_decodeQueueMtx);
-					decodedSlice.result.isDecoded = true;
-					decodedSlice.result.hasFrame = false;
-					coreinit::OSSignalEvent(m_displayQueueEvt);
+					PushNoFrameResult(decodedSlice);
 					return;
 				}
+				numByteConsumed = std::min(numByteConsumed, decodedSlice.dataToDecode.m_length);
 				decodedSlice.dataToDecode.m_length -= numByteConsumed;
 				decodedSlice.dataToDecode.m_data = (uint8*)decodedSlice.dataToDecode.m_data + numByteConsumed;
 				m_hasBufferSizeInfo = true;
+				if (decodedSlice.dataToDecode.m_length == 0)
+				{
+					cemuLog_log(LogType::H264, "H264AVC: Header-only access unit consumed during buffer setup ({} bytes)", numByteConsumed);
+					PushNoFrameResult(decodedSlice);
+					return;
+				}
 			}
 
 			ivd_video_decode_ip_t s_dec_ip{ 0 };
@@ -197,41 +227,56 @@ namespace H264
 			WORD32 status = ih264d_api_function(m_codecCtx, &s_dec_ip, &s_dec_op);
 			if (status != 0 && (s_dec_op.u4_error_code&0xFF) == IVD_RES_CHANGED)
 			{
-				// resolution change
-				ResetDecoder();
-				m_hasBufferSizeInfo = false;
-				cemuLog_log(LogType::H264, "H264: Resolution change detected");
-				Decode(decodedSlice);
+				if (allowResChangeRetry)
+				{
+					// resolution change
+					ResetDecoder();
+					m_hasBufferSizeInfo = false;
+					cemuLog_log(LogType::H264, "H264: Resolution change detected");
+					Decode(decodedSlice, false);
+					return;
+				}
+				cemuLog_log(LogType::Force, "H264: Repeated resolution change on single access unit; dropping unit");
+				PushNoFrameResult(decodedSlice);
 				return;
 			}
 			else if (status != 0)
 			{
-				cemuLog_log(LogType::Force, "H264: Failed to decode frame (error 0x{:08x})", status);
-				decodedSlice.result.hasFrame = false;
-				cemu_assert_unimplemented();
+				cemuLog_log(LogType::Force, "H264: Failed to decode frame (status 0x{:08x}, error 0x{:08x})", status, s_dec_op.u4_error_code);
+				PushNoFrameResult(decodedSlice);
 				return;
 			}
 
 			bt.Stop();
 			double decodeTime = bt.GetElapsedMilliseconds();
 
-			cemu_assert(s_dec_op.u4_frame_decoded_flag);
-			cemu_assert_debug(s_dec_op.u4_num_bytes_consumed == decodedSlice.dataToDecode.m_length);
-
-			cemu_assert_debug(m_isBufferedMode || s_dec_op.u4_output_present); // if buffered mode is disabled, then every input should output a frame (except for partial slices?)
+			if (s_dec_op.u4_frame_decoded_flag)
+			{
+				cemu_assert_debug(s_dec_op.u4_num_bytes_consumed == decodedSlice.dataToDecode.m_length);
+				cemu_assert_debug(m_isBufferedMode || s_dec_op.u4_output_present); // if buffered mode is disabled, then every decoded frame should output a frame (except for partial slices?)
+			}
 
 			if (s_dec_op.u4_output_present)
 			{
-				cemu_assert(s_dec_op.e_output_format == IV_YUV_420SP_UV);
-				if (H264_IsBotW())
+				double copyTime = 0.0;
+				if (s_dec_op.e_output_format != IV_YUV_420SP_UV)
 				{
-					if (s_dec_op.s_disp_frm_buf.u4_y_wd == 1920 && s_dec_op.s_disp_frm_buf.u4_y_ht == 1088)
-						s_dec_op.s_disp_frm_buf.u4_y_ht = 1080;
+					cemuLog_log(LogType::Force, "H264AVC: Unexpected output format {} (expected IV_YUV_420SP_UV); skipping frame copy", static_cast<int>(s_dec_op.e_output_format));
+					if (s_dec_op.u4_ts < m_decodedSliceArray.size())
+						PushNoFrameResult(m_decodedSliceArray[s_dec_op.u4_ts]);
 				}
-				bt.Start();
-				PushDecodedFrame(s_dec_op);
-				bt.Stop();
-				double copyTime = bt.GetElapsedMilliseconds();
+				else
+				{
+					if (H264_IsBotW())
+					{
+						if (s_dec_op.s_disp_frm_buf.u4_y_wd == 1920 && s_dec_op.s_disp_frm_buf.u4_y_ht == 1088)
+							s_dec_op.s_disp_frm_buf.u4_y_ht = 1080;
+					}
+					bt.Start();
+					PushDecodedFrame(s_dec_op);
+					bt.Stop();
+					copyTime = bt.GetElapsedMilliseconds();
+				}
 				// release buffer
 				sint32 bufferId = -1;
 				for (size_t i = 0; i < m_displayBuf.size(); i++)
@@ -243,15 +288,22 @@ namespace H264
 					}
 				}
 				cemu_assert_debug(bufferId == s_dec_op.u4_disp_buf_id);
-				cemu_assert(bufferId >= 0);
-				ivd_rel_display_frame_ip_t s_video_rel_disp_ip{ 0 };
-				ivd_rel_display_frame_op_t s_video_rel_disp_op{ 0 };
-				s_video_rel_disp_ip.e_cmd = IVD_CMD_REL_DISPLAY_FRAME;
-				s_video_rel_disp_ip.u4_size = sizeof(ivd_rel_display_frame_ip_t);
-				s_video_rel_disp_op.u4_size = sizeof(ivd_rel_display_frame_op_t);
-				s_video_rel_disp_ip.u4_disp_buf_id = bufferId;
-				status = ih264d_api_function(m_codecCtx, &s_video_rel_disp_ip, &s_video_rel_disp_op);
-				cemu_assert(!status);
+				if (bufferId < 0)
+				{
+					cemuLog_log(LogType::Force, "H264AVC: Unable to match display buffer pointer for disp_buf_id={}", s_dec_op.u4_disp_buf_id);
+				}
+				else
+				{
+					ivd_rel_display_frame_ip_t s_video_rel_disp_ip{ 0 };
+					ivd_rel_display_frame_op_t s_video_rel_disp_op{ 0 };
+					s_video_rel_disp_ip.e_cmd = IVD_CMD_REL_DISPLAY_FRAME;
+					s_video_rel_disp_ip.u4_size = sizeof(ivd_rel_display_frame_ip_t);
+					s_video_rel_disp_op.u4_size = sizeof(ivd_rel_display_frame_op_t);
+					s_video_rel_disp_ip.u4_disp_buf_id = bufferId;
+					status = ih264d_api_function(m_codecCtx, &s_video_rel_disp_ip, &s_video_rel_disp_op);
+					if (status != 0)
+						cemuLog_log(LogType::Force, "H264AVC: Failed to release display buffer {} (status 0x{:08x})", bufferId, status);
+				}
 
 				cemuLog_log(LogType::H264, "H264Bench | DecodeTime {}ms CopyTime {}ms", decodeTime, copyTime);
 			}
@@ -261,7 +313,19 @@ namespace H264
 			}
 
 			if (s_dec_op.u4_frame_decoded_flag)
+			{
 				m_numDecodedFrames++;
+			}
+			else
+			{
+				// Non-VCL access unit (e.g. SPS/PPS/SEI/AUD/EOSEQ) or skipped slice:
+				// ih264d did not enqueue this slice's u4_ts into its DPB, so complete the slot
+				// with hasFrame=false to preserve 1:1 display-queue conservation (zero slot leak,
+				// zero H264DECExecute deadlock).
+				cemuLog_log(LogType::H264, "H264AVC: Non-frame access unit decoded (bytesConsumed={}/{}, outputPresent={}, error=0x{:08x})",
+					s_dec_op.u4_num_bytes_consumed, decodedSlice.dataToDecode.m_length, s_dec_op.u4_output_present, s_dec_op.u4_error_code);
+				PushNoFrameResult(decodedSlice);
+			}
 			// get VUI
 			//ih264d_ctl_get_vui_params_ip_t s_ctl_get_vui_params_ip;
 			//ih264d_ctl_get_vui_params_op_t s_ctl_get_vui_params_op;
@@ -287,7 +351,8 @@ namespace H264
 				s_video_rel_disp_ip.u4_disp_buf_id = displayBufferId;
 
 				WORD32 status = ih264d_api_function(m_codecCtx, &s_video_rel_disp_ip, &s_video_rel_disp_op);
-				cemu_assert(!status);
+				if (status != 0)
+					cemuLog_log(LogType::H264, "H264AVC: Flush release display buffer {} returned 0x{:08x}", displayBufferId, status);
 			};
 
 			// set flush mode
@@ -331,6 +396,28 @@ namespace H264
 			// release display buffers
 			for (size_t i = 0; i < m_displayBuf.size(); i++)
 				releaseDisplayFrame((uint32)i);
+
+			// Complete any remaining in-flight slice slots that ih264d never emitted during flush
+			// so no m_decodedSliceArray slots leak and H264DECEnd drains numFramesInFlight to 0.
+			{
+				std::unique_lock _l(m_decodeQueueMtx);
+				bool pushedAny = false;
+				for (size_t i = 0; i < m_decodedSliceArray.size(); ++i)
+				{
+					auto& slice = m_decodedSliceArray[i];
+					if (slice.isUsed && !slice.result.isDecoded)
+					{
+						m_stateVersion++;
+						slice.result.isDecoded = true;
+						slice.result.hasFrame = false;
+						m_displayQueue.push_back(static_cast<uint32>(i));
+						pushedAny = true;
+					}
+				}
+				_l.unlock();
+				if (pushedAny)
+					coreinit::OSSignalEvent(m_displayQueueEvt);
+			}
 		}
 
 		void CopyImageToResultBuffer(uint8* yIn, uint8* uvIn, uint8* bufOut, ivd_video_decode_op_t& decodeInfo)

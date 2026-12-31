@@ -1817,6 +1817,43 @@ namespace Rollback
 	void SetLocalRectanglePplusTauntShield(bool enabled) noexcept;
 	bool GetLocalRectanglePplusTauntShield() noexcept;
 
+	struct CachedSessionFrames
+	{
+		int32_t confirmedFrame = -1;
+		int32_t pendingRollbackTargetFrame = -1;
+	};
+
+	[[nodiscard]] inline constexpr uint64_t PackSessionFramePair(
+		int32_t confirmedFrame,
+		int32_t pendingRollbackTargetFrame) noexcept
+	{
+		const uint64_t lo = static_cast<uint32_t>(confirmedFrame);
+		const uint64_t hi = static_cast<uint32_t>(pendingRollbackTargetFrame);
+		return (hi << 32u) | lo;
+	}
+
+	[[nodiscard]] inline constexpr CachedSessionFrames UnpackSessionFramePair(uint64_t packed) noexcept
+	{
+		CachedSessionFrames out{};
+		out.confirmedFrame = static_cast<int32_t>(static_cast<uint32_t>(packed & 0xFFFFFFFFull));
+		out.pendingRollbackTargetFrame = static_cast<int32_t>(static_cast<uint32_t>(packed >> 32u));
+		return out;
+	}
+
+	[[nodiscard]] inline constexpr int32_t ComputeSafeChecksumFlushCeiling(
+		int32_t maxSafeFrame,
+		CachedSessionFrames snap) noexcept
+	{
+		if (maxSafeFrame < 0)
+			return -1;
+		int32_t safeCeiling = maxSafeFrame;
+		if (snap.pendingRollbackTargetFrame >= 0)
+			safeCeiling = std::min(safeCeiling, snap.pendingRollbackTargetFrame - 1);
+		if (safeCeiling < 0)
+			return -1;
+		return std::min(snap.confirmedFrame, safeCeiling);
+	}
+
 	class WiiuNetAdapter
 	{
 	public:
@@ -1886,8 +1923,12 @@ namespace Rollback
 		const WiiuNetConfig& Config() const noexcept { return m_cfg; }
 		const wiiunet::HandshakeResult& Handshake() const noexcept { return m_handshake; }
 		int32_t CurrentFrame() const noexcept { return m_cachedCurrentFrame.load(std::memory_order_acquire); }
-		int32_t ConfirmedFrame() const noexcept { return m_cachedConfirmedFrame.load(std::memory_order_acquire); }
-		int32_t PendingRollbackTargetFrame() const noexcept { return m_cachedPendingRollbackTargetFrame.load(std::memory_order_acquire); }
+		CachedSessionFrames SessionFrameSnapshot() const noexcept
+		{
+			return UnpackSessionFramePair(m_cachedSessionFramePair.load(std::memory_order_acquire));
+		}
+		int32_t ConfirmedFrame() const noexcept { return SessionFrameSnapshot().confirmedFrame; }
+		int32_t PendingRollbackTargetFrame() const noexcept { return SessionFrameSnapshot().pendingRollbackTargetFrame; }
 		uint32_t MatchIndex() const noexcept { return m_matchIndex; }
 		const wiiunet::DesyncInfo& Desync() const noexcept { return m_session.desync_info(); }
 		wiiunet::SessionStats SessionStats() const noexcept;
@@ -2164,8 +2205,7 @@ namespace Rollback
 		std::atomic<bool> m_stopRequested{false};
 		std::atomic<bool> m_earlyHookArmed{false};
 		std::atomic<int32_t> m_cachedCurrentFrame{0};
-		std::atomic<int32_t> m_cachedConfirmedFrame{-1};
-		std::atomic<int32_t> m_cachedPendingRollbackTargetFrame{-1};
+		std::atomic<uint64_t> m_cachedSessionFramePair{PackSessionFramePair(-1, -1)};
 		std::atomic<int> m_effectiveLocalDelay{0};
 		std::atomic<uint8_t> m_cachedWireMode{0u};
 		std::atomic<bool> m_cachedGcMode{false};
