@@ -41,6 +41,13 @@ namespace OnlinePlugin
 		Error = 2,
 	};
 
+	enum OutputShaderStageFlags : uint32_t
+	{
+		kOutputStageFlagLiveBattle = 1u << 0,
+		kOutputStageFlagFinalDestination = 1u << 1,
+		kOutputStageFlagContextValid = 1u << 2,
+	};
+
 	class IPlugin
 	{
 	public:
@@ -137,6 +144,8 @@ namespace OnlinePlugin
 		virtual bool ShouldSuppressEmptySdDuringBoot() const { return false; }
 		virtual bool ShouldForceSyncPipelineCompile() const { return false; }
 		virtual bool ShouldForceFullFrameMiiCaptureSync() const { return false; }
+		// Lock-free GPU output-shader stage context flags (e.g. live Final Destination End_f).
+		virtual uint32_t GetOutputShaderStageFlags() const noexcept { return 0u; }
 		// True while remote peers are in an active online session (pause/speed/step hotkeys disabled).
 		virtual bool IsOnlineSessionActive() const { return false; }
 
@@ -234,6 +243,7 @@ namespace OnlinePlugin
 	bool ShouldSuppressEmptySdDuringBoot();
 	bool ShouldForceSyncPipelineCompile();
 	bool ShouldForceFullFrameMiiCaptureSync();
+	uint32_t GetOutputShaderStageFlags() noexcept;
 	bool IsOnlineSessionActive();
 	bool HasActiveChat();
 	void ActivateChat();

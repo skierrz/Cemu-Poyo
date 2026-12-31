@@ -269,6 +269,8 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaStageInit2 = 0x03014E28u;
 	constexpr uint32_t kVaStageSetPractice = 0x03014D3Cu;
 	constexpr uint32_t kVaStageInit3 = 0x03020B80u;
+	constexpr uint32_t kAddrStageSetup = 0x1047277Cu; // BattleInfo (0x10470F6C) + 0x1810: internal stage ID (0x00=BattleField_f, 0x01=End_f, 0x62=OnlineTraining_f)
+	constexpr uint32_t kInternalStageIdFinalDestination = 0x01u;
 	constexpr uint32_t kInternalStageIdOnlineTraining = 0x62u;
 	constexpr uint32_t kVaFadeManagerFadeInFast = 0x03023ACCu;      // FadeIn(color=0 black, speedIdx=2 = 0.1s/6f, 84 retail callers)
 	constexpr uint32_t kVaFadeManagerFadeOutFast = 0x03023B18u;     // FadeOut(color=0 black, speedIdx=2 = 0.1s/6f, 123 retail callers)

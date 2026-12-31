@@ -1,4 +1,5 @@
 #include "config/CemuConfig.h"
+#include "config/GammaSanitizer.h"
 #include "config/LaunchSettings.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/PresentHold.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
@@ -192,12 +193,8 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 		hasOnlinePresentHold ? graphic.get("OnlinePresentHoldMs", 0) : 0,
 		graphic.get("PresentHoldMs", 0));
 	overrideAppGammaPreference = graphic.get("OverrideAppGammaPreference", false);
-	overrideGammaValue = graphic.get("OverrideGammaValue", 2.2f);
-	if(overrideGammaValue < 0)
-		overrideGammaValue = 2.2f;
-	userDisplayGamma = graphic.get("UserDisplayGamma", 2.2f);
-	if(userDisplayGamma < 0)
-		userDisplayGamma = 2.2f;
+	overrideGammaValue = CemuConfigGamma::SanitizeOverrideGammaValue(graphic.get("OverrideGammaValue", 2.2f));
+	userDisplayGamma = CemuConfigGamma::SanitizeUserDisplayGamma(graphic.get("UserDisplayGamma", 2.2f));
 	gx2drawdone_sync = graphic.get("GX2DrawdoneSync", true);
 	upscale_filter = graphic.get("UpscaleFilter", kBicubicHermiteFilter);
 	downscale_filter = graphic.get("DownscaleFilter", kLinearFilter);

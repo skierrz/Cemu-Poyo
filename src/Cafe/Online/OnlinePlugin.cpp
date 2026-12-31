@@ -352,6 +352,12 @@ namespace OnlinePlugin
 		return p ? p->ShouldForceFullFrameMiiCaptureSync() : false;
 	}
 
+	uint32_t GetOutputShaderStageFlags() noexcept
+	{
+		auto* p = g_active.load(std::memory_order_acquire);
+		return p ? p->GetOutputShaderStageFlags() : 0u;
+	}
+
 	bool IsOnlineSessionActive()
 	{
 		auto* p = g_active.load(std::memory_order_acquire);

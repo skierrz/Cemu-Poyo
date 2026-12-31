@@ -778,6 +778,22 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 	endif()
 	add_test(NAME CemuEarlyShutdownAndSettingsRegression COMMAND CemuEarlyShutdownAndSettingsRegressionTest)
 
+	add_executable(CemuRendererGammaAndStageFlagsTest
+		tests/renderer_gamma_and_stage_flags_test.cpp
+		src/Cafe/Online/OnlinePlugin.cpp
+	)
+	target_compile_definitions(CemuRendererGammaAndStageFlagsTest PRIVATE
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+		CEMU_ONLINE_PLUGIN_NO_BUILTINS=1
+	)
+	target_include_directories(CemuRendererGammaAndStageFlagsTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	if(MSVC)
+		set_property(TARGET CemuRendererGammaAndStageFlagsTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuRendererGammaAndStageFlags COMMAND CemuRendererGammaAndStageFlagsTest)
+
 	add_executable(CemuSpectateProtocolAndClientTest
 		tests/spectate_protocol_and_client_test.cpp
 		src/Cafe/Online/Smash4/Smash4Spectate.cpp

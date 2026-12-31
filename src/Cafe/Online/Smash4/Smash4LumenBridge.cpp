@@ -650,6 +650,9 @@ namespace Smash4Online::Detail
 			return;
 		ArmSceneLoadSyncCompileWindow(buf, len);
 		ForGloryOnline::TerminateDiagnostics::UpdateScene(buf, len);
+		g_currentSceneIsResult.store(
+			IsResultSceneForOutputShader(std::string_view(buf, len)),
+			std::memory_order_release);
 		std::lock_guard lk(g_mtx);
 		g_currentScene.assign(buf, len);
 	}
