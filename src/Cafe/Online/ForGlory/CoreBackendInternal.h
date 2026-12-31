@@ -885,6 +885,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern uint64_t g_roomCreatedAtMs;
 	extern uint64_t g_lastRoomStartTryMs;
 	extern bool g_hasRoomRosterSnapshot;
+	extern uint32_t g_lastRoomRosterSeq;
 	extern std::string g_lastRoomRosterCode;
 	extern bool g_roomReplyCountNewerThanRoster;
 	extern uint64_t g_lastRoomRosterCatchupReqMs;

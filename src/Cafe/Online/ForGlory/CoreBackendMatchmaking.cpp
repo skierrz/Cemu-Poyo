@@ -2285,7 +2285,12 @@ namespace ForGloryOnline::CoreBackend
 					{
 						const bool isDirectRoom =
 							(g_searchMode == BrawlOnlineCore::SearchMode::Direct && !g_activeDirectCode.empty());
-						if (!isDirectRoom && !roster.roomCode.empty() &&
+						// Do NOT disarm 60s auto-rejoin grace on a stray RoomRoster while
+						// MatchmakingClient has not yet confirmed membership (room_current_players == 0):
+						// let RoomReply(kOk) confirm the rejoin cleanly.
+						const bool rosterCanConfirmRejoin =
+							!g_roomRejoin.rejoining || (g_mmClient.room_current_players() > 0u);
+						if (!isDirectRoom && !roster.roomCode.empty() && rosterCanConfirmRejoin &&
 						    (g_room.inRoom || g_roomRejoin.IsArmedFor(roster.roomCode)))
 						{
 							g_roomRejoin.OnConfirmedRoomActivity(roster.roomCode, MonotonicNowMs());
@@ -3186,13 +3191,20 @@ namespace ForGloryOnline::CoreBackend
 					const bool doRebind = (rAct == RoomRejoinState::RejoinAction::RebindAndJoin);
 					if (doRebind)
 					{
+						NatTraversal::GlobalNatTraversal().UnmapUdpPort();
 						g_mmSock.Close();
 						(void)g_mmSock.EnsureOpen();
+						NatTraversal::GlobalNatTraversal().EnsureProbe6Active(0u, g_mmSock.LocalPort());
 					}
 					else if (!g_mmSock.IsOpen())
 					{
 						(void)g_mmSock.EnsureOpen();
 					}
+					// Reset last seen roster_seq so a restarted server starting from a lower
+					// sequence is never dropped as stale by ApplyRoomRosterLocked.
+					g_lastRoomRosterSeq = 0u;
+					g_lastRoomRosterCode.clear();
+					g_hasRoomRosterSnapshot = false;
 					const std::string targetCode = g_roomRejoin.rejoinRoomCode;
 					g_mmClient.reset();
 					ConfigureMmClientLocked();
@@ -4971,6 +4983,7 @@ namespace ForGloryOnline::CoreBackend
 				if (!Detail::g_mmClient.join_room(prevRoomCode, &rejoinErr))
 				{
 					Detail::EmitLog("Post-match room rejoin failed for " + prevRoomCode + ": " + rejoinErr);
+					Detail::g_roomRejoin.Clear();
 					Detail::g_room.inRoom = false;
 					Detail::g_room.joining = false;
 					Detail::g_room.error = true;

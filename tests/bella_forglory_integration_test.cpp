@@ -23970,7 +23970,47 @@ namespace
 			{
 				std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
 				BFG_CHECK(ForGloryOnline::CoreBackend::Detail::g_roomRejoin.IsArmedFor(createdCode));
+				// Simulate a high pre-restart roster_seq (50) so we prove auto-rejoin resets
+				// g_lastRoomRosterSeq and accepts a restarted server's lower roster_seq (1).
+				ForGloryOnline::CoreBackend::Detail::g_lastRoomRosterSeq = 50u;
+				ForGloryOnline::CoreBackend::Detail::g_lastRoomRosterCode = createdCode;
+				ForGloryOnline::CoreBackend::Detail::g_hasRoomRosterSnapshot = true;
 			}
+
+			auto buildSimpleRoomRoster = [&](const std::string& code, uint32_t seq) -> std::vector<uint8_t> {
+				namespace D = ForGloryOnline::CoreBackend::Detail;
+				auto putLe16 = [](uint8_t* p, uint16_t v) {
+					p[0] = static_cast<uint8_t>(v & 0xFFu);
+					p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+				};
+				auto putLe32 = [](uint8_t* p, uint32_t v) {
+					p[0] = static_cast<uint8_t>(v & 0xFFu);
+					p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+					p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+					p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+				};
+				const size_t bodyLen = D::kMmRoomRosterFixedBodyBytes + D::kMmRoomRosterEntryBytes;
+				std::vector<uint8_t> out(smash4_online::kMmHeaderBytes + bodyLen, 0u);
+				putLe32(out.data() + 0u, smash4_online::kMmMagic);
+				out[4] = smash4_online::kMmVersion;
+				out[5] = D::kMmMsgRoomRoster;
+				putLe16(out.data() + 6u, static_cast<uint16_t>(bodyLen));
+				uint8_t* body = out.data() + smash4_online::kMmHeaderBytes;
+				const size_t codeCopy = std::min<size_t>(code.size(), smash4_online::kMmRoomCodeMax);
+				std::memcpy(body + 0u, code.data(), codeCopy);
+				body[8] = 0u; // hostSlot
+				body[9] = 1u; // memberCount
+				putLe32(body + 10u, seq);
+				uint8_t* entry = body + D::kMmRoomRosterFixedBodyBytes;
+				entry[0] = 0u;    // slot
+				entry[1] = 0x03u; // OCCUPIED | IS_HOST
+				entry[2] = 0xFFu; // teamId
+				entry[3] = 0xFFu; // fighterId
+				entry[4] = 0u;    // costumeId
+				const uint32_t crc = wiiunet::crc32(body, bodyLen, wiiunet::crc32(out.data(), 8u, 0u));
+				putLe32(out.data() + 8u, crc);
+				return out;
+			};
 
 			// Simulate mm restart: ignore traffic for >90ms until client sends auto-rejoin RoomJoin!
 			std::this_thread::sleep_for(std::chrono::milliseconds(110));
@@ -23990,6 +24030,20 @@ namespace
 				}
 			}
 			BFG_CHECK(sawAutoRejoin);
+
+			// P1 Finding #5a: A stray RoomRoster while rejoining && room_current_players() == 0
+			// MUST NOT disarm g_roomRejoin.rejoining (60s grace cap stays armed until RoomReply(kOk))!
+			{
+				const auto strayRoster = buildSimpleRoomRoster(createdCode, 1u);
+				::sendto(mockMm, reinterpret_cast<const char*>(strayRoster.data()),
+					static_cast<int>(strayRoster.size()), 0,
+					reinterpret_cast<const sockaddr*>(&rejoinAddr), sizeof(rejoinAddr));
+				(void)BrawlOnlineCore::GetRoomSnapshot();
+				std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+				BFG_CHECK(ForGloryOnline::CoreBackend::Detail::g_roomRejoin.rejoining);
+				// P1 Finding #5b: Lower post-restart roster_seq (1 < 50) MUST be accepted cleanly!
+				BFG_CHECK(ForGloryOnline::CoreBackend::Detail::g_lastRoomRosterSeq == 1u);
+			}
 
 			// "Restarted" mm answers RoomJoin with exact slot 0 -> client recovers cleanly!
 			replyOk.detail = "rejoined room";
