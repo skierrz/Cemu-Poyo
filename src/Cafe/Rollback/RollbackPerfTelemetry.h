@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 
 namespace Rollback
 {
@@ -350,5 +352,106 @@ namespace Rollback
 		uint64_t m_lastPresentedWallNs = 0ull;
 		bool m_resimBurstActive = false;
 		uint64_t m_resimBurstAccumNs = 0ull;
+	};
+
+	// Presented-frame survival & swap-cadence telemetry snapshot for live online rollback
+	// (catches off-thread Latte scanbuffer aborts, PresentHold negative-elapsed clock races,
+	// and alternating/dropped swapchain presentation cadence that simulation-only wall timers miss).
+	struct LivePresentTelemetrySnapshot
+	{
+		uint64_t liveSimFrames = 0ull;
+		uint64_t liveSwapsPublished = 0ull;
+		uint64_t liveSwapsPresented = 0ull;
+		uint64_t liveSwapsAborted = 0ull;
+		uint64_t presentHoldNegElapsed = 0ull;
+		uint32_t presentIntervalSamples = 0u;
+		double presentIntervalP50Ms = 0.0;
+		double presentIntervalP95Ms = 0.0;
+		double presentIntervalP99Ms = 0.0;
+		double presentIntervalMaxMs = 0.0;
+	};
+
+	// Zero-heap-allocation, thread-safe live presenter survival & cadence tracker.
+	// PPCThread / LatteThread counters use lock-free atomics; vkPresentThread takes a tiny
+	// uncontended mutex once per presented frame (~60 Hz) to update the interval histogram.
+	class LivePresentTelemetryTracker
+	{
+	public:
+		void Reset() noexcept
+		{
+			m_liveSimFrames.store(0ull, std::memory_order_relaxed);
+			m_liveSwapsPublished.store(0ull, std::memory_order_relaxed);
+			m_liveSwapsAborted.store(0ull, std::memory_order_relaxed);
+			m_presentHoldNegElapsed.store(0ull, std::memory_order_relaxed);
+			std::lock_guard<std::mutex> lk(m_presentMtx);
+			m_liveSwapsPresented = 0ull;
+			m_lastPresentWallNs = 0LL;
+			m_presentIntervalHist.Reset();
+		}
+
+		void RecordLiveSimFrame() noexcept
+		{
+			m_liveSimFrames.fetch_add(1ull, std::memory_order_relaxed);
+		}
+
+		void RecordLiveSwapPublished() noexcept
+		{
+			m_liveSwapsPublished.fetch_add(1ull, std::memory_order_relaxed);
+		}
+
+		void RecordLiveSwapAborted() noexcept
+		{
+			m_liveSwapsAborted.fetch_add(1ull, std::memory_order_relaxed);
+		}
+
+		void RecordPresentHoldNegElapsed() noexcept
+		{
+			m_presentHoldNegElapsed.fetch_add(1ull, std::memory_order_relaxed);
+		}
+
+		void RecordLiveSwapPresented(int64_t presentWallNs) noexcept
+		{
+			std::lock_guard<std::mutex> lk(m_presentMtx);
+			++m_liveSwapsPresented;
+			if (presentWallNs > 0LL)
+			{
+				if (m_lastPresentWallNs > 0LL && presentWallNs >= m_lastPresentWallNs)
+				{
+					const uint64_t intervalUs = static_cast<uint64_t>(presentWallNs - m_lastPresentWallNs) / 1000ull;
+					m_presentIntervalHist.Record(intervalUs);
+				}
+				m_lastPresentWallNs = presentWallNs;
+			}
+		}
+
+		LivePresentTelemetrySnapshot Snapshot() const noexcept
+		{
+			LivePresentTelemetrySnapshot out{};
+			out.liveSimFrames = m_liveSimFrames.load(std::memory_order_relaxed);
+			out.liveSwapsPublished = m_liveSwapsPublished.load(std::memory_order_relaxed);
+			out.liveSwapsAborted = m_liveSwapsAborted.load(std::memory_order_relaxed);
+			out.presentHoldNegElapsed = m_presentHoldNegElapsed.load(std::memory_order_relaxed);
+			std::lock_guard<std::mutex> lk(m_presentMtx);
+			out.liveSwapsPresented = m_liveSwapsPresented;
+			out.presentIntervalSamples = m_presentIntervalHist.Count();
+			if (out.presentIntervalSamples > 0u)
+			{
+				out.presentIntervalP50Ms = PerfUsToTenthsMs(m_presentIntervalHist.PercentileUs(0.50));
+				out.presentIntervalP95Ms = PerfUsToTenthsMs(m_presentIntervalHist.PercentileUs(0.95));
+				out.presentIntervalP99Ms = PerfUsToTenthsMs(m_presentIntervalHist.PercentileUs(0.99));
+				out.presentIntervalMaxMs = PerfUsToTenthsMs(m_presentIntervalHist.MaxUs());
+			}
+			return out;
+		}
+
+	private:
+		std::atomic<uint64_t> m_liveSimFrames{ 0ull };
+		std::atomic<uint64_t> m_liveSwapsPublished{ 0ull };
+		std::atomic<uint64_t> m_liveSwapsAborted{ 0ull };
+		std::atomic<uint64_t> m_presentHoldNegElapsed{ 0ull };
+		mutable std::mutex m_presentMtx;
+		uint64_t m_liveSwapsPresented = 0ull;
+		int64_t m_lastPresentWallNs = 0LL;
+		FixedUsHistogram m_presentIntervalHist{};
 	};
 } // namespace Rollback

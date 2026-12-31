@@ -2526,6 +2526,7 @@ struct VulkanRenderer::DecoupledPresentState
 		bool hasDefinedImage = false;
 		bool hasRenderFence = false;
 		bool renderFenceInFlight = false;
+		bool wasLiveRollbackFrame = false;
 		int64_t frameDueNs = 0;
 		int64_t cpuThrottleSlackNs = 0;
 	};
@@ -2583,6 +2584,7 @@ struct VulkanRenderer::DecoupledPresentState
 		s.hasDefinedImage = false;
 		s.hasRenderFence = false;
 		s.renderFenceInFlight = false;
+		s.wasLiveRollbackFrame = false;
 		s.frameDueNs = 0;
 		s.cpuThrottleSlackNs = 0;
 	}
@@ -2676,6 +2678,7 @@ struct VulkanRenderer::DecoupledPresentState
 		s.hasDefinedImage = false;
 		s.hasRenderFence = false;
 		s.renderFenceInFlight = false;
+		s.wasLiveRollbackFrame = false;
 		s.frameDueNs = 0;
 		s.cpuThrottleSlackNs = 0;
 		return true;
@@ -2917,6 +2920,8 @@ void VulkanRenderer::PublishOffscreenSlot()
 	// active so Frame N always receives Frame N's exact due timestamp and CPU throttle slack
 	// (never corrupted by PPCThread writing Frame N+1's future due time on an early prepaid wake).
 	const bool rollbackActiveNow = Rollback::IsActive();
+	if (rollbackActiveNow)
+		Rollback::RecordLiveSwapPublished();
 	Rollback::PresentedFrameTiming poppedTiming{};
 	const bool hasPoppedTiming = rollbackActiveNow && Rollback::PopPresentedFrameTiming(poppedTiming);
 
@@ -2924,8 +2929,10 @@ void VulkanRenderer::PublishOffscreenSlot()
 	// fence (0-submit fence signal happens-after the SubmitCommandBuffer above) so
 	// vkPresentThread measures true current-frame GPU completion without blocking LatteThread
 	// or touching LatteThread-owned command buffer sync state. Zero overhead when OFF/bypassed.
+	// Always carry poppedTiming.frameDueNs into the slot (zero GPU cost) so vkPresentThread
+	// validates frameDueNs monotonicity (presentHoldNegElapsed == 0) even when PresentHold is OFF.
 	bool slotFenceArmed = false;
-	int64_t slotFrameDueNs = 0;
+	int64_t slotFrameDueNs = (hasPoppedTiming && poppedTiming.frameDueNs > 0) ? poppedTiming.frameDueNs : 0;
 	int64_t slotCpuSlackNs = 0;
 	if (!st.nullPresent && slot.renderDoneFence != VK_NULL_HANDLE && m_mainSwapchainInfo)
 	{
@@ -2972,6 +2979,7 @@ void VulkanRenderer::PublishOffscreenSlot()
 		std::lock_guard<std::mutex> lock(st.stateMutex);
 		slot.hasDefinedImage = false;
 		slot.hasRenderFence = slotFenceArmed;
+		slot.wasLiveRollbackFrame = rollbackActiveNow;
 		slot.frameDueNs = slotFrameDueNs;
 		slot.cpuThrottleSlackNs = slotCpuSlackNs;
 		st.latestSlot = st.drawingSlot;
@@ -3090,6 +3098,7 @@ void VulkanRenderer::DecoupledPresentThreadLoop()
 		VkImage srcImage = VK_NULL_HANDLE;
 		VkExtent2D srcExtent{};
 		VkFence srcRenderFence = VK_NULL_HANDLE;
+		bool srcWasLiveRollback = false;
 		int64_t srcFrameDueNs = 0;
 		int64_t srcCpuSlackNs = 0;
 		uint64_t curPublishedSeq = 0;
@@ -3108,6 +3117,7 @@ void VulkanRenderer::DecoupledPresentThreadLoop()
 			srcRenderFence = st.slots[st.presentingSlot].hasRenderFence
 				? st.slots[st.presentingSlot].renderDoneFence
 				: VK_NULL_HANDLE;
+			srcWasLiveRollback = st.slots[st.presentingSlot].wasLiveRollbackFrame;
 			srcFrameDueNs = st.slots[st.presentingSlot].frameDueNs;
 			srcCpuSlackNs = st.slots[st.presentingSlot].cpuThrottleSlackNs;
 		}
@@ -3166,6 +3176,8 @@ void VulkanRenderer::DecoupledPresentThreadLoop()
 			if (gpuReady)
 			{
 				const int64_t nowNs = Rollback::SteadyClockNs();
+				if (nowNs < srcFrameDueNs)
+					Rollback::RecordPresentHoldNegElapsed();
 				const bool newerQueued =
 					st.latestReadyAtomic.load(std::memory_order_acquire) ||
 					st.stopRequestedAtomic.load(std::memory_order_acquire);
@@ -3212,6 +3224,11 @@ void VulkanRenderer::DecoupledPresentThreadLoop()
 		else if (presentHold.online() || smoothedHoldNs != 0)
 		{
 			resetPresentHold();
+		}
+		if (!phPol.enabled && srcWasLiveRollback && srcFrameDueNs > 0)
+		{
+			if (Rollback::SteadyClockNs() < srcFrameDueNs)
+				Rollback::RecordPresentHoldNegElapsed();
 		}
 
 		bool acquired = false;
@@ -3400,6 +3417,8 @@ void VulkanRenderer::DecoupledPresentThreadLoop()
 		{
 			chainInfo.m_queueDepth++;
 			chainInfo.m_presentId++;
+			if (srcWasLiveRollback)
+				Rollback::RecordLiveSwapPresented(Rollback::SteadyClockNs());
 		}
 		chainInfo.swapchainImageIndex = (uint32)-1;
 		st.presentIdx = (pIdx + 1) % DecoupledPresentState::kPresentInFlight;
@@ -5077,6 +5096,10 @@ void VulkanRenderer::SwapBuffer(bool mainWindow)
 	if(!AcquireNextSwapchainImage(mainWindow))
 		return;
 
+	const bool isLiveMainSwap = mainWindow && Rollback::IsActive();
+	if (isLiveMainSwap)
+		Rollback::RecordLiveSwapPublished();
+
 	auto& chainInfo = GetChainInfo(mainWindow);
 
 	if (!chainInfo.hasDefinedSwapchainImage)
@@ -5142,6 +5165,8 @@ void VulkanRenderer::SwapBuffer(bool mainWindow)
 	{
 		chainInfo.m_queueDepth++;
 		chainInfo.m_presentId++;
+		if (isLiveMainSwap)
+			Rollback::RecordLiveSwapPresented(Rollback::SteadyClockNs());
 	}
 
 	chainInfo.hasDefinedSwapchainImage = false;

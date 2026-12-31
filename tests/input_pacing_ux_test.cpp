@@ -779,6 +779,84 @@ namespace
 			UX_CHECK(!pacer.WaitUntilSteadyUs(farFutureUs, &shutdownFlag));
 		}
 
+		// 13. Presented-frame survival & swap-cadence telemetry (Gate #1):
+		//     Tracks real liveSimFrames, liveSwapsPublished, liveSwapsPresented, liveSwapsAborted,
+		//     presentHoldNegElapsed, and presentIntervalMs(p50/p95/p99/max) in [RollbackPerf].
+		{
+			Rollback::LivePresentTelemetryTracker tracker;
+			int64_t tNs = 10'000'000'000LL;
+			for (int i = 0; i < 120; ++i)
+			{
+				tracker.RecordLiveSimFrame();
+				tracker.RecordLiveSwapPublished();
+				tracker.RecordLiveSwapPresented(tNs);
+				tNs += 16'683'333LL;
+			}
+			const auto cleanSnap = tracker.Snapshot();
+			UX_CHECK(cleanSnap.liveSimFrames == 120ull);
+			UX_CHECK(cleanSnap.liveSwapsPublished == 120ull);
+			UX_CHECK(cleanSnap.liveSwapsPresented == 120ull);
+			UX_CHECK(cleanSnap.liveSwapsAborted == 0ull);
+			UX_CHECK(cleanSnap.presentHoldNegElapsed == 0ull);
+			UX_CHECK(cleanSnap.presentIntervalSamples == 119u);
+			UX_CHECK(cleanSnap.presentIntervalP50Ms >= 16.5 && cleanSnap.presentIntervalP50Ms <= 16.9);
+			UX_CHECK(cleanSnap.presentIntervalP99Ms <= 17.5);
+
+			Rollback::RollbackPerfSnapshot perf{};
+			perf.frameSamples = 120ull;
+			perf.frameWallP50Ms = 16.7;
+			perf.frameWallP95Ms = 17.0;
+			perf.frameWallP99Ms = 17.2;
+			perf.frameWallMaxMs = 17.5;
+			perf.liveSimFrames = cleanSnap.liveSimFrames;
+			perf.liveSwapsPublished = cleanSnap.liveSwapsPublished;
+			perf.liveSwapsPresented = cleanSnap.liveSwapsPresented;
+			perf.liveSwapsAborted = cleanSnap.liveSwapsAborted;
+			perf.presentHoldNegElapsed = cleanSnap.presentHoldNegElapsed;
+			perf.presentIntervalSamples = cleanSnap.presentIntervalSamples;
+			perf.presentIntervalP50Ms = cleanSnap.presentIntervalP50Ms;
+			perf.presentIntervalP95Ms = cleanSnap.presentIntervalP95Ms;
+			perf.presentIntervalP99Ms = cleanSnap.presentIntervalP99Ms;
+			perf.presentIntervalMaxMs = cleanSnap.presentIntervalMaxMs;
+			const std::string line = Rollback::FormatRollbackPerfLine(0, perf);
+			UX_CHECK(line.find("liveSimFrames=120 ") != std::string::npos);
+			UX_CHECK(line.find("liveSwapsPublished=120 ") != std::string::npos);
+			UX_CHECK(line.find("liveSwapsPresented=120 ") != std::string::npos);
+			UX_CHECK(line.find("liveSwapsAborted=0 ") != std::string::npos);
+			UX_CHECK(line.find("presentHoldNegElapsed=0 ") != std::string::npos);
+			UX_CHECK(line.find("presentIntervalMs(p50=") != std::string::npos);
+			UX_CHECK(line.find(" n=119)") != std::string::npos);
+
+			// Reset clears everything cleanly and a simulated v0.3.32 failure (dropped swaps +
+			// negative elapsed_ns + alternating 24ms/9ms cadence) surfaces loudly in every field.
+			tracker.Reset();
+			const auto emptySnap = tracker.Snapshot();
+			UX_CHECK(emptySnap.liveSimFrames == 0ull);
+			UX_CHECK(emptySnap.liveSwapsPresented == 0ull);
+			UX_CHECK(emptySnap.presentIntervalSamples == 0u);
+
+			int64_t badNs = 20'000'000'000LL;
+			for (int i = 0; i < 100; ++i)
+			{
+				tracker.RecordLiveSimFrame();
+				if (i % 3 == 0)
+				{
+					tracker.RecordLiveSwapAborted();
+					tracker.RecordPresentHoldNegElapsed();
+					continue;
+				}
+				tracker.RecordLiveSwapPublished();
+				tracker.RecordLiveSwapPresented(badNs);
+				badNs += (i % 2 == 0) ? 24'600'000LL : 9'000'000LL;
+			}
+			const auto badSnap = tracker.Snapshot();
+			UX_CHECK(badSnap.liveSimFrames == 100ull);
+			UX_CHECK(badSnap.liveSwapsAborted == 34ull);
+			UX_CHECK(badSnap.presentHoldNegElapsed == 34ull);
+			UX_CHECK(badSnap.liveSwapsPresented == 66ull);
+			UX_CHECK(badSnap.presentIntervalP99Ms >= 24.0);
+		}
+
 		std::printf("[OK] TestAdaptivePresentHoldPacingAndBackoff\n");
 	}
 } // namespace

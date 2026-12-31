@@ -1354,6 +1354,16 @@ namespace Rollback
 		uint64_t stallMaxMs = 0ull;
 		uint64_t trigChatterL = 0ull;
 		uint64_t trigChatterR = 0ull;
+		uint64_t liveSimFrames = 0ull;
+		uint64_t liveSwapsPublished = 0ull;
+		uint64_t liveSwapsPresented = 0ull;
+		uint64_t liveSwapsAborted = 0ull;
+		uint64_t presentHoldNegElapsed = 0ull;
+		uint32_t presentIntervalSamples = 0u;
+		double presentIntervalP50Ms = 0.0;
+		double presentIntervalP95Ms = 0.0;
+		double presentIntervalP99Ms = 0.0;
+		double presentIntervalMaxMs = 0.0;
 	};
 
 	class RollbackPerfTracker
@@ -1607,9 +1617,9 @@ namespace Rollback
 		const double slowPct = (s.frameSamples > 0ull)
 			? (100.0 * static_cast<double>(s.slowPaceFrames) / static_cast<double>(s.frameSamples))
 			: 0.0;
-		char buf[512]{};
+		char buf[768]{};
 		std::snprintf(buf, sizeof(buf),
-			"[RollbackPerf] P%d frameWallMs(p50=%.1f p95=%.1f p99=%.1f max=%.1f n=%llu) resimMs(p95=%.1f max=%.1f n=%llu) prepaidBursts=%llu prepaidOverruns=%llu holdRxDefers=%llu discreteCatchups=%llu maxAhead=%.2f stallMaxMs=%llu slowPacePct=%.1f%% trigChatter=%llu/%llu",
+			"[RollbackPerf] P%d frameWallMs(p50=%.1f p95=%.1f p99=%.1f max=%.1f n=%llu) resimMs(p95=%.1f max=%.1f n=%llu) prepaidBursts=%llu prepaidOverruns=%llu holdRxDefers=%llu discreteCatchups=%llu maxAhead=%.2f stallMaxMs=%llu slowPacePct=%.1f%% trigChatter=%llu/%llu liveSimFrames=%llu liveSwapsPublished=%llu liveSwapsPresented=%llu liveSwapsAborted=%llu presentHoldNegElapsed=%llu presentIntervalMs(p50=%.1f p95=%.1f p99=%.1f max=%.1f n=%u)",
 			localSlot,
 			s.frameWallP50Ms,
 			s.frameWallP95Ms,
@@ -1627,7 +1637,17 @@ namespace Rollback
 			static_cast<unsigned long long>(s.stallMaxMs),
 			slowPct,
 			static_cast<unsigned long long>(s.trigChatterL),
-			static_cast<unsigned long long>(s.trigChatterR));
+			static_cast<unsigned long long>(s.trigChatterR),
+			static_cast<unsigned long long>(s.liveSimFrames),
+			static_cast<unsigned long long>(s.liveSwapsPublished),
+			static_cast<unsigned long long>(s.liveSwapsPresented),
+			static_cast<unsigned long long>(s.liveSwapsAborted),
+			static_cast<unsigned long long>(s.presentHoldNegElapsed),
+			s.presentIntervalP50Ms,
+			s.presentIntervalP95Ms,
+			s.presentIntervalP99Ms,
+			s.presentIntervalMaxMs,
+			static_cast<unsigned int>(s.presentIntervalSamples));
 		return std::string(buf);
 	}
 

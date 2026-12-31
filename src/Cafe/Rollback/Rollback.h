@@ -281,6 +281,47 @@ namespace Rollback
 		tr.publishedSeq.store(target, std::memory_order_release);
 	}
 
+	inline LivePresentTelemetryTracker& LivePresentTelemetryInstance() noexcept
+	{
+		static LivePresentTelemetryTracker s_tracker;
+		return s_tracker;
+	}
+
+	inline void ResetLivePresentTelemetry() noexcept
+	{
+		LivePresentTelemetryInstance().Reset();
+	}
+
+	inline void RecordLiveSimFrame() noexcept
+	{
+		LivePresentTelemetryInstance().RecordLiveSimFrame();
+	}
+
+	inline void RecordLiveSwapPublished() noexcept
+	{
+		LivePresentTelemetryInstance().RecordLiveSwapPublished();
+	}
+
+	inline void RecordLiveSwapAborted() noexcept
+	{
+		LivePresentTelemetryInstance().RecordLiveSwapAborted();
+	}
+
+	inline void RecordPresentHoldNegElapsed() noexcept
+	{
+		LivePresentTelemetryInstance().RecordPresentHoldNegElapsed();
+	}
+
+	inline void RecordLiveSwapPresented(int64_t presentWallNs) noexcept
+	{
+		LivePresentTelemetryInstance().RecordLiveSwapPresented(presentWallNs);
+	}
+
+	inline LivePresentTelemetrySnapshot SnapshotLivePresentTelemetry() noexcept
+	{
+		return LivePresentTelemetryInstance().Snapshot();
+	}
+
 	// Must be called on PPCThread at live (non-resim) frame BEGIN, strictly BEFORE guest
 	// executes GX2SwapScanBuffers() for that frame. Guarantees that even on fast GPUs where
 	// LatteThread finishes SwapBuffers() before PPCThread reaches saveFrameSlotImpl(),
@@ -290,6 +331,7 @@ namespace Rollback
 	{
 		PushPresentedFrameTiming(frameDueNs, cpuThrottleSlackNs);
 		MarkLiveFrameGpuSwapped();
+		RecordLiveSimFrame();
 	}
 
 	// Policy predicate: during a live paced online netplay match, RestoreToFrame() MUST NOT

@@ -1210,6 +1210,7 @@ namespace Rollback
 			m_lastLiveSubmitUs = 0u;
 			m_lastLiveFrameBoundaryUs = 0u;
 			m_perf.Reset();
+			Rollback::ResetLivePresentTelemetry();
 			m_emaResimUs = 1500.0;
 			m_nextFrameWallUs = nowUs;
 			m_lastLiveFrameStartUs = nowUs;
@@ -3191,6 +3192,7 @@ namespace Rollback
 			m_lastLiveSubmitUs = 0u;
 			m_lastLiveFrameBoundaryUs = 0u;
 			m_perf.Reset();
+			Rollback::ResetLivePresentTelemetry();
 			m_nextFrameWallUs = nowUs;
 			m_lastLiveFrameStartUs = nowUs;
 			m_lastPaceThrottleSlackUs = 0u;
@@ -3671,6 +3673,7 @@ namespace Rollback
 			m_lastLiveSubmitUs = 0u;
 			m_lastLiveFrameBoundaryUs = 0u;
 			m_perf.Reset();
+			Rollback::ResetLivePresentTelemetry();
 		}
 		Rollback::SetCurrentFrameDueNs(0LL);
 		m_pacingTimer.ResetCancel();

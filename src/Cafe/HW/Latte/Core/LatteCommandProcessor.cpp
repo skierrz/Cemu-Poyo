@@ -1763,6 +1763,8 @@ void LatteCP_ProcessRingbuffer()
 			{
 				if (TCL::Rollback_ShouldAbortDraws())
 				{
+					if (Rollback::IsActive())
+						Rollback::RecordLiveSwapAborted();
 					LatteQuery_CancelActiveGPU7Queries();
 					break;
 				}

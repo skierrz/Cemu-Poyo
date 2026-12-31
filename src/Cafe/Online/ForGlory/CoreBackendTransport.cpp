@@ -2573,7 +2573,18 @@ namespace ForGloryOnline::CoreBackend
 				static_cast<unsigned long long>(st.packetsReceived),
 				static_cast<unsigned long long>(st.stallPolls));
 			EmitLog(buf);
-			const auto perfSnap = m_adapter.PerfSnapshot();
+			auto perfSnap = m_adapter.PerfSnapshot();
+			const auto livePresent = Rollback::SnapshotLivePresentTelemetry();
+			perfSnap.liveSimFrames = livePresent.liveSimFrames;
+			perfSnap.liveSwapsPublished = livePresent.liveSwapsPublished;
+			perfSnap.liveSwapsPresented = livePresent.liveSwapsPresented;
+			perfSnap.liveSwapsAborted = livePresent.liveSwapsAborted;
+			perfSnap.presentHoldNegElapsed = livePresent.presentHoldNegElapsed;
+			perfSnap.presentIntervalSamples = livePresent.presentIntervalSamples;
+			perfSnap.presentIntervalP50Ms = livePresent.presentIntervalP50Ms;
+			perfSnap.presentIntervalP95Ms = livePresent.presentIntervalP95Ms;
+			perfSnap.presentIntervalP99Ms = livePresent.presentIntervalP99Ms;
+			perfSnap.presentIntervalMaxMs = livePresent.presentIntervalMaxMs;
 			EmitLog(Rollback::FormatRollbackPerfLine(m_cfg.localSlot, perfSnap));
 
 			Rollback::InputSuggestSummarySnapshot isSnap{};
