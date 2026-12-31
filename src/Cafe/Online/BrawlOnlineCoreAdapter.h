@@ -64,6 +64,12 @@ namespace BrawlOnlineCore
 		uint8_t team = 0xFF; // 0=Red, 1=Blue, 2=Green, 0xFF=unspecified
 	};
 
+	struct BackupRelayTarget
+	{
+		std::string host;
+		uint16_t port = 0;
+	};
+
 	struct MatchHandover
 	{
 		std::string matchId;
@@ -75,11 +81,13 @@ namespace BrawlOnlineCore
 		uint64_t connectMs = 0;
 		std::string relayHost;
 		uint16_t relayPort = 0;
+		std::vector<BackupRelayTarget> backupRelays;
 		uint32_t relayRoomId = 0;
 		uint32_t relayExpiryS = 0;
 		uint64_t relayToken = 0;
 		uint64_t connectToken = 0;
 		bool relayOnly = false;
+		bool directOnly = false;
 		bool teamBattle = false;
 		bool teamAttack = true;
 		std::vector<MatchedPlayer> players;

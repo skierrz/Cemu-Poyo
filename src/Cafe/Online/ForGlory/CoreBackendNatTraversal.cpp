@@ -1327,9 +1327,10 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		{
 			const uint64_t baseTok = (cfg.connectToken != 0u) ? cfg.connectToken : assignment->connect_token;
 			const uint32_t tokMatchId = (assignment->match_id != 0u) ? assignment->match_id : cfg.sessionId;
-			if (tokMatchId != 0u && baseTok != 0u &&
-			    cfg.mmObservedIpv4Be != 0u && cfg.mmObservedPort != 0u)
+			if (tokMatchId != 0u && baseTok != 0u)
 			{
+				const uint32_t selfIpEff = (cfg.mmObservedIpv4Be != 0u && cfg.mmObservedPort != 0u) ? cfg.mmObservedIpv4Be : 0u;
+				const uint16_t selfPortEff = (cfg.mmObservedIpv4Be != 0u && cfg.mmObservedPort != 0u) ? cfg.mmObservedPort : 0u;
 				for (const auto& peer : assignment->peers)
 				{
 					if (peer.slot == assignment->local_slot || peer.slot >= assignment->num_players ||
@@ -1337,12 +1338,17 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 					{
 						continue;
 					}
-					if (peer.ext_ipv4_be != 0u && peer.ext_port != 0u)
+					const bool hasV4 = (peer.ext_ipv4_be != 0u && peer.ext_port != 0u);
+					const bool hasLan = (peer.lan_ipv4_be != 0u && peer.lan_port != 0u);
+					const bool hasV6 = (peer.ipv6.valid && peer.ipv6.port != 0u);
+					if (hasV4 || hasLan || hasV6)
 					{
 						cfg.peerConnectTokens[peer.slot] = wiiunet::derive_peer_connect_token(
 							tokMatchId, baseTok,
-							assignment->local_slot, cfg.mmObservedIpv4Be, cfg.mmObservedPort,
-							peer.slot, peer.ext_ipv4_be, peer.ext_port);
+							assignment->local_slot, selfIpEff, selfPortEff,
+							peer.slot,
+							hasV4 ? peer.ext_ipv4_be : 0u,
+							hasV4 ? peer.ext_port : 0u);
 					}
 				}
 			}

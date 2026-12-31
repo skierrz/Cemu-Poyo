@@ -68,6 +68,7 @@ struct RelayRegionEndpoint {
     std::string region_id;
     std::string host;
     uint16_t port = 0;
+    bool standby = false;
 };
 
 struct RegionProbeResult {
@@ -381,6 +382,11 @@ public:
                                     uint32_t src_ipv4_be,
                                     uint16_t src_port,
                                     uint64_t now_us);
+    void inject_inbound_v6_for_test(const uint8_t* data,
+                                    size_t len,
+                                    const uint8_t src_ipv6[16],
+                                    uint16_t src_port,
+                                    uint64_t now_us);
 
     using V4TxHookFn = std::function<void(uint32_t dst_ipv4_be, uint16_t dst_port, const uint8_t* data, size_t len)>;
     void set_v4_tx_hook_for_test(V4TxHookFn hook);
@@ -419,6 +425,7 @@ public:
     void downgrade_qos();
     bool qos_is_active() const;
     uint32_t qos_tracked_dest_count() const;
+    uint32_t qos_qwave_flow_count() const;
 
     // Seamless mid-match relay switching (keeps local bridge sockets and session alive).
     bool switch_relay(const std::string& host, uint16_t port, const std::string& region_id, std::string& err);

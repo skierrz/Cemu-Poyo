@@ -1960,6 +1960,41 @@ namespace
 			NAT_CHECK(backups[0].region_id == "eu-west");
 			NAT_CHECK(backups[1].region_id == "jp-east");
 
+			// Warm-standby priority & DNS-vs-IPv4 non-eviction:
+			// Primary arrived as IPv4 literal (198.51.100.10) from MatchFound while /v1/relays
+			// lists primary by DNS hostname (relay.4glory.gg, standby=false) BEFORE warm standby
+			// (relay-standby.4glory.gg, standby=true). Warm standby MUST win slot 0!
+			std::vector<wiiunet::RelayRegionEndpoint> standbyCatalog = {
+				{ "us-east", "relay.4glory.gg", 43200u, false },
+				{ "us-east", "relay-standby.4glory.gg", 43200u, true },
+			};
+			const auto warmOrder = Detail::BuildBackupRelaysList(standbyCatalog, "198.51.100.10", 43200u, 1u, "us-east");
+			NAT_CHECK(warmOrder.size() == 1u);
+			NAT_CHECK(warmOrder[0].host == "relay-standby.4glory.gg");
+			NAT_CHECK(warmOrder[0].standby);
+
+			// MatchFound-provided backup relays take highest priority (Tier 0) ahead of /v1/relays.
+			std::vector<wiiunet::RelayRegionEndpoint> mfBackups = {
+				{ "us-east", "198.51.100.11", 43200u, true },
+			};
+			const auto mfOrder = Detail::BuildBackupRelaysList(standbyCatalog, "198.51.100.10", 43200u, 2u, "us-east", mfBackups);
+			NAT_CHECK(mfOrder.size() == 2u);
+			NAT_CHECK(mfOrder[0].host == "198.51.100.11");
+			NAT_CHECK(mfOrder[1].host == "relay-standby.4glory.gg");
+
+			// IPv6-only peers (selfExtIpv4Be == 0) still receive unique non-zero peer_connect_tokens!
+			{
+				std::vector<wiiunet::RelayPeerTarget> v6Peers = {
+					wiiunet::RelayPeerTarget{1, "", 0u, "", 0u, "2001:db8:1::1", 45001u},
+					wiiunet::RelayPeerTarget{2, "", 0u, "", 0u, "2001:db8:1::2", 45002u},
+				};
+				std::array<uint64_t, wiiunet::kMaxPlayers> v6Toks{};
+				Detail::PopulatePeerConnectTokens(5050u, 0xAABBCCDDEEFF0011ull, 0, 3, 0u, 0u, v6Peers, v6Toks);
+				NAT_CHECK(v6Toks[1] != 0u);
+				NAT_CHECK(v6Toks[2] != 0u);
+				NAT_CHECK(v6Toks[1] != v6Toks[2]);
+			}
+
 			// Tailscale /32 -> /10
 			const auto ts = ParseNetplayNetworkCidr("100.80.12.34/32", MakeIpv4Be(192, 168, 1, 50));
 			NAT_CHECK(ts.Valid());
@@ -2198,6 +2233,122 @@ namespace
 				ForGloryOnline::CoreBackend::SetActive(false);
 				wiiunet::udp::close_sock(mockMm);
 				probe6Srv.Stop();
+				std::filesystem::remove_all(tmpDir, ec);
+			}
+		}
+
+		// 10f. FORGLORY_RELAY_POLICY=direct -> wiiunet::RelayPolicy::kDirectOnly wiring + privacy precedence.
+		{
+			const auto pAuto = Detail::ParseRelayPolicySetting("auto", false);
+			NAT_CHECK(!pAuto.relayOnly && !pAuto.directOnly);
+			const auto pNull = Detail::ParseRelayPolicySetting(nullptr, false);
+			NAT_CHECK(!pNull.relayOnly && !pNull.directOnly);
+			const auto pDirect = Detail::ParseRelayPolicySetting(" direct ", false);
+			NAT_CHECK(!pDirect.relayOnly && pDirect.directOnly);
+			const auto pDirectOnly = Detail::ParseRelayPolicySetting("DIRECT-ONLY", false);
+			NAT_CHECK(!pDirectOnly.relayOnly && pDirectOnly.directOnly);
+			const auto pRelayOnly = Detail::ParseRelayPolicySetting("relay-only", false);
+			NAT_CHECK(pRelayOnly.relayOnly && !pRelayOnly.directOnly);
+			// Explicit RELAY_ONLY=1 privacy flag always overrides RELAY_POLICY=direct.
+			const auto pPrivacyWins = Detail::ParseRelayPolicySetting("direct", true);
+			NAT_CHECK(pPrivacyWins.relayOnly && !pPrivacyWins.directOnly);
+
+			// BuildPreMatchRelayConfig honors ho.directOnly -> kDirectOnly when direct peer exists,
+			// while still respecting remote peer privacy (ho.relayOnly) and empty-direct fallback.
+			BrawlOnlineCore::MatchHandover ho{};
+			ho.matchId = "94001";
+			ho.relayRoomId = 94001u;
+			ho.region = "us-east";
+			ho.relayHost = "127.0.0.1";
+			ho.relayPort = 46990u;
+			ho.relayToken = 0xCAFEBABE11223344ull;
+			ho.connectToken = 0x0102030405060708ull;
+			ho.localSlot = 0;
+			ho.directOnly = true;
+			ho.relayOnly = false;
+			BrawlOnlineCore::MatchedPlayer lp{};
+			lp.slot = 0; lp.isLocal = true; lp.endpointIp = "127.0.0.1"; lp.endpointPort = 46100u;
+			BrawlOnlineCore::MatchedPlayer rp{};
+			rp.slot = 1; rp.isLocal = false; rp.endpointIp = "127.0.0.1"; rp.endpointPort = 46101u;
+			ho.players = { lp, rp };
+
+			const wiiunet::RelayConfig rDirect = Detail::BuildPreMatchRelayConfig(ho);
+			NAT_CHECK(rDirect.policy == wiiunet::RelayPolicy::kDirectOnly);
+
+			ho.relayOnly = true;
+			const wiiunet::RelayConfig rPeerPrivacy = Detail::BuildPreMatchRelayConfig(ho);
+			NAT_CHECK(rPeerPrivacy.policy == wiiunet::RelayPolicy::kRelayOnly);
+
+			ho.relayOnly = false;
+			ho.players[1].endpointIp.clear();
+			ho.players[1].endpointPort = 0u;
+			const wiiunet::RelayConfig rNoDirect = Detail::BuildPreMatchRelayConfig(ho);
+			NAT_CHECK(rNoDirect.policy == wiiunet::RelayPolicy::kRelayOnly);
+
+			// End-to-end persistent pre-match adoption with directOnly=true -> zero relay traffic + kDirectOnly.
+			ho.players[1].endpointIp = "127.0.0.1";
+			ho.players[1].endpointPort = 46101u;
+			wiiunet::udp::UdpSock mockRelay = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			NAT_CHECK(mockRelay != wiiunet::udp::kBadSock);
+			wiiunet::udp::set_nonblocking(mockRelay);
+			sockaddr_in mrAddr{};
+			mrAddr.sin_family = AF_INET;
+			mrAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			mrAddr.sin_port = 0;
+			NAT_CHECK(::bind(mockRelay, reinterpret_cast<const sockaddr*>(&mrAddr), sizeof(mrAddr)) == 0);
+			wiiunet::udp::SockLen mrl = sizeof(mrAddr);
+			NAT_CHECK(::getsockname(mockRelay, reinterpret_cast<sockaddr*>(&mrAddr), &mrl) == 0);
+			ho.relayPort = ntohs(mrAddr.sin_port);
+
+			std::string err;
+			auto preRelay = Detail::AcquireOrReusePreMatchRelay(ho, 46110u, &err);
+			NAT_CHECK(preRelay != nullptr && preRelay->is_open());
+			const uint16_t boundV4 = preRelay->external_bound_port();
+			Detail::DetachPreMatchRelayPhase(preRelay);
+
+			Rollback::WiiuNetConfig wcfg{};
+			wcfg.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+			wcfg.sessionId = ho.relayRoomId;
+			wcfg.relayRoomId = ho.relayRoomId;
+			wcfg.localSlot = 0;
+			wcfg.numPlayers = 2;
+			wcfg.bindHost = "127.0.0.1";
+			wcfg.relayHost = ho.relayHost;
+			wcfg.relayPort = ho.relayPort;
+			wcfg.relayToken = ho.relayToken;
+			wcfg.connectToken = ho.connectToken;
+			wcfg.directOnly = true;
+			wcfg.relayPeerTargets.push_back(wiiunet::RelayPeerTarget{1, "127.0.0.1", 46101u});
+			wcfg.adoptedRelay = Detail::TakePersistentPreMatchRelay(
+				ho.relayRoomId, 0, 2, wiiunet::RelayPolicy::kDirectOnly);
+			NAT_CHECK(wcfg.adoptedRelay.get() == preRelay.get());
+			preRelay.reset();
+
+			Rollback::WiiuNetAdapter adapter;
+			NAT_CHECK(adapter.OpenSocket(wcfg, err));
+			NAT_CHECK(adapter.RelayActive());
+			NAT_CHECK(adapter.ExternalBoundPort() == boundV4);
+			std::this_thread::sleep_for(std::chrono::milliseconds(40));
+			uint8_t sink[128]{};
+			sockaddr_in from{};
+			wiiunet::udp::SockLen fl = sizeof(from);
+			const int relayRx = ::recvfrom(mockRelay, reinterpret_cast<char*>(sink), sizeof(sink), 0,
+			                               reinterpret_cast<sockaddr*>(&from), &fl);
+			NAT_CHECK(relayRx <= 0); // Direct-only MUST NOT register or send traffic to the relay.
+			adapter.Shutdown(/*sendDisconnectBurst=*/false);
+			wiiunet::udp::close_sock(mockRelay);
+
+			// Init() picks up FORGLORY_RELAY_POLICY=direct cleanly.
+			{
+				ScopedEnvOverride envPol("FORGLORY_RELAY_POLICY", "direct");
+				ScopedEnvOverride envRo("FORGLORY_RELAY_ONLY", "0");
+				const auto tmpDir = std::filesystem::temp_directory_path() / "forglory_relay_policy_direct_test";
+				std::error_code ec;
+				std::filesystem::remove_all(tmpDir, ec);
+				std::filesystem::create_directories(tmpDir, ec);
+				ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 19999u, "https://4glory.gg");
+				NAT_CHECK(!Detail::g_relayOnly && Detail::g_directOnly);
+				ForGloryOnline::CoreBackend::Shutdown();
 				std::filesystem::remove_all(tmpDir, ec);
 			}
 		}

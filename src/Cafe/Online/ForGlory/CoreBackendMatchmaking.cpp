@@ -35,7 +35,42 @@ namespace ForGloryOnline::CoreBackend
 		uint16_t g_relayPortOverride = 0u;
 		uint16_t g_maxPingMs = 120u;
 		bool g_relayOnly = false;
+		bool g_directOnly = false;
 		std::array<uint8_t, 32> g_activeManifestSha256{};
+
+		ParsedRelayPolicySetting ParseRelayPolicySetting(const char* rawPolicyEnv, bool relayOnlyEnv) noexcept
+		{
+			ParsedRelayPolicySetting out{};
+			if (relayOnlyEnv)
+			{
+				out.relayOnly = true;
+				return out;
+			}
+			if (!rawPolicyEnv || !rawPolicyEnv[0])
+				return out;
+			std::string norm;
+			const char* p = rawPolicyEnv;
+			while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+				++p;
+			const char* end = p + std::strlen(p);
+			while (end > p && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n'))
+				--end;
+			norm.reserve(static_cast<size_t>(end - p));
+			for (const char* cur = p; cur < end; ++cur)
+			{
+				const char c = *cur;
+				norm.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+			}
+			if (norm == "relay-only" || norm == "relay_only" || norm == "relay")
+			{
+				out.relayOnly = true;
+			}
+			else if (norm == "direct" || norm == "direct-only" || norm == "direct_only")
+			{
+				out.directOnly = true;
+			}
+			return out;
+		}
 		bool g_activeManifestExplicitlySet = false;
 		std::string g_currentScene = "Boot";
 
@@ -134,10 +169,18 @@ namespace ForGloryOnline::CoreBackend
 					uint16_t port = 0u;
 					if (ParseHostPort(hp, host, port, 0u) && !host.empty() && port != 0u)
 					{
+						bool standby = false;
+						if (region.size() > 8u &&
+						    ToLowerAscii(region.substr(region.size() - 8u)) == ":standby")
+						{
+							standby = true;
+							region = TrimAscii(region.substr(0u, region.size() - 8u));
+						}
 						wiiunet::RelayRegionEndpoint ep{};
 						ep.region_id = region;
 						ep.host = std::move(host);
 						ep.port = port;
+						ep.standby = standby;
 						out.push_back(std::move(ep));
 					}
 				}
@@ -169,10 +212,14 @@ namespace ForGloryOnline::CoreBackend
 					std::string region;
 					if (auto itReg = o.find("region"); itReg != o.end() && itReg->second.is<std::string>())
 						region = TrimAscii(itReg->second.get<std::string>());
+					bool standby = false;
+					if (auto itSt = o.find("standby"); itSt != o.end() && itSt->second.is<bool>())
+						standby = itSt->second.get<bool>();
 					wiiunet::RelayRegionEndpoint ep{};
 					ep.region_id = std::move(region);
 					ep.host = host;
 					ep.port = static_cast<uint16_t>(p);
+					ep.standby = standby;
 					parsed.push_back(std::move(ep));
 				}
 				if (parsed.empty())
@@ -218,38 +265,75 @@ namespace ForGloryOnline::CoreBackend
 			const std::vector<wiiunet::RelayRegionEndpoint>& known,
 			std::string_view primaryHost,
 			uint16_t primaryPort,
-			size_t maxBackups)
+			size_t maxBackups,
+			std::string_view primaryRegion,
+			const std::vector<wiiunet::RelayRegionEndpoint>& matchBackups)
 		{
 			std::vector<wiiunet::RelayRegionEndpoint> out;
-			if (maxBackups == 0u || known.empty())
+			if (maxBackups == 0u || (known.empty() && matchBackups.empty()))
 				return out;
 			const std::string primaryLow = ToLowerAscii(TrimAscii(primaryHost));
+			const std::string regionLow = ToLowerAscii(TrimAscii(primaryRegion));
 			const bool hasPrimary = !primaryLow.empty() && primaryPort != 0u;
 			const bool primaryIsLoopback = hasPrimary && NatTraversal::IsLoopbackHostString(primaryLow);
-			for (const auto& ep : known)
-			{
+			auto tryPush = [&](const wiiunet::RelayRegionEndpoint& ep) {
 				if (out.size() >= maxBackups)
-					break;
+					return;
 				const std::string hostLow = ToLowerAscii(TrimAscii(ep.host));
 				if (hostLow.empty() || ep.port == 0u)
-					continue;
+					return;
 				if (hasPrimary && hostLow == primaryLow && ep.port == primaryPort)
-					continue;
+					return;
 				const bool epIsLoopback = NatTraversal::IsLoopbackHostString(hostLow);
 				if (hasPrimary && epIsLoopback != primaryIsLoopback)
-					continue;
-				bool dup = false;
+					return;
 				for (const auto& prev : out)
 				{
 					if (ToLowerAscii(prev.host) == hostLow && prev.port == ep.port)
-					{
-						dup = true;
-						break;
-					}
+						return;
 				}
-				if (dup)
-					continue;
 				out.push_back(ep);
+			};
+
+			// Tier 0: MatchFound-provided resolved warm-standby / backup endpoints (guaranteed live & auth-compatible).
+			for (const auto& ep : matchBackups)
+			{
+				wiiunet::RelayRegionEndpoint tagged = ep;
+				if (tagged.region_id.empty() && !regionLow.empty())
+					tagged.region_id = regionLow;
+				tagged.standby = true;
+				tryPush(tagged);
+			}
+
+			// Tier 1..4: Ordered priority over known relays from GET /v1/relays / user.json / FORGLORY_BACKUP_RELAYS:
+			//   1. Same-region warm standby (standby == true)
+			//   2. Any standby (when primaryRegion is empty or other-region standby)
+			//   3. Same-region non-standby alternate
+			//   4. Other-region non-standby fallback
+			// Prioritizing standby entries ahead of non-standby entries also ensures a primary DNS alias
+			// (e.g. relay.4glory.gg when MatchFound sent an IPv4 literal) never evicts the warm standby.
+			auto sameRegion = [&](const wiiunet::RelayRegionEndpoint& ep) {
+				return !regionLow.empty() && ToLowerAscii(TrimAscii(ep.region_id)) == regionLow;
+			};
+			for (const auto& ep : known)
+			{
+				if (ep.standby && sameRegion(ep))
+					tryPush(ep);
+			}
+			for (const auto& ep : known)
+			{
+				if (ep.standby && !sameRegion(ep))
+					tryPush(ep);
+			}
+			for (const auto& ep : known)
+			{
+				if (!ep.standby && sameRegion(ep))
+					tryPush(ep);
+			}
+			for (const auto& ep : known)
+			{
+				if (!ep.standby && !sameRegion(ep))
+					tryPush(ep);
 			}
 			return out;
 		}
@@ -265,30 +349,36 @@ namespace ForGloryOnline::CoreBackend
 		{
 			outTokens.fill(0u);
 			if (matchId == 0u || matchConnectToken == 0u ||
-			    selfExtIpv4Be == 0u || selfExtPort == 0u ||
 			    localSlot < 0 || localSlot >= wiiunet::kMaxPlayers)
 			{
 				return;
 			}
+			const uint32_t selfIpEff = (selfExtIpv4Be != 0u && selfExtPort != 0u) ? selfExtIpv4Be : 0u;
+			const uint16_t selfPortEff = (selfExtIpv4Be != 0u && selfExtPort != 0u) ? selfExtPort : 0u;
 			const int clampedPlayers = std::clamp(numPlayers, 2, wiiunet::kMaxPlayers);
 			for (const auto& tgt : peers)
 			{
 				if (tgt.slot < 0 || tgt.slot >= clampedPlayers || tgt.slot == localSlot)
 					continue;
-				if (tgt.external_host.empty() || tgt.external_port == 0u)
-					continue;
-				const uint32_t peerExtBe = wiiunet::udp::string_to_ipv4_be(tgt.external_host);
-				if (peerExtBe == 0u)
+				const uint32_t peerExtBe = (!tgt.external_host.empty() && tgt.external_port != 0u)
+					? wiiunet::udp::string_to_ipv4_be(tgt.external_host)
+					: 0u;
+				const uint16_t peerExtPort = (peerExtBe != 0u) ? tgt.external_port : 0u;
+				const bool hasDirectCand =
+					(peerExtBe != 0u && peerExtPort != 0u) ||
+					(!tgt.lan_host.empty() && tgt.lan_port != 0u) ||
+					(!tgt.ipv6_host.empty() && tgt.ipv6_port != 0u);
+				if (!hasDirectCand)
 					continue;
 				outTokens[static_cast<size_t>(tgt.slot)] = wiiunet::derive_peer_connect_token(
 					matchId,
 					matchConnectToken,
 					static_cast<uint8_t>(localSlot),
-					selfExtIpv4Be,
-					selfExtPort,
+					selfIpEff,
+					selfPortEff,
 					static_cast<uint8_t>(tgt.slot),
 					peerExtBe,
-					tgt.external_port);
+					peerExtPort);
 			}
 		}
 
@@ -3486,6 +3576,7 @@ namespace ForGloryOnline::CoreBackend
 			ho.relayExpiryS = ma.relay_expiry_s;
 			ho.connectToken = ma.connect_token;
 			ho.relayOnly = g_relayOnly || ma.relay_only;
+			ho.directOnly = g_directOnly && !ho.relayOnly;
 			if (!ho.relayOnly)
 			{
 				const auto localV6 = NatTraversal::GlobalNatTraversal().LocalIpv6();
@@ -3506,6 +3597,19 @@ namespace ForGloryOnline::CoreBackend
 						ho.relayToken = pp.relay_token;
 						break;
 					}
+				}
+				for (const auto& bk : g_storedHandoverPlan.backup_relays)
+				{
+					if (!bk.host.empty() && bk.port != 0u)
+						ho.backupRelays.push_back(BrawlOnlineCore::BackupRelayTarget{bk.host, bk.port});
+				}
+			}
+			if (ho.backupRelays.empty())
+			{
+				for (const auto& bk : ma.backup_relays)
+				{
+					if (bk.is_valid())
+						ho.backupRelays.push_back(BrawlOnlineCore::BackupRelayTarget{smash4_online::FormatIpv4Be(bk.ipv4_be), bk.port});
 				}
 			}
 			{
@@ -3810,7 +3914,13 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_accountsUrlExplicit = !accountsUrl.empty();
 		Detail::g_accountsUrl = accountsUrl.empty() ? std::string(Detail::kDefaultAccountsUrl) : accountsUrl;
 		Detail::g_region = Detail::kDefaultRegion;
-		Detail::g_relayOnly = Detail::ParseEnvBool4Glory("RELAY_ONLY", false);
+		{
+			const auto parsedRelayPolicy = Detail::ParseRelayPolicySetting(
+				Detail::LookupEnv4Glory("RELAY_POLICY"),
+				Detail::ParseEnvBool4Glory("RELAY_ONLY", false));
+			Detail::g_relayOnly = parsedRelayPolicy.relayOnly;
+			Detail::g_directOnly = parsedRelayPolicy.directOnly;
+		}
 		Detail::g_userJsonLoaded = false;
 		Detail::g_userIdentity = {};
 		Detail::g_hasStoredAssignment = false;
