@@ -965,7 +965,9 @@ namespace Smash4Online
 			{
 				Smash4AudioRollback::OnMatchEnd();
 				Smash4Online::Detail::EmitPostMatchTelemetryOnce(/*preMatchTimedOut=*/false);
-				if (Smash4Online::ShouldResetReplayMetadataOnRollbackMatchEnd(Rollback::IsReplayPlaybackActive()))
+				if (Smash4Online::ShouldResetReplayMetadataOnRollbackMatchEnd(
+				        Rollback::IsReplayPlaybackActive(),
+				        Rollback::IsSpectatePlaybackActive()))
 					Smash4Online::ResetActiveReplaySimVersion();
 			}
 

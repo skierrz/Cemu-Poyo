@@ -7407,6 +7407,7 @@ namespace Smash4Online
 					bool inRoomNow = false;
 					bool inTwosNow = false;
 					BrawlOnlineCore::SearchMode searchModeNow = BrawlOnlineCore::SearchMode::Direct;
+					RoomRulesConfig roomRulesNow{};
 					uint8_t roomBestOfNow = 0u;
 					std::array<uint8_t, 2> setScoreNow{ 0u, 0u };
 					{
@@ -7422,6 +7423,8 @@ namespace Smash4Online
 						inRoomNow = g_inRoomSessionMode;
 						inTwosNow = g_inTwosPartyMode;
 						searchModeNow = g_hasActiveHandover ? g_activeHandover.mode : g_activeSearchMode;
+						if (g_inRoomSessionMode)
+							roomRulesNow = g_roomRules;
 						roomBestOfNow = g_inRoomSessionMode ? g_roomRules.bestOf : (g_activeSetup.rankedMode ? 3u : 0u);
 						setScoreNow[0] = static_cast<uint8_t>(std::min<uint16_t>(g_setWins[0], 255u));
 						setScoreNow[1] = static_cast<uint8_t>(std::min<uint16_t>(g_setWins[1], 255u));
@@ -7469,31 +7472,16 @@ namespace Smash4Online
 							smeta.modLabel = envMl;
 						smeta.bestOf = roomBestOfNow;
 						smeta.score = setScoreNow;
-						{
-							picojson::object smetaInfo;
-							picojson::value parsedInfo;
-							if (!rmeta.infoJson.empty() &&
-							    picojson::parse(parsedInfo, rmeta.infoJson).empty() &&
-							    parsedInfo.is<picojson::object>())
-							{
-								smetaInfo = parsedInfo.get<picojson::object>();
-							}
-							else
-							{
-								smetaInfo["matchId"] = picojson::value(mid);
-								smetaInfo["game"] = picojson::value(static_cast<double>(gnum));
-								smetaInfo["stageId"] = picojson::value(static_cast<double>(curSetup.stageId));
-								smetaInfo["stockCount"] = picojson::value(static_cast<double>(curSetup.stockCount));
-								smetaInfo["timeMinutes"] = picojson::value(static_cast<double>(curSetup.timeMinutes));
-							}
-							smetaInfo["modKey"] = picojson::value(smeta.modKey);
-							const bool isNonVanillaMod = !smeta.modKey.empty() && smeta.modKey != "vanilla";
-							smetaInfo["isMod"] = picojson::value(isNonVanillaMod);
-							smetaInfo["competitiveTimeoutTiebreak"] = picojson::value(curSetup.competitiveTimeoutTiebreak);
-							if (!smeta.modLabel.empty())
-								smetaInfo["modLabel"] = picojson::value(smeta.modLabel);
-							smeta.metaJson = picojson::value(std::move(smetaInfo)).serialize();
-						}
+
+						uint8_t styleNow = 1u;
+						uint8_t damageRatioNow = 10u;
+						uint8_t itemFreqNow = 0u;
+						bool scoreDisplayNow = false;
+						bool damageGaugeNow = true;
+						bool pauseEnabledNow = curSetup.pauseEnabled;
+						(void)GetRoomRuleOverridesForMatch(
+							styleNow, damageRatioNow, itemFreqNow, scoreDisplayNow, damageGaugeNow, pauseEnabledNow);
+						const EffectiveHandicapPolicy hcPolicyNow = GetActiveOnlineHandicapPolicy();
 
 						smash4_online::MatchSetupPacket s4ms{};
 						s4ms.mode = (smeta.mode == "ranked") ? smash4_online::kMatchModeRanked
@@ -7538,7 +7526,7 @@ namespace Smash4Online
 						uint8_t activeMask = 0u;
 						for (uint8_t s = 0u; s < 8u; ++s)
 						{
-							const auto& ps = curSetup.players[s];
+							auto& ps = curSetup.players[s];
 							if (!ps.active)
 								continue;
 							activeMask |= static_cast<uint8_t>(1u << s);
@@ -7587,9 +7575,32 @@ namespace Smash4Online
 									break;
 								}
 							}
+							if (ps.displayName.empty())
+								ps.displayName = op.displayName;
+							if (ps.connectCode.empty())
+								ps.connectCode = op.connectCode;
 							smeta.players.push_back(std::move(op));
 						}
 						s4ms.active_player_mask = activeMask;
+						Smash4Spectate::SpectateHeaderRuleInputs ruleInputs{};
+						ruleInputs.baseInfoJson = rmeta.infoJson;
+						ruleInputs.matchId = mid;
+						ruleInputs.gameNumber = gnum;
+						ruleInputs.modKey = smeta.modKey;
+						ruleInputs.modLabel = smeta.modLabel;
+						ruleInputs.style = styleNow;
+						ruleInputs.damageRatio = damageRatioNow;
+						ruleInputs.itemFrequency = itemFreqNow;
+						ruleInputs.itemSwitchMask = ResolveEffectiveOnlineItemSwitchMask(
+							itemFreqNow,
+							inRoomNow ? roomRulesNow.itemSwitchMask : std::array<uint32_t, 3>{ 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu });
+						ruleInputs.scoreDisplay = scoreDisplayNow;
+						ruleInputs.damageGauge = damageGaugeNow;
+						ruleInputs.pauseEnabled = pauseEnabledNow;
+						ruleInputs.handicapMode = hcPolicyNow.handicapMode;
+						ruleInputs.maxHandicapPct = hcPolicyNow.maxHandicapPct;
+						Smash4Spectate::PopulateSpectateHeaderMetaAndS4msRules(
+							curSetup, ruleInputs, s4ms, smeta.metaJson);
 						if (s4ms.players.size() >= 2u)
 							smeta.setupOpt = &s4ms;
 						ForGloryOnline::CoreBackend::SpectateBeginMatch(smeta);

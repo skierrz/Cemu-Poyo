@@ -5752,6 +5752,337 @@ namespace
 		ForGloryOnline::CoreBackend::Shutdown();
 		fs::remove_all(tmpRoot, ec);
 	}
+
+	void TestSpectate4xMHandicapRulesMetaAndCrcParity()
+	{
+		std::cout << "[Test] 0.3.33 Spectate 4xM handicap/rules/Mii S4SH parity & live gameplay_crc32 verification\n";
+
+		// 1. Producer -> S4SH wire encode/decode -> Consumer round-trip for 4xM Direct/Room
+		//    (Handicap Mode 2: 3f buffer idx=1, Auto L-Cancel idx=3, Turbo idx=7, non-Mii customs,
+		//    Mii Fighter record, portColor, substageVariant, pauseEnabled, damageRatio, items+mask).
+		{
+			Smash4Online::MatchSetup src{};
+			src.stageId = 19u; // Orbital Gate Assault
+			src.stageForm = 0u;
+			src.substageVariant = 2;
+			src.stockCount = 4u;
+			src.timeMinutes = 8u;
+			src.teamBattle = false;
+			src.teamAttack = true;
+			src.pauseEnabled = true;
+			src.allowCustomMiiSize = false;
+			src.customSpecialsEnabled = true;
+			src.competitiveTimeoutTiebreak = true;
+			src.matchSeed = 0x1122334455667788ULL;
+
+			src.players[0].active = true;
+			src.players[0].fighterId = 12u;
+			src.players[0].costumeId = 2u;
+			src.players[0].handicapIdx = 1u; // 10% = 3f buffer
+			src.players[0].portColor = 7u;
+			src.players[0].displayName = "Alpha";
+			src.players[0].connectCode = "ALPH#101";
+			src.players[0].nametag = "ALPHA";
+			src.players[0].customSpecials = { 1u, 2u, 0u, 2u };
+
+			src.players[1].active = true;
+			src.players[1].fighterId = 1u; // Mii Brawler
+			src.players[1].costumeId = 0u;
+			src.players[1].handicapIdx = 7u; // 80% = Turbo
+			src.players[1].portColor = 12u;
+			src.players[1].displayName = "BetaMii";
+			src.players[1].connectCode = "BETA#202";
+			src.players[1].nametag = "MII";
+			src.players[1].customSpecials = { 2u, 1u, 2u, 0u };
+			smash4_online::CustomMiiSyncRecord miiRec{};
+			CHECK(smash4_online::build_default_custom_mii_sync_record(0u, miiRec));
+			src.players[1].hasMii = true;
+			src.players[1].miiClass = miiRec.mii_class;
+			src.players[1].miiVoice = miiRec.voice;
+			src.players[1].miiHatId = miiRec.hat_id;
+			src.players[1].miiOutfitId = miiRec.outfit_id;
+			src.players[1].miiFavColor = miiRec.fav_color;
+			src.players[1].miiCustomSize = false;
+			src.players[1].miiStoreData = miiRec.ffl_store_data;
+
+			smash4_online::MatchSetupPacket s4ms{};
+			s4ms.mode = smash4_online::kMatchModeDirect;
+			s4ms.stage_id = src.stageId;
+			s4ms.stage_form = src.stageForm;
+			s4ms.stock_count = src.stockCount;
+			s4ms.time_seconds = static_cast<uint16_t>(src.timeMinutes) * 60u;
+			s4ms.ruleset_bits = smash4_online::kRuleSkipResults | smash4_online::kRuleCustomsOn;
+			s4ms.match_index = 1u;
+			s4ms.set_game_number = 1u;
+			s4ms.session_seed = 0x1020304050607080ULL;
+			s4ms.match_seed = smash4_online::derive_match_seed_v1(s4ms.session_seed, 1u);
+			s4ms.active_player_mask = 0x03u;
+			for (uint8_t s = 0u; s < 2u; ++s)
+			{
+				smash4_online::MatchPlayerSetup mp{};
+				mp.slot = s;
+				mp.pad_type = smash4_online::PadType::kGcc;
+				mp.fighter_id = src.players[s].fighterId;
+				mp.costume_id = src.players[s].costumeId;
+				mp.team_id = 0xFFu;
+				s4ms.players.push_back(mp);
+			}
+
+			Smash4Spectate::SpectateHeaderRuleInputs rIn{};
+			rIn.matchId = "m-4333-4xm";
+			rIn.gameNumber = 1u;
+			rIn.modKey = "4xm";
+			rIn.modLabel = "4xM 1.8.2";
+			rIn.style = 1u;
+			rIn.damageRatio = 15u;
+			rIn.itemFrequency = 2u;
+			rIn.itemSwitchMask = { 0x11111111u, 0x22222222u, 0x33333333u };
+			rIn.scoreDisplay = true;
+			rIn.damageGauge = false;
+			rIn.pauseEnabled = true;
+			rIn.handicapMode = 2u;
+			rIn.maxHandicapPct = 300u;
+
+			std::string metaJson;
+			Smash4Spectate::PopulateSpectateHeaderMetaAndS4msRules(src, rIn, s4ms, metaJson);
+			CHECK(!metaJson.empty() && metaJson.size() < 16384u);
+			CHECK(s4ms.launch_rate_x10 == 15u);
+			CHECK((s4ms.ruleset_bits & smash4_online::kRuleItemsOn) != 0u);
+			CHECK(s4ms.stock_count == 4u);
+
+			// Must pass strict S4SH wire encoder + decoder (including extract_miis_from_meta_json!).
+			std::vector<uint8_t> s4msBytes;
+			CHECK(smash4_online::encode_match_setup_packet(s4ms, s4msBytes));
+			smash4_online::SpectateStreamHeader hdr{};
+			hdr.match_id = 4333u;
+			hdr.game_number = 1u;
+			hdr.game_uid = smash4_online::compute_spectate_game_uid(4333u, s4ms.session_seed, 1u, s4msBytes);
+			hdr.match_setup_bytes = s4msBytes;
+			hdr.meta_json = metaJson;
+			std::vector<uint8_t> s4shWire;
+			CHECK(smash4_online::encode_spectate_header_chunk(hdr, 0u, s4shWire));
+			smash4_online::SpectateChunk decodedChunk{};
+			CHECK(smash4_online::decode_spectate_chunk(s4shWire.data(), s4shWire.size(), decodedChunk) ==
+			      smash4_online::SpectateDecodeStatus::kOk);
+
+			Smash4Online::MatchSetup dst{};
+			Smash4Online::ReplayRuleOverrides dstRules{};
+			uint8_t gcMask = 0u;
+			CHECK(Smash4Spectate::BuildMatchSetupFromSpectateHeader(
+				decodedChunk.stream_header, decodedChunk.decoded_match_setup, dst, gcMask, &dstRules));
+			CHECK(gcMask == 0x03u);
+			CHECK(dst.substageVariant == 2);
+			CHECK(dst.pauseEnabled == true);
+			CHECK(dst.players[0].handicapIdx == 1u);
+			CHECK(dst.players[1].handicapIdx == 7u);
+			CHECK(dst.players[0].portColor == 7u);
+			CHECK(dst.players[1].portColor == 12u);
+			CHECK(dst.players[0].customSpecials == (std::array<uint8_t, 4>{ 1u, 2u, 0u, 2u }));
+			CHECK(dst.players[1].customSpecials == (std::array<uint8_t, 4>{ 2u, 1u, 2u, 0u }));
+			CHECK(dst.players[1].hasMii);
+			CHECK(dst.players[1].miiStoreData == miiRec.ffl_store_data);
+			CHECK(dstRules.active);
+			CHECK(dstRules.style == 1u);
+			CHECK(dstRules.damageRatio == 15u);
+			CHECK(dstRules.itemFrequency == 2u);
+			CHECK(dstRules.itemSwitchMask == (std::array<uint32_t, 3>{ 0x11111111u, 0x22222222u, 0x33333333u }));
+			CHECK(dstRules.scoreDisplay == true);
+			CHECK(dstRules.damageGauge == false);
+			CHECK(dstRules.handicapPct == 80u);
+			const auto hcPol = Smash4Online::ResolveReplayHandicapPolicy(dstRules);
+			CHECK(hcPol.handicapMode == 2u);
+			CHECK(hcPol.maxHandicapPct == 80u);
+		}
+
+		// 2. Time mode (style=0 -> s4ms.stock_count=0), Handicap Off (mode=0 -> clamps handicapIdx=0),
+		//    and 8-Player Smash with 8 custom Miis stays compact < 16 KiB!
+		{
+			Smash4Online::MatchSetup src8{};
+			src8.stageId = 1u;
+			src8.stockCount = 2u;
+			src8.timeMinutes = 5u;
+			src8.matchSeed = 0x5566778899AABBCCULL;
+			smash4_online::MatchSetupPacket s4ms8{};
+			s4ms8.mode = smash4_online::kMatchModeRoom;
+			s4ms8.stage_id = 1u;
+			s4ms8.time_seconds = 300u;
+			s4ms8.ruleset_bits = smash4_online::kRuleSkipResults;
+			s4ms8.match_index = 2u;
+			s4ms8.set_game_number = 2u;
+			s4ms8.session_seed = 0x2233445566778899ULL;
+			s4ms8.match_seed = smash4_online::derive_match_seed_v1(s4ms8.session_seed, 2u);
+			s4ms8.active_player_mask = 0xFFu;
+			for (uint8_t s = 0u; s < 8u; ++s)
+			{
+				src8.players[s].active = true;
+				src8.players[s].fighterId = static_cast<uint8_t>(1u + (s % 3u));
+				src8.players[s].handicapIdx = 3u; // Must clamp to 0 when handicapMode=0
+				src8.players[s].displayName = "Player" + std::to_string(s + 1);
+				src8.players[s].connectCode = "PLYR#00" + std::to_string(s + 1);
+				src8.players[s].customSpecials = { 1u, 1u, 2u, 0u };
+				smash4_online::MatchPlayerSetup mp{};
+				mp.slot = s;
+				mp.pad_type = smash4_online::PadType::kGcc;
+				mp.fighter_id = src8.players[s].fighterId;
+				mp.team_id = 0xFFu;
+				s4ms8.players.push_back(mp);
+			}
+			Smash4Spectate::SpectateHeaderRuleInputs rTime{};
+			rTime.matchId = "m-8p-time";
+			rTime.gameNumber = 2u;
+			rTime.modKey = "vanilla";
+			rTime.style = 0u; // Time mode
+			rTime.damageRatio = 10u;
+			rTime.itemFrequency = 0u;
+			rTime.scoreDisplay = true;
+			rTime.damageGauge = true;
+			rTime.handicapMode = 0u;
+			rTime.maxHandicapPct = 0u;
+
+			std::string meta8;
+			Smash4Spectate::PopulateSpectateHeaderMetaAndS4msRules(src8, rTime, s4ms8, meta8);
+			CHECK(s4ms8.stock_count == 0u);
+			CHECK((s4ms8.ruleset_bits & smash4_online::kRuleItemsOn) == 0u);
+			CHECK(meta8.size() < 16384u);
+
+			std::vector<uint8_t> s4ms8Bytes;
+			CHECK(smash4_online::encode_match_setup_packet(s4ms8, s4ms8Bytes));
+			smash4_online::SpectateStreamHeader hdr8{};
+			hdr8.match_id = 4334u;
+			hdr8.game_number = 2u;
+			hdr8.game_uid = smash4_online::compute_spectate_game_uid(4334u, s4ms8.session_seed, 2u, s4ms8Bytes);
+			hdr8.match_setup_bytes = s4ms8Bytes;
+			hdr8.meta_json = meta8;
+			std::vector<uint8_t> s4sh8Wire;
+			CHECK(smash4_online::encode_spectate_header_chunk(hdr8, 0u, s4sh8Wire));
+			smash4_online::SpectateChunk dec8{};
+			CHECK(smash4_online::decode_spectate_chunk(s4sh8Wire.data(), s4sh8Wire.size(), dec8) ==
+			      smash4_online::SpectateDecodeStatus::kOk);
+
+			Smash4Online::MatchSetup dst8{};
+			Smash4Online::ReplayRuleOverrides dstRules8{};
+			uint8_t gcMask8 = 0u;
+			CHECK(Smash4Spectate::BuildMatchSetupFromSpectateHeader(
+				dec8.stream_header, dec8.decoded_match_setup, dst8, gcMask8, &dstRules8));
+			CHECK(dstRules8.style == 0u);
+			CHECK(dstRules8.handicapPct == 0u);
+			CHECK(Smash4Online::ResolveReplayHandicapPolicy(dstRules8).handicapMode == 0u);
+			for (uint8_t s = 0u; s < 8u; ++s)
+			{
+				CHECK(dst8.players[s].active);
+				CHECK(dst8.players[s].handicapIdx == 0u);
+				CHECK(dst8.players[s].hasMii);
+			}
+		}
+
+		// 3. Live spectate gameplay_crc32 verification: pass increments crc_checks_passed,
+		//    duplicate check on same frame is ignored, mismatch increments crc_checks_failed
+		//    and logs DESYNC strictly ONCE per game.
+		{
+			const fs::path tmpRoot = fs::temp_directory_path() / "cemu_spectate_crc_verify_test";
+			std::error_code ec;
+			fs::remove_all(tmpRoot, ec);
+			fs::create_directories(tmpRoot, ec);
+			const fs::path liveFile = tmpRoot / "1.sm4live";
+			const fs::path commFile = tmpRoot / "comm.json";
+
+			smash4_online::MatchSetupPacket s4ms{};
+			s4ms.mode = smash4_online::kMatchModeDirect;
+			s4ms.stage_id = 1u;
+			s4ms.stock_count = 4u;
+			s4ms.time_seconds = 480u;
+			s4ms.ruleset_bits = smash4_online::kRuleSkipResults;
+			s4ms.match_index = 1u;
+			s4ms.set_game_number = 1u;
+			s4ms.session_seed = 0xCAFE0001ULL;
+			s4ms.match_seed = smash4_online::derive_match_seed_v1(s4ms.session_seed, 1u);
+			s4ms.active_player_mask = 0x03u;
+			for (uint8_t s = 0u; s < 2u; ++s)
+			{
+				smash4_online::MatchPlayerSetup mp{};
+				mp.slot = s;
+				mp.pad_type = smash4_online::PadType::kGcc;
+				mp.fighter_id = 4u;
+				mp.team_id = 0xFFu;
+				s4ms.players.push_back(mp);
+			}
+			std::vector<uint8_t> s4msBytes;
+			CHECK(smash4_online::encode_match_setup_packet(s4ms, s4msBytes));
+			smash4_online::SpectateStreamHeader hdr{};
+			hdr.match_id = 4335u;
+			hdr.game_number = 1u;
+			hdr.game_uid = smash4_online::compute_spectate_game_uid(4335u, s4ms.session_seed, 1u, s4msBytes);
+			hdr.match_setup_bytes = s4msBytes;
+			hdr.meta_json = R"({"modKey":"4xm","handicapMode":2,"maxHandicapPct":300,"handicapPct":10,"players":[{"slot":0,"handicapIdx":1},{"slot":1,"handicapIdx":0}]})";
+
+			std::vector<uint8_t> streamWire;
+			std::vector<uint8_t> chunkWire;
+			CHECK(smash4_online::encode_spectate_header_chunk(hdr, 0u, chunkWire));
+			streamWire.insert(streamWire.end(), chunkWire.begin(), chunkWire.end());
+
+			// 7 chunks (210 frames > 180f initial buffer), with known tail CRCs at frames 29, 59, 89...
+			const uint32_t kCrc29 = 0x11112222u;
+			const uint32_t kCrc59 = 0x33334444u;
+			const uint32_t kCrc89 = 0x55556666u;
+			for (int c = 0; c < 7; ++c)
+			{
+				smash4_online::SpectateFrameChunk fc{};
+				fc.first_frame = c * 30;
+				fc.frame_count = 30u;
+				fc.num_players = 2u;
+				fc.has_gameplay_crc = true;
+				fc.tail_gameplay_crc32 = (c == 0) ? kCrc29 : (c == 1) ? kCrc59 : (c == 2) ? kCrc89 : (0xAAA00000u + static_cast<uint32_t>(c));
+				fc.frames.resize(30u);
+				CHECK(smash4_online::encode_spectate_frames_chunk(fc, static_cast<uint32_t>(c + 1), true, chunkWire));
+				streamWire.insert(streamWire.end(), chunkWire.begin(), chunkWire.end());
+			}
+			{
+				std::ofstream ofs(liveFile, std::ios::binary | std::ios::trunc);
+				ofs.write(reinterpret_cast<const char*>(streamWire.data()), static_cast<std::streamsize>(streamWire.size()));
+			}
+			WriteAllText(commFile, R"({"mode":"mirror","queue":["1.sm4live"]})");
+
+			Smash4Spectate::InitWithCommPathForTest(commFile);
+			bool launched = false;
+			CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/false, &launched));
+			CHECK(launched);
+
+			// Advance to frame 29 (tail of chunk 0), verify matching CRC.
+			for (int step = 0; step < 30; ++step)
+				CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/true));
+			CHECK(Smash4Spectate::GetActiveStepFrameIndex() == 29);
+			bool matched = false;
+			bool logged = false;
+			CHECK(Smash4Spectate::VerifyCompletedFrameCrcForTest(kCrc29, &matched, &logged));
+			CHECK(matched);
+			CHECK(!logged);
+			CHECK(Smash4Spectate::GetClientStatusForTest().crc_checks_passed == 1u);
+			CHECK(Smash4Spectate::GetClientStatusForTest().crc_checks_failed == 0u);
+			// Re-verifying same frame 29 MUST be a no-op!
+			CHECK(!Smash4Spectate::VerifyCompletedFrameCrcForTest(0xDEADBEEFu, &matched, &logged));
+
+			// Advance to frame 59 (tail of chunk 1), inject MISMATCH -> logs DESYNC once!
+			for (int step = 0; step < 30; ++step)
+				CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/true));
+			CHECK(Smash4Spectate::GetActiveStepFrameIndex() == 59);
+			CHECK(Smash4Spectate::VerifyCompletedFrameCrcForTest(kCrc59 ^ 0x1u, &matched, &logged));
+			CHECK(!matched);
+			CHECK(logged);
+			CHECK(Smash4Spectate::GetClientStatusForTest().crc_checks_failed == 1u);
+
+			// Advance to frame 89 (tail of chunk 2), inject 2nd MISMATCH -> increments fail count, does NOT re-log!
+			for (int step = 0; step < 30; ++step)
+				CHECK(Smash4Spectate::PollOnceForTest(/*launchReady=*/true, /*inMatch=*/true));
+			CHECK(Smash4Spectate::GetActiveStepFrameIndex() == 89);
+			CHECK(Smash4Spectate::VerifyCompletedFrameCrcForTest(kCrc89 ^ 0x2u, &matched, &logged));
+			CHECK(!matched);
+			CHECK(!logged);
+			CHECK(Smash4Spectate::GetClientStatusForTest().crc_checks_failed == 2u);
+
+			Smash4Spectate::Shutdown();
+			fs::remove_all(tmpRoot, ec);
+		}
+	}
 } // namespace
 
 int main()
@@ -5779,6 +6110,7 @@ int main()
 	TestV0330NonDlcSpectateDlcStageGateAndMidSetStandby();
 	TestBug413BehindLiveHysteresisAndGoLiveInteractivity();
 	TestBug416SaveReplaysOffPreservesLiveSpectateAndWritesZeroFiles();
+	TestSpectate4xMHandicapRulesMetaAndCrcParity();
 
 #if defined(_WIN32)
 	::WSACleanup();

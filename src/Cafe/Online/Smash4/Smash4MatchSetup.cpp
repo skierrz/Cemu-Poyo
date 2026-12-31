@@ -559,7 +559,8 @@ namespace Smash4Online::Detail
 		std::array<uint32_t, 3> roomItemMask{ 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
 		{
 			std::lock_guard lk(g_mtx);
-			roomItemMask = (Rollback::IsReplayPlaybackActive() && g_replayRuleOverrides.active)
+			roomItemMask = ((Rollback::IsReplayPlaybackActive() || Rollback::IsSpectatePlaybackActive()) &&
+			                g_replayRuleOverrides.active)
 				? g_replayRuleOverrides.itemSwitchMask
 				: g_roomRules.itemSwitchMask;
 		}
@@ -1500,14 +1501,16 @@ namespace Smash4Online::Detail
 	                                  bool* customFightersOut) noexcept
 	{
 		std::lock_guard lk(g_mtx);
-		if (Rollback::IsReplayPlaybackActive() && g_replayRuleOverrides.active)
+		const bool isReplayPlayback = Rollback::IsReplayPlaybackActive();
+		const bool isSpectatePlayback = Rollback::IsSpectatePlaybackActive();
+		if ((isReplayPlayback || isSpectatePlayback) && g_replayRuleOverrides.active)
 		{
 			styleOut = g_replayRuleOverrides.style;
 			damageRatioOut = g_replayRuleOverrides.damageRatio;
 			itemFreqOut = ClampRetailItemFrequency(g_replayRuleOverrides.itemFrequency);
 			scoreDispOut = g_replayRuleOverrides.scoreDisplay;
 			damageGaugeOut = g_replayRuleOverrides.damageGauge;
-			pauseNormOut = false;
+			pauseNormOut = isSpectatePlayback ? g_activeSetup.pauseEnabled : false;
 			if (customFightersOut)
 				*customFightersOut = g_activeSetup.customSpecialsEnabled;
 			return true;

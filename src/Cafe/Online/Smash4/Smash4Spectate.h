@@ -222,10 +222,34 @@ namespace Smash4Spectate
 	                   CommConfig& out);
 	bool ParseSpectatorChatJson(std::string_view jsonText, ChatSnapshot& inOut, std::string* doneRunOut = nullptr, uint64_t* doneSeqOut = nullptr);
 	bool ParseSpectatorListJson(std::string_view jsonText, ChatSnapshot& inOut);
+	struct SpectateHeaderRuleInputs
+	{
+		std::string baseInfoJson;
+		std::string matchId;
+		uint32_t gameNumber = 1u;
+		std::string modKey;
+		std::string modLabel;
+		uint8_t style = 1u;          // 0=Time, 1=Stock, 2=Coin
+		uint8_t damageRatio = 10u;   // 5..20 (10 = 1.0x)
+		uint8_t itemFrequency = 0u;  // 0=Off, 1=Low, 2=Medium, 3=High
+		std::array<uint32_t, 3> itemSwitchMask{ 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+		bool scoreDisplay = false;
+		bool damageGauge = true;
+		bool pauseEnabled = false;
+		uint8_t handicapMode = 0u;    // 0=Off, 2=On/Custom
+		uint16_t maxHandicapPct = 0u; // 0..300
+	};
+
+	void PopulateSpectateHeaderMetaAndS4msRules(const Smash4Online::MatchSetup& setup,
+	                                            const SpectateHeaderRuleInputs& rules,
+	                                            smash4_online::MatchSetupPacket& inOutS4ms,
+	                                            std::string& outMetaJson);
+
 	bool BuildMatchSetupFromSpectateHeader(const smash4_online::SpectateStreamHeader& hdr,
 	                                       const smash4_online::MatchSetupPacket& s4ms,
 	                                       Smash4Online::MatchSetup& outSetup,
-	                                       uint8_t& outGcMask);
+	                                       uint8_t& outGcMask,
+	                                       Smash4Online::ReplayRuleOverrides* outRuleOverrides = nullptr);
 	GameCube::PadStatus Smash4PadToGcStatus(const wiiunet::smash4::Smash4Pad& pad) noexcept;
 
 	// Engine lifecycle hooks (called by Smash4Session / Smash4MatchHooks / Smash4InputRouter).
@@ -356,6 +380,8 @@ namespace Smash4Spectate
 	void SetLocalUnownedDlcStageMaskForTest(std::optional<uint8_t> unownedMask) noexcept;
 	bool IsHostAudioMutedForTest() noexcept;
 	bool PollOnceForTest(bool launchReady, bool inMatch, bool* outRequestedLaunch = nullptr, Smash4Online::MatchSetup* outSetup = nullptr);
+	bool VerifyCompletedFrameCrcForTest(uint32_t localGameplayCrc, bool* outMatched = nullptr, bool* outLoggedDesync = nullptr);
+	smash4_online::SpectateClientStatus GetClientStatusForTest();
 	bool WaitWhileBufferingForTest(uint32_t maxWaitMs);
 	bool RunEndCountdownHoldStepForTest(uint32_t maxWaitMs, bool* outNeedDisengage = nullptr);
 } // namespace Smash4Spectate
