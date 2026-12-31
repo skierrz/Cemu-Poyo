@@ -399,7 +399,10 @@ void padscoreExport_WPADRead(PPCInterpreter_t* hCPU)
 		if (suppressOrNeutralize)
 		{
 			if (wpadStatus)
+			{
 				memset(wpadStatus, 0x00, sizeof(WPADStatus_t));
+				wpadStatus->err = WPAD_ERR_NO_CONTROLLER;
+			}
 			osLib_returnFromFunction(hCPU, WPAD_ERR_NO_CONTROLLER);
 			return;
 		}
