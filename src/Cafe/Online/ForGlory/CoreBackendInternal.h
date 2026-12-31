@@ -383,6 +383,9 @@ namespace ForGloryOnline::CoreBackend::Detail
 		size_t DrainSetupActionsLocked(std::vector<smash4_online::ReceivedSetupAction>& out);
 		uint16_t BoundPort() const noexcept;
 		Rollback::WiiuNetConfig LastConfiguredConfigForTest() const noexcept;
+		int32_t PendingRollbackTargetFrame() const noexcept { return m_adapter.PendingRollbackTargetFrame(); }
+		int32_t LastSubmittedChecksumFrameForTest() const noexcept { return m_lastSubmittedChecksumFrame; }
+		void FlushConfirmedChecksumsForTest(int32_t maxSafeFrame, uint64_t nowUs) noexcept { FlushConfirmedChecksums(maxSafeFrame, nowUs); }
 
 		// Rollback::ITransportAdapter
 		bool IsConfigured() const override;

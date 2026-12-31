@@ -1715,7 +1715,15 @@ namespace ForGloryOnline::CoreBackend
 		{
 			if (!m_adapter.IsConnected() || maxSafeFrame < 0)
 				return;
-			const int32_t confirmed = std::min(m_adapter.ConfirmedFrame(), maxSafeFrame);
+			int32_t safeCeiling = maxSafeFrame;
+			// Defense-in-depth: never flush any frame at or beyond a pending rollback target,
+			// even if a PollNetwork() caller advanced ConfirmedFrame() before plan_step runs.
+			const int32_t pendingRbTarget = m_adapter.PendingRollbackTargetFrame();
+			if (pendingRbTarget >= 0)
+				safeCeiling = std::min(safeCeiling, pendingRbTarget - 1);
+			if (safeCeiling < 0)
+				return;
+			const int32_t confirmed = std::min(m_adapter.ConfirmedFrame(), safeCeiling);
 			if (confirmed < 0 || confirmed <= m_lastSubmittedChecksumFrame)
 				return;
 			int32_t start = m_lastSubmittedChecksumFrame + 1;

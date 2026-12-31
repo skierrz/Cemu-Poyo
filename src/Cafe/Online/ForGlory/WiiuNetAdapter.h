@@ -1757,6 +1757,7 @@ namespace Rollback
 		const wiiunet::HandshakeResult& Handshake() const noexcept { return m_handshake; }
 		int32_t CurrentFrame() const noexcept { return m_cachedCurrentFrame.load(std::memory_order_acquire); }
 		int32_t ConfirmedFrame() const noexcept { return m_cachedConfirmedFrame.load(std::memory_order_acquire); }
+		int32_t PendingRollbackTargetFrame() const noexcept { return m_cachedPendingRollbackTargetFrame.load(std::memory_order_acquire); }
 		uint32_t MatchIndex() const noexcept { return m_matchIndex; }
 		const wiiunet::DesyncInfo& Desync() const noexcept { return m_session.desync_info(); }
 		wiiunet::SessionStats SessionStats() const noexcept;
@@ -2025,6 +2026,7 @@ namespace Rollback
 		std::atomic<bool> m_earlyHookArmed{false};
 		std::atomic<int32_t> m_cachedCurrentFrame{0};
 		std::atomic<int32_t> m_cachedConfirmedFrame{-1};
+		std::atomic<int32_t> m_cachedPendingRollbackTargetFrame{-1};
 		std::atomic<int> m_effectiveLocalDelay{0};
 		std::atomic<uint8_t> m_cachedWireMode{0u};
 		std::atomic<bool> m_cachedGcMode{false};
