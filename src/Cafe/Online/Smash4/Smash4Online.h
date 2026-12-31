@@ -1815,6 +1815,7 @@ namespace Smash4Online
 	bool IsActiveMatchPauseEnabled() noexcept;
 	bool IsOnlineSessionActive() noexcept;
 	bool ShouldForceSyncPipelineCompile() noexcept;
+	bool ShouldForceFullFrameMiiCaptureSync() noexcept;
 
 	// Pure S4CP peer Mii sync hold predicate: when a locked peer picked a Mii Fighter (1..3)
 	// in S4CP (stay-paired rematch or Ranked char-pick), wait up to graceMs (450ms, matching S4MS)
@@ -4701,6 +4702,28 @@ namespace Smash4Online
 	inline constexpr bool ShouldArmSceneLoadSyncCompileForScene(std::string_view sceneName) noexcept
 	{
 		return sceneName == "MeleeScene";
+	}
+
+	// True for Smash 4's in-game Mii Fighter Editor scenes (CharaMake*, excluding playable
+	// CharaMakeTrialScene), where RenderManager::Capture bakes one-shot 1920x1080 Mii CSS
+	// portraits (mtex_%02d_00.tex) and FFLInitCharModelGPUStep bakes face-mask RTTs.
+	inline constexpr bool IsCharaMakeEditorSyncCompileScene(std::string_view sceneName) noexcept
+	{
+		return sceneName.size() >= 9u &&
+		       sceneName.substr(0u, 9u) == "CharaMake" &&
+		       sceneName != "CharaMakeTrialScene";
+	}
+
+	inline constexpr bool ResolveInCharaMakeEditorSceneOnSceneChange(
+		std::string_view targetScene,
+		bool currentInCharaMakeEditor) noexcept
+	{
+		if (targetScene == "SystemIngameCallScene" ||
+		    (targetScene.size() >= 6u && targetScene.substr(0u, 6u) == "Common"))
+		{
+			return currentInCharaMakeEditor;
+		}
+		return IsCharaMakeEditorSyncCompileScene(targetScene);
 	}
 
 	inline bool IsValidCssFighterIconPos(float fx, float fy) noexcept

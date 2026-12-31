@@ -101,6 +101,7 @@ bool IsAsyncPipelineAllowed(const MetalAttachmentsInfo& attachmentsInfo, Vector2
 	const uint32_t fboHeight = extend.y > 0 ? static_cast<uint32_t>(extend.y) : 0u;
 	const bool isSmash4 = LatteSmash4TangentFallback::IsSmash4TitleId(CafeSystem::GetForegroundTitleId());
 	const bool forceSyncWindow = isSmash4 && OnlinePlugin::ShouldForceSyncPipelineCompile();
+	const bool forceFullFrameMiiCaptureSync = isSmash4 && OnlinePlugin::ShouldForceFullFrameMiiCaptureSync();
 
 	if (LatteSmash4SyncPipelinePolicy::IsSmash4SyncPipelineRequired(
 		    vgtStrmoutEn,
@@ -112,7 +113,8 @@ bool IsAsyncPipelineAllowed(const MetalAttachmentsInfo& attachmentsInfo, Vector2
 		    zEnable,
 		    indexCount,
 		    forceSyncWindow,
-		    hasFloatColorBuffer))
+		    hasFloatColorBuffer,
+		    forceFullFrameMiiCaptureSync))
 		return false;
 
 	if (CafeSystem::GetForegroundTitleCompatibility() == CafeSystem::TitleCompatibility::TekkenTagTournament2)

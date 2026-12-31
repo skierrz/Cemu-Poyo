@@ -25849,15 +25849,7 @@ int main()
 			}
 			std::printf("  [PASS] Suite 110: #449/#450 300%% Sudden Death 0-Stock Post-Match Transition Desync Fence\n");
 		}
-
-		// Suite 111 (Multi-Mod Queueing Track B):
-		//   1) search-games.json parsing & hot-reload in CoreBackend
-		//   2) StartSearch(Unranked) attaches alt_manifests (kMmFlagHasAltManifests) on wire
-		//   3) Inbound SM4M PlayIn (0x23) transitions SearchState::PlayInSwitching + writes atomic switchTo in game-status.json
-		//   4) SetMultiModSearchOnlyThis(true) atomically persists onlyThis:true & suppresses alt_manifests
-		//   5) join-room.json paired:true sets launcherDirectPaired & suppresses alt_manifests on paired requeue
-		//   6) Non-DLC Ranked fail-closed rejection while Non-DLC Unranked multi-mod succeeds
-		std::printf("[111/112] TestMultiModQueuePlayInAndPairedSuppression...\n");
+		std::printf("[111/113] TestMultiModQueuePlayInAndPairedSuppression...\n");
 		std::fflush(stdout);
 		{
 			const fs::path tmpDir = fs::temp_directory_path() / "cemu_bella_forglory_mmq_111";
@@ -26102,7 +26094,7 @@ int main()
 		//    FORGLORY_ACCOUNT_TOKEN, FORGLORY_MODE, FORGLORY_ENABLE_REPLAYS=1, FORGLORY_STREAM_GAMES=1)
 		//    opens zero MM sockets, blocks StartSearch/RoomCreate/RoomJoin, skips async HTTP fetches,
 		//    disables replay recording, and forces rectangle taunt-shield & wiiunet backend OFF.
-		std::printf("[112/112] TestTrainingModpackFailClosedIsolation...\n");
+		std::printf("[112/113] TestTrainingModpackFailClosedIsolation...\n");
 		std::fflush(stdout);
 		{
 			using namespace ForGloryOnline::Hygiene;
@@ -26294,7 +26286,42 @@ int main()
 			std::filesystem::remove_all(tmDir, tmEc);
 			std::printf("  [PASS] Suite 112: Sm4sh Training Modpack Track A Fail-Closed Isolation\n");
 		}
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 112 SUITES PASSED\n");
+		std::printf("[113/113] TestCharaMakeMiiEditorSyncCompileScenePolicy...\n");
+		std::fflush(stdout);
+		{
+			using Smash4Online::IsCharaMakeEditorSyncCompileScene;
+			using Smash4Online::ResolveInCharaMakeEditorSceneOnSceneChange;
+
+			// Bug #454 Part B: CharaMake Mii editor scenes MUST enable full-frame Mii capture sync
+			// (for 1920x1080 RenderManager::Capture -> mtex_%02d_00.tex), while playable
+			// CharaMakeTrialScene, MeleeScene, TrainingScene, PracticeScene, and menus MUST NOT.
+			BFG_CHECK(IsCharaMakeEditorSyncCompileScene("CharaMakeSequenceScene"));
+			BFG_CHECK(IsCharaMakeEditorSyncCompileScene("CharaMakeViewMiiSlotSelectScene"));
+			BFG_CHECK(IsCharaMakeEditorSyncCompileScene("CharaMakeViewMiiEditMenuScene"));
+			BFG_CHECK(IsCharaMakeEditorSyncCompileScene("CharaMakeViewMiiMiiSelectScene"));
+			BFG_CHECK(IsCharaMakeEditorSyncCompileScene("CharaMakeViewMiiEquipBodyScene"));
+			BFG_CHECK(IsCharaMakeEditorSyncCompileScene("CharaMakeViewMiiEquipHatScene"));
+			BFG_CHECK(IsCharaMakeEditorSyncCompileScene("CharaMakeViewMiiCreatedActScene"));
+			BFG_CHECK(!IsCharaMakeEditorSyncCompileScene("CharaMakeTrialScene"));
+			BFG_CHECK(!IsCharaMakeEditorSyncCompileScene("MeleeScene"));
+			BFG_CHECK(!IsCharaMakeEditorSyncCompileScene("TrainingScene"));
+			BFG_CHECK(!IsCharaMakeEditorSyncCompileScene("PracticeScene"));
+			BFG_CHECK(!IsCharaMakeEditorSyncCompileScene("CharacterSelectNormalScene"));
+			BFG_CHECK(!IsCharaMakeEditorSyncCompileScene("MenuButtonSequenceScene"));
+
+			// Modal dialogs/overlays pushed on top of CharaMake preserve editor sync state,
+			// while exiting to Menu/CSS/Trial/Melee clears it immediately.
+			BFG_CHECK(ResolveInCharaMakeEditorSceneOnSceneChange("CharaMakeSequenceScene", false));
+			BFG_CHECK(ResolveInCharaMakeEditorSceneOnSceneChange("SystemIngameCallScene", true));
+			BFG_CHECK(ResolveInCharaMakeEditorSceneOnSceneChange("CommonDialogScene", true));
+			BFG_CHECK(!ResolveInCharaMakeEditorSceneOnSceneChange("SystemIngameCallScene", false));
+			BFG_CHECK(!ResolveInCharaMakeEditorSceneOnSceneChange("CommonDialogScene", false));
+			BFG_CHECK(!ResolveInCharaMakeEditorSceneOnSceneChange("CharaMakeTrialScene", true));
+			BFG_CHECK(!ResolveInCharaMakeEditorSceneOnSceneChange("MenuButtonSequenceScene", true));
+			BFG_CHECK(!ResolveInCharaMakeEditorSceneOnSceneChange("MeleeScene", true));
+			std::printf("  [PASS] Suite 113: #454 CharaMake Mii Editor Sync-Compile Scene Policy\n");
+		}
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 113 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

@@ -26,7 +26,8 @@ namespace LatteSmash4SyncPipelinePolicy
 		bool zEnable,
 		uint32_t numIndices,
 		bool forceSyncWindow,
-		bool hasFloatColorBuffer = false) noexcept
+		bool hasFloatColorBuffer = false,
+		bool forceFullFrameMiiCaptureSync = false) noexcept
 	{
 		// GPU StreamOut (transform feedback) must never async-skip: skipping a
 		// streamout drawcall leaves vertex/skinning buffers unpopulated and can
@@ -36,6 +37,17 @@ namespace LatteSmash4SyncPipelinePolicy
 
 		if (!isSmash4)
 			return false;
+
+		// Smash 4 in-game Mii Fighter Editor (CharaMake*, excluding playable
+		// CharaMakeTrialScene): RenderManager::Capture renders one-shot 1920x1080
+		// LRT CaptureFBO Mii portraits (downsampled to 320x320 mtex_%02d_00.tex)
+		// alongside FFLInitCharModelGPUStep face-mask RTTs. Any async pipeline skip
+		// on that single capture frame permanently bakes a blank CSS picture or a
+		// headless Mii. Strictly gated on CharaMake editor scenes so MeleeScene,
+		// TrainingScene, PracticeScene, and CharaMakeTrialScene 3D gameplay stay async.
+		if (forceFullFrameMiiCaptureSync && numColorBuffers > 0u &&
+			fboWidth > 0u && fboHeight > 0u)
+			return true;
 
 		// 2D persistent quad bake with depth attachment bound but depth test disabled
 		// (matches the Tekken Tag Tournament 2 persistent texture bake heuristic).

@@ -529,6 +529,7 @@ namespace Smash4Online::Detail
 				g_state.load(std::memory_order_acquire),
 				g_inPracticeQueue.load(std::memory_order_acquire));
 			g_inMeleeScene.store(nextInMelee, std::memory_order_release);
+			UpdateCharaMakeEditorSyncScene(targetScene);
 #if defined(ENABLE_4GLORY_PLUGIN)
 			if (IsForGloryMode())
 			{

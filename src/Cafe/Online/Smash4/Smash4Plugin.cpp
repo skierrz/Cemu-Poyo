@@ -956,6 +956,11 @@ namespace Smash4Online
 				return Smash4Online::ShouldForceSyncPipelineCompile();
 			}
 
+			bool ShouldForceFullFrameMiiCaptureSync() const override
+			{
+				return Smash4Online::ShouldForceFullFrameMiiCaptureSync();
+			}
+
 			bool IsOnlineSessionActive() const override
 			{
 				return Smash4Online::IsOnlineSessionActive();

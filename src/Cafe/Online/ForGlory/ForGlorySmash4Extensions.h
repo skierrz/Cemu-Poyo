@@ -21,13 +21,16 @@
 #include "smash4_online/wave1_policy.h"
 #include "smash4_online/wiiunet_compat.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace PoyoBridge
 {
@@ -151,6 +154,141 @@ namespace ForGloryOnline::Extensions
 		if (!smash4_online::evaluate_wave1_queue_gate(smash4_online::MatchQueueMode::kRanked1v1, policy, outNotice))
 			return OnlineMenuClickOutcome::BlockedWithPopup;
 		return OnlineMenuClickOutcome::PassThrough;
+	}
+
+	// Scans validated 96-byte regular non-symlink .ffsd/.cfsd custom Miis in `dir`,
+	// resolving per-file class preferences from optional `<dir>/miis-manifest.json`
+	// (fail-closed on symlinks, oversized files, or malformed JSON, falling back cleanly
+	// to filename classification).
+	inline std::vector<smash4_online::ImportedMiiFile> ScanCustomMiisFromDirectory(
+		const std::filesystem::path& dir,
+		std::string* outManifestWarning = nullptr)
+	{
+		if (outManifestWarning)
+			outManifestWarning->clear();
+		std::vector<smash4_online::ImportedMiiFile> out;
+		std::error_code ec;
+		if (dir.empty() || !std::filesystem::is_directory(dir, ec) || ec)
+			return out;
+
+		auto asciiLower = [](std::string s) {
+			for (char& ch : s)
+			{
+				if (ch >= 'A' && ch <= 'Z')
+					ch = static_cast<char>(ch - 'A' + 'a');
+			}
+			return s;
+		};
+
+		// Load optional miis-manifest.json written by the launcher Custom Mii Manager.
+		smash4_online::MiiManifest manifest{};
+		bool hasManifest = false;
+		{
+			const std::filesystem::path manifestPath = dir / std::string(smash4_online::kMiiManifestFilename);
+			std::error_code mec;
+			const auto mst = std::filesystem::symlink_status(manifestPath, mec);
+			if (!mec && std::filesystem::exists(mst))
+			{
+				if (std::filesystem::is_symlink(mst) || !std::filesystem::is_regular_file(mst))
+				{
+					if (outManifestWarning)
+						*outManifestWarning = "miis-manifest.json is a symlink or non-regular file";
+				}
+				else
+				{
+					const auto msz = std::filesystem::file_size(manifestPath, mec);
+					if (mec || msz > smash4_online::kMaxMiiManifestJsonBytes)
+					{
+						if (outManifestWarning)
+							*outManifestWarning = "miis-manifest.json exceeds size limit";
+					}
+					else
+					{
+						std::ifstream min(manifestPath, std::ios::binary);
+						std::string raw(static_cast<size_t>(msz), '\0');
+						if (min && (msz == 0u || (min.read(raw.data(), static_cast<std::streamsize>(msz)) &&
+						                          min.gcount() == static_cast<std::streamsize>(msz))))
+						{
+							std::string parseErr;
+							if (smash4_online::parse_mii_manifest_json(raw, manifest, &parseErr))
+							{
+								hasManifest = true;
+							}
+							else if (outManifestWarning)
+							{
+								*outManifestWarning = parseErr.empty() ? "malformed miis-manifest.json" : parseErr;
+							}
+						}
+						else if (outManifestWarning)
+						{
+							*outManifestWarning = "failed to read miis-manifest.json";
+						}
+					}
+				}
+			}
+		}
+
+		struct Entry
+		{
+			std::string sortKey;
+			std::string filename;
+			std::string stemLower;
+			std::filesystem::path path;
+		};
+		std::vector<Entry> files;
+		for (const auto& de : std::filesystem::directory_iterator(
+		         dir, std::filesystem::directory_options::skip_permission_denied, ec))
+		{
+			if (ec)
+				break;
+			const auto p = de.path();
+			std::error_code sec;
+			const auto st = std::filesystem::symlink_status(p, sec);
+			if (sec || std::filesystem::is_symlink(st) || !std::filesystem::is_regular_file(st))
+				continue;
+			const std::string extLower = asciiLower(p.extension().string());
+			if (extLower != ".ffsd" && extLower != ".cfsd")
+				continue;
+			const auto fsz = std::filesystem::file_size(p, sec);
+			if (sec || fsz != smash4_online::kFflStoreDataSize)
+				continue;
+			const std::string fname = p.filename().string();
+			files.push_back(Entry{
+				asciiLower(fname),
+				fname,
+				asciiLower(p.stem().string()),
+				p,
+			});
+		}
+		if (files.empty())
+			return out;
+		std::sort(files.begin(), files.end(), [](const Entry& a, const Entry& b) {
+			return a.sortKey < b.sortKey;
+		});
+		for (const auto& f : files)
+		{
+			if (out.size() >= smash4_online::kMiiFighterSlotCount)
+				break;
+			std::ifstream in(f.path, std::ios::binary);
+			if (!in)
+				continue;
+			smash4_online::ImportedMiiFile item{};
+			in.read(reinterpret_cast<char*>(item.store_data.data()),
+			        static_cast<std::streamsize>(item.store_data.size()));
+			if (in.gcount() != static_cast<std::streamsize>(item.store_data.size()))
+				continue;
+			if (!smash4_online::validate_ffl_store_data(item.store_data.data(), item.store_data.size()))
+				continue;
+			smash4_online::resolve_imported_mii_class(
+				hasManifest ? &manifest : nullptr,
+				f.filename,
+				f.stemLower,
+				item.preferred_class,
+				item.class_override,
+				item.account_only);
+			out.push_back(item);
+		}
+		return out;
 	}
 
 	// ---- Runtime lifecycle (wired by Smash4Online when --4glory is active) ----
