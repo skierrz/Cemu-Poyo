@@ -2401,6 +2401,22 @@ namespace Smash4Online::Detail
 		// so nested HookFinalizeWinner (0x02FD5158) observes live MatchRuleSetup+0x58
 		// (inSuddenDeath) instead of stale pre-HookOnMatchEnd gate state (#449/#450).
 		thread_local uint32_t g_activeOnMatchEndBcPtr = 0u;
+
+		struct ScopedActiveOnMatchEndBcPtr
+		{
+			uint32_t prev;
+			explicit ScopedActiveOnMatchEndBcPtr(uint32_t bcPtr) noexcept
+				: prev(g_activeOnMatchEndBcPtr)
+			{
+				g_activeOnMatchEndBcPtr = bcPtr;
+			}
+			~ScopedActiveOnMatchEndBcPtr() noexcept
+			{
+				g_activeOnMatchEndBcPtr = prev;
+			}
+			ScopedActiveOnMatchEndBcPtr(const ScopedActiveOnMatchEndBcPtr&) = delete;
+			ScopedActiveOnMatchEndBcPtr& operator=(const ScopedActiveOnMatchEndBcPtr&) = delete;
+		};
 	}
 
 	PoyoBridge::GuestHookAction HookFinalizeWinner(PoyoBridge::GuestHookContext& ctx, void*) noexcept
@@ -2457,10 +2473,10 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookOnMatchEnd(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		const uint32_t bcPtr = ctx.gpr[3];
-		const uint32_t prevBcPtr = g_activeOnMatchEndBcPtr;
-		g_activeOnMatchEndBcPtr = bcPtr;
-		PoyoBridge::CallOriginal(ctx);
-		g_activeOnMatchEndBcPtr = prevBcPtr;
+		{
+			ScopedActiveOnMatchEndBcPtr bcScope(bcPtr);
+			PoyoBridge::CallOriginal(ctx);
+		}
 		if (g_state.load(std::memory_order_relaxed) == State::InMatchRollback)
 		{
 			const int32_t curSim = static_cast<int32_t>(Rollback::GetSimFrame());
