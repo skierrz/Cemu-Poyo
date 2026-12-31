@@ -1,4 +1,5 @@
 #include "input/api/SDL/SDLControllerProvider.h"
+#include "input/api/SDL/SDLHintPolicy.h"
 
 #include "input/api/SDL/SDLController.h"
 #include "input/api/SDL/SDLGuidMatch.h"
@@ -136,31 +137,19 @@ MotionSample SDLControllerProvider::motion_sample(SDL_JoystickID diid)
 
 void SDLControllerProvider::InitSDL()
 {
-	SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
-	SDL_SetHint(SDL_HINT_JOYSTICK_ENHANCED_REPORTS, "1");
-	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS4, "1");
-	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5, "1");
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
-	// Avoid SDL3 HIDAPI contending with native libusb WUP-028 (057e:0337) interface claims.
-	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_GAMECUBE, "0");
-#ifdef SDL_HINT_HIDAPI_LIBUSB_GAMECUBE
-	SDL_SetHint(SDL_HINT_HIDAPI_LIBUSB_GAMECUBE, "0");
-#endif
-#ifdef SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES
-	SDL_SetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES, "0x057e/0x0337");
-#endif
+	constexpr bool kNativeGcLibusbEnabled = true;
 #else
-	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_GAMECUBE, "1");
+	constexpr bool kNativeGcLibusbEnabled = false;
 #endif
-	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_SWITCH, "1");
-	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_SWITCH2, "1");
-	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_JOY_CONS, "1");
-	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STADIA, "1");
-	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "1");
-	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_LUNA, "1");
-#ifdef SDL_HINT_JOYSTICK_HIDAPI_SINPUT
-	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_SINPUT, "1");
-#endif
+	const auto hints = SDLHintPolicy::BuildSdlInitHints(kNativeGcLibusbEnabled);
+	for (const auto& h : hints)
+	{
+		if (h.overridePriority)
+			SDL_SetHintWithPriority(h.name, h.value, SDL_HINT_OVERRIDE);
+		else
+			SDL_SetHint(h.name, h.value);
+	}
 
 	if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD | SDL_INIT_HAPTIC))
 	{

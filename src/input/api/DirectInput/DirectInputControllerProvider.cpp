@@ -1,6 +1,10 @@
 #include "input/api/DirectInput/DirectInputControllerProvider.h"
 
 #include "input/api/DirectInput/DirectInputController.h"
+#include "input/api/DirectInput/DirectInputEnumPolicy.h"
+
+#include <objbase.h>
+#include <utility>
 
 DirectInputControllerProvider::DirectInputControllerProvider()
 {
@@ -19,18 +23,45 @@ DirectInputControllerProvider::~DirectInputControllerProvider()
 std::vector<std::shared_ptr<ControllerBase>> DirectInputControllerProvider::get_controllers()
 {
 	std::vector<std::shared_ptr<ControllerBase>> result;
+	if (!m_dinput8)
+		return result;
 
-	m_dinput8->EnumDevices(DI8DEVCLASS_GAMECTRL,
-		[](LPCDIDEVICEINSTANCEW lpddi, LPVOID pvRef) -> BOOL
-		{
-			auto* controllers = (decltype(&result))pvRef;
+	using FoundDevice = std::pair<GUID, std::string>;
+	std::vector<FoundDevice> found;
+	// AddRef'd ComPtr captured by value so a hung driver detached after the 3s timeout
+	// can never UAF `this` even if DirectInputControllerProvider is destroyed.
+	Microsoft::WRL::ComPtr<IDirectInput8W> dinputRef = m_dinput8;
+	const bool completed = DirectInputEnumPolicy::RunBoundedEnumWithTimeout(
+		DirectInputEnumPolicy::kDefaultEnumTimeoutMs,
+		[dinputRef = std::move(dinputRef)](std::vector<FoundDevice>& out) {
+			const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+			dinputRef->EnumDevices(
+				DI8DEVCLASS_GAMECTRL,
+				[](LPCDIDEVICEINSTANCEW lpddi, LPVOID pvRef) -> BOOL
+				{
+					auto* devices = static_cast<std::vector<FoundDevice>*>(pvRef);
+					if (lpddi && devices)
+						devices->emplace_back(lpddi->guidInstance, boost::nowide::narrow(lpddi->tszProductName));
+					return DIENUM_CONTINUE;
+				},
+				&out,
+				DIEDFL_ALLDEVICES);
+			if (SUCCEEDED(coHr))
+				CoUninitialize();
+		},
+		found);
 
-			std::string display_name = boost::nowide::narrow(lpddi->tszProductName);
-			controllers->emplace_back(std::make_shared<DirectInputController>(lpddi->guidInstance, display_name));
+	if (!completed)
+	{
+		cemuLog_log(LogType::Force,
+			"DirectInputControllerProvider: EnumDevices timed out after {} ms; skipping DirectInput enumeration",
+			DirectInputEnumPolicy::kDefaultEnumTimeoutMs);
+		return result;
+	}
 
-			return DIENUM_CONTINUE;
-		}, &result, DIEDFL_ALLDEVICES);
-	
+	result.reserve(found.size());
+	for (const auto& [guid, display_name] : found)
+		result.emplace_back(std::make_shared<DirectInputController>(guid, display_name));
 
 	return result;
 }

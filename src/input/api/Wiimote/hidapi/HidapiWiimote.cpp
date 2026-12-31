@@ -1,12 +1,10 @@
 #include "HidapiWiimote.h"
+#include "input/api/Wiimote/WiimoteScanPolicy.h"
 #include <SDL3/SDL.h>
 #include <cwchar>
 
-static constexpr uint16 WIIMOTE_VENDOR_ID = 0x057e;
-static constexpr uint16 WIIMOTE_PRODUCT_ID = 0x0306;
-static constexpr uint16 WIIMOTE_MP_PRODUCT_ID = 0x0330;
+static constexpr uint16 WIIMOTE_VENDOR_ID = WiimoteScanPolicy::kWiimoteVendorId;
 static constexpr uint16 WIIMOTE_MAX_INPUT_REPORT_LENGTH = 22;
-static constexpr auto PRO_CONTROLLER_NAME = L"Nintendo RVL-CNT-01-UC";
 
 HidapiWiimote::HidapiWiimote(SDL_hid_device* dev, std::string_view path)
  : m_handle(dev), m_path(path) {
@@ -25,15 +23,14 @@ std::optional<std::vector<uint8>> HidapiWiimote::read_data() {
     return {{read_data.cbegin(), read_data.cbegin() + result}};
 }
 
-std::vector<WiimoteDevicePtr> HidapiWiimote::get_devices() {
+std::vector<WiimoteDevicePtr> HidapiWiimote::get_devices(const std::vector<std::string>& already_open_paths) {
     std::vector<WiimoteDevicePtr> wiimote_devices;
     SDL_hid_init();
     const auto device_enumeration = SDL_hid_enumerate(WIIMOTE_VENDOR_ID, 0x0);
 
     for (auto it = device_enumeration; it != nullptr; it = it->next){
-        if (it->product_id != WIIMOTE_PRODUCT_ID && it->product_id != WIIMOTE_MP_PRODUCT_ID)
-            continue;
-        if (it->product_string != nullptr && std::wcscmp(it->product_string, PRO_CONTROLLER_NAME) == 0)
+        if (WiimoteScanPolicy::ShouldSkipHidapiWiimoteEnumeration(
+                it->product_id, it->product_string, it->path, already_open_paths))
             continue;
         auto dev = SDL_hid_open_path(it->path);
         if (!dev){

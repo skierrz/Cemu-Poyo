@@ -1472,6 +1472,15 @@ namespace Smash4Online
 		return static_cast<uint32_t>(LoadLocalOnlinePadBinding().gcPort);
 	}
 
+	void SetActiveLocalGcPort(uint32_t port) noexcept
+	{
+		LocalOnlinePadBinding nextB = LoadLocalOnlinePadBinding();
+		nextB.source = LocalPadSource::GameCube;
+		nextB.gcPort = static_cast<uint8_t>(port & 7u);
+		nextB.explicitlyChosen = true;
+		StoreLocalOnlinePadBinding(nextB, /*allowCssCursorRebind=*/false);
+	}
+
 	uint32_t GetActiveLocalKpadChannel()
 	{
 		return static_cast<uint32_t>(LoadLocalOnlinePadBinding().kpadChannel);
@@ -7472,7 +7481,6 @@ namespace Smash4Online
 							smeta.modLabel = envMl;
 						smeta.bestOf = roomBestOfNow;
 						smeta.score = setScoreNow;
-
 						uint8_t styleNow = 1u;
 						uint8_t damageRatioNow = 10u;
 						uint8_t itemFreqNow = 0u;

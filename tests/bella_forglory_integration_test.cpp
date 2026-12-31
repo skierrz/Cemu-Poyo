@@ -16723,17 +16723,21 @@ namespace
 			BFG_CHECK(static_cast<int>(ro.at("handicapPct").get<double>()) == 80);
 		}
 
-		// Verify DecideReplaySeekPresentStep invariant: final target frame MUST run with
-		// nextResimulating == false (presenting fresh framebuffer) BEFORE entering paused wait.
+		// Verify DecideReplaySeekPresentStep invariant: final 3 frames (simFrame + 2 >= targetFrame)
+		// MUST run with nextResimulating == false (flushing triple-buffered render pipeline) BEFORE
+		// entering paused wait, preventing black/stale frames on paused/seek targets.
 		{
-			// 1. Paused -1f (305 -> 304, keyframe 300): 300..303 headless, 304 presents, 305 parks paused.
-			for (int32_t f = 300; f < 304; ++f)
+			// 1. Paused -1f (305 -> 304, keyframe 300): 300..301 headless, 302..304 present, 305 parks paused.
+			for (int32_t f = 300; f < 302; ++f)
 			{
 				const auto d = Rollback::DecideReplaySeekPresentStep(f, 304, true, true);
 				BFG_CHECK(d.stillSeeking && d.nextResimulating && !d.enterPausedWait);
 			}
-			const auto dPresent = Rollback::DecideReplaySeekPresentStep(304, 304, true, true);
-			BFG_CHECK(dPresent.stillSeeking && !dPresent.nextResimulating && !dPresent.enterPausedWait);
+			for (int32_t f = 302; f <= 304; ++f)
+			{
+				const auto dPresent = Rollback::DecideReplaySeekPresentStep(f, 304, true, true);
+				BFG_CHECK(dPresent.stillSeeking && !dPresent.nextResimulating && !dPresent.enterPausedWait);
+			}
 			const auto dPark = Rollback::DecideReplaySeekPresentStep(305, 304, true, true);
 			BFG_CHECK(!dPark.stillSeeking && !dPark.nextResimulating && dPark.nextPaused && dPark.enterPausedWait);
 
@@ -16743,11 +16747,21 @@ namespace
 			const auto dExactDone = Rollback::DecideReplaySeekPresentStep(301, 300, true, true);
 			BFG_CHECK(!dExactDone.stillSeeking && dExactDone.nextPaused && dExactDone.enterPausedWait);
 
-			// 3. Playing forward seek (100 -> 500): frame 500 presents, frame 501 resumes unpaused playback.
-			const auto dPlay = Rollback::DecideReplaySeekPresentStep(500, 500, true, false);
-			BFG_CHECK(dPlay.stillSeeking && !dPlay.nextResimulating && !dPlay.enterPausedWait);
+			// 3. Playing forward seek (100 -> 500): 497 headless, 498..500 present, 501 resumes unpaused playback.
+			const auto dPreTail = Rollback::DecideReplaySeekPresentStep(497, 500, true, false);
+			BFG_CHECK(dPreTail.stillSeeking && dPreTail.nextResimulating && !dPreTail.enterPausedWait);
+			for (int32_t f = 498; f <= 500; ++f)
+			{
+				const auto dPlay = Rollback::DecideReplaySeekPresentStep(f, 500, true, false);
+				BFG_CHECK(dPlay.stillSeeking && !dPlay.nextResimulating && !dPlay.enterPausedWait);
+			}
 			const auto dResume = Rollback::DecideReplaySeekPresentStep(501, 500, true, false);
 			BFG_CHECK(!dResume.stillSeeking && !dResume.nextPaused && !dResume.enterPausedWait);
+
+			// 4. INT32_MAX overflow safety: simFrame + 2 uses int64_t arithmetic cleanly.
+			const int32_t kMaxI32 = std::numeric_limits<int32_t>::max();
+			const auto dNearMax = Rollback::DecideReplaySeekPresentStep(kMaxI32 - 1, kMaxI32, true, true);
+			BFG_CHECK(dNearMax.stillSeeking && !dNearMax.nextResimulating && !dNearMax.enterPausedWait);
 		}
 
 		ForGloryOnline::CoreBackend::SetReplayDirOverride({});
@@ -25058,7 +25072,64 @@ int main()
 			fs::remove_all(tmpDir, ec);
 			std::printf("  [PASS] Suite 104: 0.3.33 Replay load exception safety (0xe06d7363 firewall)\n");
 		}
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 105 SUITES PASSED\n");
+		// Suite 105: game-status.json exports live "focused" boolean from WindowSystem focus provider
+		// and flushes immediately on focus transitions (bypassing the 250ms write throttle) so the
+		// launcher suppresses match-found / room-joined audio chimes while Smash 4 is focused.
+		{
+			std::printf("[105/106] TestV0333GameStatusFocusedFieldAndTransitionFlush...\n");
+			namespace fs = std::filesystem;
+			std::error_code ec;
+			const fs::path tmpDir = fs::temp_directory_path() / "forglory_test_focused_status_0333";
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+
+			std::atomic<bool> fakeAppActive{ true };
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::ResetWindowFocusStateForTest();
+			ForGloryOnline::CoreBackend::RegisterWindowFocusProvider([&]() {
+				return fakeAppActive.load(std::memory_order_acquire);
+			});
+			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", 43113, "http://127.0.0.1:1");
+			ForGloryOnline::CoreBackend::WriteGameStatusNow();
+
+			auto readFocusedField = [&]() -> std::optional<bool> {
+				std::ifstream sf(tmpDir / "game-status.json", std::ios::in | std::ios::binary);
+				if (!sf.is_open())
+					return std::nullopt;
+				std::ostringstream ss;
+				ss << sf.rdbuf();
+				picojson::value root;
+				if (!picojson::parse(root, ss.str()).empty() || !root.is<picojson::object>())
+					return std::nullopt;
+				const auto& obj = root.get<picojson::object>();
+				auto it = obj.find("focused");
+				if (it == obj.end() || !it->second.is<bool>())
+					return std::nullopt;
+				return it->second.get<bool>();
+			};
+
+			const auto f1 = readFocusedField();
+			BFG_CHECK(f1.has_value() && *f1 == true);
+
+			// Immediate focus loss (within < 50ms, bypassing 250ms throttle) MUST flush "focused": false.
+			fakeAppActive.store(false, std::memory_order_release);
+			ForGloryOnline::CoreBackend::NotifyWindowFocusChanged(false);
+			const auto f2 = readFocusedField();
+			BFG_CHECK(f2.has_value() && *f2 == false);
+
+			// Immediate focus gain MUST flush "focused": true.
+			fakeAppActive.store(true, std::memory_order_release);
+			ForGloryOnline::CoreBackend::NotifyWindowFocusChanged(true);
+			const auto f3 = readFocusedField();
+			BFG_CHECK(f3.has_value() && *f3 == true);
+
+			BrawlOnlineCore::Shutdown();
+			ForGloryOnline::CoreBackend::ResetWindowFocusStateForTest();
+			ForGloryOnline::CoreBackend::SetActive(false);
+			fs::remove_all(tmpDir, ec);
+			std::printf("  [PASS] Suite 105: game-status.json focused field + immediate focus-transition flush\n");
+		}
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 106 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

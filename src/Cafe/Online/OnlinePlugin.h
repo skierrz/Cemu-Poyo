@@ -79,6 +79,7 @@ namespace OnlinePlugin
 		// Local controller routing & filtering
 		virtual LocalPadSource GetActiveLocalPadSource() const = 0;
 		virtual uint32_t GetActiveLocalGcPort() const = 0;
+		virtual void SetActiveLocalGcPort(uint32_t /*port*/) noexcept {}
 		virtual uint32_t GetActiveLocalKpadChannel() const { return 0u; }
 		virtual bool FilterVpadInput(int channel, uint32_t& hold, uint32_t& trig, uint32_t& release,
 		                             float& lx, float& ly, float& rx, float& ry) = 0;
@@ -195,6 +196,7 @@ namespace OnlinePlugin
 
 	LocalPadSource GetActiveLocalPadSource();
 	uint32_t GetActiveLocalGcPort();
+	void SetActiveLocalGcPort(uint32_t port) noexcept;
 	uint32_t GetActiveLocalKpadChannel();
 	bool FilterVpadInput(int channel, uint32_t& hold, uint32_t& trig, uint32_t& release,
 	                     float& lx, float& ly, float& rx, float& ry);

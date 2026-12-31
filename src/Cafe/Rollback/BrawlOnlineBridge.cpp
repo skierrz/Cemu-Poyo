@@ -1,6 +1,7 @@
 #include "Cafe/Rollback/BrawlOnlineBridge.h"
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #endif
@@ -413,7 +414,8 @@ namespace BrawlOnline
 			if (!ReadWholeFile(path, 65536, content))
 				return;
 			picojson::value root;
-			if (!picojson::parse(root, content).empty() || !root.is<picojson::object>())
+			if (!ForGloryOnline::Hygiene::ValidateJsonNestingDepth(content) ||
+			    !picojson::parse(root, content).empty() || !root.is<picojson::object>())
 				return;
 			const auto& o = root.get<picojson::object>();
 			UserInfo info;
@@ -466,7 +468,8 @@ namespace BrawlOnline
 					if (ReadWholeFile(delayPath, kMaxRequestFileBytes, text))
 					{
 						picojson::value v;
-						if (picojson::parse(v, text).empty() && v.is<picojson::object>())
+						if (ForGloryOnline::Hygiene::ValidateJsonNestingDepth(text) &&
+						    picojson::parse(v, text).empty() && v.is<picojson::object>())
 						{
 							const auto& o = v.get<picojson::object>();
 							// Only consume legacy BrawlOnline {"delay": N} payloads; never delete
@@ -504,7 +507,8 @@ namespace BrawlOnline
 				fs::remove(reqPath, ec);
 				picojson::value v;
 				picojson::object answer;
-				if (ok && picojson::parse(v, text).empty() && v.is<picojson::object>())
+				if (ok && ForGloryOnline::Hygiene::ValidateJsonNestingDepth(text) &&
+				    picojson::parse(v, text).empty() && v.is<picojson::object>())
 				{
 					const auto& o = v.get<picojson::object>();
 					const std::string id = JsonStr(o, "id", 100);
@@ -606,7 +610,8 @@ namespace BrawlOnline
 			if (text.size() > kMaxMessageBytes)
 				return;
 			picojson::value v;
-			if (!picojson::parse(v, text).empty() || !v.is<picojson::object>())
+			if (!ForGloryOnline::Hygiene::ValidateJsonNestingDepth(text) ||
+			    !picojson::parse(v, text).empty() || !v.is<picojson::object>())
 				return;
 			const auto& o = v.get<picojson::object>();
 			const std::string type = JsonStr(o, "type", 32);
@@ -1002,6 +1007,12 @@ namespace BrawlOnline
 			return false;
 
 		picojson::value v;
+		if (!ForGloryOnline::Hygiene::ValidateJsonNestingDepth(*rawOpt))
+		{
+			if (errorOut)
+				*errorOut = "--mods-room: JSON nesting depth or size exceeds safety limit";
+			return false;
+		}
 		const std::string parseErr = picojson::parse(v, *rawOpt);
 		if (!parseErr.empty() || !v.is<picojson::object>())
 		{

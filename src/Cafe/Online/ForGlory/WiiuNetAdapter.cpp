@@ -2632,6 +2632,29 @@ namespace Rollback
 			const bool isNewTargetFrame = (localTargetFrame > m_lastConfirmedDamperFrame);
 			if (isNewTargetFrame)
 			{
+				// Strictly read-only analog trigger chatter diagnostic (rapid 1->0->1 <= 6f
+				// without digital click) for [RollbackPerf]; never modifies localInput or localBlob.
+				bool lAnalog = false;
+				bool lDigital = false;
+				bool rAnalog = false;
+				bool rDigital = false;
+				if (localInput.hasRawGC)
+				{
+					lAnalog = (wiiunet::smash4::retail_clamp_trigger(localInput.rawGC.triggerL) >= wiiunet::smash4::kTriggerLine);
+					rAnalog = (wiiunet::smash4::retail_clamp_trigger(localInput.rawGC.triggerR) >= wiiunet::smash4::kTriggerLine);
+					lDigital = ((localInput.rawGC.buttons & GameCube::BTN_L) != 0u);
+					rDigital = ((localInput.rawGC.buttons & GameCube::BTN_R) != 0u);
+				}
+				else if (m_cfg.mode == WiiuNetWireMode::Smash4CrossplayHpad)
+				{
+					const auto unpacked = wiiunet::smash4::unpack_smash4_blob(localBlob);
+					lAnalog = (unpacked.tl >= wiiunet::smash4::kTriggerLine);
+					rAnalog = (unpacked.tr >= wiiunet::smash4::kTriggerLine);
+					lDigital = ((unpacked.buttons & wiiunet::smash4::kBtnL) != 0u);
+					rDigital = ((unpacked.buttons & wiiunet::smash4::kBtnR) != 0u);
+				}
+				m_perf.ObserveTriggerChatter(lAnalog, lDigital, rAnalog, rDigital);
+
 				if (m_cfg.enableEarlyInputs)
 				{
 					const uint8_t* sentEarlyPtr =

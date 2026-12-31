@@ -324,9 +324,14 @@ namespace Rollback
 		bool enterPausedWait = false;
 	};
 
+	// Render the final 3 frames (targetFrame - 2 .. targetFrame) with nextResimulating == false
+	// so double/triple-buffered GX2/Vulkan swapchain pipelines flush fresh frames on paused/seek targets.
+	inline constexpr int32_t kReplaySeekPresentTailFrames = 2;
+
 	// Pure replay seek/present transition evaluated before simulating `simFrame`.
-	// Guarantees `targetFrame` simulates and presents with `nextResimulating == false`
-	// BEFORE seeking completes or paused wait parks, preventing stale pre-seek framebuffers.
+	// Guarantees the final 2-3 frames (`simFrame + 2 >= targetFrame`) simulate and present
+	// with `nextResimulating == false` BEFORE seeking completes or paused wait parks,
+	// preventing black/stale triple-buffered frames on paused/seek targets.
 	inline constexpr ReplaySeekPresentDecision DecideReplaySeekPresentStep(
 		int32_t simFrame,
 		int32_t targetFrame,
@@ -342,7 +347,8 @@ namespace Rollback
 			d.enterPausedWait = pausedBeforeSeek;
 			return d;
 		}
-		if (simFrame < targetFrame)
+		if (static_cast<int64_t>(simFrame) + static_cast<int64_t>(kReplaySeekPresentTailFrames) <
+		    static_cast<int64_t>(targetFrame))
 		{
 			d.stillSeeking = true;
 			d.nextResimulating = true;
@@ -350,7 +356,7 @@ namespace Rollback
 			d.enterPausedWait = false;
 			return d;
 		}
-		if (simFrame == targetFrame)
+		if (simFrame <= targetFrame)
 		{
 			d.stillSeeking = true;
 			d.nextResimulating = false;

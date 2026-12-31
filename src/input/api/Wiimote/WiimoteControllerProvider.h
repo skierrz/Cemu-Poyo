@@ -27,6 +27,11 @@ public:
 
 	std::vector<std::shared_ptr<ControllerBase>> get_controllers() override;
 
+	void set_configured_slots(uint32_t slotMask);
+	uint32_t configured_slots() const noexcept { return m_configuredSlotMask.load(std::memory_order_acquire); }
+	uint32_t connected_slots() const noexcept { return m_connectedSlotMask.load(std::memory_order_acquire); }
+	bool should_continue_scanning() const noexcept;
+
 	bool is_connected(size_t index);
 	bool is_registered_device(size_t index);
 	void set_rumble(size_t index, bool state);
@@ -78,6 +83,8 @@ private:
 	std::thread m_connectionThread;
 	std::mutex m_connectionMutex;
     std::condition_variable m_connectionCond;
+	std::atomic<uint32_t> m_configuredSlotMask{ 0u };
+	std::atomic<uint32_t> m_connectedSlotMask{ 0u };
 	std::vector<WiimoteDevicePtr> m_connectedDevices;
 	std::mutex m_connectedDeviceMutex;
 	struct Wiimote
@@ -104,6 +111,8 @@ private:
 	void StopThreads();
 	void FindDevices();
 	void RefreshControllers();
+	void NotifyScanStateChanged();
+	void UpdateConnectedSlotMaskLocked();
 
 	void reader_thread();
 	void writer_thread();

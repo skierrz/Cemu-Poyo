@@ -97,8 +97,22 @@ namespace ForGloryOnline::CoreBackend
 		{
 			if (g_onlineDir.empty())
 				return;
+			bool hasFocus = false;
+			bool isFocused = false;
+			if (g_windowFocusIpc.provider)
+			{
+				isFocused = g_windowFocusIpc.provider();
+				hasFocus = true;
+			}
+			else if (g_windowFocusIpc.hasReported.load(std::memory_order_acquire))
+			{
+				isFocused = g_windowFocusIpc.reportedFocused.load(std::memory_order_acquire);
+				hasFocus = true;
+			}
+			const bool focusPending = g_windowFocusIpc.flushPending.load(std::memory_order_acquire);
+			const bool focusChanged = hasFocus && (!g_windowFocusIpc.hasWritten || isFocused != g_windowFocusIpc.writtenFocused);
 			const uint64_t now = MonotonicNowMs();
-			if (!force && (now - g_lastStatusWriteMs) < 250u)
+			if (!force && !focusPending && !focusChanged && (now - g_lastStatusWriteMs) < 250u)
 				return;
 
 			const auto mmSt = g_mmClient.state();
@@ -274,6 +288,8 @@ namespace ForGloryOnline::CoreBackend
 			}
 			root["scene"] = picojson::value(g_currentScene);
 			root["game"] = picojson::value(std::string("Smash4"));
+			if (hasFocus)
+				root["focused"] = picojson::value(isFocused);
 			root["online"] = picojson::value(g_mmSock.IsOpen());
 			root["mmHost"] = picojson::value(g_mmHost);
 			root["mmPort"] = picojson::value(static_cast<double>(g_mmPort));
@@ -324,10 +340,13 @@ namespace ForGloryOnline::CoreBackend
 			}
 
 			const std::string payloadNoTs = picojson::value(root).serialize();
-			if (!force && payloadNoTs == g_lastStatusPayloadNoTs && (now - g_lastStatusWriteMs) < 2000u)
+			if (!force && !focusPending && !focusChanged && payloadNoTs == g_lastStatusPayloadNoTs && (now - g_lastStatusWriteMs) < 2000u)
 				return;
 			g_lastStatusWriteMs = now;
 			g_lastStatusPayloadNoTs = payloadNoTs;
+			g_windowFocusIpc.hasWritten = hasFocus;
+			g_windowFocusIpc.writtenFocused = isFocused;
+			g_windowFocusIpc.flushPending.store(false, std::memory_order_release);
 			root["updatedAt"] = picojson::value(FormatUtcIso8601Now());
 
 			const std::filesystem::path finalPath = g_onlineDir / "game-status.json";

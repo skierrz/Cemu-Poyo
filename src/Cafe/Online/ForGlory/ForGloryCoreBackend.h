@@ -638,6 +638,9 @@ namespace ForGloryOnline::CoreBackend
 	bool TriggerUpdateAndRequestClose(std::string_view requiredVersion);
 	void RegisterCleanCloseCallback(std::function<void()> cb);
 	void RegisterGcAdapterPollStatsProvider(std::function<GcAdapterPollStatsSnapshot()> cb);
+	void RegisterWindowFocusProvider(std::function<bool()> cb);
+	void NotifyWindowFocusChanged(bool focused);
+	void ResetWindowFocusStateForTest() noexcept;
 
 	// Atomic temp-file + OS replace write (MoveFileExW on Windows, rename on POSIX).
 	// Never removes the destination prior to rename so concurrent readers never observe

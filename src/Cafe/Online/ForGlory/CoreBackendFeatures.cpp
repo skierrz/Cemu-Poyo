@@ -193,6 +193,7 @@ namespace ForGloryOnline::CoreBackend
 		ServerStatusPollClock g_serverStatusPollClock{};
 		std::function<void()> g_cleanCloseCallback;
 		std::function<GcAdapterPollStatsSnapshot()> g_gcAdapterPollStatsProvider;
+		WindowFocusIpcState g_windowFocusIpc{};
 
 		namespace
 		{
@@ -3506,6 +3507,47 @@ namespace ForGloryOnline::CoreBackend
 	{
 		std::lock_guard lk(Detail::g_mtx);
 		Detail::g_gcAdapterPollStatsProvider = std::move(cb);
+	}
+
+	void RegisterWindowFocusProvider(std::function<bool()> cb)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_windowFocusIpc.provider = std::move(cb);
+		if (Detail::g_windowFocusIpc.provider)
+		{
+			const bool focused = Detail::g_windowFocusIpc.provider();
+			Detail::g_windowFocusIpc.reportedFocused.store(focused, std::memory_order_release);
+			Detail::g_windowFocusIpc.hasReported.store(true, std::memory_order_release);
+			Detail::g_windowFocusIpc.flushPending.store(true, std::memory_order_release);
+			if (Detail::g_initialized)
+				Detail::WriteGameStatusLocked(true);
+		}
+	}
+
+	void NotifyWindowFocusChanged(bool focused)
+	{
+		const bool hadPrior = Detail::g_windowFocusIpc.hasReported.exchange(true, std::memory_order_acq_rel);
+		const bool prev = Detail::g_windowFocusIpc.reportedFocused.exchange(focused, std::memory_order_acq_rel);
+		if (hadPrior && prev == focused)
+			return;
+		Detail::g_windowFocusIpc.flushPending.store(true, std::memory_order_release);
+		// Non-blocking try_lock on the UI thread so wxEVT_ACTIVATE_APP never stalls;
+		// if g_mtx is contended, flushPending guarantees immediate flush
+		// on the next status poll bypassing the 250ms throttle.
+		std::unique_lock lk(Detail::g_mtx, std::try_to_lock);
+		if (lk.owns_lock() && Detail::g_initialized)
+			Detail::WriteGameStatusLocked(true);
+	}
+
+	void ResetWindowFocusStateForTest() noexcept
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_windowFocusIpc.provider = nullptr;
+		Detail::g_windowFocusIpc.hasReported.store(false, std::memory_order_release);
+		Detail::g_windowFocusIpc.reportedFocused.store(false, std::memory_order_release);
+		Detail::g_windowFocusIpc.flushPending.store(false, std::memory_order_release);
+		Detail::g_windowFocusIpc.hasWritten = false;
+		Detail::g_windowFocusIpc.writtenFocused = false;
 	}
 
 	bool ApplyServerStatusJsonForTest(std::string_view json)

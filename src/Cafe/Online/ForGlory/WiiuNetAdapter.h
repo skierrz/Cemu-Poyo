@@ -1349,6 +1349,8 @@ namespace Rollback
 		uint64_t slowPaceFrames = 0ull;
 		double maxAbsFramesAhead = 0.0;
 		uint64_t stallMaxMs = 0ull;
+		uint64_t trigChatterL = 0ull;
+		uint64_t trigChatterR = 0ull;
 	};
 
 	class RollbackPerfTracker
@@ -1360,6 +1362,9 @@ namespace Rollback
 		// Resim burst bins: [0..39] = 0.25 ms (0..10 ms), [40..59] = 1.0 ms (10..30 ms),
 		// [60..62] = 10.0 ms (30..60 ms), [63] = >60 ms.
 		static constexpr size_t kResimBuckets = 64u;
+
+		// Maximum low-gap frames for a rapid analog 1->0->1 trigger chatter cycle (<= 6f without digital click).
+		static constexpr uint32_t kTriggerChatterMaxGapFrames = 6u;
 
 		void Reset() noexcept
 		{
@@ -1378,6 +1383,8 @@ namespace Rollback
 			m_slowPaceFrames = 0ull;
 			m_maxAbsFramesAhead = 0.0;
 			m_stallMaxMs = 0ull;
+			m_trigChatterL = {};
+			m_trigChatterR = {};
 		}
 
 		void RecordFrameWallUs(uint64_t us) noexcept
@@ -1426,6 +1433,15 @@ namespace Rollback
 				m_stallMaxMs = stallMs;
 		}
 
+		// Strictly read-only diagnostic counter for rapid analog trigger 1->0->1 bounce
+		// (<= 6 frames gap without digital click) on L/R triggers. Never modifies inputs.
+		void ObserveTriggerChatter(bool lAnalogActive, bool lDigitalClick,
+		                           bool rAnalogActive, bool rDigitalClick) noexcept
+		{
+			m_trigChatterL.Observe(lAnalogActive, lDigitalClick);
+			m_trigChatterR.Observe(rAnalogActive, rDigitalClick);
+		}
+
 		RollbackPerfSnapshot Snapshot() const noexcept
 		{
 			RollbackPerfSnapshot out{};
@@ -1452,6 +1468,8 @@ namespace Rollback
 			out.slowPaceFrames = m_slowPaceFrames;
 			out.maxAbsFramesAhead = m_maxAbsFramesAhead;
 			out.stallMaxMs = m_stallMaxMs;
+			out.trigChatterL = m_trigChatterL.count;
+			out.trigChatterR = m_trigChatterR.count;
 			return out;
 		}
 
@@ -1528,6 +1546,40 @@ namespace Rollback
 			return static_cast<double>(m_maxResimUs) / 1000.0;
 		}
 
+		struct TriggerChatterChannel
+		{
+			bool armedAfterHigh = false;
+			uint32_t lowStreak = 0u;
+			uint64_t count = 0ull;
+
+			void Observe(bool analogActive, bool digitalClick) noexcept
+			{
+				if (digitalClick)
+				{
+					armedAfterHigh = false;
+					lowStreak = 0u;
+					return;
+				}
+				if (analogActive)
+				{
+					if (armedAfterHigh && lowStreak >= 1u && lowStreak <= kTriggerChatterMaxGapFrames)
+						++count;
+					armedAfterHigh = true;
+					lowStreak = 0u;
+				}
+				else if (armedAfterHigh)
+				{
+					if (lowStreak < kTriggerChatterMaxGapFrames + 1u)
+						++lowStreak;
+					if (lowStreak > kTriggerChatterMaxGapFrames)
+					{
+						armedAfterHigh = false;
+						lowStreak = 0u;
+					}
+				}
+			}
+		};
+
 		std::array<uint32_t, kFrameBuckets> m_frameHist{};
 		std::array<uint32_t, kResimBuckets> m_resimHist{};
 		uint64_t m_frameSamples = 0ull;
@@ -1543,6 +1595,8 @@ namespace Rollback
 		uint64_t m_slowPaceFrames = 0ull;
 		double m_maxAbsFramesAhead = 0.0;
 		uint64_t m_stallMaxMs = 0ull;
+		TriggerChatterChannel m_trigChatterL{};
+		TriggerChatterChannel m_trigChatterR{};
 	};
 
 	inline std::string FormatRollbackPerfLine(int localSlot, const RollbackPerfSnapshot& s)
@@ -1552,7 +1606,7 @@ namespace Rollback
 			: 0.0;
 		char buf[512]{};
 		std::snprintf(buf, sizeof(buf),
-			"[RollbackPerf] P%d frameWallMs(p50=%.1f p95=%.1f p99=%.1f max=%.1f n=%llu) resimMs(p95=%.1f max=%.1f n=%llu) prepaidBursts=%llu prepaidOverruns=%llu holdRxDefers=%llu discreteCatchups=%llu maxAhead=%.2f stallMaxMs=%llu slowPacePct=%.1f%%",
+			"[RollbackPerf] P%d frameWallMs(p50=%.1f p95=%.1f p99=%.1f max=%.1f n=%llu) resimMs(p95=%.1f max=%.1f n=%llu) prepaidBursts=%llu prepaidOverruns=%llu holdRxDefers=%llu discreteCatchups=%llu maxAhead=%.2f stallMaxMs=%llu slowPacePct=%.1f%% trigChatter=%llu/%llu",
 			localSlot,
 			s.frameWallP50Ms,
 			s.frameWallP95Ms,
@@ -1568,7 +1622,9 @@ namespace Rollback
 			static_cast<unsigned long long>(s.discreteCatchups),
 			s.maxAbsFramesAhead,
 			static_cast<unsigned long long>(s.stallMaxMs),
-			slowPct);
+			slowPct,
+			static_cast<unsigned long long>(s.trigChatterL),
+			static_cast<unsigned long long>(s.trigChatterR));
 		return std::string(buf);
 	}
 

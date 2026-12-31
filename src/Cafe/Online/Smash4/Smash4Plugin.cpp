@@ -735,6 +735,7 @@ namespace Smash4Online
 				}
 			}
 			uint32_t GetActiveLocalGcPort() const override { return Smash4Online::GetActiveLocalGcPort(); }
+			void SetActiveLocalGcPort(uint32_t port) noexcept override { Smash4Online::SetActiveLocalGcPort(port); }
 			uint32_t GetActiveLocalKpadChannel() const override { return Smash4Online::GetActiveLocalKpadChannel(); }
 			bool FilterVpadInput(int channel, uint32_t& hold, uint32_t& trig, uint32_t& release,
 			                     float& lx, float& ly, float& rx, float& ry) override

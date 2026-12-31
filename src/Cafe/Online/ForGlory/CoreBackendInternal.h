@@ -389,6 +389,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		bool IsGCMode() const override;
 		uint8_t GcSlotMask() const override;
 		uint32_t GcLocalPort() const override;
+		void SetGcLocalPort(uint32_t port) noexcept override;
 		int InputDelay() const override;
 		void SetInputDelay(int delay) override;
 		int32_t CurrentFrame() const override;
@@ -933,6 +934,16 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern ServerStatusPollClock g_serverStatusPollClock;
 	extern std::function<void()> g_cleanCloseCallback;
 	extern std::function<GcAdapterPollStatsSnapshot()> g_gcAdapterPollStatsProvider;
+	struct WindowFocusIpcState
+	{
+		std::function<bool()> provider;
+		std::atomic<bool> reportedFocused{ false };
+		std::atomic<bool> hasReported{ false };
+		std::atomic<bool> flushPending{ false };
+		bool hasWritten = false;
+		bool writtenFocused = false;
+	};
+	extern WindowFocusIpcState g_windowFocusIpc;
 	extern OfflineDelayPolicyConfig g_offlineDelayPolicy;
 	extern std::optional<int> g_lastOnlineDelayFrames;
 	extern OfflineDelayChangedFn g_offlineDelayChangedCb;

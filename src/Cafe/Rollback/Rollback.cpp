@@ -1124,24 +1124,44 @@ namespace Rollback
 				if (activeSrc == OnlinePlugin::LocalPadSource::GameCube)
 				{
 					const uint32_t localGcPort = g_net.GcLocalPort();
-					if (samplePort(localGcPort, /*allowMappedFallback=*/false))
+					const auto portOrder = GcAdapterPortOrder(localGcPort);
+					std::array<bool, 8> sampledPorts{};
+					std::array<GameCube::PadStatus, 8> sampledPads{};
+					std::array<uint32_t, 8> sampledRawVpad{};
+
+					const uint32_t primaryPort = portOrder[0];
+					if (samplePort(primaryPort, /*allowMappedFallback=*/false))
 					{
 						out.hasRawGC = true;
 						out.rawGC = gc;
 						out.rawMappedVpadButtons = sampledRawMappedVpad;
 						return out;
 					}
-					for (uint32_t p = 0u; p < static_cast<uint32_t>(nsyshid::GameCubeAdapterDevice::kTotalGcPorts); ++p)
+					for (size_t i = 1u; i < portOrder.size(); ++i)
 					{
-						if (p == localGcPort)
-							continue;
-						if (samplePort(p, /*allowMappedFallback=*/false))
+						const uint32_t p = portOrder[i];
+						GameCube::PadStatus spareGc{};
+						uint32_t spareVpad = 0u;
+						const bool ok = useScheduledDue
+							? nsyshid::GameCubeAdapterDevice::SampleLocalHostPadAt(p, dueTp, spareGc, /*allowMappedFallback=*/false, &spareVpad)
+							: nsyshid::GameCubeAdapterDevice::SampleLocalHostPad(p, spareGc, /*allowMappedFallback=*/false, &spareVpad);
+						sampledPorts[p] = ok;
+						sampledPads[p] = spareGc;
+						sampledRawVpad[p] = spareVpad;
+					}
+					uint32_t selectedPort = primaryPort;
+					bool committedSwitch = false;
+					if (SelectMidMatchGcPort(localGcPort, sampledPorts, sampledPads, selectedPort, committedSwitch))
+					{
+						if (committedSwitch)
 						{
-							out.hasRawGC = true;
-							out.rawGC = gc;
-							out.rawMappedVpadButtons = sampledRawMappedVpad;
-							return out;
+							g_net.SetGcLocalPort(selectedPort);
+							OnlinePlugin::SetActiveLocalGcPort(selectedPort);
 						}
+						out.hasRawGC = true;
+						out.rawGC = sampledPads[selectedPort];
+						out.rawMappedVpadButtons = sampledRawVpad[selectedPort];
+						return out;
 					}
 					const uint32_t fallbackPort = (localGcPort < static_cast<uint32_t>(nsyshid::GameCubeAdapterDevice::kTotalGcPorts)) ? localGcPort : 0u;
 					if (samplePort(fallbackPort, /*allowMappedFallback=*/true))

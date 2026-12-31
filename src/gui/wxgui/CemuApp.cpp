@@ -16,6 +16,9 @@
 #include "Cemu/ncrypto/ncrypto.h"
 #include "wxgui/input/HotkeySettings.h"
 #include "wxgui/debugger/DebuggerWindow2.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#endif
 #include <wx/language.h>
 #include <cstdlib>
 
@@ -573,6 +576,9 @@ int CemuApp::FilterEvent(wxEvent& event)
 		const bool active = activate_event.GetActive();
 		g_window_info.app_active = active;
 		g_window_info.push_imgui_focus(active);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		ForGloryOnline::CoreBackend::NotifyWindowFocusChanged(active);
+#endif
 		if(!active)
 		{
 			g_window_info.set_keystatesup();
@@ -777,7 +783,11 @@ void CemuApp::CreateDefaultCemuFiles()
 
 void CemuApp::ActivateApp(wxActivateEvent& event)
 {
-	g_window_info.app_active = event.GetActive();
+	const bool active = event.GetActive();
+	g_window_info.app_active = active;
+#if defined(ENABLE_4GLORY_PLUGIN)
+	ForGloryOnline::CoreBackend::NotifyWindowFocusChanged(active);
+#endif
 	event.Skip();
 }
 

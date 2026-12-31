@@ -3300,18 +3300,24 @@ namespace Smash4Online
 	}
 
 	// Minimum frames the current local pad must remain idle before a deliberate digital button
-	// press on another port/channel is permitted to claim Online CSS / Practice ownership.
-	// Prevents plugged-in Port 1 stick drift or accidental bumps from hijacking Port 2..8 / KPAD 1..6.
+	// rising edge on another port/channel is permitted to claim Online CSS / Practice ownership.
+	// Prevents plugged-in Port 1 stick drift, accidental bumps, or a stuck secondary controller
+	// with a statically held button from stealing focus or permanently deadlocking P1.
 	inline constexpr uint64_t kOnlinePadSwitchIdleFrames = 15u;
+
+	inline constexpr bool HasDigitalRisingEdge(uint32_t currentButtons, uint32_t prevButtons) noexcept
+	{
+		return (currentButtons & ~prevButtons) != 0u;
+	}
 
 	inline constexpr bool CanSwitchOnlineActivePad(
 		bool currentPadConnected,
 		bool currentPadActiveNow,
 		uint64_t currentFrame,
 		uint64_t currentPadLastActiveFrame,
-		bool candidateDigitalButtonPressed) noexcept
+		bool candidateDigitalRisingEdge) noexcept
 	{
-		if (!candidateDigitalButtonPressed)
+		if (!candidateDigitalRisingEdge)
 			return false;
 		if (!currentPadConnected)
 			return true;
@@ -3321,6 +3327,147 @@ namespace Smash4Online
 			return true;
 		return (currentFrame - currentPadLastActiveFrame) >= kOnlinePadSwitchIdleFrames;
 	}
+
+	inline constexpr bool CanSwitchOnlineActivePad(
+		bool currentPadConnected,
+		bool currentPadActiveNow,
+		uint64_t currentFrame,
+		uint64_t currentPadLastActiveFrame,
+		uint32_t candidateCurrentButtons,
+		uint32_t candidatePrevButtons) noexcept
+	{
+		return CanSwitchOnlineActivePad(
+			currentPadConnected,
+			currentPadActiveNow,
+			currentFrame,
+			currentPadLastActiveFrame,
+			HasDigitalRisingEdge(candidateCurrentButtons, candidatePrevButtons));
+	}
+
+	struct OnlinePadActivitySample
+	{
+		uint32_t risingButtons = 0u;
+		bool digitalRisingEdge = false; // (cur & ~prev) != 0u
+		bool stickMotionDelta = false;  // stick/c-stick/trigger moved >= delta threshold from anchor
+		bool activeDelta = false;       // digitalRisingEdge || stickMotionDelta
+	};
+
+	// Per-source/per-port rising-edge + motion-delta tracker for Online CSS / Modals / Practice.
+	// Prevents statically held buttons or tilted/drifting sticks on a secondary controller from
+	// triggering pad switches or endlessly refreshing activePadLastActiveFrame.
+	struct OnlinePadEdgeTracker
+	{
+		static constexpr float kCanonicalStickDeltaThreshold = 0.10f;
+		static constexpr int kGcStickDeltaThreshold = 12;
+		static constexpr int kGcTriggerDeltaThreshold = 24;
+
+		uint32_t prevButtons = 0u;
+		float anchorLx = 0.0f;
+		float anchorLy = 0.0f;
+		float anchorRx = 0.0f;
+		float anchorRy = 0.0f;
+		uint8_t anchorGcStickX = 128u;
+		uint8_t anchorGcStickY = 128u;
+		uint8_t anchorGcCStickX = 128u;
+		uint8_t anchorGcCStickY = 128u;
+		uint8_t anchorGcTriggerL = 0u;
+		uint8_t anchorGcTriggerR = 0u;
+
+		void Reset() noexcept
+		{
+			prevButtons = 0u;
+			anchorLx = 0.0f;
+			anchorLy = 0.0f;
+			anchorRx = 0.0f;
+			anchorRy = 0.0f;
+			anchorGcStickX = 128u;
+			anchorGcStickY = 128u;
+			anchorGcCStickX = 128u;
+			anchorGcCStickY = 128u;
+			anchorGcTriggerL = 0u;
+			anchorGcTriggerR = 0u;
+		}
+
+		OnlinePadActivitySample ObserveCanonical(uint32_t hold, float lx, float ly, float rx, float ry) noexcept
+		{
+			OnlinePadActivitySample out{};
+			const uint32_t rising = hold & ~prevButtons;
+			prevButtons = hold;
+			out.risingButtons = rising;
+			out.digitalRisingEdge = (rising != 0u);
+
+			auto sanitizeAxis = [](float v) noexcept -> float {
+				return std::isfinite(v) ? std::clamp(v, -1.0f, 1.0f) : 0.0f;
+			};
+			const float slx = sanitizeAxis(lx);
+			const float sly = sanitizeAxis(ly);
+			const float srx = sanitizeAxis(rx);
+			const float sry = sanitizeAxis(ry);
+
+			bool moved = false;
+			if (std::fabs(slx - anchorLx) >= kCanonicalStickDeltaThreshold)
+			{
+				anchorLx = slx;
+				moved = true;
+			}
+			if (std::fabs(sly - anchorLy) >= kCanonicalStickDeltaThreshold)
+			{
+				anchorLy = sly;
+				moved = true;
+			}
+			if (std::fabs(srx - anchorRx) >= kCanonicalStickDeltaThreshold)
+			{
+				anchorRx = srx;
+				moved = true;
+			}
+			if (std::fabs(sry - anchorRy) >= kCanonicalStickDeltaThreshold)
+			{
+				anchorRy = sry;
+				moved = true;
+			}
+			out.stickMotionDelta = moved;
+			out.activeDelta = out.digitalRisingEdge || out.stickMotionDelta;
+			return out;
+		}
+
+		OnlinePadActivitySample ObserveGc(bool connected,
+		                                  uint16_t buttons,
+		                                  uint8_t stickX, uint8_t stickY,
+		                                  uint8_t cStickX, uint8_t cStickY,
+		                                  uint8_t triggerL, uint8_t triggerR) noexcept
+		{
+			if (!connected)
+			{
+				Reset();
+				return {};
+			}
+			OnlinePadActivitySample out{};
+			const uint32_t masked = static_cast<uint32_t>(buttons & 0x0FFFu);
+			const uint32_t rising = masked & ~prevButtons;
+			prevButtons = masked;
+			out.risingButtons = rising;
+			out.digitalRisingEdge = (rising != 0u);
+
+			bool moved = false;
+			auto checkByteDelta = [&moved](uint8_t cur, uint8_t& anchor, int threshold) noexcept {
+				if (std::abs(static_cast<int>(cur) - static_cast<int>(anchor)) >= threshold)
+				{
+					anchor = cur;
+					moved = true;
+				}
+			};
+			checkByteDelta(stickX, anchorGcStickX, kGcStickDeltaThreshold);
+			checkByteDelta(stickY, anchorGcStickY, kGcStickDeltaThreshold);
+			checkByteDelta(cStickX, anchorGcCStickX, kGcStickDeltaThreshold);
+			checkByteDelta(cStickY, anchorGcCStickY, kGcStickDeltaThreshold);
+			checkByteDelta(triggerL, anchorGcTriggerL, kGcTriggerDeltaThreshold);
+			checkByteDelta(triggerR, anchorGcTriggerR, kGcTriggerDeltaThreshold);
+
+			out.stickMotionDelta = moved;
+			out.activeDelta = out.digitalRisingEdge || out.stickMotionDelta;
+			return out;
+		}
+	};
 
 	struct InitialLocalPadSelection
 	{
@@ -4315,6 +4462,7 @@ namespace Smash4Online
 	};
 	LocalPadSource GetActiveLocalPadSource();
 	uint32_t GetActiveLocalGcPort();
+	void SetActiveLocalGcPort(uint32_t port) noexcept;
 	uint32_t GetActiveLocalKpadChannel();
 	bool FilterVpadInput(int channel, uint32_t& hold, uint32_t& trig, uint32_t& release,
 	                     float& lx, float& ly, float& rx, float& ry);

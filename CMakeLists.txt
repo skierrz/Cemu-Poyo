@@ -657,7 +657,10 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		tests/rollback_sev0_regression_test.cpp
 		$<TARGET_OBJECTS:CemuTestCoreBackendObj>
 	)
-	target_compile_definitions(CemuRollbackSev0RegressionTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_compile_definitions(CemuRollbackSev0RegressionTest PRIVATE
+		ENABLE_4GLORY_PLUGIN=1
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
 	target_include_directories(CemuRollbackSev0RegressionTest PRIVATE
 		${CMAKE_CURRENT_SOURCE_DIR}/src
 	)
