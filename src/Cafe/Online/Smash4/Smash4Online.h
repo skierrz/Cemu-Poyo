@@ -10044,6 +10044,61 @@ namespace Smash4Online
 		       !pendingExitPracticeToCss;
 	}
 
+	// Decision helper when exiting PracticeScene (Waiting Room) into a newly matched set:
+	// if BaseSnapshot restore fails (e.g. OOM), NEVER advance into StartAfterPreMatch /
+	// StartRankedCharPick (which would arm a rated match while stuck in PracticeScene).
+	enum class PracticeExitPreMatchAction : uint8_t
+	{
+		StartAfterPreMatch = 0,
+		ReenterStageSelectAfterCss = 1,
+		AbortPreMatch = 2,
+	};
+
+	inline constexpr PracticeExitPreMatchAction ResolvePracticeExitToPreMatchAction(
+		bool exitPracticeSucceeded,
+		bool needsCharPick,
+		bool needsStrike,
+		bool canReenterStageSelect) noexcept
+	{
+		if (!exitPracticeSucceeded)
+			return PracticeExitPreMatchAction::AbortPreMatch;
+		if (needsCharPick)
+			return PracticeExitPreMatchAction::StartAfterPreMatch;
+		if (needsStrike && canReenterStageSelect)
+			return PracticeExitPreMatchAction::ReenterStageSelectAfterCss;
+		return PracticeExitPreMatchAction::StartAfterPreMatch;
+	}
+
+	// Decision helper for HookLaunchMelee during PracticeScene staging/cancel races:
+	// when CSS was popped for PracticeScene and the launch is aborted (either because
+	// launchAllowed flipped false or because request_exit_to_css cleared awaitingPracticeLaunch
+	// and armed pendingExitPracticeToCss while CSS was popping), NEVER fall through to
+	// RunOriginal LaunchMelee (which would launch vanilla Melee).
+	enum class LaunchMeleePracticeAction : uint8_t
+	{
+		LaunchPractice = 0,
+		AbortAndReturnToCss = 1,
+		Passthrough = 2,
+	};
+
+	inline constexpr LaunchMeleePracticeAction ResolveLaunchMeleePracticeStagingAction(
+		bool wasAwaitingPractice,
+		bool pendingExitPractice,
+		bool isLaunchingMatch,
+		bool launchAllowed,
+		bool canStageGuestScene) noexcept
+	{
+		if (wasAwaitingPractice)
+		{
+			if (launchAllowed && canStageGuestScene)
+				return LaunchMeleePracticeAction::LaunchPractice;
+			return LaunchMeleePracticeAction::AbortAndReturnToCss;
+		}
+		if (pendingExitPractice && !isLaunchingMatch)
+			return LaunchMeleePracticeAction::AbortAndReturnToCss;
+		return LaunchMeleePracticeAction::Passthrough;
+	}
+
 	// Resolves the authoritative local fighter & wire costume for BuildSetupFromHandover / S4MS:
 	// 1. If a Practice waiting-room session is active or staged (or pre-Practice stash is armed
 	//    while off live CSS), prefer the stashed true pre-Practice CSS pick - NEVER the
@@ -10364,6 +10419,43 @@ namespace Smash4Online
 			return localSlot;
 		const bool winnerLocked = (localSlot == winnerSlot) ? myLocked : peerLocked;
 		return winnerLocked ? (1 - winnerSlot) : winnerSlot;
+	}
+
+	// Minimum live CSS update frames (with at least one completed swap/frame boundary)
+	// before Ranked Game 1 Blind Pick commits RankedOnStageSelect() (beforeStageSelect=false)
+	// and reveals the opponent's name. Guarantees zero opponent-name dodge window prior to
+	// the rated boundary while ensuring any pre-CSS-presentation freeze reports
+	// beforeStageSelect=true (clean Elo-voided termination).
+	inline constexpr uint32_t kRankedCharPickCommitMinCssFrames = 5u;
+
+	inline constexpr bool ShouldCommitRankedCharPickRatedBoundary(
+		bool charPickActive,
+		bool isRankedMode,
+		bool alreadyCommitted,
+		bool onCssLive,
+		uint32_t cssUpdateFrame,
+		uint32_t armCssFrame,
+		uint64_t bootSwapCount,
+		uint64_t armBootSwap) noexcept
+	{
+		if (!charPickActive || !isRankedMode || alreadyCommitted || !onCssLive)
+			return false;
+		if (bootSwapCount <= armBootSwap)
+			return false;
+		if (cssUpdateFrame < kRankedCharPickCommitMinCssFrames)
+			return false;
+		const uint32_t cssDelta = (cssUpdateFrame >= armCssFrame)
+			? (cssUpdateFrame - armCssFrame)
+			: cssUpdateFrame;
+		return cssDelta >= kRankedCharPickCommitMinCssFrames;
+	}
+
+	inline constexpr bool ShouldMaskRankedCharPickPeerName(
+		bool charPickActive,
+		bool isRankedMode,
+		bool ratedBoundaryCommitted) noexcept
+	{
+		return charPickActive && isRankedMode && !ratedBoundaryCommitted;
 	}
 
 	inline std::string ResolveMaskedRankedPeerName(

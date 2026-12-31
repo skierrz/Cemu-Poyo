@@ -1,6 +1,7 @@
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/BrawlOnlineBridge.h"
 #include "Cafe/Rollback/ReplayKeyframeRing.h"
+#include "Cafe/Rollback/RollbackBaseRestorePolicy.h"
 #include "Cafe/Rollback/RollbackCow.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
 #include "Cafe/Rollback/RollbackHarness.h"
@@ -21,6 +22,7 @@
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/Core/LatteAsyncCommands.h"
+#include "Cafe/HW/Latte/Core/LatteTiming.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
 void LatteRenderTarget_ResetLastTvFrame();
 #include "Cafe/HW/MMU/MMU.h"
@@ -2237,7 +2239,9 @@ namespace Rollback
 			}
 		} restoreActiveGuard{ !wasActive };
 
+		LatteTiming_WaitHostVsyncIdle();
 		TCL::Rollback_WaitGpuIdle();
+		(void)LatteAsyncCommands_waitCommandProcessorIdleSync(2000u);
 		// Drain in-flight host IOSU async IPC (e.g. FSAIoThread / SaveStorage / nuscFileAsyncRequest)
 		// BEFORE capturing HLE and BaseSnapshot RAM so no mid-flight descriptor is baked into BaseSnapshot.
 		const auto ipcQuiesce = coreinit::IPC_QuiesceForSnapshot(std::chrono::milliseconds(2000), /*advanceEpoch=*/false);
@@ -2348,6 +2352,29 @@ namespace Rollback
 		if (!g_baseRam.IsValid())
 			return false;
 
+		// Freeze virtual clock and async host VSync/AX timers BEFORE draining GPU and rewinding
+		// bulk guest RAM/HLE (mirroring CaptureBaseSnapshot()), with an RAII guard that restores
+		// g_active = false + PPCTimer continuity if restore fails before commit.
+		// Otherwise LatteThread fires LatteTiming_signalVsync() -> g_vsyncThreadQueue wakeup
+		// concurrently with g_baseRam.Restore(), corrupting guest wait/run queues and deadlocking
+		// CSS Frame 1 after exiting PracticeScene.
+		const bool wasActive = g_active.load(std::memory_order_relaxed);
+		const uint64_t preRestoreCycles = wasActive
+			? g_virtualCycles.load(std::memory_order_relaxed)
+			: PPCTimer_getFromRDTSC();
+		if (!wasActive)
+		{
+			g_virtualCycles.store(preRestoreCycles, std::memory_order_relaxed);
+			g_nextVsyncCycle = preRestoreCycles + kVsyncPeriodCycles;
+			g_nextAxCycle = preRestoreCycles + kAxPeriodCycles;
+		}
+		ScopedBaseRestoreActiveFreeze restoreActiveGuard(
+			g_active,
+			wasActive,
+			[]() noexcept {
+				PPCTimer_syncFromVirtualCycles(g_virtualCycles.load(std::memory_order_acquire));
+			});
+
 		g_audioClockPacer.Disarm();
 		SyncHostAudioOnlineRollbackMode(false);
 		SyncHostAudioSlowPaceRate(1.0);
@@ -2375,8 +2402,20 @@ namespace Rollback
 		if (g_cow.IsArmed())
 			g_cow.Shutdown();
 
-		// Drain async GPU work (aborting pending draws of the abandoned frame).
+		// Wait for any in-flight host-driven VSync callback that entered before g_active=true.
+		LatteTiming_WaitHostVsyncIdle();
+
+		// Drain async GPU work (aborting pending draws of the abandoned frame), then wait on a
+		// top-level LatteCP empty-ringbuffer idle barrier so Match 2+ free-running indirect
+		// command buffers, IT_MEM_WRITE, IT_EVENT_WRITE_EOP, and any in-flight timed VSync on
+		// LatteThread have 100% retired before g_baseRam.Restore() rewrites guest RAM.
 		TCL::Rollback_WaitGpuIdle(true);
+		const bool gpuThreadActiveBeforeDrain = Latte_IsGpuThreadActive();
+		const bool gpuCpDrained = LatteAsyncCommands_waitCommandProcessorIdleSync(2000u);
+		if (gpuThreadActiveBeforeDrain && !gpuCpDrained)
+		{
+			cemuLog_log(LogType::Force, "[RollbackBase] Warning: RestoreBaseSnapshot LatteCP idle drain timed out or interrupted");
+		}
 		g_prevRenderedHostMarker = 0;
 
 		// Drain in-flight host IOSU async IPC and advance the IPC snapshot epoch BEFORE
@@ -2398,6 +2437,7 @@ namespace Rollback
 		size_t zeroedPages = 0;
 		try
 		{
+			coreinit::IPC_ScopedRamSnapshotBarrier ipcRamBarrier;
 			if (!g_baseRam.Restore(memory_base, &restoredPages, &zeroedPages))
 				return false;
 		}
@@ -2452,12 +2492,13 @@ namespace Rollback
 		ppcMainThreadDECCycleValue = g_baseHle.decValue;
 		ppcCyclesSince2000TimerClock = g_baseHle.cyclesSince2000Timer;
 		g_active.store(true, std::memory_order_seq_cst);
+		restoreActiveGuard.Commit();
 		coreinit::SetSingleThreadSchedulerBypass(!coreinit::__CemuIsMulticoreMode());
 		RestoreHleBlobs(g_baseHle);
 
 		const double ms = static_cast<double>(NowNs() - t0) / 1e6;
-		cemuLog_log(LogType::Force, "[RollbackBase] Restored BaseSnapshot in {:.2f} ms (restoredPg={}, zeroedPg={}, gpuInv={}, vcyc={})",
-			ms, restoredPages, zeroedPages, gpuCachesInvalidated ? 1 : 0, g_baseHle.virtualCycles);
+		cemuLog_log(LogType::Force, "[RollbackBase] Restored BaseSnapshot in {:.2f} ms (restoredPg={}, zeroedPg={}, cpDrain={}, gpuInv={}, vcyc={})",
+			ms, restoredPages, zeroedPages, gpuCpDrained ? 1 : 0, gpuCachesInvalidated ? 1 : 0, g_baseHle.virtualCycles);
 		return true;
 	}
 
@@ -2477,6 +2518,7 @@ namespace Rollback
 		SyncHostAudioSlowPaceRate(1.0);
 		NotifyHostAudioTransitionFade();
 		TCL::Rollback_WaitGpuIdle();
+		(void)LatteAsyncCommands_waitCommandProcessorIdleSync(2000u);
 		coreinit::IPC_QuiesceForSnapshot(std::chrono::milliseconds(2000), /*advanceEpoch=*/false);
 		RollbackGameOpt::OnRollbackArmed();
 		if (PoyoBridge::IsEnabled())

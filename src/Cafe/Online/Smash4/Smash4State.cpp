@@ -805,6 +805,10 @@ namespace Smash4Online::Detail
 	std::chrono::steady_clock::time_point g_charPickDeadline{};
 	BrawlOnlineCore::MatchHandover g_charPickHandover{};
 	bool g_charPickSkipStageStrike = false;
+	bool g_rankedCharPickRatedCommitted = false;
+	uint32_t g_rankedCharPickArmCssFrame = 0u;
+	uint64_t g_rankedCharPickArmBootSwap = 0u;
+	std::atomic<bool> g_rankedCharPickPreCommitMask{ false };
 	bool g_pendingEnableCharPick = false;
 	bool g_pendingSkipPingCheck = false;
 	bool g_injectedEnableCharPick = false;

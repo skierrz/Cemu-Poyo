@@ -1132,6 +1132,12 @@ namespace Smash4Online::Detail
 #endif
 	}
 
+	bool IsRankedOpponentNameMasked() noexcept
+	{
+		return IsRankedOpponentBlind() ||
+			g_rankedCharPickPreCommitMask.load(std::memory_order_acquire);
+	}
+
 	namespace
 	{
 		struct CachedChatViewState
@@ -1947,6 +1953,8 @@ namespace Smash4Online
 			g_pairedOpponentName.clear();
 			g_holdZTracker.Reset();
 			g_charPickActive = false;
+			g_rankedCharPickRatedCommitted = false;
+			g_rankedCharPickPreCommitMask.store(false, std::memory_order_release);
 			g_charPickMyLocked = false;
 			g_charPickPeerLocked = false;
 			g_charPickPeerFighter = 0xFFu;
@@ -2261,7 +2269,7 @@ namespace Smash4Online
 						rawPeerLabel = oppPair;
 				}
 				const std::string shownPeer = ResolveMaskedRankedPeerName(
-					cpRanked, IsRankedOpponentBlind(), rawPeerLabel, "");
+					cpRanked, IsRankedOpponentNameMasked(), rawPeerLabel, "");
 				const std::string decidedStageName = (g_charPickWinnerSlot >= 0 &&
 				                                      g_activeSetup.stageId != 0u &&
 				                                      g_activeSetup.stageId != 0xFFu)
@@ -2356,7 +2364,9 @@ namespace Smash4Online
 				{
 					std::lock_guard lk(g_mtx);
 					if (!g_rankedOpponentName.empty())
-						out.opponentName = g_rankedOpponentName;
+						out.opponentName = ResolveMaskedRankedPeerName(
+							g_activeSearchMode == BrawlOnlineCore::SearchMode::Ranked,
+							IsRankedOpponentNameMasked(), g_rankedOpponentName, "Opponent");
 					else if (!g_pairedOpponentName.empty())
 						out.opponentName = g_pairedOpponentName;
 					else if (!g_directOpponentName.empty())
@@ -4680,6 +4690,8 @@ namespace Smash4Online
 			g_desyncDetectedInGame = false;
 			g_desyncCountdownFrames = 0;
 			g_charPickActive = false;
+			g_rankedCharPickRatedCommitted = false;
+			g_rankedCharPickPreCommitMask.store(false, std::memory_order_release);
 			g_charPickMyLocked = false;
 			g_charPickPeerLocked = false;
 			g_charPickWinnerSlot = -1;
@@ -5241,6 +5253,42 @@ namespace Smash4Online
 			}
 		}
 #endif
+		// Commit Ranked Game 1 Blind Pick rated boundary (beforeStageSelect=false) and reveal
+		// the opponent's name ONLY after CSS has actually ticked >= 5 live frames and completed
+		// a live swap boundary since StartRankedCharPick() armed.
+		{
+			bool commitRankedBoundaryNow = false;
+			uint32_t commitCssFrame = 0u;
+			uint64_t commitBootSwap = Rollback::GetBootSwapCount();
+			{
+				std::lock_guard lk(g_mtx);
+				if (ShouldCommitRankedCharPickRatedBoundary(
+				        g_charPickActive,
+				        g_charPickHandover.mode == BrawlOnlineCore::SearchMode::Ranked,
+				        g_rankedCharPickRatedCommitted,
+				        g_onCssLive,
+				        g_cssUpdateFrame,
+				        g_rankedCharPickArmCssFrame,
+				        commitBootSwap,
+				        g_rankedCharPickArmBootSwap))
+				{
+					g_rankedCharPickRatedCommitted = true;
+					g_cssMsbtRefreshPending = true;
+					commitCssFrame = g_cssUpdateFrame;
+					commitRankedBoundaryNow = true;
+				}
+			}
+			if (commitRankedBoundaryNow)
+			{
+				g_rankedCharPickPreCommitMask.store(false, std::memory_order_release);
+				if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+					BrawlOnlineCore::RankedOnStageSelect();
+				UpdateOnlineCssMsbtOverrides();
+				cemuLog_log(LogType::Force,
+					"[Smash4S4CP] Ranked Blind Pick live on CSS (cssFrame={}, swaps={}) -> RankedOnStageSelect() committed and peer name unmasked",
+					commitCssFrame, static_cast<unsigned long long>(commitBootSwap));
+			}
+		}
 		{
 			bool pumpS4cp = (curState == State::RankedCharPick);
 			if (!pumpS4cp)
@@ -5635,6 +5683,8 @@ namespace Smash4Online
 					g_directRandomStagePoolKey.clear();
 					g_rankedOpponentName.clear();
 					g_charPickActive = false;
+					g_rankedCharPickRatedCommitted = false;
+					g_rankedCharPickPreCommitMask.store(false, std::memory_order_release);
 					g_charPickMyLocked = false;
 					g_charPickPeerLocked = false;
 					g_charPickPeerHasKeyConfig = false;
@@ -6451,6 +6501,8 @@ namespace Smash4Online
 					g_onlineCssLock = false;
 					g_onlineCssTransientError.clear();
 					g_charPickActive = false;
+					g_rankedCharPickRatedCommitted = false;
+					g_rankedCharPickPreCommitMask.store(false, std::memory_order_release);
 					g_charPickMyLocked = false;
 					g_charPickPeerLocked = false;
 					g_charPickPeerHasKeyConfig = false;
@@ -6551,14 +6603,44 @@ namespace Smash4Online
 					const bool needsCharPick = ((ho.mode == BrawlOnlineCore::SearchMode::Ranked || wasRoomMode) && enableCharPick);
 					const bool needsStrike = ShouldEnterStageSelectForMode(ho.mode, wasRoomMode, roomStageChoiceNow, skipStageStrike);
 					const bool preservePreMatch = ShouldPreservePreMatchTransportOnPracticeExit(/*matchPreMatchSucceeded=*/true, /*manualPracticeCancel=*/false);
-					if (needsCharPick)
+					const bool canReenterSss = g_hasBuildMatchFromCss && g_hasStateStackReplaceTop;
+					auto abortPreMatchOnPracticeExitFail = [&]() {
+						cemuLog_log(LogType::Force,
+							"[Smash4Online] exitPracticeToCss failed before pre-match handoff (matchId={}, needsCharPick={}, needsStrike={}) - aborting cleanly with beforeStageSelect=true",
+							ho.matchId, needsCharPick ? 1 : 0, needsStrike ? 1 : 0);
+						Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
+						{
+							std::lock_guard lk(g_mtx);
+							ClearMatchSessionHandoverStateLocked();
+							SetTransientCssErrorLocked("Could not exit Waiting Room - match cancelled", 5);
+						}
+						CloseS4cpSocket();
+						CloseS4ssSocket();
+						g_inOnlineStageStrike.store(false, std::memory_order_release);
+						g_pendingEnterStageSelect.store(false, std::memory_order_release);
+						g_sssAnyonePicksActive.store(false, std::memory_order_release);
+						g_sssLifecycle.store(SssSceneLifecycle::Inactive, std::memory_order_release);
+#if defined(ENABLE_4GLORY_PLUGIN)
+						if (IsForGloryMode())
+							ForGloryOnline::CoreBackend::SetLocalHandshakeAppBlob(nullptr, 0u);
+#endif
+						BrawlOnlineCore::StageSetupEnd();
+						BrawlOnlineCore::NotifyMatchSessionEnded();
+						ClearPostSetRankedChatAndLeave(/*leaveServerGroup=*/true);
+						TransitionPhase(MatchLifecyclePhase::CssInteractive);
+						UpdateOnlineCssMsbtOverrides();
+					};
+					if (needsCharPick || (needsStrike && canReenterSss))
 					{
-						exitPracticeToCss(coreIndex, preservePreMatch);
-						StartAfterPreMatch(ho, setup, enableCharPick, skipStageStrike, preLockLocalCharPick);
-					}
-					else if (needsStrike && g_hasBuildMatchFromCss && g_hasStateStackReplaceTop)
-					{
-						if (exitPracticeToCss(coreIndex, preservePreMatch))
+						const bool exitedPractice = exitPracticeToCss(coreIndex, preservePreMatch);
+						const PracticeExitPreMatchAction action = ResolvePracticeExitToPreMatchAction(
+							exitedPractice, needsCharPick, needsStrike, canReenterSss);
+						if (action == PracticeExitPreMatchAction::AbortPreMatch)
+						{
+							abortPreMatchOnPracticeExitFail();
+							return;
+						}
+						if (action == PracticeExitPreMatchAction::ReenterStageSelectAfterCss)
 						{
 							{
 								std::lock_guard lk(g_mtx);

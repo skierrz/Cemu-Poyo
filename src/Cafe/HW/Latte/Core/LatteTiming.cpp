@@ -10,6 +10,9 @@
 #include "util/highresolutiontimer/HighResolutionTimer.h"
 #include "config/CemuConfig.h"
 #include "Cafe/CafeSystem.h"
+#include <atomic>
+#include <chrono>
+#include <thread>
 
 sint32 s_customVsyncFrequency = -1;
 
@@ -156,10 +159,32 @@ void LatteTiming_signalVsync()
 }
 
 HRTick s_lastHostVsync = 0;
+static std::atomic<uint32_t> s_hostVsyncInFlight{ 0u };
+
+void LatteTiming_WaitHostVsyncIdle() noexcept
+{
+	uint32_t spins = 0u;
+	while (s_hostVsyncInFlight.load(std::memory_order_seq_cst) != 0u)
+	{
+		if (++spins < 2000u)
+			std::this_thread::yield();
+		else
+			std::this_thread::sleep_for(std::chrono::microseconds(25));
+	}
+}
 
 // notify when host vsync event is triggered (on renderer canvas)
 void LatteTiming_NotifyHostVSync()
 {
+	s_hostVsyncInFlight.fetch_add(1u, std::memory_order_seq_cst);
+	struct ScopedHostVsyncGuard
+	{
+		~ScopedHostVsyncGuard() noexcept
+		{
+			s_hostVsyncInFlight.fetch_sub(1u, std::memory_order_release);
+		}
+	} hostVsyncGuard;
+	std::atomic_thread_fence(std::memory_order_seq_cst);
 	if (Rollback::IsActive())
 		return;
 	if (!LatteTiming_IsUsingHostDrivenVSync())

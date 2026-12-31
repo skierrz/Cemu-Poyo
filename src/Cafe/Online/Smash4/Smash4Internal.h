@@ -951,6 +951,10 @@ namespace Smash4Online::Detail
 	extern std::chrono::steady_clock::time_point g_charPickDeadline;
 	extern BrawlOnlineCore::MatchHandover g_charPickHandover;
 	extern bool g_charPickSkipStageStrike;
+	extern bool g_rankedCharPickRatedCommitted;
+	extern uint32_t g_rankedCharPickArmCssFrame;
+	extern uint64_t g_rankedCharPickArmBootSwap;
+	extern std::atomic<bool> g_rankedCharPickPreCommitMask;
 	extern bool g_pendingEnableCharPick;
 	extern bool g_pendingSkipPingCheck;
 	extern bool g_injectedEnableCharPick;
@@ -1131,6 +1135,7 @@ namespace Smash4Online::Detail
 	// ---- Smash4State.cpp ----
 	BrawlOnlineCore::RoomSnapshot GetEffectiveRoomSnapshot();
 	bool IsRankedOpponentBlind() noexcept;
+	bool IsRankedOpponentNameMasked() noexcept;
 	const char* Smash4StageShortName(uint8_t stageId) noexcept;
 	const char* Smash4FighterName(uint8_t fid) noexcept;
 	LocalOnlinePadBinding LoadLocalOnlinePadBinding() noexcept;
