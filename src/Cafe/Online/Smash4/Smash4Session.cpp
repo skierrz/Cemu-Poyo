@@ -1324,6 +1324,8 @@ namespace Smash4Online::Detail
 		}
 
 		const State st = g_state.load(std::memory_order_acquire);
+		if (st == State::PlayInSwitching)
+			return true;
 		const auto now = std::chrono::steady_clock::now();
 		std::lock_guard lk(g_mtx);
 		if (g_desyncDetectedInGame || g_inRoomSessionMode || g_hasActiveHandover || g_mockRoomActive ||
@@ -1442,6 +1444,7 @@ namespace Smash4Online
 		case State::InMatchRollback: return "in_match_rollback";
 		case State::ReturningToCss:  return "returning_to_css";
 		case State::RoomWatching:    return "room_watching";
+		case State::PlayInSwitching: return "play_in_switching";
 		}
 		return "unknown";
 	}
@@ -2447,6 +2450,31 @@ namespace Smash4Online
 			st = BrawlOnlineCore::GetSearchStatus();
 			if (!st.errorMessage.empty())
 				out.errorLine = st.errorMessage;
+			if (st.state == BrawlOnlineCore::SearchState::PlayInSwitching && st.playIn.has_value())
+			{
+				out.playInSwitchCurtainActive = true;
+				out.playInSwitchModName = !st.playIn->modName.empty()
+					? st.playIn->modName
+					: std::string("matched mod");
+				out.playInSwitchOpponentTag = st.playIn->opponentTag;
+				out.playInSwitchModeLabel = (st.playIn->mode == "ranked")
+					? std::string("Ranked 1v1")
+					: std::string("Unranked 1v1");
+			}
+			else if (out.state == State::PlayInSwitching)
+			{
+				out.playInSwitchCurtainActive = true;
+				out.playInSwitchModName = "matched mod";
+			}
+			if (!out.inRoomMode && (sm == BrawlOnlineCore::SearchMode::Unranked || sm == BrawlOnlineCore::SearchMode::Ranked))
+			{
+				const auto mmSum = BrawlOnlineCore::GetMultiModSearchSummary(sm);
+				out.cssMultiModAvailable = mmSum.hasAltProfiles && !mmSum.pairedRequeue;
+				out.cssMultiModOnlyThis = mmSum.onlyThis;
+				out.cssMultiModSummary = mmSum.summaryLabel;
+				if (mmSum.pairedRequeue && !mmSum.pairedOpponentTag.empty() && out.opponentName.empty())
+					out.opponentName = mmSum.pairedOpponentTag;
+			}
 			if (st.match.has_value())
 			{
 				for (const auto& p : st.match->players)
@@ -3225,6 +3253,8 @@ namespace Smash4Online
 				out.statusLine = !out.opponentName.empty() ? ("Connecting to " + out.opponentName + "...") : "Connecting to opponent...";
 			else if (sm == BrawlOnlineCore::SearchMode::Direct && !code.empty())
 				out.statusLine = "Searching for " + code + tbuf;
+			else if (!out.cssMultiModSummary.empty())
+				out.statusLine = "Searching " + out.cssMultiModSummary + tbuf;
 			else
 				out.statusLine = std::string("Searching for opponent") + tbuf;
 		}
@@ -6269,6 +6299,26 @@ namespace Smash4Online
 				int8_t readyForm = -1;
 				if (ShouldFinishOnlineStageStrikeNow(readyStage, readyForm))
 					FinishOnlineStageStrike(readyStage, readyForm);
+			}
+		}
+
+		// 1a-playin. Handle SM4M PlayIn (0x23) cross-mod match switch cleanly via unified MatchLifecyclePhase.
+		if (curState == State::Searching && BrawlOnlineCore::IsAvailable() && g_coreInited)
+		{
+			const auto playInSt = BrawlOnlineCore::GetSearchStatus();
+			if (playInSt.state == BrawlOnlineCore::SearchState::PlayInSwitching && playInSt.playIn.has_value())
+			{
+				g_practiceQueueAck.awaiting.store(false, std::memory_order_release);
+				g_pendingEnterPractice.store(false, std::memory_order_release);
+				TransitionPhase(MatchLifecyclePhase::PlayInSwitching, ExitDisposition::None);
+				g_pendingCssSfx.store(1u, std::memory_order_release);
+				BumpFilterSnapEpoch();
+				curState = GetState();
+				cemuLog_log(LogType::Force,
+					"[Smash4Online] PlayIn (0x23) -> transitioning to PlayInSwitching (mod='{}', mode='{}', opp='{}')",
+					playInSt.playIn->modName,
+					playInSt.playIn->mode,
+					playInSt.playIn->opponentTag);
 			}
 		}
 

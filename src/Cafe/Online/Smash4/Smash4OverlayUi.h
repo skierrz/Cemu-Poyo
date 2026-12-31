@@ -10,6 +10,8 @@ namespace Smash4Online
 	void KeypadPasteText(const char* raw);
 	// Show a transient top-center status toast (rendered by RenderRoomRulesToast).
 	void SetRoomRulesToast(const std::string& text, int durationSecs = 2);
+	// Toggle the multi-mod CSS "Only this mod" flag (persisted atomically to search-games.json).
+	void ToggleCssMultiModOnlyThis();
 }
 
 namespace Smash4OverlayUi

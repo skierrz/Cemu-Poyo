@@ -87,6 +87,16 @@ namespace ForGloryOnline::CoreBackend
 
 		CoreNetHost g_netHost;
 		smash4_online::MatchmakingClient g_mmClient(g_netHost, nullptr);
+		smash4_online::SearchGames g_searchGames{};
+		bool g_pairedRequeueActive = false;
+		std::string g_pairedOpponentTag;
+		std::optional<smash4_online::PlayInSwitchRequest> g_activePlayInSwitch;
+		uint64_t g_playInSwitchSeq = 0u;
+
+		void ClearPlayInSwitchLocked() noexcept
+		{
+			g_activePlayInSwitch.reset();
+		}
 
 		smash4_online::UserIdentity g_userIdentity{};
 		std::filesystem::file_time_type g_userJsonMtime{};
@@ -3084,11 +3094,34 @@ namespace ForGloryOnline::CoreBackend
 					else if (decoded.type == smash4_online::MmMsgType::kMatchFound)
 					{
 						g_searchAckWatchdog.OnAckReceived();
+						g_pairedRequeueActive = false;
+						g_pairedOpponentTag.clear();
+						g_room.launcherDirectPaired = false;
+						g_room.launcherDirectOpponentTag.clear();
+						ClearPlayInSwitchLocked();
 						if (g_roomRejoin.IsArmed())
 							g_roomRejoin.OnMatchEntered();
 						EmitLog("SM4M MatchFound(matchId=" + std::to_string(decoded.match.match_id) +
 							", slot=" + std::to_string(decoded.match.local_slot) +
 							"/" + std::to_string(decoded.match.num_players) + ")");
+					}
+					else if (decoded.type == smash4_online::MmMsgType::kPlayIn)
+					{
+						g_searchAckWatchdog.OnAckReceived();
+						(void)g_searchGames.reload_if_due(MonotonicNowMs());
+						++g_playInSwitchSeq;
+						const std::string swId =
+							"sw-" + std::to_string(UnixNowMs()) + "-" + std::to_string(g_playInSwitchSeq);
+						const auto swReq = g_searchGames.build_play_in_switch_request(
+							g_mmClient.play_in_target(), swId, FormatUtcIso8601Now());
+						g_activePlayInSwitch = swReq;
+						g_searchGames.set_play_in_switch(swReq);
+						WriteGameStatusLocked(true);
+						EmitLog("[ForGlory:MM] SM4M PlayIn -> switching to " +
+							(swReq.profile_name.empty() ? swReq.target_manifest_hex.substr(0, 12) : swReq.profile_name) +
+							" (mode=" + swReq.mode_name +
+							(swReq.opponent_tag.empty() ? std::string{} : (", opp=" + swReq.opponent_tag)) +
+							", hold=" + std::to_string(swReq.hold_secs) + "s)");
 					}
 					else if (decoded.type == smash4_online::MmMsgType::kError)
 					{
@@ -3147,9 +3180,13 @@ namespace ForGloryOnline::CoreBackend
 					const bool isTeamQueue =
 						(g_activeSearchQueueMode == smash4_online::MatchQueueMode::kForGloryTeam ||
 						 g_activeSearchQueueMode == smash4_online::MatchQueueMode::kForFunTeam);
+					(void)g_searchGames.reload_if_due(MonotonicNowMs());
 					smash4_online::MatchmakingClientConfig qcfg = g_mmClient.config();
 					qcfg.teams_enabled = isTeamQueue;
 					qcfg.preferred_team_id = smash4_online::kMatchNoTeam;
+					qcfg.paired_requeue = g_pairedRequeueActive;
+					qcfg.alt_manifests = g_searchGames.alt_manifests_for_ticket(
+						g_activeManifestSha256, g_activeSearchQueueMode, g_pairedRequeueActive);
 					g_mmClient.configure(qcfg);
 					reOk = g_mmClient.join_queue(g_activeSearchQueueMode, g_activeSearchMaxPlayers, &reErr);
 				}
@@ -4477,6 +4514,11 @@ namespace ForGloryOnline::CoreBackend
 		}
 		Detail::g_lastPresenceTxMs = 0u;
 		Detail::g_lastPresenceState = 0xFFu;
+		Detail::g_searchGames.set_online_dir(Detail::g_onlineDir);
+		(void)Detail::g_searchGames.reload_now();
+		Detail::g_pairedRequeueActive = false;
+		Detail::g_pairedOpponentTag.clear();
+		Detail::ClearPlayInSwitchLocked();
 		Detail::g_initialized = true;
 		if (!offlineOnlyLaunch)
 			Detail::TickPresenceHeartbeatLocked(true);
@@ -4538,8 +4580,15 @@ namespace ForGloryOnline::CoreBackend
 				for (const auto& dgram : out)
 					(void)Detail::g_mmSock.SendDatagram(dgram.data(), dgram.size());
 			}
-			Detail::SendPresenceLeaveLocked();
+			const bool closingForPlayInSwitch =
+				(mmSt == smash4_online::MatchmakingState::kPlayInSwitching) ||
+				(Detail::g_activePlayInSwitch.has_value() && Detail::g_activePlayInSwitch->pending);
+			if (!closingForPlayInSwitch)
+				Detail::SendPresenceLeaveLocked();
 		}
+		Detail::g_pairedRequeueActive = false;
+		Detail::g_pairedOpponentTag.clear();
+		Detail::ClearPlayInSwitchLocked();
 		Detail::g_mmClient.reset();
 		Detail::g_mmSock.Close();
 		Detail::g_sharedMmGameplayPort = 0u;
@@ -4665,6 +4714,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_hasStoredAssignment = false;
 		Detail::g_hasStoredHandoverPlan = false;
 		Detail::g_handoverConsumed = false;
+		Detail::ClearPlayInSwitchLocked();
 		// Immediately leave any prior post-set match E2EE chat group before entering queue so
 		// messages from a previous opponent can never leak across searches or matches.
 		ForGloryOnline::GlobalChatClient().LeaveMatchGroup();
@@ -4713,9 +4763,13 @@ namespace ForGloryOnline::CoreBackend
 			const bool isTeamQueue =
 				(qmode == smash4_online::MatchQueueMode::kForGloryTeam ||
 				 qmode == smash4_online::MatchQueueMode::kForFunTeam);
+			(void)Detail::g_searchGames.reload_if_due(Detail::MonotonicNowMs());
 			smash4_online::MatchmakingClientConfig qcfg = Detail::g_mmClient.config();
 			qcfg.teams_enabled = isTeamQueue;
 			qcfg.preferred_team_id = smash4_online::kMatchNoTeam;
+			qcfg.paired_requeue = Detail::g_pairedRequeueActive;
+			qcfg.alt_manifests = Detail::g_searchGames.alt_manifests_for_ticket(
+				Detail::g_activeManifestSha256, qmode, Detail::g_pairedRequeueActive);
 			Detail::g_mmClient.configure(qcfg);
 			ok = Detail::g_mmClient.join_queue(qmode, maxPlayers, &err);
 		}
@@ -4773,6 +4827,11 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_hasStoredAssignment = false;
 		Detail::g_hasStoredHandoverPlan = false;
 		Detail::g_handoverConsumed = false;
+		Detail::g_pairedRequeueActive = false;
+		Detail::g_pairedOpponentTag.clear();
+		Detail::g_room.launcherDirectPaired = false;
+		Detail::g_room.launcherDirectOpponentTag.clear();
+		Detail::ClearPlayInSwitchLocked();
 		Detail::g_mmTimingState.ClearLastRouterOpenerUsLocked();
 		Detail::WriteGameStatusLocked(true);
 	}
@@ -4820,8 +4879,79 @@ namespace ForGloryOnline::CoreBackend
 			out.state = BrawlOnlineCore::SearchState::ErrorEncountered;
 			out.errorMessage = Detail::g_lastSearchError.empty() ? Detail::g_mmClient.last_error_notice() : Detail::g_lastSearchError;
 			break;
+		case smash4_online::MatchmakingState::kPlayInSwitching:
+			out.state = BrawlOnlineCore::SearchState::PlayInSwitching;
+			if (Detail::g_activePlayInSwitch.has_value() && Detail::g_activePlayInSwitch->pending)
+			{
+				const auto& sw = *Detail::g_activePlayInSwitch;
+				BrawlOnlineCore::PlayInSwitchInfo info{};
+				info.id = sw.id;
+				info.targetManifestSha256 = sw.target_manifest_hex;
+				info.modId = sw.profile_id;
+				info.modKey = sw.mod_key;
+				info.modName = sw.profile_name;
+				info.themeColor = sw.theme_color;
+				info.mode = sw.mode_name;
+				info.opponentTag = sw.opponent_tag;
+				info.holdSecs = sw.hold_secs;
+				info.at = sw.requested_at;
+				out.playIn = std::move(info);
+			}
+			break;
 		}
 		return out;
+	}
+
+	BrawlOnlineCore::MultiModSearchSummary GetMultiModSearchSummary(BrawlOnlineCore::SearchMode mode)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		BrawlOnlineCore::MultiModSearchSummary out{};
+		if (!Detail::g_initialized)
+			return out;
+		uint8_t maxP = 2u;
+		const auto qmode = Detail::SearchModeToQueueMode(mode, maxP);
+		out.pairedRequeue = Detail::g_pairedRequeueActive;
+		out.pairedOpponentTag = Detail::g_pairedOpponentTag;
+		out.onlyThis = Detail::g_searchGames.only_this();
+		out.hasAltProfiles = Detail::g_searchGames.has_eligible_alt_profiles(
+			Detail::g_activeManifestSha256, qmode);
+		const auto alts = Detail::g_searchGames.alt_manifests_for_ticket(
+			Detail::g_activeManifestSha256, qmode, Detail::g_pairedRequeueActive);
+		out.activeAltCount = static_cast<uint32_t>(alts.size());
+		out.summaryLabel = Detail::g_searchGames.format_searching_summary(
+			Detail::g_activeManifestSha256,
+			std::string_view{},
+			qmode,
+			Detail::g_pairedRequeueActive);
+		return out;
+	}
+
+	bool SetMultiModSearchOnlyThis(bool onlyThis)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_initialized)
+			return false;
+		const bool ok = Detail::g_searchGames.set_only_this(onlyThis, /*persist_atomic=*/true);
+		Detail::EmitLog(std::string("[ForGlory:MM] Multi-mod toggle onlyThis=") +
+			(onlyThis ? "true" : "false") + " (persisted=" + (ok ? "1" : "0") + ")");
+		return ok;
+	}
+
+	void ClearPairedRequeueState()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_pairedRequeueActive = false;
+		Detail::g_pairedOpponentTag.clear();
+		Detail::g_room.launcherDirectPaired = false;
+		Detail::g_room.launcherDirectOpponentTag.clear();
+	}
+
+	void ReloadSearchGamesNow()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_initialized)
+			return;
+		(void)Detail::g_searchGames.reload_now();
 	}
 
 	bool TakeCompletedMatch(BrawlOnlineCore::MatchHandover& out)

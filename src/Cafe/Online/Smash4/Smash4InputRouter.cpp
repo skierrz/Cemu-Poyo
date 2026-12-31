@@ -485,6 +485,32 @@ namespace Smash4Online
 		g_roomRulesToastUntil = std::chrono::steady_clock::now() + std::chrono::seconds(clampedSecs);
 	}
 
+	void ToggleCssMultiModOnlyThis()
+	{
+		if (!BrawlOnlineCore::IsAvailable() || !g_coreInited)
+			return;
+		BrawlOnlineCore::SearchMode mode = BrawlOnlineCore::SearchMode::Unranked;
+		{
+			std::lock_guard lk(g_mtx);
+			if (g_inRoomSessionMode || g_onlineCssLock || g_state.load(std::memory_order_acquire) == State::Searching)
+				return;
+			mode = g_activeSearchMode;
+		}
+		if (mode != BrawlOnlineCore::SearchMode::Unranked && mode != BrawlOnlineCore::SearchMode::Ranked)
+			return;
+		const auto cur = BrawlOnlineCore::GetMultiModSearchSummary(mode);
+		if (!cur.hasAltProfiles || cur.pairedRequeue)
+			return;
+		const bool nextOnlyThis = !cur.onlyThis;
+		if (BrawlOnlineCore::SetMultiModSearchOnlyThis(nextOnlyThis))
+		{
+			g_pendingCssSfx.store(1u, std::memory_order_release);
+			SetRoomRulesToast(
+				nextOnlyThis ? "Searching this mod only" : "Searching all ticked mods",
+				2);
+		}
+	}
+
 	void KeypadAppendChar(char raw)
 	{
 		bool isDirect = false;

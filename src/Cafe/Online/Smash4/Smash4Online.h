@@ -111,6 +111,7 @@ namespace Smash4Online
 		InMatchRollback,     // Active gameplay-only rollback (since BattleScene::OnSimStart)
 		ReturningToCss,      // Disengaging rollback -> back to zero-rollback CSS
 		RoomWatching,        // In-process RoomWatch (sit-out member watching live room match)
+		PlayInSwitching,     // Matched on another mod (SM4M PlayIn 0x23) -> awaiting launcher relaunch
 	};
 
 	// Authoritative unified online match lifecycle phase (replaces scattered end-of-match /
@@ -128,6 +129,7 @@ namespace Smash4Online
 		MatchEndedPendingExit,
 		ReturningToCss,
 		RoomWatching,
+		PlayInSwitching,
 	};
 
 	enum class ExitDisposition : uint8_t
@@ -154,6 +156,7 @@ namespace Smash4Online
 		case MatchLifecyclePhase::MatchEndedPendingExit: return State::InMatchRollback;
 		case MatchLifecyclePhase::ReturningToCss:        return State::ReturningToCss;
 		case MatchLifecyclePhase::RoomWatching:          return State::RoomWatching;
+		case MatchLifecyclePhase::PlayInSwitching:       return State::PlayInSwitching;
 		default:                                         return State::Disabled;
 		}
 	}
@@ -173,6 +176,7 @@ namespace Smash4Online
 		case MatchLifecyclePhase::MatchEndedPendingExit: return "match_ended_pending_exit";
 		case MatchLifecyclePhase::ReturningToCss:        return "returning_to_css";
 		case MatchLifecyclePhase::RoomWatching:          return "room_watching";
+		case MatchLifecyclePhase::PlayInSwitching:       return "play_in_switching";
 		default:                                         return "unknown";
 		}
 	}
@@ -2449,6 +2453,15 @@ namespace Smash4Online
 		// Muted dark transition curtain during launcher join-room.json CSS boot
 		float bootJoinCurtainAlpha = 0.0f;
 		std::string bootJoinCurtainLabel;
+
+		// Multi-mod queueing (search-games.json CSS toggle + SM4M PlayIn 0x23 Switch Curtain)
+		bool cssMultiModAvailable = false;
+		bool cssMultiModOnlyThis = false;
+		std::string cssMultiModSummary;
+		bool playInSwitchCurtainActive = false;
+		std::string playInSwitchModName;
+		std::string playInSwitchOpponentTag;
+		std::string playInSwitchModeLabel;
 
 		// Live CSS Mii Fighter Specials (1111..3333) native card-bound badge & picker state
 		// (hidden for non-Mii / unplaced coin)

@@ -628,6 +628,25 @@ namespace BrawlOnlineCore
 #endif
 	}
 
+	MultiModSearchSummary GetMultiModSearchSummary(SearchMode mode)
+	{
+		FORGLORY_DELEGATE_RET(GetMultiModSearchSummary, mode);
+		(void)mode;
+		return {};
+	}
+
+	bool SetMultiModSearchOnlyThis(bool onlyThis)
+	{
+		FORGLORY_DELEGATE_RET(SetMultiModSearchOnlyThis, onlyThis);
+		(void)onlyThis;
+		return false;
+	}
+
+	void ClearPairedRequeueState()
+	{
+		FORGLORY_DELEGATE_VOID(ClearPairedRequeueState);
+	}
+
 	// ---- Milestone 3: 2-4P Rooms (Online::Rooms - matches docs/design/rooms.md) ----
 	std::optional<std::string> NormalizeRoomCode(const std::string& raw)
 	{
