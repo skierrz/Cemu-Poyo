@@ -293,8 +293,11 @@ namespace ForGloryOnline::CoreBackend
 	void StageSetupRefreshStepTimer();
 	BrawlOnlineCore::StageSetupView StageSetupCurrent();
 
+	inline constexpr uint64_t kRankedGame1LiveSimFrames = 600u;
+
 	void RankedOnSessionStart(const BrawlOnlineCore::MatchHandover& handover);
 	void RankedOnStageSelect();
+	void RankedOnLiveSimFrame(uint64_t simFrame);
 	void RankedOnGameResult(const BrawlOnlineCore::ReportedGameResult& res);
 	void RankedOnPeerGone(bool early);
 	void RankedOnMatchAbort(bool isDesyncAbort, bool isPeerDiscAbort, bool isLocalLrasAbort,

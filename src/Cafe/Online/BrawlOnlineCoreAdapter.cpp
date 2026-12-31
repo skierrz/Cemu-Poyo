@@ -1795,6 +1795,12 @@ namespace BrawlOnlineCore
 #endif
 	}
 
+	void RankedOnLiveSimFrame(uint64_t simFrame)
+	{
+		FORGLORY_DELEGATE_VOID(RankedOnLiveSimFrame, simFrame);
+		(void)simFrame;
+	}
+
 	void RankedOnGameResult(const ReportedGameResult& res)
 	{
 		FORGLORY_DELEGATE_VOID(RankedOnGameResult, res);

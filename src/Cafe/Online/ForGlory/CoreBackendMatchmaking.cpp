@@ -4674,6 +4674,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_offlineOnlyLaunch = false;
 		Detail::g_trainingModpackLaunch = false;
 		Detail::g_initialized = false;
+		Detail::EmitLog("[ForGlory:Shutdown] Clean shutdown complete");
 	}
 
 	bool IsOfflineOnlyLaunch() noexcept
@@ -6033,6 +6034,11 @@ namespace ForGloryOnline::CoreBackend
 		// g_rankedRankInfo intact so pending /v1/ranked/result backoff polls continue cleanly
 		// and CSS renders the settled ELO as soon as it arrives.
 		Detail::g_rankedMatchId.clear();
+		Detail::g_rankedGame1Live = false;
+		Detail::g_rankedGame1LiveAtomic.store(false, std::memory_order_release);
+		Detail::g_rankedGamesCompleted = 0u;
+		Detail::g_rankedStartedAtMs = 0u;
+		Detail::UnlinkActiveRankedSidecarLocked();
 		if (Detail::g_initialized)
 		{
 			if (preserveRoomPort)

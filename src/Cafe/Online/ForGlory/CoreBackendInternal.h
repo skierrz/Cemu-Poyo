@@ -997,6 +997,10 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern uint64_t g_rankedProfileLastFetchMs;
 	extern int g_rankedLocalSlot;
 	extern bool g_rankedEnteredStageSelect;
+	extern bool g_rankedGame1Live;
+	extern std::atomic<bool> g_rankedGame1LiveAtomic;
+	extern uint32_t g_rankedGamesCompleted;
+	extern uint64_t g_rankedStartedAtMs;
 	extern bool g_rankedAbortReported;
 	extern BrawlOnlineCore::RankedRankInfo g_rankedRankInfo;
 
@@ -1177,6 +1181,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 	void ClearPlayInSwitchLocked() noexcept;
 
 	void WriteGameStatusLocked(bool force);
+	void WriteActiveRankedSidecarLocked();
+	void UnlinkActiveRankedSidecarLocked();
 	bool IsLaunchedViaLauncherLocked() noexcept;
 	void PushPendingIpcPopupNoticeLocked(std::string notice);
 	void PollJoinRoomIpcLocked(bool force);

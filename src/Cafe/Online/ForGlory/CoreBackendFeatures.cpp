@@ -64,6 +64,10 @@ namespace ForGloryOnline::CoreBackend
 		uint64_t g_rankedProfileLastFetchMs = 0u;
 		int g_rankedLocalSlot = 0;
 		bool g_rankedEnteredStageSelect = false;
+		bool g_rankedGame1Live = false;
+		std::atomic<bool> g_rankedGame1LiveAtomic{ false };
+		uint32_t g_rankedGamesCompleted = 0u;
+		uint64_t g_rankedStartedAtMs = 0u;
 		bool g_rankedAbortReported = false;
 		BrawlOnlineCore::RankedRankInfo g_rankedRankInfo{};
 		std::atomic<bool> g_rankedDelayedPollCancelPending{ false };
@@ -1022,6 +1026,7 @@ namespace ForGloryOnline::CoreBackend
 							stillCurrent = true;
 							g_rankedSetOver = true;
 							g_rankedAbortReported = true;
+							UnlinkActiveRankedSidecarLocked();
 							if (status == "COMPLETE" || status == "SETTLED")
 								g_rankedEndNotice = "Ranked set complete";
 							else if (status == "ABANDONED")
@@ -1428,6 +1433,7 @@ namespace ForGloryOnline::CoreBackend
 			if (baseUrl.empty())
 				return false;
 			g_rankedAbortReported = true;
+			UnlinkActiveRankedSidecarLocked();
 			picojson::object o;
 			if (!g_userIdentity.uid_str.empty())
 				o["uid"] = picojson::value(g_userIdentity.uid_str);
@@ -1772,9 +1778,14 @@ namespace ForGloryOnline::CoreBackend
 			g_rankedResultBackoffOverrideMs.clear();
 			g_rankedLocalSlot = 0;
 			g_rankedEnteredStageSelect = false;
+			g_rankedGame1Live = false;
+			g_rankedGame1LiveAtomic.store(false, std::memory_order_release);
+			g_rankedGamesCompleted = 0u;
+			g_rankedStartedAtMs = 0u;
 			g_rankedAbortReported = false;
 			g_rankedRankInfo = {};
 			g_rankedLocalBo3.Reset();
+			UnlinkActiveRankedSidecarLocked();
 			g_officialRulesetsFetchInFlight = false;
 		}
 	} // namespace Detail
@@ -2318,12 +2329,19 @@ namespace ForGloryOnline::CoreBackend
 			// Clear stale ELO delta from any prior set while preserving the last known rating.
 			Detail::g_rankedRankInfo.hasChange = false;
 			Detail::g_rankedRankInfo.change = 0.0f;
+			Detail::ParseUserJsonFileLocked(false);
 			Detail::g_rankedLocalSlot = std::clamp(handover.localSlot, 0, 7);
 			Detail::g_rankedEnteredStageSelect = false;
+			Detail::g_rankedGame1Live = false;
+			Detail::g_rankedGame1LiveAtomic.store(false, std::memory_order_release);
+			Detail::g_rankedGamesCompleted = 0u;
+			Detail::g_rankedStartedAtMs = Detail::UnixNowMs();
 			Detail::g_rankedAbortReported = false;
 			Detail::g_rankedSetOver = false;
 			Detail::g_rankedEndNotice.clear();
 			Detail::g_rankedLocalBo3.Reset();
+			Detail::WriteActiveRankedSidecarLocked();
+			Detail::WriteGameStatusLocked(true);
 		}
 		Detail::CancelDelayedRankedResultPolls(0u);
 	}
@@ -2331,7 +2349,30 @@ namespace ForGloryOnline::CoreBackend
 	void RankedOnStageSelect()
 	{
 		std::lock_guard lk(Detail::g_mtx);
+		const bool changed = !Detail::g_rankedEnteredStageSelect;
 		Detail::g_rankedEnteredStageSelect = true;
+		if (changed && Detail::HasActiveUnfinishedRankedSetLocked())
+		{
+			Detail::WriteActiveRankedSidecarLocked();
+			Detail::WriteGameStatusLocked(true);
+		}
+	}
+
+	void RankedOnLiveSimFrame(uint64_t simFrame)
+	{
+		if (simFrame < kRankedGame1LiveSimFrames ||
+		    Detail::g_rankedGame1LiveAtomic.load(std::memory_order_acquire))
+		{
+			return;
+		}
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::HasActiveUnfinishedRankedSetLocked() || Detail::g_rankedGame1Live)
+			return;
+		Detail::g_rankedGame1Live = true;
+		Detail::g_rankedEnteredStageSelect = true;
+		Detail::g_rankedGame1LiveAtomic.store(true, std::memory_order_release);
+		Detail::WriteActiveRankedSidecarLocked();
+		Detail::WriteGameStatusLocked(true);
 	}
 
 	void RankedOnGameResult(const BrawlOnlineCore::ReportedGameResult& res)
@@ -2380,17 +2421,31 @@ namespace ForGloryOnline::CoreBackend
 			}
 			if (res.end == 0u && bo3WinnerSide < 2u && !matchId.empty())
 			{
-				if (Detail::g_rankedLocalBo3.RecordNormalWinAndCheckDecided(std::max<uint32_t>(1u, res.game), bo3WinnerSide))
+				const bool decided = Detail::g_rankedLocalBo3.RecordNormalWinAndCheckDecided(
+					std::max<uint32_t>(1u, res.game), bo3WinnerSide);
+				Detail::g_rankedGamesCompleted =
+					static_cast<uint32_t>(Detail::g_rankedLocalBo3.wins[0] + Detail::g_rankedLocalBo3.wins[1]);
+				Detail::g_rankedGame1Live = true;
+				Detail::g_rankedEnteredStageSelect = true;
+				Detail::g_rankedGame1LiveAtomic.store(true, std::memory_order_release);
+				if (decided)
 				{
 					Detail::g_rankedSetOver = true;
 					Detail::g_lastPendingRankedMatchId = matchId;
 					locallyDecidedNow = true;
+					Detail::UnlinkActiveRankedSidecarLocked();
 				}
+				else
+				{
+					Detail::WriteActiveRankedSidecarLocked();
+				}
+				Detail::WriteGameStatusLocked(true);
 			}
 			else if ((res.end == 3u || (res.end == 1u && res.quitter == static_cast<uint8_t>(localSlot))) && !matchId.empty())
 			{
 				Detail::g_rankedAbortReported = true;
 				Detail::g_lastPendingRankedMatchId = matchId;
+				Detail::UnlinkActiveRankedSidecarLocked();
 			}
 		}
 		Detail::FlushPendingRankedPollCancelUnlocked();
@@ -2503,6 +2558,7 @@ namespace ForGloryOnline::CoreBackend
 				Detail::g_rankedSetOver = true;
 				Detail::g_rankedAbortReported = true;
 				Detail::g_lastPendingRankedMatchId = matchId;
+				Detail::UnlinkActiveRankedSidecarLocked();
 			}
 			postHeaders = Detail::BuildRankedHeadersLocked(true);
 			getHeaders = Detail::BuildRankedHeadersLocked(false);
@@ -2580,6 +2636,7 @@ namespace ForGloryOnline::CoreBackend
 			Detail::g_rankedEnteredStageSelect = true;
 			if (!Detail::g_rankedMatchId.empty())
 				Detail::g_lastPendingRankedMatchId = Detail::g_rankedMatchId;
+			Detail::UnlinkActiveRankedSidecarLocked();
 		}
 		BrawlOnlineCore::ReportedGameResult rep{};
 		rep.end = 1u;
@@ -2617,6 +2674,7 @@ namespace ForGloryOnline::CoreBackend
 				Detail::g_rankedSetOver = true;
 				if (Detail::g_lastPendingRankedMatchId == matchId)
 					Detail::g_lastPendingRankedMatchId.clear();
+				Detail::UnlinkActiveRankedSidecarLocked();
 			}
 		}
 		Detail::FlushPendingRankedPollCancelUnlocked();
@@ -2724,9 +2782,14 @@ namespace ForGloryOnline::CoreBackend
 			Detail::g_rankedProfileRefreshInFlightGen = 0u;
 			Detail::g_rankedProfileLastFetchMs = 0u;
 			Detail::g_rankedEnteredStageSelect = false;
+			Detail::g_rankedGame1Live = false;
+			Detail::g_rankedGame1LiveAtomic.store(false, std::memory_order_release);
+			Detail::g_rankedGamesCompleted = 0u;
+			Detail::g_rankedStartedAtMs = 0u;
 			Detail::g_rankedAbortReported = false;
 			Detail::g_rankedRankInfo.hasChange = false;
 			Detail::g_rankedRankInfo.change = 0.0f;
+			Detail::UnlinkActiveRankedSidecarLocked();
 		}
 		Detail::CancelDelayedRankedResultPolls(0u);
 	}
