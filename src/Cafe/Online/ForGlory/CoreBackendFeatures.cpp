@@ -3887,6 +3887,12 @@ namespace ForGloryOnline::CoreBackend
 			else
 				o[key] = picojson::value();
 		};
+		auto putOptU64 = [&](const char* key, const std::optional<uint64_t>& val, uint64_t maxVal) {
+			if (val.has_value())
+				o[key] = picojson::value(static_cast<double>(std::min<uint64_t>(*val, maxVal)));
+			else
+				o[key] = picojson::value();
+		};
 		auto putOptFrameMs = [&](const char* key, const std::optional<double>& val) {
 			if (val.has_value() && std::isfinite(*val))
 			{
@@ -3909,6 +3915,13 @@ namespace ForGloryOnline::CoreBackend
 		putOptFrameMs("frame_max_ms", payload.frameMaxMs);
 		putOptU32("hitches_20ms", payload.hitches20ms, 10000000u);
 		putOptU32("hitches_33ms", payload.hitches33ms, 10000000u);
+		putOptU64("live_sim_frames", payload.liveSimFrames, 10000000ull);
+		putOptU64("live_swaps_presented", payload.liveSwapsPresented, 10000000ull);
+		putOptU64("live_swaps_aborted", payload.liveSwapsAborted, 10000000ull);
+		putOptU64("present_hold_neg_elapsed", payload.presentHoldNegElapsed, 10000000ull);
+		putOptFrameMs("present_p50_ms", payload.presentP50Ms);
+		putOptFrameMs("present_p95_ms", payload.presentP95Ms);
+		putOptFrameMs("present_p99_ms", payload.presentP99Ms);
 		if (payload.shaderSyncStallsInMatch.has_value())
 		{
 			uint64_t inMatch = std::min<uint64_t>(*payload.shaderSyncStallsInMatch, 1000000000u);

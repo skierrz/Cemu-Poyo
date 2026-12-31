@@ -27,6 +27,15 @@ namespace Rollback
 		uint32_t hitches20ms = 0u;
 		uint32_t hitches33ms = 0u;
 
+		uint64_t liveSimFrames = 0ull;
+		uint64_t liveSwapsPresented = 0ull;
+		uint64_t liveSwapsAborted = 0ull;
+		uint64_t presentHoldNegElapsed = 0ull;
+		uint32_t presentIntervalSamples = 0u;
+		double presentP50Ms = 0.0;
+		double presentP95Ms = 0.0;
+		double presentP99Ms = 0.0;
+
 		bool core2Enabled = false;
 	};
 
