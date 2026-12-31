@@ -7,6 +7,9 @@
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "Cafe/OS/libs/nsyshid/MappedControllerToGc.h"
 #include "Cafe/Online/OnlinePlugin.h"
+#include "Cafe/Online/Smash4/Smash4Online.h"
+static_assert(static_cast<uint8_t>(Smash4Online::SelfTestPadMode::MappedKpad) == Rollback::kSelfTestPadModeMappedKpad,
+              "SelfTestPadMode::MappedKpad must match Rollback::kSelfTestPadModeMappedKpad");
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -219,6 +222,19 @@ void padscoreExport_WPADProbe(PPCInterpreter_t* hCPU)
 
 		osLib_returnFromFunction(hCPU, WPAD_ERR_NONE);
 	}
+	else if (Rollback::ShouldExposeSelfTestMappedKpadChannel(
+	             static_cast<uint8_t>(Smash4Online::GetCachedSelfTestPadConfig().mode),
+	             static_cast<int32_t>(channel),
+	             /*isVirtualRollbackPro=*/false,
+	             /*suppressLiveHost=*/false,
+	             /*hasVctrlKpad=*/false,
+	             /*hasHostController=*/false)) [[unlikely]]
+	{
+		if (type)
+			*type = kWAPDevURCC;
+
+		osLib_returnFromFunction(hCPU, WPAD_ERR_NONE);
+	}
 	else
 	{
 		if(type)
@@ -279,9 +295,17 @@ void padscoreExport_WPADGetInfoAsync(PPCInterpreter_t* hCPU)
 			isVirtual,
 			netMatchLaunchOrActive,
 			Rollback::IsReplayPlaybackActive() || Rollback::IsSpectatePlaybackActive());
+		const bool hasHostCtrl = (InputManager::instance().get_wpad_controller(channel) != nullptr);
+		const bool selfTestMappedKpad = Rollback::ShouldExposeSelfTestMappedKpadChannel(
+			static_cast<uint8_t>(Smash4Online::GetCachedSelfTestPadConfig().mode),
+			static_cast<int32_t>(channel),
+			isVirtual,
+			suppressLiveHost,
+			vctrlConnected,
+			hasHostCtrl);
 		const bool hostOrGuestConnected = suppressLiveHost
 			? g_guestChannelState[channel].connected
-			: (InputManager::instance().get_wpad_controller(channel) != nullptr);
+			: (hasHostCtrl || selfTestMappedKpad);
 		if (isVirtual || vctrlConnected || hostOrGuestConnected)
 		{
 			wpadInfo->dpd = FALSE;
@@ -411,9 +435,17 @@ void padscoreExport_WPADGetInfo(PPCInterpreter_t* hCPU)
 			isVirtual,
 			netMatchLaunchOrActive,
 			Rollback::IsReplayPlaybackActive() || Rollback::IsSpectatePlaybackActive());
+		const bool hasHostCtrl = (InputManager::instance().get_wpad_controller(channel) != nullptr);
+		const bool selfTestMappedKpad = Rollback::ShouldExposeSelfTestMappedKpadChannel(
+			static_cast<uint8_t>(Smash4Online::GetCachedSelfTestPadConfig().mode),
+			static_cast<int32_t>(channel),
+			isVirtual,
+			suppressLiveHost,
+			vctrlConnected,
+			hasHostCtrl);
 		const bool hostOrGuestConnected = suppressLiveHost
 			? g_guestChannelState[channel].connected
-			: (InputManager::instance().get_wpad_controller(channel) != nullptr);
+			: (hasHostCtrl || selfTestMappedKpad);
 		if (isVirtual || vctrlConnected || hostOrGuestConnected)
 		{
 			wpadInfo->dpd = FALSE;
@@ -941,6 +973,39 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 	const auto controller = InputManager::instance().get_wpad_controller(channel);
 	if (!controller)
 	{
+		if (Rollback::ShouldExposeSelfTestMappedKpadChannel(
+		        static_cast<uint8_t>(Smash4Online::GetCachedSelfTestPadConfig().mode),
+		        static_cast<int32_t>(channel),
+		        isVirtual,
+		        /*suppressLiveHost=*/false,
+		        /*hasVctrlKpad=*/false,
+		        /*hasHostController=*/false)) [[unlikely]]
+		{
+			uint64 currentTime = coreinit::OSGetTime();
+			uint64 timeDif = currentTime - g_kpadLastRead[channel];
+			if (length == 0 || timeDif < coreinit::EspressoTime::ConvertNsToTimerTicks(1000000))
+			{
+				if (errResult)
+					*errResult = KPAD_ERROR::NO_SAMPLE_DATA;
+				return 0;
+			}
+			g_kpadLastRead[channel] = currentTime;
+			const bool neutralizePreFrame0 = Rollback::ShouldNeutralizeLiveKpadPreFrameZero(
+				Rollback::IsSessionRunning(),
+				Rollback::IsNetConnected(),
+				OnlinePlugin::IsGameplayRollbackEligible(),
+				Rollback::IsGCMode(),
+				isVirtual,
+				hasRbInput,
+				netMatchLaunchOrActive);
+			FillKpadStatusFromVirtualPad(
+				channel, kWAPDevURCC, Rollback::PadInput{},
+				/*applyOnlineFilter=*/!neutralizePreFrame0,
+				samplingBufs);
+			if (errResult)
+				*errResult = KPAD_ERROR::NONE;
+			return 1;
+		}
 		if (errResult)
 			*errResult = KPAD_ERROR::NO_CONTROLLER;
 
@@ -1327,6 +1392,13 @@ namespace padscore
 				isReplayOrSpectate);
 			const auto controller = suppressLiveHost ? nullptr : instance.get_wpad_controller(i);
 			channelControllers[i] = controller;
+			const bool selfTestMappedKpad = Rollback::ShouldExposeSelfTestMappedKpadChannel(
+				static_cast<uint8_t>(Smash4Online::GetCachedSelfTestPadConfig().mode),
+				i,
+				isVirtual,
+				suppressLiveHost,
+				hasVctrlKpad,
+				controller != nullptr);
 
 			Rollback::PadscoreChannelSyncInput in{};
 			in.hasConnectCallback = static_cast<bool>(g_padscore.controller_data[i].connectCallback);
@@ -1338,8 +1410,10 @@ namespace padscore
 			in.vctrlDevType = vDevType;
 			in.vctrlSeqChanged = hasVctrlKpad && (g_vctrlKpadConnectSeq[i] != vSeq || g_vctrlKpadWasConnected[i] != vConn);
 			in.suppressLiveHost = suppressLiveHost;
-			in.hasHostController = (controller != nullptr);
-			in.hostDevType = controller ? static_cast<uint8_t>(controller->get_device_type()) : static_cast<uint8_t>(kWAPDevNotFound);
+			in.hasHostController = (controller != nullptr) || selfTestMappedKpad;
+			in.hostDevType = controller
+				? static_cast<uint8_t>(controller->get_device_type())
+				: (selfTestMappedKpad ? static_cast<uint8_t>(kWAPDevURCC) : static_cast<uint8_t>(kWAPDevNotFound));
 			in.hostForceReconnect = controller &&
 			                        (controller->m_status == WPADController::ConnectCallbackStatus::ReportDisconnect ||
 			                         controller->was_home_button_down());

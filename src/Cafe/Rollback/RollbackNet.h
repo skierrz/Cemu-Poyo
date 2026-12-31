@@ -435,6 +435,7 @@ namespace Rollback
 		std::atomic<uint64_t> m_lastSimFrame{ 0 };
 		std::atomic<bool> m_directStartRequested{ true };
 		std::atomic<bool> m_stopRequested{ false };
+		mutable std::atomic<bool> m_gekkoSummaryLogged{ false };
 		bool m_roomMode = false;
 		bool m_subframeEnabled = true;
 		bool m_gcMode = false;

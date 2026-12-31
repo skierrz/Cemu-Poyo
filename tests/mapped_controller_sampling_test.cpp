@@ -1837,6 +1837,37 @@ namespace
 			CHECK(std::fabs(axIn.x - 0.50f) < 0.01f && std::fabs(axIn.y - 0.40f) < 0.01f);
 		}
 	}
+
+	void TestSelfTestMappedKpadPadscoreAndCssSlotParity()
+	{
+		// Verify ShouldExposeSelfTestMappedKpadChannel drives padscore connect+ext cleanly on
+		// KPAD channel 0 when FORGLORY_SELFTEST_PAD=mapped_kpad boots without physical profiles,
+		// and remains strictly inert for Off (0), GcPort (1), non-zero channels, and in-match
+		// live-host suppression.
+		Rollback::PadscoreGuestChannelState guest{};
+		Rollback::PadscoreChannelSyncInput in{};
+		in.hasConnectCallback = true;
+		in.hasExtensionCallback = true;
+		const bool exposed = Rollback::ShouldExposeSelfTestMappedKpadChannel(
+			Rollback::kSelfTestPadModeMappedKpad, 0, false, false, false, false);
+		CHECK(exposed);
+		in.hasHostController = exposed;
+		in.hostDevType = Rollback::kPadscoreWpadDevUrcc;
+		(void)Rollback::ResolvePadscoreChannelConnectStep(in, guest);
+		in.disconnectCalled = true;
+		(void)Rollback::ResolvePadscoreChannelConnectStep(in, guest);
+		(void)Rollback::ResolvePadscoreChannelExtStep(in, guest);
+		CHECK(guest.connected && guest.extReported && guest.devType == Rollback::kPadscoreWpadDevUrcc);
+
+		// Normal players (Off=0) and gc_port1 (1) never expose phantom KPAD ch 0.
+		CHECK(!Rollback::ShouldExposeSelfTestMappedKpadChannel(0u, 0, false, false, false, false));
+		CHECK(!Rollback::ShouldExposeSelfTestMappedKpadChannel(1u, 0, false, false, false, false));
+		// In-match suppression and virtual/host KPAD controllers cleanly take precedence.
+		CHECK(!Rollback::ShouldExposeSelfTestMappedKpadChannel(Rollback::kSelfTestPadModeMappedKpad, 0, false, true, false, false));
+		CHECK(!Rollback::ShouldExposeSelfTestMappedKpadChannel(Rollback::kSelfTestPadModeMappedKpad, 0, false, false, true, false));
+		CHECK(!Rollback::ShouldExposeSelfTestMappedKpadChannel(Rollback::kSelfTestPadModeMappedKpad, 0, false, false, false, true));
+		CHECK(!Rollback::ShouldExposeSelfTestMappedKpadChannel(Rollback::kSelfTestPadModeMappedKpad, 1, false, false, false, false));
+	}
 } // namespace
 
 int main()
@@ -1863,6 +1894,7 @@ int main()
 	TestVpadTouchSuppressedWhenImguiCapturesMouse316();
 	TestReplayAndSpectateRollbackIsolationAndMasks341_342();
 	TestIndependent1DTriggerDeadzoneAndProDiagonalParity();
+	TestSelfTestMappedKpadPadscoreAndCssSlotParity();
 
 	if (g_failures != 0)
 	{

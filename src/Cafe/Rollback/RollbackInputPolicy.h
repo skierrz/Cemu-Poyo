@@ -955,6 +955,42 @@ namespace Rollback
 		return act;
 	}
 
+	// Pure decision predicate for flushing [RollbackNet] / [RollbackPerf] / [InputSuggest] /
+	// [SubframeAudit] match summaries during disengage or graceful shutdown (OnTitleStopped /
+	// ShutdownAll). Returns true strictly when a live match simulated >= 1 frame (or the
+	// transport is connected) and the summary has not already been logged for this match.
+	inline constexpr bool ShouldFlushRollbackSummaryOnTeardown(
+		bool isNetConnected,
+		uint64_t framesSimulated,
+		bool alreadyLoggedForMatch) noexcept
+	{
+		return !alreadyLoggedForMatch && (isNetConnected || framesSimulated > 0ull);
+	}
+
+	// Self-test pad mode code matching Smash4Online::SelfTestPadMode::MappedKpad (2).
+	inline constexpr uint8_t kSelfTestPadModeMappedKpad = 2u;
+
+	// Returns true when padscore should expose a connected virtual Wii U Pro Controller (URCC)
+	// on KPAD channel 0 for opt-in FORGLORY_SELFTEST_PAD=mapped_kpad E2E runs (matching
+	// gc_port1 virtual HPAD presence in GameCubeAdapter.cpp). Strictly false (inert) unless
+	// selfTestPadMode == MappedKpad, channel == 0, and no rollback Pro channel, live-host
+	// suppression, VirtualControllerHub KPAD slot, or host WPADController is active.
+	inline constexpr bool ShouldExposeSelfTestMappedKpadChannel(
+		uint8_t selfTestPadMode,
+		int32_t channel,
+		bool isVirtualRollbackPro,
+		bool suppressLiveHost,
+		bool hasVctrlKpad,
+		bool hasHostController) noexcept
+	{
+		return selfTestPadMode == kSelfTestPadModeMappedKpad &&
+		       channel == 0 &&
+		       !isVirtualRollbackPro &&
+		       !suppressLiveHost &&
+		       !hasVctrlKpad &&
+		       !hasHostController;
+	}
+
 	inline constexpr PadscoreChannelExtAction ResolvePadscoreChannelExtStep(
 		const PadscoreChannelSyncInput& in,
 		PadscoreGuestChannelState& guest) noexcept

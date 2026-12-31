@@ -2398,6 +2398,101 @@ namespace
 
 		std::printf("[OK] TestSubframeGcAndMappedSelfTestInjectorAndTapAuditor\n");
 	}
+
+	void TestGateB_ShutdownSummaryFlushAndSelfTestMappedKpad()
+	{
+		// 1. ShouldFlushRollbackSummaryOnTeardown truth table (Root Cause #1: mid-match shutdown flush).
+		W1_CHECK(!Rollback::ShouldFlushRollbackSummaryOnTeardown(false, 0ull, false));
+		W1_CHECK(Rollback::ShouldFlushRollbackSummaryOnTeardown(true, 0ull, false));
+		W1_CHECK(Rollback::ShouldFlushRollbackSummaryOnTeardown(false, 1ull, false));
+		W1_CHECK(Rollback::ShouldFlushRollbackSummaryOnTeardown(true, 416ull, false));
+		W1_CHECK(!Rollback::ShouldFlushRollbackSummaryOnTeardown(true, 416ull, true));
+		W1_CHECK(!Rollback::ShouldFlushRollbackSummaryOnTeardown(false, 416ull, true));
+
+		// 2. Live WiiuNetAdapter RequestStop() during active match (simulating ShutdownAll /
+		//    OnTitleStopped mid-match while activeOnline=1): MUST keep IsSessionReady()==true
+		//    and preserve framesSimulated/PerfSnapshot so LogSummary() emits [RollbackNet],
+		//    [RollbackPerf], [InputSuggest], and [SubframeAudit] cleanly before Shutdown().
+		{
+			Rollback::WiiuNetAdapter p0;
+			Rollback::WiiuNetAdapter p1;
+			W1_CHECK(OpenAndHandshakePair(p0, p1, /*localDelay=*/2, /*enableEarlyInputs=*/true));
+			std::vector<Rollback::WiiuNetAdvanceOp> ops0;
+			std::vector<Rollback::WiiuNetAdvanceOp> ops1;
+			auto noLoad = [](int32_t) -> bool { return true; };
+			const auto in0 = MakeGcPadInput(GameCube::BTN_A);
+			const auto in1 = MakeGcPadInput(GameCube::BTN_B);
+			for (int step = 0; step < 30; ++step)
+			{
+				const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+				p0.PollNetwork(nowUs, false);
+				p1.PollNetwork(nowUs, false);
+				ops0.clear();
+				ops1.clear();
+				(void)p0.StepSession(in0, nowUs, noLoad, ops0, false);
+				(void)p1.StepSession(in1, nowUs, noLoad, ops1, false);
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			W1_CHECK(p1.IsSessionReady());
+			W1_CHECK(p1.AdapterStats().framesSimulated > 0u);
+
+			// RequestStop() (as called by PrepareShutdownBeforeTitleStop / ShutdownAll) MUST NOT
+			// clear IsSessionReady() before LogSummary() captures final telemetry.
+			p1.RequestStop();
+			W1_CHECK(p1.IsSessionReady());
+			W1_CHECK(Rollback::ShouldFlushRollbackSummaryOnTeardown(
+				p1.IsConnected(), p1.AdapterStats().framesSimulated, /*alreadyLoggedForMatch=*/false));
+			const auto perfLine = Rollback::FormatRollbackPerfLine(1, p1.PerfSnapshot());
+			W1_CHECK(perfLine.find("[RollbackPerf] P1") != std::string::npos);
+
+			p0.Shutdown();
+			p1.Shutdown();
+		}
+
+		// 3. ShouldExposeSelfTestMappedKpadChannel + padscore state-machine integration
+		//    (Root Cause #2: FORGLORY_SELFTEST_PAD=mapped_kpad MUST connect virtual URCC on KPAD ch 0).
+		{
+			// Strictly inert for Off (0) and GcPort (1), and for non-zero KPAD channels.
+			W1_CHECK(!Rollback::ShouldExposeSelfTestMappedKpadChannel(0u, 0, false, false, false, false));
+			W1_CHECK(!Rollback::ShouldExposeSelfTestMappedKpadChannel(1u, 0, false, false, false, false));
+			W1_CHECK(!Rollback::ShouldExposeSelfTestMappedKpadChannel(2u, 1, false, false, false, false));
+			W1_CHECK(!Rollback::ShouldExposeSelfTestMappedKpadChannel(2u, 6, false, false, false, false));
+			// Yields cleanly to higher-priority rollback Pro, live-host suppression, vctrl KPAD, or host WPAD.
+			W1_CHECK(!Rollback::ShouldExposeSelfTestMappedKpadChannel(2u, 0, true, false, false, false));
+			W1_CHECK(!Rollback::ShouldExposeSelfTestMappedKpadChannel(2u, 0, false, true, false, false));
+			W1_CHECK(!Rollback::ShouldExposeSelfTestMappedKpadChannel(2u, 0, false, false, true, false));
+			W1_CHECK(!Rollback::ShouldExposeSelfTestMappedKpadChannel(2u, 0, false, false, false, true));
+			// Armed strictly for MappedKpad (2) on channel 0 when idle/unconfigured.
+			W1_CHECK(Rollback::ShouldExposeSelfTestMappedKpadChannel(2u, 0, false, false, false, false));
+
+			// Drive ResolvePadscoreChannelConnectStep + ExtStep across 2 ticks: proves guest KPAD ch 0
+			// connects as URCC (Wii U Pro) with extension reported (making IsGuestWpadChannelConnected(0)==true).
+			Rollback::PadscoreGuestChannelState guest{};
+			Rollback::PadscoreChannelSyncInput in{};
+			in.hasConnectCallback = true;
+			in.hasExtensionCallback = true;
+			in.disconnectCalled = false;
+			const bool exposed = Rollback::ShouldExposeSelfTestMappedKpadChannel(
+				Rollback::kSelfTestPadModeMappedKpad, 0, false, false, false, false);
+			in.hasHostController = exposed;
+			in.hostDevType = exposed ? Rollback::kPadscoreWpadDevUrcc : Rollback::kPadscoreWpadDevNotFound;
+
+			const auto act1 = Rollback::ResolvePadscoreChannelConnectStep(in, guest);
+			W1_CHECK(act1.setDisconnectCalled && act1.fireConnectCallback && act1.connectErr == Rollback::kPadscoreWpadErrNoController);
+			W1_CHECK(!guest.connected);
+			in.disconnectCalled = true;
+
+			const auto act2 = Rollback::ResolvePadscoreChannelConnectStep(in, guest);
+			W1_CHECK(act2.fireConnectCallback && act2.connectErr == Rollback::kPadscoreWpadErrNone);
+			W1_CHECK(guest.connected && guest.devType == Rollback::kPadscoreWpadDevUrcc);
+
+			const auto ext2 = Rollback::ResolvePadscoreChannelExtStep(in, guest);
+			W1_CHECK(ext2.fireExtensionCallback && ext2.extensionDevType == Rollback::kPadscoreWpadDevUrcc);
+			W1_CHECK(guest.extReported);
+		}
+
+		std::printf("[OK] TestGateB_ShutdownSummaryFlushAndSelfTestMappedKpad\n");
+	}
 } // namespace
 
 int main()
@@ -2417,6 +2512,7 @@ int main()
 	TestW2_4_OfflineDelayIpcAndZeroInterference();
 	TestW3_1_LiveDelayAndPiggybackHoldRxParity();
 	TestSubframeGcAndMappedSelfTestInjectorAndTapAuditor();
+	TestGateB_ShutdownSummaryFlushAndSelfTestMappedKpad();
 
 	if (g_failures > 0)
 	{

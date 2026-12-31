@@ -1450,6 +1450,7 @@ namespace Rollback
 	{
 		StopSubframeSelfTestFeeder();
 		m_mappedSampler.Stop();
+		m_gekkoSummaryLogged.store(false, std::memory_order_release);
 		if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
 		{
 			nsyshid::GameCubeAdapterDevice::SetNetReportHook(nullptr);
@@ -1921,6 +1922,7 @@ namespace Rollback
 	{
 		StopSubframeSelfTestFeeder();
 		m_mappedSampler.Stop();
+		m_gekkoSummaryLogged.store(false, std::memory_order_release);
 		nsyshid::GameCubeAdapterDevice::FlushSubframeRings();
 		nsyshid::GameCubeAdapterDevice::ResetPadMonotonicHistory();
 		if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
@@ -2767,6 +2769,8 @@ namespace Rollback
 			tr->LogSummary();
 			return;
 		}
+		if (m_gekkoSummaryLogged.exchange(true, std::memory_order_acq_rel))
+			return;
 		double avgPing = 0.0;
 		int pingCount = 0;
 		GekkoSuggestionStats ss{};

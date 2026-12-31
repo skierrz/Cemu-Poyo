@@ -2525,6 +2525,14 @@ namespace Rollback
 		g_spectatePacingTimer.ResetCancel();
 	}
 
+	static void FlushActiveNetSummaryIfNeeded() noexcept
+	{
+		const bool isConn = g_net.IsConnected();
+		const uint64_t framesSim = g_net.Stats().framesSimulated;
+		if (ShouldFlushRollbackSummaryOnTeardown(isConn, framesSim, /*alreadyLoggedForMatch=*/false))
+			g_net.LogSummary();
+	}
+
 	void OnTitleStopped() noexcept
 	{
 		// Safe teardown strictly AFTER OSSchedulerEnd() and Latte_Stop() (zero live guest
@@ -2536,6 +2544,7 @@ namespace Rollback
 		g_replayCtrlCv.notify_all();
 		ResetReplayHostAudioMute();
 		g_replayKeyframes.Shutdown();
+		FlushActiveNetSummaryIfNeeded();
 		(void)g_net.SendDisconnectBurstOnly();
 		g_net.SetPostMatchStallTimeoutMs(0u);
 		g_net.CancelPreMatchAsync();
@@ -2573,6 +2582,10 @@ namespace Rollback
 	void ShutdownAll()
 	{
 		CancelBoundaryWaits();
+		g_net.RequestStop();
+		// Flush active match summaries ONCE before OnlinePlugin::Shutdown() detaches the
+		// active transport adapter (Rollback::SetTransportAdapter(nullptr)).
+		FlushActiveNetSummaryIfNeeded();
 		OnlinePlugin::Shutdown();
 		OnTitleStopped();
 		g_baseRam.Clear();
@@ -3104,8 +3117,7 @@ namespace Rollback
 		VulkanShaderObs::SetInMatchCombatWindow(false);
 		(void)SnapshotAndResetMatchPerfTelemetry();
 		OnlinePlugin::OnRollbackMatchEnd();
-		if (g_net.IsConnected() || g_net.Stats().framesSimulated > 0)
-			g_net.LogSummary();
+		FlushActiveNetSummaryIfNeeded();
 		g_net.StopSession(preserveTransport);
 		ResetNonGcPadMonotonicHistory();
 		SetCurrentFrameDueNs(0LL);

@@ -377,15 +377,43 @@ namespace
 
 		const std::string stoppedBody = SliceFunctionBody(rollbackCode, "void OnTitleStopped()");
 		WMC_CHECK(!stoppedBody.empty());
+		const size_t posFlushStopped = stoppedBody.find("FlushActiveNetSummaryIfNeeded()");
 		const size_t posBurst = stoppedBody.find("g_net.SendDisconnectBurstOnly()");
 		const size_t posCancelAsync = stoppedBody.find("g_net.CancelPreMatchAsync()");
 		const size_t posCowShut = stoppedBody.find("g_cow.Shutdown()");
+		WMC_CHECK(posFlushStopped != std::string::npos);
 		WMC_CHECK(posBurst != std::string::npos);
 		WMC_CHECK(posCancelAsync != std::string::npos);
 		WMC_CHECK(posCowShut != std::string::npos);
-		WMC_CHECK(posBurst < posCancelAsync && posCancelAsync < posCowShut);
+		WMC_CHECK(posFlushStopped < posBurst && posBurst < posCancelAsync && posCancelAsync < posCowShut);
 		WMC_CHECK(stoppedBody.find("PPCTimer_syncFromVirtualCycles") != std::string::npos);
 		WMC_CHECK(stoppedBody.find("Rollback_WaitGpuIdle") == std::string::npos);
+
+		// Gate B Root Cause #1: ShutdownAll() (invoked directly by harness `quit` RPC and main.cpp)
+		// MUST flush live rollback match summaries BEFORE OnlinePlugin::Shutdown() detaches the
+		// active transport adapter (SetTransportAdapter(nullptr)).
+		const std::string shutAllBody = SliceFunctionBody(rollbackCode, "void ShutdownAll()");
+		WMC_CHECK(!shutAllBody.empty());
+		const size_t posFlushShutAll = shutAllBody.find("FlushActiveNetSummaryIfNeeded()");
+		const size_t posPluginShut = shutAllBody.find("OnlinePlugin::Shutdown()");
+		const size_t posOnStoppedShut = shutAllBody.find("OnTitleStopped()");
+		WMC_CHECK(posFlushShutAll != std::string::npos);
+		WMC_CHECK(posPluginShut != std::string::npos);
+		WMC_CHECK(posOnStoppedShut != std::string::npos);
+		WMC_CHECK(posFlushShutAll < posPluginShut && posPluginShut < posOnStoppedShut);
+
+		// Gate B Root Cause #2: padscore.cpp MUST expose connected virtual URCC KPAD channel 0
+		// across WPADProbe, WPADGetInfoAsync, _KPADRead, and TickFunction when opt-in
+		// FORGLORY_SELFTEST_PAD=mapped_kpad is active (parity with gc_port1 in GameCubeAdapter.cpp).
+		const std::string padscoreCode = StripComments(ReadWholeFile(root / "src/Cafe/OS/libs/padscore/padscore.cpp"));
+		const std::string probeBody = SliceFunctionBody(padscoreCode, "void padscoreExport_WPADProbe(");
+		const std::string infoBody = SliceFunctionBody(padscoreCode, "void padscoreExport_WPADGetInfoAsync(");
+		const std::string kpadReadBody = SliceFunctionBody(padscoreCode, "sint32 _KPADRead(");
+		const std::string tickBody = SliceFunctionBody(padscoreCode, "void TickFunction(");
+		WMC_CHECK(probeBody.find("ShouldExposeSelfTestMappedKpadChannel") != std::string::npos);
+		WMC_CHECK(infoBody.find("ShouldExposeSelfTestMappedKpadChannel") != std::string::npos);
+		WMC_CHECK(kpadReadBody.find("ShouldExposeSelfTestMappedKpadChannel") != std::string::npos);
+		WMC_CHECK(tickBody.find("ShouldExposeSelfTestMappedKpadChannel") != std::string::npos);
 
 		const std::string cafeCode = StripComments(ReadWholeFile(root / "src/Cafe/CafeSystem.cpp"));
 		const std::string shutTitleBody = SliceFunctionBody(cafeCode, "void ShutdownTitle()");
