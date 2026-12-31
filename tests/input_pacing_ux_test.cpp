@@ -4,6 +4,7 @@
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/OS/libs/nsyshid/GcNeutralRecalibrator.h"
+#include "input/InputPollPacer.h"
 #include "wiiunet/smash4/hpad_policy.h"
 
 #include <picojson.h>
