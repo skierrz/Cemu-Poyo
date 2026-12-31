@@ -8720,7 +8720,7 @@ namespace Smash4Online
 		TransitionPhase(MatchLifecyclePhase::Disabled, ExitDisposition::None);
 	}
 
-	void EnsureHideRoomCodePrefLoaded(const std::string& uid)
+	void Detail::EnsureHideRoomCodePrefLoaded(const std::string& uid)
 	{
 		std::string onlineDir;
 		{
@@ -8731,12 +8731,11 @@ namespace Smash4Online
 			g_loadedHideRoomCodeUid = uid;
 			g_loadedHideRoomCodeAttempted = true;
 		}
-		if (onlineDir.empty())
-			return;
 		bool persistedHidden = false;
-		if (Smash4Persistence::LoadHideRoomCodePref(onlineDir, uid, persistedHidden))
+		if (!onlineDir.empty())
+			(void)Smash4Persistence::LoadHideRoomCodePref(onlineDir, uid, persistedHidden);
+		g_hideRoomCode.store(persistedHidden, std::memory_order_release);
 		{
-			g_hideRoomCode.store(persistedHidden, std::memory_order_release);
 			std::lock_guard lk(g_mtx);
 			g_cssMsbtRefreshPending = true;
 		}
