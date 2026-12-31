@@ -2355,6 +2355,286 @@ namespace
 
 		std::printf("  [PASS] 10. BrawlOnline P0 & P1 NAT/IPv6/Per-Peer/Persistent-Socket/VPN/Cancel Fixes\n");
 	}
+
+	void TestWaveENatPortBlockRelayStormFrame0AndChosenAdapter()
+	{
+		using namespace ForGloryOnline::CoreBackend;
+		using namespace ForGloryOnline::CoreBackend::NatTraversal;
+
+		// 1. PortBlock (#1095) policy + BuildPreMatchRelayConfig + ApplyToWiiuNetConfig propagation.
+		{
+			ConnectOrderEndpoint changedPeer{};
+			changedPeer.peerKey = "CGNAT#101";
+			changedPeer.observedPort = 51024u;
+			changedPeer.localPort = 43210u;
+			changedPeer.slot = 1;
+
+			ConnectOrderEndpoint staticPeer = changedPeer;
+			staticPeer.observedPort = 43210u;
+
+			in_addr selfPub{}, peerPub{}, peerLan{}, peerLo{};
+			NAT_CHECK(::inet_pton(AF_INET, "198.51.100.10", &selfPub) == 1);
+			NAT_CHECK(::inet_pton(AF_INET, "203.0.113.20", &peerPub) == 1);
+			NAT_CHECK(::inet_pton(AF_INET, "192.168.1.50", &peerLan) == 1);
+			NAT_CHECK(::inet_pton(AF_INET, "127.0.0.1", &peerLo) == 1);
+
+			NAT_CHECK(ShouldEnablePortBlockForPeer(changedPeer, peerPub.s_addr, selfPub.s_addr, false, false, false));
+			NAT_CHECK(!ShouldEnablePortBlockForPeer(staticPeer, peerPub.s_addr, selfPub.s_addr, false, false, false));
+			NAT_CHECK(!ShouldEnablePortBlockForPeer(changedPeer, peerLan.s_addr, selfPub.s_addr, false, false, false));
+			NAT_CHECK(!ShouldEnablePortBlockForPeer(changedPeer, peerLo.s_addr, selfPub.s_addr, false, false, false));
+			NAT_CHECK(!ShouldEnablePortBlockForPeer(changedPeer, selfPub.s_addr, selfPub.s_addr, false, false, false));
+			NAT_CHECK(!ShouldEnablePortBlockForPeer(changedPeer, peerPub.s_addr, selfPub.s_addr, true, false, false));
+			NAT_CHECK(!ShouldEnablePortBlockForPeer(changedPeer, peerPub.s_addr, selfPub.s_addr, false, true, false));
+			NAT_CHECK(!ShouldEnablePortBlockForPeer(changedPeer, peerPub.s_addr, selfPub.s_addr, false, false, true));
+
+			// Pre-close TTL=2 opener guards: must skip on DS-Lite, holdPeerFirstV4, same-NAT, LAN, loopback, relayOnly.
+			NAT_CHECK(ShouldSendPreCloseTtl2Opener(peerPub.s_addr, selfPub.s_addr, false, false, false, false));
+			NAT_CHECK(!ShouldSendPreCloseTtl2Opener(peerPub.s_addr, selfPub.s_addr, true, false, false, false));
+			NAT_CHECK(!ShouldSendPreCloseTtl2Opener(peerPub.s_addr, selfPub.s_addr, false, true, false, false));
+			NAT_CHECK(!ShouldSendPreCloseTtl2Opener(selfPub.s_addr, selfPub.s_addr, false, false, false, false));
+			NAT_CHECK(!ShouldSendPreCloseTtl2Opener(peerLan.s_addr, selfPub.s_addr, false, false, false, false));
+			NAT_CHECK(!ShouldSendPreCloseTtl2Opener(peerPub.s_addr, selfPub.s_addr, false, false, true, false));
+
+			// First attempt vs retry early_port_block propagation through BuildPreMatchRelayConfig and ApplyToWiiuNetConfig.
+			// Clear CTest's FORGLORY_LOOPBACK_BIND=1 env for pure config propagation checks.
+			ScopedEnvOverride clearDisable1("SM4SHNET_DISABLE_NAT_TRAVERSAL", "");
+			ScopedEnvOverride clearDisable2("FORGLORY_DISABLE_NAT_TRAVERSAL", "");
+			ScopedEnvOverride clearLoopBind1("FORGLORY_LOOPBACK_BIND", "");
+			ScopedEnvOverride clearLoopBind2("SM4SHNET_LOOPBACK_BIND", "");
+			GlobalNatTraversal().ClearDirectConnectFailures();
+			BrawlOnlineCore::MatchHandover ho{};
+			ho.matchId = "wave-e-pb-1";
+			ho.relayRoomId = 95001u;
+			ho.region = "us-east";
+			ho.relayHost = "198.51.100.99";
+			ho.relayPort = 43114u;
+			ho.relayToken = 0x1122334455667788ull;
+			ho.connectToken = 0x8877665544332211ull;
+			ho.localSlot = 0;
+			ho.localPort = 43000u;
+			BrawlOnlineCore::MatchedPlayer lp{};
+			lp.slot = 0; lp.isLocal = true; lp.connectCode = "SELF#1";
+			lp.endpointIp = "198.51.100.10"; lp.endpointPort = 43000u;
+			lp.lanIp = "192.168.1.10"; lp.lanPort = 43000u;
+			BrawlOnlineCore::MatchedPlayer rp{};
+			rp.slot = 1; rp.isLocal = false; rp.connectCode = "CGNAT#101";
+			rp.endpointIp = "203.0.113.20"; rp.endpointPort = 51024u;
+			rp.lanIp = "192.168.1.50"; rp.lanPort = 43210u;
+			ho.players = { lp, rp };
+
+			const wiiunet::RelayConfig rFirst = Detail::BuildPreMatchRelayConfig(ho);
+			NAT_CHECK(rFirst.peers.size() == 1u);
+			NAT_CHECK(rFirst.peers[0].peer_port_changed);
+			NAT_CHECK(!rFirst.peers[0].early_port_block);
+
+			GlobalNatTraversal().NoteDirectConnectOutcome("CGNAT#101", false);
+			const wiiunet::RelayConfig rRetry = Detail::BuildPreMatchRelayConfig(ho);
+			NAT_CHECK(rRetry.peers.size() == 1u);
+			NAT_CHECK(rRetry.peers[0].peer_port_changed);
+			NAT_CHECK(rRetry.peers[0].early_port_block);
+
+			// Verify ApplyToWiiuNetConfig also propagates peer_port_changed and early_port_block.
+			NatTraversalManager mgr;
+			NatTraversalConfig ncfg{};
+			ncfg.mmHost = "127.0.0.1";
+			ncfg.mmPort = 43113u;
+			ncfg.disableSharedBootDiscovery = true;
+			mgr.Init(ncfg);
+			mgr.NoteDirectConnectOutcome("CGNAT#101", false);
+
+			smash4_online::MatchAssignment ma{};
+			ma.match_id = 95002u;
+			ma.local_slot = 0u;
+			ma.num_players = 2u;
+			ma.self_observed_ext_ipv4_be = selfPub.s_addr;
+			ma.self_observed_ext_port = 43000u;
+			smash4_online::MatchedPeerInfo p0{};
+			p0.slot = 0u; p0.ext_ipv4_be = selfPub.s_addr; p0.ext_port = 43000u; p0.lan_port = 43000u; p0.player_tag = "SELF#1";
+			smash4_online::MatchedPeerInfo p1{};
+			p1.slot = 1u; p1.ext_ipv4_be = peerPub.s_addr; p1.ext_port = 51024u; p1.lan_port = 43210u; p1.player_tag = "CGNAT#101";
+			ma.peers = { p0, p1 };
+
+			Rollback::WiiuNetConfig wcfg{};
+			wcfg.localSlot = 0;
+			wcfg.numPlayers = 2;
+			wcfg.listenPort = 43000u;
+			mgr.ApplyToWiiuNetConfig(wcfg, &ma, 43000u, false);
+			NAT_CHECK(wcfg.relayPeerTargets.size() == 1u);
+			NAT_CHECK(wcfg.relayPeerTargets[0].peer_port_changed);
+			NAT_CHECK(wcfg.relayPeerTargets[0].early_port_block);
+			mgr.Shutdown();
+			GlobalNatTraversal().ClearDirectConnectFailures();
+		}
+
+		// 2. Private Room direct port preservation helper + MmUdpSocket::EnsureOpenWithLocalPort.
+		{
+			NAT_CHECK(ShouldPreserveRoomUdpPortOnMatchEnd(true, 45100u, true));
+			NAT_CHECK(!ShouldPreserveRoomUdpPortOnMatchEnd(false, 45100u, true));
+			NAT_CHECK(!ShouldPreserveRoomUdpPortOnMatchEnd(true, 0u, true));
+			NAT_CHECK(!ShouldPreserveRoomUdpPortOnMatchEnd(true, 45100u, false));
+
+			Detail::MmUdpSocket sock;
+			NAT_CHECK(sock.ConfigureEndpoint("127.0.0.1", 43113u));
+			NAT_CHECK(sock.EnsureOpen());
+			const uint16_t origPort = sock.LocalPort();
+			NAT_CHECK(origPort != 0u);
+			sock.Close();
+			NAT_CHECK(sock.EnsureOpenWithLocalPort(origPort));
+			NAT_CHECK(sock.LocalPort() == origPort);
+
+			// If preferred port is busy, EnsureOpenWithLocalPort falls back cleanly to ephemeral port.
+			sock.Close();
+			wiiunet::udp::UdpSock blocker = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			NAT_CHECK(blocker != wiiunet::udp::kBadSock);
+			sockaddr_in ba{};
+			ba.sin_family = AF_INET;
+			ba.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			ba.sin_port = htons(origPort);
+			if (::bind(blocker, reinterpret_cast<const sockaddr*>(&ba), sizeof(ba)) == 0)
+			{
+				NAT_CHECK(sock.EnsureOpenWithLocalPort(origPort));
+				NAT_CHECK(sock.LocalPort() != 0u && sock.LocalPort() != origPort);
+			}
+			sock.Close();
+			wiiunet::udp::close_sock(blocker);
+		}
+
+		// 3. Frame0Barrier transport-liveness widening (20s -> 40s only while alive; fast abort when dark).
+		{
+			const uint64_t base20s = Rollback::ComputeFrame0BarrierTimeoutUs(8'000'000ull);
+			NAT_CHECK(base20s == 20'000'000ull);
+			NAT_CHECK(!Rollback::ShouldTimeoutFrame0Barrier(19'000'000ull, base20s, false));
+			NAT_CHECK(Rollback::ShouldTimeoutFrame0Barrier(20'000'000ull, base20s, false));
+			NAT_CHECK(!Rollback::ShouldTimeoutFrame0Barrier(25'000'000ull, base20s, true));
+			NAT_CHECK(!Rollback::ShouldTimeoutFrame0Barrier(39'999'999ull, base20s, true));
+			NAT_CHECK(Rollback::ShouldTimeoutFrame0Barrier(40'000'000ull, base20s, true));
+			// Short custom unit-test timeout (<5s) stays fast with default ceiling.
+			NAT_CHECK(Rollback::ShouldTimeoutFrame0Barrier(500'000ull, 500'000ull, true));
+			NAT_CHECK(!Rollback::ShouldTimeoutFrame0Barrier(500'000ull, 500'000ull, true, 1'000'000ull));
+			NAT_CHECK(Rollback::ShouldTimeoutFrame0Barrier(1'000'000ull, 500'000ull, true, 1'000'000ull));
+		}
+
+		// 4. WiiuNetAdapter::SetMenuLoadGrace toggle across Game 1 -> Game 2 load pause.
+		{
+			Rollback::WiiuNetConfig wcfg{};
+			wcfg.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+			wcfg.sessionId = 95003u;
+			wcfg.relayRoomId = 95003u;
+			wcfg.localSlot = 0;
+			wcfg.numPlayers = 2;
+			wcfg.bindHost = "127.0.0.1";
+			wcfg.relayHost = "127.0.0.1";
+			wcfg.relayPort = 46991u;
+			wcfg.relayToken = 0xAABBCCDDEEFF0011ull;
+			wcfg.connectToken = 0x1100FFEEDDCCBBAAull;
+			wcfg.directOnly = true;
+			wcfg.relayPeerTargets.push_back(wiiunet::RelayPeerTarget{1, "127.0.0.1", 46992u});
+
+			Rollback::WiiuNetAdapter adapter;
+			std::string err;
+			NAT_CHECK(adapter.OpenSocket(wcfg, err));
+			NAT_CHECK(!adapter.MenuLoadGrace());
+			adapter.SetMenuLoadGrace(true);
+			NAT_CHECK(adapter.MenuLoadGrace());
+			adapter.SetMenuLoadGrace(false);
+			NAT_CHECK(!adapter.MenuLoadGrace());
+			NAT_CHECK(adapter.ResetForNextMatchPreserveTransport(2u, 0x9999ull, false));
+			NAT_CHECK(adapter.MenuLoadGrace());
+			adapter.Shutdown(/*sendDisconnectBurst=*/false);
+		}
+
+		// 5. Dual-stack single-relay IPv6 backup JSON parsing + Tier-1 backup selection.
+		{
+			const std::string json =
+				R"([{"region":"us-east","host":"relay.4glory.gg","ipv6":"2600:3c05::2000:efff:fe84:60a","port":43114}])";
+			std::vector<wiiunet::RelayRegionEndpoint> parsed;
+			NAT_CHECK(Detail::ParseRelaysJsonString(json, parsed));
+			NAT_CHECK(parsed.size() == 2u);
+			NAT_CHECK(parsed[0].host == "relay.4glory.gg" && !parsed[0].standby);
+			NAT_CHECK(parsed[1].host == "2600:3c05::2000:efff:fe84:60a" && parsed[1].port == 43114u && parsed[1].standby);
+
+			const auto backups = Detail::BuildBackupRelaysList(parsed, "relay.4glory.gg", 43114u, 2u, "us-east");
+			NAT_CHECK(backups.size() == 1u);
+			NAT_CHECK(backups[0].host == "2600:3c05::2000:efff:fe84:60a");
+			NAT_CHECK(backups[0].port == 43114u);
+			NAT_CHECK(backups[0].standby);
+		}
+
+		// 6. ChosenAdapter (#1096) SM4R kProbePing -> kProbePong reachability probe.
+		{
+			wiiunet::udp::ensure_wsa();
+			wiiunet::udp::UdpSock mockSrv = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			NAT_CHECK(mockSrv != wiiunet::udp::kBadSock);
+			wiiunet::udp::set_nonblocking(mockSrv);
+			sockaddr_in sa{};
+			sa.sin_family = AF_INET;
+			sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			sa.sin_port = 0;
+			NAT_CHECK(::bind(mockSrv, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0);
+			wiiunet::udp::SockLen sl = sizeof(sa);
+			NAT_CHECK(::getsockname(mockSrv, reinterpret_cast<sockaddr*>(&sa), &sl) == 0);
+			const uint16_t srvPort = ntohs(sa.sin_port);
+
+			std::atomic<bool> stopSrv{ false };
+			std::atomic<bool> answerPings{ true };
+			std::thread srvThread([&]() {
+				uint8_t rx[512]{};
+				std::vector<uint8_t> tx;
+				while (!stopSrv.load(std::memory_order_acquire))
+				{
+					sockaddr_in from{};
+					wiiunet::udp::SockLen fl = sizeof(from);
+					const int n = ::recvfrom(mockSrv, reinterpret_cast<char*>(rx), sizeof(rx), 0,
+					                         reinterpret_cast<sockaddr*>(&from), &fl);
+					if (n > 0 && answerPings.load(std::memory_order_acquire))
+					{
+						wiiunet::RelayPacket ping{};
+						if (wiiunet::decode_relay_packet(rx, static_cast<size_t>(n), ping) &&
+						    ping.type == wiiunet::RelayMsgType::kProbePing)
+						{
+							wiiunet::RelayPacket pong{};
+							pong.type = wiiunet::RelayMsgType::kProbePong;
+							pong.probe_id = ping.probe_id;
+							pong.client_send_us = ping.client_send_us;
+							pong.region_id = "mm";
+							if (wiiunet::encode_relay_packet(pong, tx))
+							{
+								(void)::sendto(mockSrv, reinterpret_cast<const char*>(tx.data()),
+								               static_cast<int>(tx.size()), 0,
+								               reinterpret_cast<const sockaddr*>(&from), fl);
+							}
+						}
+					}
+					else
+					{
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					}
+				}
+			});
+
+			wiiunet::NetworkAdapterInfo dummyAdapter{};
+			dummyAdapter.address = "127.0.0.1";
+			dummyAdapter.if_index = 0u;
+			std::atomic<bool> cancel{ false };
+
+			// Production guard: loopback server rejected when allowLoopbackForTest=false.
+			NAT_CHECK(!ProbeAdapterReachesServer(dummyAdapter, "127.0.0.1", srvPort, 500u, cancel, false));
+			// Loopback test mode: receives matching SM4R kProbePong cleanly.
+			NAT_CHECK(ProbeAdapterReachesServer(dummyAdapter, "127.0.0.1", srvPort, 1000u, cancel, true));
+			// Silent server: returns false cleanly when timeout expires.
+			answerPings.store(false, std::memory_order_release);
+			NAT_CHECK(!ProbeAdapterReachesServer(dummyAdapter, "127.0.0.1", srvPort, 150u, cancel, true));
+			// Cancelled flag: aborts immediately.
+			cancel.store(true, std::memory_order_release);
+			NAT_CHECK(!ProbeAdapterReachesServer(dummyAdapter, "127.0.0.1", srvPort, 1000u, cancel, true));
+
+			stopSrv.store(true, std::memory_order_release);
+			srvThread.join();
+			wiiunet::udp::close_sock(mockSrv);
+		}
+
+		std::printf("  [PASS] 11. Wave E PortBlock, Room Port Preservation, Frame0 Liveness, IPv6 Backup & ChosenAdapter\n");
+	}
 } // namespace
 
 int main()
@@ -2370,6 +2650,7 @@ int main()
 	TestConnectOrderReversalAndFailureTracking();
 	TestV0318RoomIpcAndRematchNatIpv6Parity();
 	TestBrawlOnlineP0P1NatFixes();
+	TestWaveENatPortBlockRelayStormFrame0AndChosenAdapter();
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "CemuNatTraversalWiringTest FAILED (%d failures)\n", g_failures);

@@ -2649,6 +2649,14 @@ void RollbackSession::check_checksum_match(int slot, int32_t frame) noexcept {
     }
 }
 
+void RollbackSession::refresh_peer_liveness(int slot, uint64_t now_us) noexcept {
+    if (!storage_ || slot < 0 || slot >= cfg_.num_players || slot == cfg_.local_slot) return;
+    PeerState& peer = storage_->peers[static_cast<size_t>(slot)];
+    if (peer.active && !peer.disconnected && peer.last_rx_us > 0u && now_us > peer.last_rx_us) {
+        peer.last_rx_us = now_us;
+    }
+}
+
 void RollbackSession::tick_network(uint64_t now_us) noexcept {
     constexpr uint64_t kPingIntervalUs = 250'000ull;       // 4 Hz ping cadence
     constexpr uint64_t kRetransmitIntervalUs = 22'000ull;  // > 1 full 59.94 Hz frame (prevents double-UDP rate)

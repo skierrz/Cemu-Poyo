@@ -534,6 +534,10 @@ public:
 
     void tick_network(uint64_t now_us) noexcept;
 
+    // Refreshes an active non-disconnected peer's last_rx_us during pre-match barriers
+    // when underlying transport keepalives prove the peer is still alive (e.g. compiling shaders).
+    void refresh_peer_liveness(int slot, uint64_t now_us) noexcept;
+
     StepPlan plan_step(uint64_t now_us, bool allow_advance = true) noexcept;
 
     bool has_peer_checksum(int slot, int32_t frame) const noexcept;

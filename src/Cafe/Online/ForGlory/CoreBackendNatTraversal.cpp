@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 
@@ -568,6 +569,243 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		return static_cast<wiiunet::RelayRouteKind>(m_lastLogged.load(std::memory_order_acquire));
 	}
 
+	bool ShouldEnablePortBlockForPeer(const ConnectOrderEndpoint& peer,
+	                                  uint32_t peerExtIpv4Be,
+	                                  uint32_t selfExtIpv4Be,
+	                                  bool dslite,
+	                                  bool relayOnly,
+	                                  bool envDisabled) noexcept
+	{
+		if (relayOnly || dslite || envDisabled)
+			return false;
+		if (!peer.PortChangedOnTheWay())
+			return false;
+		if (peerExtIpv4Be == 0u ||
+		    !wiiunet::is_valid_unicast_ipv4_addr(peerExtIpv4Be) ||
+		    wiiunet::is_loopback_ipv4_addr(peerExtIpv4Be) ||
+		    wiiunet::is_rfc1918_lan_ipv4_addr(peerExtIpv4Be))
+		{
+			return false;
+		}
+		if (selfExtIpv4Be != 0u && selfExtIpv4Be == peerExtIpv4Be)
+			return false;
+		return true;
+	}
+
+	bool ShouldSendPreCloseTtl2Opener(uint32_t peerExtIpv4Be,
+	                                  uint32_t selfExtIpv4Be,
+	                                  bool dslite,
+	                                  bool holdPeerFirstV4,
+	                                  bool relayOnly,
+	                                  bool envDisabled) noexcept
+	{
+		if (relayOnly || dslite || holdPeerFirstV4 || envDisabled)
+			return false;
+		if (peerExtIpv4Be == 0u ||
+		    !wiiunet::is_valid_unicast_ipv4_addr(peerExtIpv4Be) ||
+		    wiiunet::is_loopback_ipv4_addr(peerExtIpv4Be) ||
+		    wiiunet::is_rfc1918_lan_ipv4_addr(peerExtIpv4Be))
+		{
+			return false;
+		}
+		if (selfExtIpv4Be != 0u && selfExtIpv4Be == peerExtIpv4Be)
+			return false;
+		return true;
+	}
+
+	bool ShouldPreserveRoomUdpPortOnMatchEnd(bool keepRoom,
+	                                         uint16_t prevSharedPort,
+	                                         bool lastMatchSucceededOnDirect) noexcept
+	{
+		return keepRoom && prevSharedPort != 0u && lastMatchSucceededOnDirect;
+	}
+
+	bool IsDefaultRouteUsingAdapterIpv4(uint32_t dstIpv4Be, uint32_t adapterIpv4Be) noexcept
+	{
+		if (dstIpv4Be == 0u || adapterIpv4Be == 0u)
+			return false;
+		wiiunet::udp::ensure_wsa();
+		wiiunet::udp::UdpSock sock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		if (sock == wiiunet::udp::kBadSock)
+			return false;
+		sockaddr_in dst{};
+		dst.sin_family = AF_INET;
+		dst.sin_addr.s_addr = dstIpv4Be;
+		dst.sin_port = htons(43113u);
+		uint32_t localBe = 0u;
+		if (::connect(sock, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) == 0)
+		{
+			sockaddr_in local{};
+			wiiunet::udp::SockLen slen = static_cast<wiiunet::udp::SockLen>(sizeof(local));
+			if (::getsockname(sock, reinterpret_cast<sockaddr*>(&local), &slen) == 0 &&
+			    local.sin_family == AF_INET)
+			{
+				localBe = local.sin_addr.s_addr;
+			}
+		}
+		wiiunet::udp::close_sock(sock);
+		return localBe != 0u && localBe == adapterIpv4Be;
+	}
+
+	bool ProbeAdapterReachesServer(const wiiunet::NetworkAdapterInfo& adapter,
+	                               std::string_view host,
+	                               uint16_t port,
+	                               uint32_t timeoutMs,
+	                               const std::atomic<bool>& cancelFlag,
+	                               bool allowLoopbackForTest) noexcept
+	{
+		if (host.empty() || port == 0u || timeoutMs == 0u || cancelFlag.load(std::memory_order_acquire))
+			return false;
+		std::string hostStr = TrimAsciiCopy(host);
+		if (hostStr.size() >= 2u && hostStr.front() == '[' && hostStr.back() == ']')
+			hostStr = hostStr.substr(1u, hostStr.size() - 2u);
+		if (hostStr.empty())
+			return false;
+
+		wiiunet::udp::ensure_wsa();
+		sockaddr_in dst{};
+		dst.sin_family = AF_INET;
+		dst.sin_port = htons(port);
+		bool resolved = false;
+		if (wiiunet::udp::is_localhost_name(hostStr))
+		{
+			dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			resolved = true;
+		}
+		else if (::inet_pton(AF_INET, hostStr.c_str(), &dst.sin_addr) == 1)
+		{
+			resolved = true;
+		}
+		else
+		{
+			addrinfo hints{};
+			hints.ai_family = AF_INET;
+			hints.ai_socktype = SOCK_DGRAM;
+			hints.ai_protocol = IPPROTO_UDP;
+			addrinfo* res = nullptr;
+			if (::getaddrinfo(hostStr.c_str(), nullptr, &hints, &res) == 0 && res)
+			{
+				if (res->ai_family == AF_INET && res->ai_addr && res->ai_addrlen >= sizeof(sockaddr_in))
+				{
+					dst.sin_addr = reinterpret_cast<const sockaddr_in*>(res->ai_addr)->sin_addr;
+					resolved = true;
+				}
+				::freeaddrinfo(res);
+			}
+		}
+		if (!resolved)
+			return false;
+		if (!allowLoopbackForTest && wiiunet::is_loopback_ipv4_addr(dst.sin_addr.s_addr))
+			return false;
+		if (cancelFlag.load(std::memory_order_acquire))
+			return false;
+
+		wiiunet::udp::UdpSock sock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		if (sock == wiiunet::udp::kBadSock)
+			return false;
+		wiiunet::udp::set_nonblocking(sock);
+		wiiunet::udp::disable_connreset(sock);
+		wiiunet::udp::disable_sigpipe(sock);
+
+		if (!(allowLoopbackForTest && adapter.if_index == 0u))
+		{
+			if (!wiiunet::apply_chosen_adapter(sock, adapter, /*ipv6=*/false))
+			{
+				wiiunet::udp::close_sock(sock);
+				return false;
+			}
+		}
+
+		sockaddr_in bindAddr{};
+		bindAddr.sin_family = AF_INET;
+		bindAddr.sin_addr.s_addr = htonl(allowLoopbackForTest && wiiunet::is_loopback_ipv4_addr(dst.sin_addr.s_addr)
+			? INADDR_LOOPBACK
+			: INADDR_ANY);
+		bindAddr.sin_port = 0;
+		if (::bind(sock, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0)
+		{
+			wiiunet::udp::close_sock(sock);
+			return false;
+		}
+
+		const uint64_t startUs = wiiunet::udp::steady_now_us();
+		const uint64_t deadlineUs = startUs + static_cast<uint64_t>(timeoutMs) * 1000ull;
+		const uint32_t probeId = static_cast<uint32_t>((startUs ^ (startUs >> 32)) | 1u);
+		uint64_t lastTxUs = 0u;
+		std::vector<uint8_t> txBuf;
+		std::array<uint8_t, 512> rxBuf{};
+		bool reached = false;
+
+		while (!cancelFlag.load(std::memory_order_acquire))
+		{
+			const uint64_t nowUs = wiiunet::udp::steady_now_us();
+			if (nowUs >= deadlineUs)
+				break;
+			if (lastTxUs == 0u || (nowUs >= lastTxUs && (nowUs - lastTxUs) >= 500'000ull))
+			{
+				wiiunet::RelayPacket ping{};
+				ping.type = wiiunet::RelayMsgType::kProbePing;
+				ping.probe_id = probeId;
+				ping.client_send_us = nowUs;
+				if (wiiunet::encode_relay_packet(ping, txBuf))
+				{
+					(void)::sendto(
+						sock,
+						reinterpret_cast<const char*>(txBuf.data()),
+						static_cast<int>(txBuf.size()),
+						wiiunet::udp::kSendNoSigPipeFlags,
+						reinterpret_cast<const sockaddr*>(&dst),
+						static_cast<wiiunet::udp::SockLen>(sizeof(dst)));
+				}
+				lastTxUs = nowUs;
+			}
+
+			const uint64_t remUs = (deadlineUs > nowUs) ? (deadlineUs - nowUs) : 0u;
+			const int waitMs = static_cast<int>(std::min<uint64_t>(50ull, (remUs + 999ull) / 1000ull));
+			fd_set rfds;
+			FD_ZERO(&rfds);
+			FD_SET(sock, &rfds);
+			timeval tv{};
+			tv.tv_sec = std::max(1, waitMs) / 1000;
+			tv.tv_usec = (std::max(1, waitMs) % 1000) * 1000;
+#if defined(_WIN32)
+			const int ready = ::select(0, &rfds, nullptr, nullptr, &tv);
+#else
+			const int ready = ::select(sock + 1, &rfds, nullptr, nullptr, &tv);
+#endif
+			if (ready > 0 && FD_ISSET(sock, &rfds))
+			{
+				for (int i = 0; i < 8; ++i)
+				{
+					sockaddr_storage from{};
+					wiiunet::udp::SockLen fromLen = static_cast<wiiunet::udp::SockLen>(sizeof(from));
+					const int n = ::recvfrom(
+						sock,
+						reinterpret_cast<char*>(rxBuf.data()),
+						static_cast<int>(rxBuf.size()),
+						0,
+						reinterpret_cast<sockaddr*>(&from),
+						&fromLen);
+					if (n <= 0)
+						break;
+					wiiunet::RelayPacket pong{};
+					if (wiiunet::decode_relay_packet(rxBuf.data(), static_cast<size_t>(n), pong) &&
+					    pong.type == wiiunet::RelayMsgType::kProbePong &&
+					    pong.probe_id == probeId)
+					{
+						reached = true;
+						break;
+					}
+				}
+				if (reached)
+					break;
+			}
+		}
+
+		wiiunet::udp::close_sock(sock);
+		return reached;
+	}
+
 	NatTraversalManager::NatTraversalManager() = default;
 
 	NatTraversalManager::~NatTraversalManager()
@@ -609,6 +847,7 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 
 		if (startSharedBoot)
 			wiiunet::NatPortMapper::shared_boot_mapper().start_boot_discovery_async();
+		MaybeStartChosenAdapterProbeUnlocked(/*forceRestart=*/true);
 	}
 
 	void NatTraversalManager::UpdateEndpoint(const std::string& mmHost, uint16_t mmPort, bool relayOnly)
@@ -720,7 +959,8 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 			std::string err;
 			const std::string cidTok = FormatProbe6ClientToken(m_probe6ClientId);
 			const std::string token = !cidTok.empty() ? cidTok : wiiunet::probe6_generate_token();
-			if (m_probe6.open(m_effectiveProbe6Host, m_effectiveProbe6Port, token, err, m_preferredProbe6LocalPort))
+			if (m_probe6.open(m_effectiveProbe6Host, m_effectiveProbe6Port, token, err,
+			                  m_preferredProbe6LocalPort, m_activeChosenAdapter))
 			{
 				const uint16_t bound = m_probe6.bound_port();
 				if (m_ipv6PortReleasedForMatch || (m_localIpv6.valid && m_localIpv6.port != bound))
@@ -762,7 +1002,8 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		std::string err;
 		const std::string cidTok = FormatProbe6ClientToken(m_probe6ClientId);
 		const std::string token = !cidTok.empty() ? cidTok : wiiunet::probe6_generate_token();
-		if (m_probe6.open(wiiunet::format_ipv6_addr(v6Srv.addr), v6Srv.port, token, err, m_preferredProbe6LocalPort))
+		if (m_probe6.open(wiiunet::format_ipv6_addr(v6Srv.addr), v6Srv.port, token, err,
+		                  m_preferredProbe6LocalPort, m_activeChosenAdapter))
 		{
 			const uint16_t bound = m_probe6.bound_port();
 			if (m_ipv6PortReleasedForMatch || (m_localIpv6.valid && m_localIpv6.port != bound))
@@ -850,32 +1091,48 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		if (nowUs == 0u)
 			nowUs = wiiunet::udp::steady_now_us();
 
-		std::lock_guard lk(m_mtx);
-		if (!m_initialized || m_cfg.relayOnly)
-			return false;
-
-		TryOpenProbe6Locked(nowUs);
-		if (!m_probe6.is_open())
-			return false;
-
+		bool retryChosenProbe = false;
 		bool updated = false;
-		wiiunet::Ipv6Endpoint seen{};
-		while (m_probe6.poll_reply(seen))
 		{
-			if (seen.valid && seen.port != 0u && Ipv6BytesNonZero(seen.addr) && !(seen == m_localIpv6))
+			std::lock_guard lk(m_mtx);
+			if (!m_initialized || m_cfg.relayOnly)
+				return false;
+
+			if (!m_chosenAdapterIpv4.empty() && !m_chosenAdapterProbing &&
+			    m_chosenAdapterReaches.has_value() && !*m_chosenAdapterReaches)
 			{
-				m_localIpv6 = seen;
-				m_ipv6PortReleasedForMatch = false;
-				updated = true;
+				const uint64_t nowMs = nowUs / 1000ull;
+				if (nowMs >= m_chosenAdapterAskedMs &&
+				    (nowMs - m_chosenAdapterAskedMs) >= kChosenAdapterRetryIntervalMs)
+				{
+					retryChosenProbe = true;
+				}
+			}
+
+			TryOpenProbe6Locked(nowUs);
+			if (m_probe6.is_open())
+			{
+				wiiunet::Ipv6Endpoint seen{};
+				while (m_probe6.poll_reply(seen))
+				{
+					if (seen.valid && seen.port != 0u && Ipv6BytesNonZero(seen.addr) && !(seen == m_localIpv6))
+					{
+						m_localIpv6 = seen;
+						m_ipv6PortReleasedForMatch = false;
+						updated = true;
+					}
+				}
+
+				if (m_lastProbe6TxUs == 0u ||
+				    (nowUs >= m_lastProbe6TxUs && (nowUs - m_lastProbe6TxUs) >= 20'000'000ull))
+				{
+					m_probe6.send_probe();
+					m_lastProbe6TxUs = nowUs;
+				}
 			}
 		}
-
-		if (m_lastProbe6TxUs == 0u ||
-		    (nowUs >= m_lastProbe6TxUs && (nowUs - m_lastProbe6TxUs) >= 20'000'000ull))
-		{
-			m_probe6.send_probe();
-			m_lastProbe6TxUs = nowUs;
-		}
+		if (retryChosenProbe)
+			MaybeStartChosenAdapterProbeUnlocked(/*forceRestart=*/false);
 		return updated;
 	}
 
@@ -998,28 +1255,232 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		m_mapper.unmap_and_stop();
 	}
 
+	void NatTraversalManager::StopChosenAdapterProbeUnlocked() noexcept
+	{
+		m_chosenAdapterCancel.store(true, std::memory_order_release);
+		std::thread t;
+		{
+			std::lock_guard lk(m_mtx);
+			++m_chosenAdapterProbeGen;
+			m_chosenAdapterProbing = false;
+			if (m_chosenAdapterThread.joinable())
+				t = std::move(m_chosenAdapterThread);
+		}
+		if (t.joinable())
+			t.join();
+	}
+
+	void NatTraversalManager::MaybeStartChosenAdapterProbeUnlocked(bool forceRestart)
+	{
+		std::string ipv4Str;
+		std::string host;
+		uint16_t port = 0u;
+		uint64_t gen = 0u;
+		bool disableSharedBoot = false;
+		std::thread oldThread;
+		{
+			std::lock_guard lk(m_mtx);
+			if (!m_initialized || m_cfg.relayOnly || m_isLoopback ||
+			    m_cfg.mmHost.empty() || m_cfg.mmPort == 0u ||
+			    m_chosenAdapterIpv4.empty() || IsReservedInvalidTestHost(m_cfg.mmHost))
+			{
+				return;
+			}
+			if (!forceRestart && m_chosenAdapterProbing)
+				return;
+			if (!forceRestart && m_chosenAdapterReaches.has_value() && *m_chosenAdapterReaches &&
+			    m_chosenAdapterProbedHost == m_cfg.mmHost && m_chosenAdapterProbedPort == m_cfg.mmPort)
+			{
+				return;
+			}
+			if (m_chosenAdapterThread.joinable())
+			{
+				m_chosenAdapterCancel.store(true, std::memory_order_release);
+				oldThread = std::move(m_chosenAdapterThread);
+			}
+		}
+		if (oldThread.joinable())
+			oldThread.join();
+
+		{
+			std::lock_guard lk(m_mtx);
+			if (!m_initialized || m_cfg.relayOnly || m_isLoopback ||
+			    m_cfg.mmHost.empty() || m_cfg.mmPort == 0u ||
+			    m_chosenAdapterIpv4.empty() || IsReservedInvalidTestHost(m_cfg.mmHost))
+			{
+				return;
+			}
+			m_chosenAdapterCancel.store(false, std::memory_order_release);
+			m_chosenAdapterProbing = true;
+			m_chosenAdapterProbedHost = m_cfg.mmHost;
+			m_chosenAdapterProbedPort = m_cfg.mmPort;
+			gen = ++m_chosenAdapterProbeGen;
+			ipv4Str = m_chosenAdapterIpv4;
+			host = m_cfg.mmHost;
+			port = m_cfg.mmPort;
+			disableSharedBoot = m_cfg.disableSharedBootDiscovery;
+			m_chosenAdapterThread = std::thread([this, ipv4Str, host, port, gen, disableSharedBoot]() {
+				auto adapter = wiiunet::find_network_adapter_by_ipv4(ipv4Str);
+				bool reaches = false;
+				if (adapter.has_value() && !m_chosenAdapterCancel.load(std::memory_order_acquire))
+				{
+					in_addr adapterIn{};
+					in_addr dstIn{};
+					bool dstResolved = false;
+					if (::inet_pton(AF_INET, host.c_str(), &dstIn) == 1)
+					{
+						dstResolved = true;
+					}
+					else
+					{
+						wiiunet::udp::ensure_wsa();
+						addrinfo hints{};
+						hints.ai_family = AF_INET;
+						hints.ai_socktype = SOCK_DGRAM;
+						addrinfo* res = nullptr;
+						if (::getaddrinfo(host.c_str(), nullptr, &hints, &res) == 0 && res)
+						{
+							if (res->ai_family == AF_INET && res->ai_addr && res->ai_addrlen >= sizeof(sockaddr_in))
+							{
+								dstIn = reinterpret_cast<const sockaddr_in*>(res->ai_addr)->sin_addr;
+								dstResolved = true;
+							}
+							::freeaddrinfo(res);
+						}
+					}
+					const bool alreadyDefault =
+						dstResolved &&
+						(::inet_pton(AF_INET, adapter->address.c_str(), &adapterIn) == 1) &&
+						IsDefaultRouteUsingAdapterIpv4(dstIn.s_addr, adapterIn.s_addr);
+					if (!alreadyDefault && !m_chosenAdapterCancel.load(std::memory_order_acquire))
+					{
+						reaches = ProbeAdapterReachesServer(
+							*adapter, host, port, kChosenAdapterProbeTimeoutMs, m_chosenAdapterCancel,
+							/*allowLoopbackForTest=*/false);
+					}
+				}
+
+				if (m_chosenAdapterCancel.load(std::memory_order_acquire))
+					return;
+
+				const uint64_t nowUs = wiiunet::udp::steady_now_us();
+				std::optional<wiiunet::NetworkAdapterInfo> publishedAdapter;
+				bool shouldPublish = false;
+				{
+					std::lock_guard lk(m_mtx);
+					if (gen != m_chosenAdapterProbeGen)
+						return;
+					m_chosenAdapterProbing = false;
+					m_chosenAdapterReaches = reaches;
+					m_chosenAdapterAskedMs = nowUs / 1000ull;
+					if (reaches && adapter.has_value())
+					{
+						m_activeChosenAdapter = *adapter;
+						publishedAdapter = *adapter;
+						shouldPublish = true;
+						if (m_probe6.is_open())
+						{
+							const uint16_t prevPort = m_probe6.bound_port();
+							if (m_preferredProbe6LocalPort == 0u && prevPort != 0u)
+								m_preferredProbe6LocalPort = prevPort;
+							m_probe6.close();
+							TryOpenProbe6Locked(nowUs);
+						}
+					}
+					else
+					{
+						m_activeChosenAdapter.reset();
+						publishedAdapter.reset();
+						shouldPublish = true;
+					}
+				}
+				if (shouldPublish)
+				{
+					m_mapper.set_chosen_adapter(publishedAdapter);
+					if (!disableSharedBoot)
+						wiiunet::NatPortMapper::shared_boot_mapper().set_chosen_adapter(publishedAdapter);
+				}
+			});
+		}
+	}
+
+	void NatTraversalManager::SetChosenNetworkCidr(std::string_view rawCidr)
+	{
+		const std::string trimmed = TrimAsciiCopy(rawCidr);
+		const std::string nextIpv4 = wiiunet::extract_ipv4_from_cidr(trimmed);
+		bool changed = false;
+		bool disableSharedBoot = false;
+		{
+			std::lock_guard lk(m_mtx);
+			if (m_chosenNetworkCidr == trimmed && m_chosenAdapterIpv4 == nextIpv4)
+				return;
+			m_chosenNetworkCidr = trimmed;
+			m_chosenAdapterIpv4 = nextIpv4;
+			m_activeChosenAdapter.reset();
+			m_chosenAdapterReaches.reset();
+			m_chosenAdapterProbedHost.clear();
+			m_chosenAdapterProbedPort = 0u;
+			m_chosenAdapterAskedMs = 0u;
+			disableSharedBoot = m_cfg.disableSharedBootDiscovery;
+			changed = true;
+		}
+		if (!changed)
+			return;
+		StopChosenAdapterProbeUnlocked();
+		m_mapper.set_chosen_adapter(std::nullopt);
+		if (!disableSharedBoot)
+			wiiunet::NatPortMapper::shared_boot_mapper().set_chosen_adapter(std::nullopt);
+		if (!nextIpv4.empty())
+			MaybeStartChosenAdapterProbeUnlocked(/*forceRestart=*/true);
+	}
+
+	std::optional<wiiunet::NetworkAdapterInfo> NatTraversalManager::ActiveChosenAdapter() const
+	{
+		std::lock_guard lk(m_mtx);
+		return m_activeChosenAdapter;
+	}
+
+	bool NatTraversalManager::ChosenAdapterProbeInFlightForTest() const noexcept
+	{
+		std::lock_guard lk(m_mtx);
+		return m_chosenAdapterProbing;
+	}
+
 	void NatTraversalManager::Shutdown()
 	{
+		StopChosenAdapterProbeUnlocked();
 		UnmapUdpPort();
-		std::lock_guard lk(m_mtx);
-		m_probe6.close();
-		m_initialized = false;
-		m_cfg = {};
-		m_isLoopback = true;
-		m_natActive = false;
-		m_bootDiscoveryStarted = false;
-		m_mappedPort = 0u;
-		m_explicitProbe6 = false;
-		m_effectiveProbe6Host.clear();
-		m_effectiveProbe6Port = 0u;
-		m_probe6Skipped = true;
-		m_autoProbe6Pending = false;
-		m_probe6ServerCfProxy = false;
-		m_probe6ServerLoopback = false;
-		m_lastProbe6BoundPort = 0u;
-		m_localIpv6 = {};
-		m_ipv6PortReleasedForMatch = false;
-		m_lastProbe6TxUs = 0u;
+		bool disableSharedBoot = false;
+		{
+			std::lock_guard lk(m_mtx);
+			disableSharedBoot = m_cfg.disableSharedBootDiscovery;
+			m_probe6.close();
+			m_initialized = false;
+			m_cfg = {};
+			m_isLoopback = true;
+			m_natActive = false;
+			m_bootDiscoveryStarted = false;
+			m_mappedPort = 0u;
+			m_explicitProbe6 = false;
+			m_effectiveProbe6Host.clear();
+			m_effectiveProbe6Port = 0u;
+			m_probe6Skipped = true;
+			m_autoProbe6Pending = false;
+			m_probe6ServerCfProxy = false;
+			m_probe6ServerLoopback = false;
+			m_lastProbe6BoundPort = 0u;
+			m_localIpv6 = {};
+			m_ipv6PortReleasedForMatch = false;
+			m_lastProbe6TxUs = 0u;
+			m_activeChosenAdapter.reset();
+			m_chosenAdapterReaches.reset();
+			m_chosenAdapterProbedHost.clear();
+			m_chosenAdapterProbedPort = 0u;
+			m_chosenAdapterAskedMs = 0u;
+		}
+		m_mapper.set_chosen_adapter(std::nullopt);
+		if (!disableSharedBoot)
+			wiiunet::NatPortMapper::shared_boot_mapper().set_chosen_adapter(std::nullopt);
 	}
 
 	bool NatTraversalManager::IsInitialized() const noexcept
@@ -1210,6 +1671,46 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		return shouldHold;
 	}
 
+	void NatTraversalManager::ApplyPortBlockPolicyToRelayTargets(
+		std::vector<wiiunet::RelayPeerTarget>& targets,
+		const std::vector<ConnectOrderEndpoint>& remotes,
+		uint32_t selfExtIpv4Be,
+		bool dslite,
+		bool relayOnly) const
+	{
+		const bool envDisabled = IsNatTraversalEnvDisabled();
+		for (auto& t : targets)
+		{
+			t.peer_port_changed = false;
+			t.early_port_block = false;
+		}
+		if (relayOnly || dslite || envDisabled)
+			return;
+		for (const auto& peer : remotes)
+		{
+			if (peer.slot < 0)
+				continue;
+			for (auto& t : targets)
+			{
+				if (t.slot != peer.slot)
+					continue;
+				uint32_t peerExtBe = 0u;
+				if (!t.external_host.empty())
+				{
+					in_addr a{};
+					if (::inet_pton(AF_INET, t.external_host.c_str(), &a) == 1)
+						peerExtBe = a.s_addr;
+				}
+				if (ShouldEnablePortBlockForPeer(peer, peerExtBe, selfExtIpv4Be, dslite, relayOnly, envDisabled))
+				{
+					t.peer_port_changed = true;
+					t.early_port_block = (m_connectFailures.ConsecutiveFailures(peer.peerKey) > 0u);
+				}
+				break;
+			}
+		}
+	}
+
 	void NatTraversalManager::ApplyToWiiuNetConfig(Rollback::WiiuNetConfig& cfg,
 	                                               const smash4_online::MatchAssignment* assignment,
 	                                               uint16_t localUdpPort,
@@ -1388,8 +1889,12 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 				? cfg.matchIdStr
 				: std::to_string(assignment->match_id);
 			(void)ApplyConnectOrderToWiiuNetConfig(cfg, matchIdStr, selfEp, remoteEps);
+			ApplyPortBlockPolicyToRelayTargets(
+				cfg.relayPeerTargets, remoteEps, cfg.mmObservedIpv4Be,
+				cfg.carrierChangedPortDslite, effectiveRelayOnly);
 		}
 
+		cfg.chosenAdapter = ActiveChosenAdapter();
 		const bool envDisabled = IsNatTraversalEnvDisabled();
 		const bool alreadyMappedThisPort = HasMappedPort(effectiveLocalPort);
 		const bool allowUpnp = !envDisabled && !IsLoopbackTarget() && !alreadyMappedThisPort;

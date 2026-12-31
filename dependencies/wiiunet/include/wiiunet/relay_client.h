@@ -228,6 +228,11 @@ struct RelayPeerTarget {
     bool hold_peer_first_v4 = false;
     // Direct/Room overlay VPN peer inside chosen netplayNetwork CIDR (ZeroTier/Tailscale, BrawlOnline #133).
     bool allow_vpn_lan = false;
+    // BrawlOnline #1095: peer's carrier NAT changed its UDP port (ext_port != lan_port).
+    bool peer_port_changed = false;
+    // BrawlOnline #1095 + #325: previous connect to this port-changing peer failed -> drain 1024-port
+    // block opener during open_router_lead_ms BEFORE first kPunch.
+    bool early_port_block = false;
 };
 
 struct RelayConfig {
@@ -251,7 +256,7 @@ struct RelayConfig {
     uint32_t punch_timeout_ms = 4000;           // Must be >= direct_prefer_ms so initial punching never goes dark before relay fallback or during CoW load skew
     uint32_t upgrade_punch_initial_ms = 500;    // Mid-match background upgrade punch initial interval (doubles up to upgrade_punch_max_ms)
     uint32_t upgrade_punch_max_ms = 10000;      // Mid-match background upgrade punch max backoff interval
-    uint32_t direct_rtt_hysteresis_ms = 5;      // Prefer Direct P2P on ties/near-ties: allow upgrade whenever direct RTT <= relayed e2e RTT + margin
+    uint32_t direct_rtt_hysteresis_ms = 15;     // Prefer Direct P2P on ties/near-ties: allow upgrade whenever direct RTT <= relayed e2e RTT + margin
     uint32_t direct_reupgrade_cooldown_ms = 1500; // Anti-flap cooldown after a direct blackout failover before re-upgrading to direct
     uint32_t ipv4_first_ms = 2000;
     bool enable_low_ttl_opener = true;          // IP_TTL=2 router pinhole opener (disabled on loopback/relay-only)
@@ -283,6 +288,10 @@ struct RelayConfig {
     uint32_t open_router_lead_ms = 100u;
     // Optional steady_now_us() timestamp when TakeCompletedMatch already fired IP_TTL=2 openers on g_mmSock.
     uint64_t pre_opened_router_us = 0u;
+    // Optional OS adapter override (BrawlOnline #1096) applied via IP_UNICAST_IF / IPV6_UNICAST_IF.
+    std::optional<NetworkAdapterInfo> chosen_adapter;
+    // Loopback test override enabling PortBlockOpener on 127.0.0.1 in deterministic unit tests.
+    bool allow_loopback_port_block_for_test = false;
 };
 
 struct RelayStats {
@@ -312,6 +321,9 @@ struct RelayStats {
     // NAT-punching diagnostics (ConnectToken multi-IP CGNAT & TTL=2 router opener):
     uint64_t cgnat_ip_change_accepts = 0;
     uint64_t ttl2_opener_packets = 0;
+    uint64_t port_block_packets = 0;
+    uint64_t port_block_runs = 0;
+    uint64_t relay_register_tx_packets = 0;
 };
 
 class RelayClient {
@@ -327,7 +339,7 @@ public:
     // allows direct upgrade immediately, and prefers Direct P2P on ties/near-ties.
     static bool should_prefer_direct_over_relay(uint64_t direct_rtt_us,
                                                 uint64_t relayed_e2e_rtt_us,
-                                                uint32_t direct_prefer_margin_ms = 5u) noexcept {
+                                                uint32_t direct_prefer_margin_ms = 15u) noexcept {
         if (direct_rtt_us == 0u || relayed_e2e_rtt_us == 0u) return true;
         const uint64_t margin_us = uint64_t(direct_prefer_margin_ms) * 1000ull;
         return direct_rtt_us <= (relayed_e2e_rtt_us + margin_us);
@@ -390,6 +402,20 @@ public:
 
     using V4TxHookFn = std::function<void(uint32_t dst_ipv4_be, uint16_t dst_port, const uint8_t* data, size_t len)>;
     void set_v4_tx_hook_for_test(V4TxHookFn hook);
+    void set_wall_epoch_s_override_for_test(uint32_t epoch_s);
+
+    // Widens direct_failover_quiet_ms (1500ms -> 4000ms) across inter-game menu/Victory/SSS/BattleScene
+    // load pauses so slow loads do not trigger asymmetric direct->relay failovers at Game 2 Frame 0.
+    void set_menu_load_grace(bool active);
+    bool menu_load_grace() const;
+
+    // Refreshes direct RX timestamps for already-ready peers on ResetForNextMatchPreserveTransport
+    // so a transient load pause right before Game 2 does not immediately trip blackout failover.
+    void refresh_direct_liveness_for_next_match(uint64_t now_us = 0u);
+
+    // Returns the most recent steady_now_us() timestamp of authenticated direct/relay traffic from
+    // `remote_slot` (0 if never heard), used by Frame0Barrier transport-liveness extension.
+    uint64_t peer_last_liveness_rx_us(int remote_slot) const;
 
     uint64_t opened_at_us() const;
 
@@ -436,6 +462,7 @@ public:
     // Stateless HMAC relay token lifecycle: refresh before expiry without dropping in-flight packets.
     bool relay_token_needs_refresh(uint32_t now_s, uint32_t lead_s = 120u) const;
     bool refresh_relay_token(uint64_t new_token, uint32_t new_expiry_s);
+    bool update_relay_token(uint64_t new_token, uint32_t new_expiry_s);
 
     RelayRouteKind peer_route(int remote_slot) const;
     bool peer_using_ipv6(int remote_slot) const;

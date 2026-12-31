@@ -763,6 +763,10 @@ namespace ForGloryOnline::CoreBackend
 					: std::to_string(rcfg.match_id);
 				(void)NatTraversal::GlobalNatTraversal().ApplyConnectOrderToRelayTargets(
 					rcfg.peers, matchIdStr, selfEp, remoteEps);
+				NatTraversal::GlobalNatTraversal().ApplyPortBlockPolicyToRelayTargets(
+					rcfg.peers, remoteEps, rcfg.mm_observed_ipv4_be,
+					rcfg.carrier_changed_port_dslite, ho.relayOnly);
+				rcfg.chosen_adapter = NatTraversal::GlobalNatTraversal().ActiveChosenAdapter();
 			}
 
 			const uint32_t nowEpochS = WallEpochNowSeconds();
@@ -2058,9 +2062,18 @@ namespace ForGloryOnline::CoreBackend
 			else
 			{
 				// Pause LoopWatch while sitting on CSS/SSS between preserved-transport rematches
-				// so RelayClient's background watchdog never logs phantom menu stall reports (#420).
+				// so RelayClient's background watchdog never logs phantom menu stall reports (#420),
+				// and widen RelayClient's direct-to-relay failover grace across Game 1 -> Game 2 load pauses.
 				m_adapter.DisarmLoopWatch();
+				m_adapter.SetMenuLoadGrace(true);
 			}
+		}
+
+		bool WiiuNetCoreTransport::LastMatchSucceededOnDirect() const noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			return m_lastLiveRouteForSummary == "direct-v4" ||
+			       m_lastLiveRouteForSummary == "direct-v6";
 		}
 
 		void WiiuNetCoreTransport::PollNetwork()
@@ -2561,9 +2574,11 @@ namespace ForGloryOnline::CoreBackend
 			const double avgDepth = st.rollbacksTriggered
 				? (static_cast<double>(st.rollbackFramesTotal) / static_cast<double>(st.rollbacksTriggered))
 				: 0.0;
-			char buf[512]{};
+			const wiiunet::RelayStats rstat = m_adapter.RelayActive() ? m_adapter.RelayStats() : wiiunet::RelayStats{};
+			const int failoverAttempted = (rstat.direct_failovers_to_relay > 0u || rstat.relay_failovers > 0u) ? 1 : 0;
+			char buf[576]{};
 			std::snprintf(buf, sizeof(buf),
-				"[RollbackNet] P%d SUMMARY (4Glory/WiiuNet %dP route=%s): frames=%llu confirmed=%d delay=%df (%s) rtt=%.1fms jitter=%.1fms rollbacks=%llu (avgDepth=%.2f maxDepth=%llu) stalls=%llu desyncs=%llu peerFollowFrames=%llu tx=%llu rx=%llu stallPolls=%llu",
+				"[RollbackNet] P%d SUMMARY (4Glory/WiiuNet %dP route=%s): frames=%llu confirmed=%d delay=%df (%s) rtt=%.1fms jitter=%.1fms rollbacks=%llu (avgDepth=%.2f maxDepth=%llu) stalls=%llu desyncs=%llu peerFollowFrames=%llu tx=%llu rx=%llu stallPolls=%llu failover_attempted=%d relay_rx_packets=%llu",
 				m_cfg.localSlot, m_cfg.numPlayers, routeName,
 				static_cast<unsigned long long>(st.framesSimulated),
 				m_adapter.ConfirmedFrame(),
@@ -2579,7 +2594,9 @@ namespace ForGloryOnline::CoreBackend
 				static_cast<unsigned long long>(sess.followed_frames),
 				static_cast<unsigned long long>(st.packetsSent),
 				static_cast<unsigned long long>(st.packetsReceived),
-				static_cast<unsigned long long>(st.stallPolls));
+				static_cast<unsigned long long>(st.stallPolls),
+				failoverAttempted,
+				static_cast<unsigned long long>(rstat.relay_rx_packets));
 			EmitLog(buf);
 			auto perfSnap = m_adapter.PerfSnapshot();
 			const auto livePresent = Rollback::SnapshotLivePresentTelemetry();

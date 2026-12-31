@@ -151,8 +151,11 @@ namespace ForGloryOnline::CoreBackend
 
 			void PublishNetplayNetworkLeaf(const std::string& cidr)
 			{
-				std::lock_guard lk(g_natMetaMtx);
-				g_netplayNetworkCidrLeaf = cidr;
+				{
+					std::lock_guard lk(g_natMetaMtx);
+					g_netplayNetworkCidrLeaf = cidr;
+				}
+				NatTraversal::GlobalNatTraversal().SetChosenNetworkCidr(cidr);
 			}
 
 			std::vector<wiiunet::RelayRegionEndpoint> ParseRelaysEnvOverride()
@@ -229,11 +232,27 @@ namespace ForGloryOnline::CoreBackend
 					if (auto itSt = o.find("standby"); itSt != o.end() && itSt->second.is<bool>())
 						standby = itSt->second.get<bool>();
 					wiiunet::RelayRegionEndpoint ep{};
-					ep.region_id = std::move(region);
+					ep.region_id = region;
 					ep.host = host;
 					ep.port = static_cast<uint16_t>(p);
 					ep.standby = standby;
 					parsed.push_back(std::move(ep));
+					// Dual-stack single-relay IPv6 backup: when /v1/relays provides an "ipv6" literal
+					// (e.g. 2600:3c05::2000:efff:fe84:60a), emit a standby IPv6 backup endpoint so
+					// RelayClient can fail over onto IPv6 when IPv4 relay traffic is impaired.
+					if (auto itV6 = o.find("ipv6"); itV6 != o.end() && itV6->second.is<std::string>())
+					{
+						const std::string host6 = TrimAscii(itV6->second.get<std::string>());
+						if (!host6.empty() && host6 != host)
+						{
+							wiiunet::RelayRegionEndpoint ep6{};
+							ep6.region_id = region;
+							ep6.host = host6;
+							ep6.port = static_cast<uint16_t>(p);
+							ep6.standby = true;
+							parsed.push_back(std::move(ep6));
+						}
+					}
 				}
 				if (parsed.empty())
 					return false;
@@ -273,6 +292,17 @@ namespace ForGloryOnline::CoreBackend
 				return {};
 			}
 		} // namespace
+
+		bool ParseRelaysJsonString(
+			std::string_view jsonText,
+			std::vector<wiiunet::RelayRegionEndpoint>& out)
+		{
+			picojson::value root;
+			const std::string copy(jsonText);
+			if (!Hygiene::ValidateJsonNestingDepth(copy) || !picojson::parse(root, copy).empty())
+				return false;
+			return ParseRelaysJsonArray(root, out);
+		}
 
 		std::vector<wiiunet::RelayRegionEndpoint> BuildBackupRelaysList(
 			const std::vector<wiiunet::RelayRegionEndpoint>& known,
@@ -2132,6 +2162,7 @@ namespace ForGloryOnline::CoreBackend
 			if (!nat.IsInitialized())
 				return;
 			const uint16_t port = (g_sharedMmGameplayPort != 0u) ? g_sharedMmGameplayPort : g_mmSock.LocalPort();
+			nat.SetProbe6ClientId(g_clientId ? g_clientId : 1ull);
 			nat.EnsureProbe6Active(0u, port);
 			const bool probe6AlreadyOpen = (nat.Probe6BoundPort() != 0u);
 			const uint64_t startUs = wiiunet::udp::steady_now_us();
@@ -5006,23 +5037,49 @@ namespace ForGloryOnline::CoreBackend
 		out = Detail::BuildBrawlHandoverFromAssignmentLocked(Detail::g_storedAssignment);
 		Detail::g_mmTimingState.ClearLastRouterOpenerUsLocked();
 		// BrawlOnline #325/#739: fire IP_TTL=2 router pinhole opener on g_mmSock BEFORE
-		// closing it (skipping loopback, RFC1918 LAN, same-NAT, and relayOnly) so our local
-		// NAT creates its outbound mapping before the peer's packets arrive.
+		// closing it (skipping loopback, RFC1918 LAN, same-NAT, DS-Lite, ConnectOrder held peers,
+		// and relayOnly) so our local NAT creates its outbound mapping before the peer's packets arrive.
 		if (!out.relayOnly && !Detail::g_relayOnly && Detail::g_mmSock.IsOpen() &&
 		    !NatTraversal::IsNatTraversalEnvDisabled())
 		{
+			auto& nat = NatTraversal::GlobalNatTraversal();
 			uint32_t selfExtIp = Detail::g_storedAssignment.self_observed_ext_ipv4_be;
-			if (selfExtIp == 0u)
+			uint16_t selfExtPort = Detail::g_storedAssignment.self_observed_ext_port;
+			if (selfExtIp == 0u || selfExtPort == 0u)
 			{
 				for (const auto& peer : Detail::g_storedAssignment.peers)
 				{
-					if (peer.slot == Detail::g_storedAssignment.local_slot && peer.ext_ipv4_be != 0u)
+					if (peer.slot == Detail::g_storedAssignment.local_slot)
 					{
-						selfExtIp = peer.ext_ipv4_be;
+						if (selfExtIp == 0u && peer.ext_ipv4_be != 0u)
+							selfExtIp = peer.ext_ipv4_be;
+						if (selfExtPort == 0u && peer.ext_port != 0u)
+							selfExtPort = peer.ext_port;
 						break;
 					}
 				}
 			}
+			const auto dslite = nat.EvaluateDsLite(Detail::g_sharedMmGameplayPort, selfExtIp, selfExtPort);
+			NatTraversal::ConnectOrderEndpoint selfEp{};
+			selfEp.observedPort = selfExtPort;
+			selfEp.localPort = Detail::g_sharedMmGameplayPort;
+			selfEp.slot = static_cast<int>(Detail::g_storedAssignment.local_slot);
+			for (const auto& p : out.players)
+			{
+				if (p.isLocal)
+				{
+					selfEp.peerKey = !p.connectCode.empty() ? p.connectCode : ("slot:" + std::to_string(p.slot));
+					if (selfEp.localPort == 0u && p.lanPort != 0u)
+						selfEp.localPort = p.lanPort;
+					break;
+				}
+			}
+			if (selfEp.peerKey.empty())
+				selfEp.peerKey = "slot:" + std::to_string(Detail::g_storedAssignment.local_slot);
+			const std::string matchIdStr = !out.matchId.empty()
+				? out.matchId
+				: std::to_string(Detail::g_storedAssignment.match_id);
+
 			size_t openedCount = 0u;
 			for (const auto& peer : Detail::g_storedAssignment.peers)
 			{
@@ -5031,8 +5088,32 @@ namespace ForGloryOnline::CoreBackend
 				{
 					continue;
 				}
-				if (selfExtIp != 0u && peer.ext_ipv4_be == selfExtIp)
+				NatTraversal::ConnectOrderEndpoint peerEp{};
+				peerEp.peerKey = !peer.player_tag.empty()
+					? peer.player_tag
+					: ("slot:" + std::to_string(peer.slot));
+				for (const auto& hp : out.players)
+				{
+					if (!hp.isLocal && hp.slot == static_cast<int>(peer.slot))
+					{
+						if (!hp.connectCode.empty())
+							peerEp.peerKey = hp.connectCode;
+						break;
+					}
+				}
+				peerEp.observedPort = peer.ext_port;
+				peerEp.localPort = peer.lan_port;
+				peerEp.slot = static_cast<int>(peer.slot);
+				const uint32_t failures = nat.ConsecutiveDirectFailures(peerEp.peerKey);
+				const bool holdPeerFirst =
+					failures > 0u && NatTraversal::LetsPeerSendFirst(matchIdStr, selfEp, peerEp, failures);
+				if (!NatTraversal::ShouldSendPreCloseTtl2Opener(
+						peer.ext_ipv4_be, selfExtIp, dslite.carrierChangedPortDslite,
+						holdPeerFirst, out.relayOnly || Detail::g_relayOnly,
+						NatTraversal::IsNatTraversalEnvDisabled()))
+				{
 					continue;
+				}
 				if (Detail::g_mmSock.SendTtlRouterOpener(peer.ext_ipv4_be, peer.ext_port, wiiunet::kRouterOpenerTtl))
 					++openedCount;
 			}
@@ -5909,6 +5990,9 @@ namespace ForGloryOnline::CoreBackend
 		const std::string prevRoomCode = Detail::g_room.code;
 		const bool prevIsHost = Detail::g_room.isHost;
 		const uint32_t prevGameNum = Detail::g_room.gameNumber;
+		const uint16_t prevSharedPort = Detail::g_sharedMmGameplayPort;
+		const bool preserveRoomPort = NatTraversal::ShouldPreserveRoomUdpPortOnMatchEnd(
+			keepRoom, prevSharedPort, Detail::g_transport.LastMatchSucceededOnDirect());
 		Detail::g_netHost.disconnect_handover();
 		Detail::g_transport.SetLocalAppBlob(nullptr, 0u);
 		if (!keepRoom && Detail::g_initialized)
@@ -5951,12 +6035,29 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_rankedMatchId.clear();
 		if (Detail::g_initialized)
 		{
-			// Unmap the finished match's UDP port, reopen SM4M UDP on a fresh ephemeral port
-			// for Game 2+, and re-arm SM46 IPv6 probing bound to that exact new shared v4 port.
-			NatTraversal::GlobalNatTraversal().UnmapUdpPort();
-			Detail::g_mmSock.Close();
-			(void)Detail::g_mmSock.EnsureOpen();
-			NatTraversal::GlobalNatTraversal().EnsureProbe6Active(0u, Detail::g_mmSock.LocalPort());
+			if (preserveRoomPort)
+			{
+				// Private Room runback after a healthy Direct match: keep the existing UPnP lease
+				// and rebind SM4M onto the exact same local UDP port so symmetric/strict routers
+				// never churn mappings between games. Fall back cleanly if the OS port is busy.
+				Detail::g_mmSock.Close();
+				(void)Detail::g_mmSock.EnsureOpenWithLocalPort(prevSharedPort);
+				const uint16_t reboundPort = Detail::g_mmSock.LocalPort();
+				if (reboundPort != prevSharedPort)
+					NatTraversal::GlobalNatTraversal().UnmapUdpPort();
+				if (reboundPort != 0u)
+					Detail::g_sharedMmGameplayPort = reboundPort;
+				NatTraversal::GlobalNatTraversal().EnsureProbe6Active(0u, reboundPort);
+			}
+			else
+			{
+				// Unmap the finished match's UDP port, reopen SM4M UDP on a fresh ephemeral port
+				// for Game 2+, and re-arm SM46 IPv6 probing bound to that exact new shared v4 port.
+				NatTraversal::GlobalNatTraversal().UnmapUdpPort();
+				Detail::g_mmSock.Close();
+				(void)Detail::g_mmSock.EnsureOpen();
+				NatTraversal::GlobalNatTraversal().EnsureProbe6Active(0u, Detail::g_mmSock.LocalPort());
+			}
 		}
 		if (keepRoom)
 		{

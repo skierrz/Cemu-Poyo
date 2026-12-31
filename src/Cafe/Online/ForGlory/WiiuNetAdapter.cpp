@@ -878,6 +878,7 @@ namespace Rollback
 			rcfg.enable_low_ttl_opener = !m_cfg.relayOnly && m_cfg.enableLowTtlOpener;
 			rcfg.enable_low_port_punch = !m_cfg.relayOnly && m_cfg.enableLowPortPunch;
 			rcfg.enable_port_stride_prediction = !m_cfg.relayOnly && m_cfg.enablePortStridePrediction;
+			rcfg.chosen_adapter = m_cfg.relayOnly ? std::nullopt : m_cfg.chosenAdapter;
 
 			bool hasAnyDirectPeer = false;
 			bool hasAnyIpv6Peer = false;
@@ -1194,6 +1195,7 @@ namespace Rollback
 			m_preFrame0InputSuppressed = 0u;
 			m_peerFrame0Ready.fill(false);
 			m_preMatchSeededMaxFrame.fill(-1);
+			m_peerLastTransportRxUs.fill(0u);
 			m_stallStartUs.store(0u, std::memory_order_release);
 			m_stallWaits = 0u;
 			m_suggestionsSent = 0u;
@@ -1505,6 +1507,7 @@ namespace Rollback
 			m_lastPollNetworkUs = 0u;
 			m_peerFrame0Ready.fill(false);
 			m_preMatchSeededMaxFrame.fill(-1);
+			m_peerLastTransportRxUs.fill(0u);
 			m_stallWaits = 0u;
 			m_cachedCurrentFrame.store(0, std::memory_order_release);
 			m_cachedConfirmedFrame.store(-1, std::memory_order_release);
@@ -1985,13 +1988,23 @@ namespace Rollback
 				}
 			}
 
-			// Ignore setup control packets that are not rollback gameplay inputs/acks.
+			// Ignore setup control packets that are not rollback gameplay inputs/acks,
+			// while recording verified per-peer transport liveness for the Frame-0 barrier.
 			if (len >= wiiunet::kWireHeaderBytes + wiiunet::kWireCrcBytes &&
 			    (data[5] == static_cast<uint8_t>(wiiunet::PacketType::kMatchSetupChunk) ||
 			     data[5] == static_cast<uint8_t>(wiiunet::PacketType::kSetupBarrier) ||
 			     data[5] == static_cast<uint8_t>(wiiunet::PacketType::kSetupBarrierAck) ||
 			     data[5] == static_cast<uint8_t>(wiiunet::PacketType::kSetupHeartbeat)))
 			{
+				wiiunet::WirePacket sp{};
+				if (fromSlot >= 0 && fromSlot < self->m_cfg.numPlayers &&
+				    fromSlot != self->m_cfg.localSlot &&
+				    wiiunet::decode_wire_packet(std::span<const uint8_t>(data, len), sp, self->InputSizeBytes(), self->ActiveClassifier()) &&
+				    sp.session_id == self->m_cfg.sessionId &&
+				    sp.sender_slot == static_cast<uint8_t>(fromSlot))
+				{
+					self->m_peerLastTransportRxUs[static_cast<size_t>(fromSlot)] = c->nowUs;
+				}
 				return;
 			}
 
@@ -2010,6 +2023,7 @@ namespace Rollback
 					                     wp.sender_slot == static_cast<uint8_t>(fromSlot));
 					if (sessionOk && slotOk)
 					{
+						self->m_peerLastTransportRxUs[static_cast<size_t>(fromSlot)] = c->nowUs;
 						if (wp.setup_action_kind == kSetupActionDesyncAbort)
 						{
 							if (ShouldAcceptRemoteDesyncActionForMatch(wp.setup_match_index, self->m_matchIndex))
@@ -2078,6 +2092,19 @@ namespace Rollback
 				}
 				self->EnqueueDeferredRxLocked(c->nowUs, fromSlot, data, len);
 				return;
+			}
+			if (fromSlot >= 0 && fromSlot < self->m_cfg.numPlayers &&
+			    fromSlot != self->m_cfg.localSlot &&
+			    len >= wiiunet::kWireHeaderBytes + wiiunet::kWireCrcBytes &&
+			    data[5] != static_cast<uint8_t>(wiiunet::PacketType::kDisconnect))
+			{
+				wiiunet::WirePacket lp{};
+				if (wiiunet::decode_wire_packet(std::span<const uint8_t>(data, len), lp, self->InputSizeBytes(), self->ActiveClassifier()) &&
+				    lp.session_id == self->m_cfg.sessionId &&
+				    lp.sender_slot == static_cast<uint8_t>(fromSlot))
+				{
+					self->m_peerLastTransportRxUs[static_cast<size_t>(fromSlot)] = c->nowUs;
+				}
 			}
 			self->DeliverFilteredInboundDatagramLocked(data, len, c->nowUs, fromSlot, c->postLocalStallDrain);
 		});
@@ -2738,26 +2765,30 @@ namespace Rollback
 			const uint64_t barrierStartUs = NowUs();
 			m_stallStartUs.store(barrierStartUs, std::memory_order_release);
 			const uint64_t barrierTimeoutUs = ComputeFrame0BarrierTimeoutUs(m_cfg.disconnectTimeoutUs);
+			const auto barrierRelay = SnapshotRelay();
 			bool barrierTimedOut = false;
 			uint64_t lastReadyResendUs = barrierStartUs;
 			uint64_t lastWatchBeatUs = barrierStartUs;
 			bool peerDiscAtBarrier = false;
 			while (!m_stopRequested.load(std::memory_order_acquire))
 			{
+				bool allMissingTransportAlive = false;
+				const uint64_t curUs = NowUs();
+				const uint64_t elapsedUs = (curUs > barrierStartUs) ? (curUs - barrierStartUs) : 0u;
 				{
 					std::lock_guard ioLk(m_ioMtx);
 					if (AllRemotePeersFrame0ReadyLocked())
 						break;
+					allMissingTransportAlive = AllMissingPeersTransportAliveLocked(curUs, barrierRelay);
 				}
-				const uint64_t curUs = NowUs();
 				// BrawlOnline #770: downgrade Voice QoS DSCP to BestEffort if countdown/Frame-0
 				// peer wait reaches >= 500ms so DSCP-policing routers stop dropping packets.
-				if (!m_qosDowngradedForStall && curUs > barrierStartUs && (curUs - barrierStartUs) >= 500'000ull)
+				if (!m_qosDowngradedForStall && elapsedUs >= 500'000ull)
 				{
 					m_qosDowngradedForStall = true;
 					DowngradeQos();
 				}
-				if (curUs > barrierStartUs && (curUs - barrierStartUs) >= barrierTimeoutUs)
+				if (ShouldTimeoutFrame0Barrier(elapsedUs, barrierTimeoutUs, allMissingTransportAlive))
 				{
 					barrierTimedOut = true;
 					break;
@@ -2777,6 +2808,11 @@ namespace Rollback
 				bool barrierDone = false;
 				{
 					std::lock_guard ioLk(m_ioMtx);
+					// While missing peers remain actively alive on transport below the live ceiling,
+					// refresh RollbackSession peer liveness so asymmetric Game 2 BattleScene / shader
+					// compilation loads do not trip RollbackSession's shorter 8s gameplay silence timer.
+					if (allMissingTransportAlive && elapsedUs < kFrame0BarrierLiveTransportMaxTimeoutUs)
+						RefreshLiveMissingPeersLocked(curUs, barrierRelay);
 					(void)PollNetworkLocked(curUs, /*holdRx=*/false, needLatch);
 					peerDiscAtBarrier = m_session.any_peer_disconnected();
 					barrierDone = AllRemotePeersFrame0ReadyLocked() || peerDiscAtBarrier;
@@ -2800,6 +2836,9 @@ namespace Rollback
 				m_lastError = barrierTimedOut ? "frame 0 barrier timeout" : "remote peer disconnected at frame 0";
 				return false;
 			}
+			// Live match Frame 0 is now synchronized across all peers: end menu/load grace so
+			// in-match direct-to-relay failover uses the snappy 1500ms gameplay threshold.
+			SetMenuLoadGrace(false);
 			m_nextFrameWallUs = doneUs;
 			m_lastLiveFrameStartUs = doneUs;
 			Rollback::SetCurrentFrameDueNs(static_cast<int64_t>(doneUs) * 1000LL);
@@ -2817,6 +2856,10 @@ namespace Rollback
 					m_earlyHookArmed.store(true, std::memory_order_release);
 			}
 			RecordLoopWatchBeat(doneUs, 0u, 0u, "frame0_ready");
+		}
+		else if (m_framesSimulated == 0u)
+		{
+			SetMenuLoadGrace(false);
 		}
 
 		m_loopWatch.set_phase("step_wait");
@@ -3175,6 +3218,7 @@ namespace Rollback
 			m_lastFrame0BarrierWaitUs = 0u;
 			m_peerFrame0Ready.fill(false);
 			m_preMatchSeededMaxFrame.fill(-1);
+			m_peerLastTransportRxUs.fill(0u);
 			m_stallStartUs.store(0u, std::memory_order_release);
 			m_stallWaits = 0u;
 			m_suggestionsSent = 0u;
@@ -3215,6 +3259,11 @@ namespace Rollback
 			SyncCachedSessionFramesLocked();
 		}
 		Rollback::SetCurrentFrameDueNs(0LL);
+		if (auto relay = SnapshotRelay())
+		{
+			relay->set_menu_load_grace(true);
+			relay->refresh_direct_liveness_for_next_match(nowUs);
+		}
 		m_pacingTimer.ResetCancel();
 		m_loopWatch.arm(nowUs);
 		m_loopWatch.set_phase("next_match");
@@ -3225,6 +3274,80 @@ namespace Rollback
 		m_connected.store(true, std::memory_order_release);
 		m_sessionReady.store(true, std::memory_order_release);
 		return true;
+	}
+
+	void WiiuNetAdapter::SetMenuLoadGrace(bool enabled) noexcept
+	{
+		if (auto relay = SnapshotRelay())
+			relay->set_menu_load_grace(enabled);
+	}
+
+	bool WiiuNetAdapter::MenuLoadGrace() const noexcept
+	{
+		if (auto relay = SnapshotRelay())
+			return relay->menu_load_grace();
+		return false;
+	}
+
+	bool WiiuNetAdapter::AllMissingPeersTransportAliveLocked(
+		uint64_t nowUs,
+		const std::shared_ptr<wiiunet::RelayClient>& relay) const noexcept
+	{
+		const auto st = m_session.stats();
+		bool anyMissing = false;
+		for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
+		{
+			if (s == m_cfg.localSlot)
+				continue;
+			const auto& peer = st.peers[static_cast<size_t>(s)];
+			if (!peer.connected || peer.disconnected)
+				continue;
+			const bool peerReady =
+				m_peerFrame0Ready[static_cast<size_t>(s)] ||
+				(peer.last_confirmed_frame >= 0 &&
+				 peer.last_confirmed_frame > m_preMatchSeededMaxFrame[static_cast<size_t>(s)]);
+			if (peerReady)
+				continue;
+			anyMissing = true;
+			const uint64_t adapterRxUs = m_peerLastTransportRxUs[static_cast<size_t>(s)];
+			const uint64_t relayRxUs = relay ? relay->peer_last_liveness_rx_us(s) : 0u;
+			const uint64_t latestRxUs = (relayRxUs > adapterRxUs) ? relayRxUs : adapterRxUs;
+			if (latestRxUs == 0u || nowUs < latestRxUs ||
+			    (nowUs - latestRxUs) > kFrame0BarrierLivenessFreshUs)
+			{
+				return false;
+			}
+		}
+		return anyMissing;
+	}
+
+	void WiiuNetAdapter::RefreshLiveMissingPeersLocked(
+		uint64_t nowUs,
+		const std::shared_ptr<wiiunet::RelayClient>& relay) noexcept
+	{
+		const auto st = m_session.stats();
+		for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
+		{
+			if (s == m_cfg.localSlot)
+				continue;
+			const auto& peer = st.peers[static_cast<size_t>(s)];
+			if (!peer.connected || peer.disconnected)
+				continue;
+			const bool peerReady =
+				m_peerFrame0Ready[static_cast<size_t>(s)] ||
+				(peer.last_confirmed_frame >= 0 &&
+				 peer.last_confirmed_frame > m_preMatchSeededMaxFrame[static_cast<size_t>(s)]);
+			if (peerReady)
+				continue;
+			const uint64_t adapterRxUs = m_peerLastTransportRxUs[static_cast<size_t>(s)];
+			const uint64_t relayRxUs = relay ? relay->peer_last_liveness_rx_us(s) : 0u;
+			const uint64_t latestRxUs = (relayRxUs > adapterRxUs) ? relayRxUs : adapterRxUs;
+			if (latestRxUs != 0u && nowUs >= latestRxUs &&
+			    (nowUs - latestRxUs) <= kFrame0BarrierLivenessFreshUs)
+			{
+				m_session.refresh_peer_liveness(s, nowUs);
+			}
+		}
 	}
 
 	bool WiiuNetAdapter::UpdateLocalDelayBeforeStart(int delay) noexcept

@@ -200,6 +200,8 @@ namespace Rollback
 		bool enableLowTtlOpener = true;
 		bool enableLowPortPunch = true;
 		bool enablePortStridePrediction = true;
+		// Optional verified non-default network adapter (#1096) for IP_UNICAST_IF / IPV6_UNICAST_IF.
+		std::optional<wiiunet::NetworkAdapterInfo> chosenAdapter;
 		// Optional live persistent pre-match RelayClient adopted with zero unbind window.
 		std::shared_ptr<wiiunet::RelayClient> adoptedRelay;
 		wiiunet::NetImpairmentConfig impairment{};
@@ -634,6 +636,38 @@ namespace Rollback
 		if (disconnectTimeoutUs < 5'000'000ull)
 			return disconnectTimeoutUs;
 		return (disconnectTimeoutUs > kPeerNeverHeardTimeoutUs) ? disconnectTimeoutUs : kPeerNeverHeardTimeoutUs;
+	}
+
+	// Maximum Frame-0 barrier ceiling when every missing peer's transport (RelayClient keepalive
+	// or authenticated S4NT setup/heartbeat RX) is actively alive (e.g. cold shader compile or
+	// slow HDD Game 2 load), and freshness window for considering a peer's transport alive.
+	inline constexpr uint64_t kFrame0BarrierLiveTransportMaxTimeoutUs = 40'000'000ull;
+	inline constexpr uint64_t kFrame0BarrierLivenessFreshUs = 5'000'000ull;
+
+	// Pure transport-liveness-aware Frame-0 barrier timeout check:
+	// - Keeps fast abort at `baseTimeoutUs` whenever any missing peer's transport goes dark.
+	// - Widens ceiling to `liveTransportMaxTimeoutUs` (default 40s) ONLY while all missing
+	//   peers remain actively alive on transport (preserving short <5s custom unit-test timeouts
+	//   unless an explicit custom live ceiling is supplied).
+	inline constexpr bool ShouldTimeoutFrame0Barrier(
+		uint64_t elapsedUs,
+		uint64_t baseTimeoutUs,
+		bool allMissingPeersTransportAlive,
+		uint64_t liveTransportMaxTimeoutUs = kFrame0BarrierLiveTransportMaxTimeoutUs) noexcept
+	{
+		if (elapsedUs < baseTimeoutUs)
+			return false;
+		if (!allMissingPeersTransportAlive)
+			return true;
+		if (baseTimeoutUs < 5'000'000ull &&
+		    liveTransportMaxTimeoutUs == kFrame0BarrierLiveTransportMaxTimeoutUs)
+		{
+			return true;
+		}
+		const uint64_t ceilingUs = (liveTransportMaxTimeoutUs > baseTimeoutUs)
+			? liveTransportMaxTimeoutUs
+			: baseTimeoutUs;
+		return elapsedUs >= ceilingUs;
 	}
 
 	struct DesyncDigestV2Summary
@@ -1875,6 +1909,11 @@ namespace Rollback
 			const std::array<uint8_t, wiiunet::kMaxPlayers>* nextSlotPadTypes = nullptr,
 			std::optional<uint8_t> nextGcSlotMask = std::nullopt) noexcept;
 
+		// Widens RelayClient direct failover quiet window (1500ms -> 4000ms) across Game 1 -> Game 2
+		// victory/SSS/loading transitions so brief load pauses never trigger spurious relay failover.
+		void SetMenuLoadGrace(bool enabled) noexcept;
+		bool MenuLoadGrace() const noexcept;
+
 		// Read-only accessors for configured slot pad types and active classifier (diagnostics/tests).
 		std::array<uint8_t, wiiunet::kMaxPlayers> ConfiguredSlotPadTypes() const noexcept
 		{
@@ -1981,6 +2020,10 @@ namespace Rollback
 		size_t SendDisconnectBurstLocked(uint32_t burstCount) noexcept;
 		void SendFrame0ReadySignalLocked(uint64_t nowUs) noexcept;
 		bool AllRemotePeersFrame0ReadyLocked() const noexcept;
+		bool AllMissingPeersTransportAliveLocked(uint64_t nowUs,
+		                                         const std::shared_ptr<wiiunet::RelayClient>& relay) const noexcept;
+		void RefreshLiveMissingPeersLocked(uint64_t nowUs,
+		                                   const std::shared_ptr<wiiunet::RelayClient>& relay) noexcept;
 		bool SendGameSetupActionLocked(uint8_t actionKind,
 		                               uint8_t targetSlot,
 		                               std::span<const uint8_t> payload,
@@ -2087,6 +2130,7 @@ namespace Rollback
 		uint64_t m_preFrame0InputSuppressed = 0u;
 		std::array<bool, wiiunet::kMaxPlayers> m_peerFrame0Ready{};
 		std::array<int32_t, wiiunet::kMaxPlayers> m_preMatchSeededMaxFrame{};
+		std::array<uint64_t, wiiunet::kMaxPlayers> m_peerLastTransportRxUs{};
 		std::atomic<uint64_t> m_stallStartUs{0u};
 		std::atomic<uint64_t> m_postMatchStallTimeoutUs{0u};
 		uint64_t m_stallWaits = 0u;

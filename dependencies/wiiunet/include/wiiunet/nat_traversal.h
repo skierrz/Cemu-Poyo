@@ -25,6 +25,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -68,6 +70,69 @@ bool should_enable_nat_traversal(uint32_t target_ipv4_be, bool relay_only, bool 
 bool should_enable_nat_traversal_for_targets(const std::vector<uint32_t>& targets_ipv4_be,
                                              bool relay_only,
                                              bool explicit_enable = true);
+
+// ------------------------------------------------ Chosen Network Adapter (BrawlOnline #1096)
+
+struct NetworkAdapterInfo {
+    std::string address; // IPv4 address used to locate this adapter ("a.b.c.d")
+    std::string name;    // OS interface / friendly name (and Linux SO_BINDTODEVICE target)
+    uint32_t if_index = 0u;
+    uint32_t if_index6 = 0u;
+
+    bool operator==(const NetworkAdapterInfo& other) const = default;
+};
+
+// Extracts a validated IPv4 literal ("a.b.c.d") from "a.b.c.d/prefix" or "a.b.c.d".
+std::string extract_ipv4_from_cidr(std::string_view cidr_or_ip);
+
+// Locates an active (IFF_UP / IfOperStatusUp) OS network adapter owning `address` ("a.b.c.d").
+std::optional<NetworkAdapterInfo> find_network_adapter_by_ipv4(std::string_view address);
+
+// Routes outbound datagrams on `native_sock` through `adapter`:
+// Windows: IP_UNICAST_IF (network byte order) / IPV6_UNICAST_IF (host byte order).
+// Linux:   SO_BINDTODEVICE (with IP_UNICAST_IF / IPV6_UNICAST_IF fallback).
+// macOS:   IP_BOUND_IF / IPV6_BOUND_IF.
+bool apply_chosen_adapter(uintptr_t native_sock, const NetworkAdapterInfo& adapter, bool ipv6 = false);
+
+// ------------------------------------------------ Aligned 1024-Port CGNAT Block Opener (BrawlOnline #1095)
+
+constexpr uint32_t kPortBlockSize = 1024u;
+constexpr uint32_t kPortBlockPart = 128u;
+constexpr int kPortBlockTtl = 3;
+constexpr uint32_t kPortBlockAfterMs = 700u;
+
+inline constexpr uint32_t port_block_start(uint16_t seen_port) noexcept {
+    return static_cast<uint32_t>(seen_port) & ~(kPortBlockSize - 1u);
+}
+
+// Opens our own local NAT toward every port in a peer's aligned 1024-port carrier NAT block
+// using 1-byte zero datagrams with IP_TTL=3 (past home router + modem, never reaching peer).
+// Paced 128 ports per call so home router queues hold the burst; always restores original IP_TTL.
+struct PortBlockOpener {
+    uint32_t peer_ipv4_be = 0u;
+    uint16_t seen_port = 0u;
+    uint32_t sent = 0u;
+    bool allow_loopback_for_test = false;
+
+    void reset(uint32_t ipv4_be, uint16_t port, bool allow_loopback_test = false) noexcept {
+        peer_ipv4_be = ipv4_be;
+        seen_port = port;
+        sent = 0u;
+        allow_loopback_for_test = allow_loopback_test;
+    }
+
+    void clear() noexcept { *this = PortBlockOpener{}; }
+
+    bool active() const noexcept { return peer_ipv4_be != 0u && seen_port != 0u; }
+    bool done() const noexcept { return !active() || sent >= kPortBlockSize; }
+
+    // Sends up to kPortBlockPart (128) 1-byte IP_TTL=3 probes from `native_sock`.
+    // Returns number of probes transmitted and sets `out_done` when all 1024 ports have been covered.
+    // Never invokes QoS destination tracking.
+    uint32_t send_part(uintptr_t native_sock,
+                       bool& out_done,
+                       const std::function<void(uint32_t dst_ipv4_be, uint16_t dst_port)>& tx_observer = {});
+};
 
 // ------------------------------------------------ UPnP IGD (SSDP + SOAP)
 
@@ -251,7 +316,7 @@ bool decode_pcp_map_udp_response(const uint8_t* data,
                                  const std::array<uint8_t, 12>& expected_nonce,
                                  PcpMapResponse& out);
 
-bool detect_default_gateway_ipv4(uint32_t& out_gateway_ipv4_be);
+bool detect_default_gateway_ipv4(uint32_t& out_gateway_ipv4_be, uint32_t if_index = 0u);
 
 bool natpmp_get_external_address(uint32_t gateway_ipv4_be,
                                  NatPmpExternalAddrResponse& out,
@@ -340,6 +405,11 @@ public:
     // Returns true once boot discovery finished AND confirmed neither UPnP IGD nor
     // gateway UDP 5351 (PCP/NAT-PMP) is present (enables 0ms immediate pre-MM return).
     bool boot_confirmed_no_mapper() const;
+
+    // Scopes UPnP SSDP (IP_MULTICAST_IF), default-gateway lookup, PCP, and NAT-PMP to
+    // the chosen adapter (BrawlOnline #1096). Clears cached discovery if adapter changes.
+    void set_chosen_adapter(const std::optional<NetworkAdapterInfo>& adapter);
+    std::optional<NetworkAdapterInfo> chosen_adapter() const;
 
     // Loopback-safe test helpers for shared boot discovery cache isolation.
     static void reset_shared_boot_cache_for_test();
@@ -447,7 +517,8 @@ public:
               uint16_t server_port,
               const std::string& token,
               std::string& err,
-              uint16_t local_port = 0);
+              uint16_t local_port = 0,
+              const std::optional<NetworkAdapterInfo>& chosen_adapter = std::nullopt);
 
     void send_probe();
     bool poll_reply(Ipv6Endpoint& out_reflexive);
