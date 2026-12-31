@@ -491,18 +491,25 @@ namespace
 	{
 		using PH = cafe::host::PresentHold;
 
-		// (a) Zero-overhead when disabled (default OFF, menu, FIFO, nullPresent, env=0).
+		// (a) Default-ON Auto policy (-1 -> 8 ms online BrawlOnline parity), explicit opt-out (0 / env=0),
+		//     and zero-overhead bypasses (menu, FIFO, nullPresent).
 		{
+			const auto pAuto = PH::resolve_cemu_opt_in_policy(true, false, false, -1, nullptr);
+			const auto pAutoEnv = PH::resolve_cemu_opt_in_policy(true, false, false, 0, "auto");
 			const auto pDef = PH::resolve_cemu_opt_in_policy(true, false, false, 0, nullptr);
-			const auto pMenu = PH::resolve_cemu_opt_in_policy(false, false, false, 8, "8");
-			const auto pFifo = PH::resolve_cemu_opt_in_policy(true, false, true, 8, "8");
-			const auto pNull = PH::resolve_cemu_opt_in_policy(true, true, false, 8, "8");
-			const auto pOff = PH::resolve_cemu_opt_in_policy(true, false, false, 8, "off");
+			const auto pMenu = PH::resolve_cemu_opt_in_policy(false, false, false, -1, nullptr);
+			const auto pFifo = PH::resolve_cemu_opt_in_policy(true, false, true, -1, nullptr);
+			const auto pNull = PH::resolve_cemu_opt_in_policy(true, true, false, -1, nullptr);
+			const auto pOff = PH::resolve_cemu_opt_in_policy(true, false, false, -1, "off");
+			const auto pZeroEnv = PH::resolve_cemu_opt_in_policy(true, false, false, -1, "0");
+			UX_CHECK(pAuto.enabled && pAuto.cap_ns == PH::kMaxHoldNs);
+			UX_CHECK(pAutoEnv.enabled && pAutoEnv.cap_ns == PH::kMaxHoldNs);
 			UX_CHECK(!pDef.enabled && pDef.cap_ns == 0);
 			UX_CHECK(!pMenu.enabled && pMenu.cap_ns == 0);
 			UX_CHECK(!pFifo.enabled && pFifo.cap_ns == 0);
 			UX_CHECK(!pNull.enabled && pNull.cap_ns == 0);
 			UX_CHECK(!pOff.enabled && pOff.cap_ns == 0);
+			UX_CHECK(!pZeroEnv.enabled && pZeroEnv.cap_ns == 0);
 		}
 
 		// (b) Warmup gate: under 20 samples, hold stays strictly 0 ms (BrawlOnline HOLD_MIN_SAMPLES).
@@ -610,6 +617,62 @@ namespace
 			UX_CHECK(behind.available_cpu_slack_ns(4'000'000LL) == 0);
 			UX_CHECK(behind.compute_present_hold_sleep_ns(dueNs, dueNs + 4'000'000LL, behind.adaptive_deadline_offset_ns(), PH::kMaxHoldNs) == 0);
 		}
+
+		// (f) BrawlOnline PresentStats.cpp:708-717 compute-before-record sample order:
+		//     A frame arriving on frame 20 (before 20 prior samples exist) MUST compute 0 ms
+		//     from the 19-sample prior window and THEN record sample #20; and once warmed up,
+		//     a sudden 9 ms rollback frame must not bias its own sleep computation.
+		{
+			PH seqHold;
+			seqHold.set_online(true);
+			seqHold.set_max_hold_ns(PH::kMaxHoldNs);
+			int64_t smoothed = 0;
+			bool primed = false;
+			const int64_t baseDue = 10'000'000'000LL;
+			for (size_t i = 0; i < PH::kMinSamples; ++i)
+			{
+				const int64_t d = baseDue + static_cast<int64_t>(i) * PH::kStallRejectNs;
+				const int64_t s = seqHold.compute_and_record_present_hold_sleep_ns(
+					d, d + 4'000'000LL, smoothed, primed, 1u, PH::kMaxHoldNs);
+				// Strictly 0 ms on all 20 warmup frames (prior count was 0..19 < 20).
+				UX_CHECK(s == 0);
+			}
+			UX_CHECK(seqHold.is_warmed_up());
+			// Inject 4 genuine 8 ms rollback frames into prior history.
+			for (size_t i = 0; i < 4u; ++i)
+			{
+				const int64_t d = baseDue + static_cast<int64_t>(20u + i) * PH::kStallRejectNs;
+				const int64_t s = seqHold.compute_and_record_present_hold_sleep_ns(
+					d, d + 8'000'000LL, smoothed, primed, 1u, PH::kMaxHoldNs);
+				UX_CHECK(s == 0); // already at/past 4 ms / 8 ms target
+			}
+			// Next normal 4 ms frame sees the prior 8 ms p95 and holds smoothly without exceeding cap.
+			const int64_t dNorm = baseDue + 25LL * PH::kStallRejectNs;
+			const int64_t sNorm = seqHold.compute_and_record_present_hold_sleep_ns(
+				dNorm, dNorm + 4'000'000LL, smoothed, primed, 1u, PH::kMaxHoldNs);
+			UX_CHECK(sNorm > 0 && sNorm <= 4'000'000LL);
+
+			// Sudden 45 ms GPU/driver stall is excluded by #314 stall-reject and never pins hold to 8 ms.
+			const int64_t dStall = baseDue + 26LL * PH::kStallRejectNs;
+			const int64_t sStall = seqHold.compute_and_record_present_hold_sleep_ns(
+				dStall, dStall + 45'000'000LL, smoothed, primed, 1u, PH::kMaxHoldNs);
+			UX_CHECK(sStall == 0);
+			UX_CHECK(seqHold.p95_render_ns() == 8'000'000LL);
+		}
+
+		// (g) Legacy <PresentHoldMs> -> <OnlinePresentHoldMs> config migration:
+		//     - Existing 0.3.6..0.3.31 users have legacy <PresentHoldMs>0</PresentHoldMs> -> Auto (-1).
+		//     - Explicit positive legacy cap (4, 120) -> preserved/clamped (4, 8).
+		//     - Explicit <OnlinePresentHoldMs>0</OnlinePresentHoldMs> -> stays 0 (explicit Off).
+		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(false, -1, 0) == PH::kConfigAutoPreset);
+		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(false, -1, -5) == PH::kConfigAutoPreset);
+		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(false, -1, 4) == 4);
+		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(false, -1, 120) == 8);
+		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(true, 0, 0) == 0);
+		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(true, -1, 0) == PH::kConfigAutoPreset);
+		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(true, 6, 0) == 6);
+		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(true, 99, 0) == 8);
+		UX_CHECK(PH::resolve_config_preset_with_legacy_migration(true, -99, 0) == PH::kConfigAutoPreset);
 
 		std::printf("[OK] TestAdaptivePresentHoldPacingAndBackoff\n");
 	}

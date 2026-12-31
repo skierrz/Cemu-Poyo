@@ -1043,6 +1043,7 @@ namespace Rollback
 			m_hasLastEarly = false;
 			m_lastEarlyTargetFrame = -1;
 			m_lastConfirmedDamperFrame = -1;
+			m_lastLocalRawMappedVpad = 0u;
 			m_prevFrameRolledBack = false;
 			m_framesSimulated = 0u;
 			m_frame0BarrierPending = false;
@@ -1062,7 +1063,9 @@ namespace Rollback
 			m_asyncEarlyInputsSent.store(0u, std::memory_order_release);
 			m_deferredRxHead = 0u;
 			m_deferredRxCount = 0u;
+			m_deferredEarlyPeeks = 0u;
 			m_holdRxActive = false;
+			m_effectiveLocalDelay.store(scfg.local_delay, std::memory_order_release);
 			m_prepaidRollbackPending.store(false, std::memory_order_release);
 			m_prepaidResimActive = false;
 			m_pendingLiveDueUs = 0u;
@@ -1923,6 +1926,11 @@ namespace Rollback
 			}
 			if (c->holdRx && PacketDeferrableUnderHoldRx(data, len))
 			{
+				if (IsPiggybackedEarlyInputDatagram(data, len))
+				{
+					self->m_session.peek_deferred_early_suggestion(std::span<const uint8_t>(data, len), fromSlot);
+					++self->m_deferredEarlyPeeks;
+				}
 				self->EnqueueDeferredRxLocked(c->nowUs, fromSlot, data, len);
 				return;
 			}
@@ -2036,6 +2044,14 @@ namespace Rollback
 		    !m_frame0LiveInputSubmitted ||
 		    m_inFrame0Barrier ||
 		    !m_transport.is_open())
+		{
+			return false;
+		}
+
+		// BrawlOnline InputSuggest.cpp:147: reject stale controller reports stamped strictly
+		// before the game thread's newest live input read so older pre-read states never
+		// overwrite upcoming frame predictions.
+		if (m_lastLiveSubmitUs != 0ull && nowUs < m_lastLiveSubmitUs)
 		{
 			return false;
 		}
@@ -2488,12 +2504,23 @@ namespace Rollback
 				m_hasLastEarly = false;
 				m_lastEarlyTargetFrame = -1;
 			}
+			const int32_t prevSubmitted = m_session.last_local_submitted_frame();
 			m_session.submit_local_input(localBlob, nowUs);
 			if (isNewTargetFrame && localTargetFrame >= 0)
 			{
+				if (prevSubmitted >= 0 && localTargetFrame > prevSubmitted + 1)
+				{
+					for (int32_t fillF = prevSubmitted + 1; fillF < localTargetFrame; ++fillF)
+					{
+						Rollback::RecordDelayedLocalMappedVpadHold(
+							static_cast<uint64_t>(fillF),
+							m_lastLocalRawMappedVpad);
+					}
+				}
 				Rollback::RecordDelayedLocalMappedVpadHold(
 					static_cast<uint64_t>(localTargetFrame),
 					localInput.rawMappedVpadButtons);
+				m_lastLocalRawMappedVpad = localInput.rawMappedVpadButtons;
 			}
 			m_lastLiveSubmitUs = nowUs;
 			FlushOutboxLocked(nowUs);
@@ -2925,6 +2952,7 @@ namespace Rollback
 			m_hasLastEarly = false;
 			m_lastEarlyTargetFrame = -1;
 			m_lastConfirmedDamperFrame = -1;
+			m_lastLocalRawMappedVpad = 0u;
 			m_prevFrameRolledBack = false;
 			m_framesSimulated = 0u;
 			m_frame0BarrierPending = false;
@@ -2944,7 +2972,9 @@ namespace Rollback
 			m_cachedBarrierAckLen = 0u;
 			m_deferredRxHead = 0u;
 			m_deferredRxCount = 0u;
+			m_deferredEarlyPeeks = 0u;
 			m_holdRxActive = false;
+			m_effectiveLocalDelay.store(scfg.local_delay, std::memory_order_release);
 			m_prepaidRollbackPending.store(false, std::memory_order_release);
 			m_prepaidResimActive = false;
 			m_pendingLiveDueUs = 0u;
@@ -2987,10 +3017,51 @@ namespace Rollback
 		const int clamped = std::clamp(delay, 0, wiiunet::kMaxLocalDelay);
 		m_cfg.localDelay = clamped;
 		if (!m_connected.load(std::memory_order_acquire))
+		{
+			m_effectiveLocalDelay.store(clamped, std::memory_order_release);
 			return true;
+		}
 		if (m_framesSimulated > 0u)
 			return false;
-		return m_session.set_local_delay_before_start(clamped);
+		const bool ok = m_session.set_local_delay_before_start(clamped);
+		if (ok)
+			m_effectiveLocalDelay.store(clamped, std::memory_order_release);
+		return ok;
+	}
+
+	bool WiiuNetAdapter::ApplyLiveDelay(int delay) noexcept
+	{
+		std::lock_guard ioLk(m_ioMtx);
+		const int clamped = std::clamp(delay, 0, wiiunet::kMaxLocalDelay);
+		m_cfg.localDelay = clamped;
+		if (!m_connected.load(std::memory_order_acquire))
+		{
+			m_effectiveLocalDelay.store(clamped, std::memory_order_release);
+			return true;
+		}
+		if (m_disconnected.load(std::memory_order_acquire) ||
+		    m_stopRequested.load(std::memory_order_acquire))
+		{
+			return false;
+		}
+		const int prevDelay = m_session.config().local_delay;
+		const bool ok = (m_framesSimulated == 0u && !m_frame0LiveInputSubmitted)
+			? m_session.set_local_delay_before_start(clamped)
+			: m_session.set_local_delay(clamped);
+		if (!ok)
+			return false;
+		m_effectiveLocalDelay.store(clamped, std::memory_order_release);
+		if (clamped != prevDelay)
+		{
+			m_hasLastEarly = false;
+			m_lastEarlyTargetFrame = -1;
+			const int32_t nextTarget = ComputeEarlyInputTargetFrame(m_session.current_frame(), clamped);
+			m_earlyFilter.ResetFrame(nextTarget, m_lastSentLocal.data.data());
+			const int32_t lastSub = m_session.last_local_submitted_frame();
+			if (lastSub > m_lastConfirmedDamperFrame)
+				m_lastConfirmedDamperFrame = lastSub;
+		}
+		return true;
 	}
 
 	double WiiuNetAdapter::ActiveSlowPaceRate() noexcept

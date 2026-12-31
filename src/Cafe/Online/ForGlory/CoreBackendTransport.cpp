@@ -389,14 +389,34 @@ namespace ForGloryOnline::CoreBackend
 
 		void WiiuNetCoreTransport::ConfigureDelayPolicy(const DelayPolicyConfig& pol) noexcept
 		{
-			std::lock_guard lk(m_mtx);
-			m_delayPolicy = pol;
-			m_userDelayOverridden = false;
-			const auto est = ResolvePeerQualityLocked(m_lastMeasuredPeerRttMs, m_lastMeasuredPeerJitterMs);
-			m_cfg.localDelay = ComputeEffectiveLocalDelay(
-				m_delayPolicy.mode, m_delayPolicy.profile, m_delayPolicy.fixedFrames,
-				est.effectiveRttMs, est.effectiveJitterMs, m_lastMmDefaultDelay, m_cfg.numPlayers);
-			(void)m_adapter.UpdateLocalDelayBeforeStart(m_cfg.localDelay);
+			int prevDelay = 0;
+			int nextDelay = 0;
+			bool logChange = false;
+			DelayMode mode = DelayMode::Auto;
+			{
+				std::lock_guard lk(m_mtx);
+				m_delayPolicy = pol;
+				m_userDelayOverridden = false;
+				const float liveRtt = m_adapter.IsConnected() ? SampleLivePeerRttMsLocked() : 0.0f;
+				const float liveJit = m_adapter.IsConnected() ? SampleLivePeerJitterMsLocked() : 0.0f;
+				const float useRtt = (liveRtt > 0.0f && std::isfinite(liveRtt)) ? liveRtt : m_lastMeasuredPeerRttMs;
+				const float useJit = (liveJit > 0.0f && std::isfinite(liveJit)) ? liveJit : m_lastMeasuredPeerJitterMs;
+				const auto est = ResolvePeerQualityLocked(useRtt, useJit);
+				prevDelay = m_adapter.IsConnected() ? m_adapter.EffectiveLocalDelay() : m_cfg.localDelay;
+				nextDelay = ComputeEffectiveLocalDelay(
+					m_delayPolicy.mode, m_delayPolicy.profile, m_delayPolicy.fixedFrames,
+					est.effectiveRttMs, est.effectiveJitterMs, m_lastMmDefaultDelay, m_cfg.numPlayers);
+				m_cfg.localDelay = nextDelay;
+				mode = m_delayPolicy.mode;
+				if (m_adapter.ApplyLiveDelay(nextDelay) && m_adapter.IsConnected() && nextDelay != prevDelay)
+					logChange = true;
+			}
+			if (logChange)
+			{
+				EmitLog("Live input delay " + std::to_string(prevDelay) + " -> " +
+				        std::to_string(nextDelay) + "f (" +
+				        (mode == DelayMode::Fixed ? "fixed" : "auto") + ")");
+			}
 		}
 
 		DelayPolicyConfig WiiuNetCoreTransport::ActiveDelayPolicy() const noexcept
@@ -1801,18 +1821,32 @@ namespace ForGloryOnline::CoreBackend
 
 		int WiiuNetCoreTransport::InputDelay() const
 		{
+			if (m_adapter.IsConnected())
+				return m_adapter.EffectiveLocalDelay();
 			std::lock_guard lk(m_mtx);
 			return m_cfg.localDelay;
 		}
 
 		void WiiuNetCoreTransport::SetInputDelay(int delay)
 		{
-			std::lock_guard lk(m_mtx);
-			const int clamped = std::clamp(delay, kMinInputDelayFrames, kMaxInputDelayFrames);
-			m_userDelayOverridden = true;
-			m_userOverrideDelayFrames = clamped;
-			m_cfg.localDelay = clamped;
-			(void)m_adapter.UpdateLocalDelayBeforeStart(clamped);
+			int prevDelay = 0;
+			int clamped = 0;
+			bool logChange = false;
+			{
+				std::lock_guard lk(m_mtx);
+				clamped = std::clamp(delay, kMinInputDelayFrames, kMaxInputDelayFrames);
+				prevDelay = m_adapter.IsConnected() ? m_adapter.EffectiveLocalDelay() : m_cfg.localDelay;
+				m_userDelayOverridden = true;
+				m_userOverrideDelayFrames = clamped;
+				m_cfg.localDelay = clamped;
+				if (m_adapter.ApplyLiveDelay(clamped) && m_adapter.IsConnected() && clamped != prevDelay)
+					logChange = true;
+			}
+			if (logChange)
+			{
+				EmitLog("Live input delay " + std::to_string(prevDelay) + " -> " +
+				        std::to_string(clamped) + "f (set)");
+			}
 		}
 
 		int32_t WiiuNetCoreTransport::CurrentFrame() const
@@ -2326,7 +2360,7 @@ namespace ForGloryOnline::CoreBackend
 			m.rollbacksTriggered = st.rollbacksTriggered;
 			m.rollbackFramesTotal = st.rollbackFramesTotal;
 			m.stallWaits = st.stallWaits;
-			m.inputDelay = m_cfg.localDelay;
+			m.inputDelay = m.connected ? m_adapter.EffectiveLocalDelay() : m_cfg.localDelay;
 			m.desyncs = st.desyncsDetected;
 			m.simFrame = static_cast<uint64_t>(std::max<int32_t>(0, m_adapter.CurrentFrame()));
 			m.stallMs = m_adapter.CurrentStallMs();

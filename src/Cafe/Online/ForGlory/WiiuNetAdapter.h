@@ -1064,12 +1064,25 @@ namespace Rollback
 		return ShouldHoldLateRx(in);
 	}
 
+	// Returns true iff raw S4NT datagram is a PacketType::kEarlyInput carrying an InputSuggest v2
+	// confirmed-frame piggyback trailer (kEarlyFlagHasPiggyback at payload byte +5).
+	inline bool IsPiggybackedEarlyInputDatagram(const uint8_t* data, size_t len) noexcept
+	{
+		if (!data || len < wiiunet::kWireHeaderBytes + wiiunet::kEarlyHeaderPrefixBytes)
+			return false;
+		if (static_cast<wiiunet::PacketType>(data[5]) != wiiunet::PacketType::kEarlyInput)
+			return false;
+		return (data[wiiunet::kWireHeaderBytes + 5u] & wiiunet::kEarlyFlagHasPiggyback) != 0u;
+	}
+
 	inline bool PacketDeferrableUnderHoldRx(const uint8_t* data, size_t len) noexcept
 	{
 		if (!data || len < wiiunet::kWireHeaderBytes)
 			return false;
 		const auto type = static_cast<wiiunet::PacketType>(data[5]);
-		return type == wiiunet::PacketType::kInput || type == wiiunet::PacketType::kBundle;
+		return type == wiiunet::PacketType::kInput ||
+		       type == wiiunet::PacketType::kBundle ||
+		       IsPiggybackedEarlyInputDatagram(data, len);
 	}
 
 	inline uint64_t ComputePacedSleepLeadUs(int32_t pendingRollbackFrames, double emaResimUs) noexcept
@@ -1602,6 +1615,7 @@ namespace Rollback
 
 		// Inspection & test hooks for hold_rx / PacedSleepLead / Frame-0 barrier / ping-spike hygiene.
 		size_t DeferredRxCount() const noexcept { return m_deferredRxCount; }
+		uint64_t DeferredEarlyPeeks() const noexcept { return m_deferredEarlyPeeks; }
 		bool HoldRxActive() const noexcept { return m_holdRxActive; }
 		void SetDeferLateRxMsOverride(double ms) noexcept { m_deferLateRxMsOverride = ms; }
 		bool Frame0BarrierCompleted() const noexcept { return m_frame0BarrierCompleted; }
@@ -1661,6 +1675,17 @@ namespace Rollback
 		// Updates local input delay safely before Frame 0 steps (or queues it for the next match in a set).
 		// Returns true if the active session config was updated immediately (or not yet started).
 		bool UpdateLocalDelayBeforeStart(int delay) noexcept;
+
+		// Applies a local input delay change cleanly before OR during a live online match
+		// (BrawlOnline Gekko::InputBuffer::SetDelay / ApplyRequestedDelay parity: deterministic
+		// repeat-on-increase, drain-on-decrease, zero desyncs, replay-exact, zero wire change).
+		bool ApplyLiveDelay(int delay) noexcept;
+
+		// Lock-free snapshot of the currently active session local input delay (0..6).
+		int EffectiveLocalDelay() const noexcept
+		{
+			return m_effectiveLocalDelay.load(std::memory_order_acquire);
+		}
 
 		// Samples verified 2-leg peer RTT and jitter in ms for a specific remote peer slot
 		// (from RollbackSession kPing/kPong, falling back to verified 2-leg RelayClient RTT).
@@ -1779,6 +1804,7 @@ namespace Rollback
 		std::atomic<bool> m_earlyHookArmed{false};
 		std::atomic<int32_t> m_cachedCurrentFrame{0};
 		std::atomic<int32_t> m_cachedConfirmedFrame{-1};
+		std::atomic<int> m_effectiveLocalDelay{0};
 		std::atomic<uint8_t> m_cachedWireMode{0u};
 		std::atomic<bool> m_cachedGcMode{false};
 		std::atomic<uint32_t> m_cachedPeriodUs{16683u};
@@ -1796,6 +1822,7 @@ namespace Rollback
 		std::array<DeferredRxEntry, kMaxDeferredRxPackets> m_deferredRx{};
 		size_t m_deferredRxHead = 0u;
 		size_t m_deferredRxCount = 0u;
+		uint64_t m_deferredEarlyPeeks = 0u;
 		bool m_holdRxActive = false;
 		std::atomic<bool> m_prepaidRollbackPending{false};
 		bool m_prepaidResimActive = false;
@@ -1844,6 +1871,7 @@ namespace Rollback
 		bool m_hasLastEarly = false;
 		int32_t m_lastEarlyTargetFrame = -1;
 		int32_t m_lastConfirmedDamperFrame = -1;
+		uint32_t m_lastLocalRawMappedVpad = 0u;
 		wiiunet::InputBlob m_lastSentLocal{};
 		wiiunet::InputBlob m_lastEarlyPayload{};
 		std::vector<ReceivedSetupAction> m_rxSetupActions;

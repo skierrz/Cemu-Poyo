@@ -1158,6 +1158,34 @@ bool RollbackSession::set_local_delay_before_start(int delay) noexcept {
     return true;
 }
 
+bool RollbackSession::set_local_delay(int delay) noexcept {
+    const int clamped = std::clamp(delay, 0, kMaxLocalDelay);
+    if (clamped == cfg_.local_delay) {
+        return true;
+    }
+    if (current_frame_ == 0 && last_local_submitted_frame_ < cfg_.local_delay) {
+        return set_local_delay_before_start(clamped);
+    }
+    // Mid-match live local delay switching (BrawlOnline Gekko::InputBuffer::SetDelay parity):
+    // Never overwrite committed local frames <= last_local_submitted_frame_ (peers may already
+    // hold them). On delay increase, the next submit_local_input() deterministically repeats
+    // local.confirmed[last_local_submitted_frame_] across intermediate gap frames and places
+    // fresh live input at current_frame_ + new_delay; on delay decrease, committed future frames
+    // drain cleanly until current_frame_ + new_delay > last_local_submitted_frame_.
+    const int prev_delay = cfg_.local_delay;
+    cfg_.local_delay = clamped;
+    const float delta_f = static_cast<float>(clamped - prev_delay);
+    for (int i = 0; i < cfg_.num_players; ++i) {
+        if (i == cfg_.local_slot) continue;
+        PeerState& p = storage_->peers[static_cast<size_t>(i)];
+        if (!p.active || p.disconnected) continue;
+        if (p.has_local_adv) {
+            p.last_local_adv += delta_f;
+        }
+    }
+    return true;
+}
+
 void RollbackSession::set_peer_capabilities(int slot, uint8_t caps) noexcept {
     if (slot < 0 || slot >= cfg_.num_players || slot == cfg_.local_slot) return;
     storage_->peers[static_cast<size_t>(slot)].capabilities = static_cast<uint8_t>(caps & kWireCapAll);

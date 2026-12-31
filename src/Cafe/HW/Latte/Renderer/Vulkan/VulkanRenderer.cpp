@@ -2521,6 +2521,7 @@ struct VulkanRenderer::DecoupledPresentState
 		VkExtent2D extent{};
 		bool hasDefinedImage = false;
 		bool hasRenderFence = false;
+		bool renderFenceInFlight = false;
 		int64_t frameDueNs = 0;
 	};
 
@@ -2537,6 +2538,8 @@ struct VulkanRenderer::DecoupledPresentState
 	uint64_t presentedSeq = 0;
 	bool stopRequested = false;
 	bool nullPresent = false;
+	std::atomic<bool> latestReadyAtomic{ false };
+	std::atomic<bool> stopRequestedAtomic{ false };
 
 	VkCommandPool presentCmdPool = VK_NULL_HANDLE;
 	VkCommandBuffer presentCmdBufs[kPresentInFlight]{};
@@ -2574,6 +2577,7 @@ struct VulkanRenderer::DecoupledPresentState
 		s.extent = { 0, 0 };
 		s.hasDefinedImage = false;
 		s.hasRenderFence = false;
+		s.renderFenceInFlight = false;
 		s.frameDueNs = 0;
 	}
 
@@ -2665,6 +2669,7 @@ struct VulkanRenderer::DecoupledPresentState
 		s.extent = ext;
 		s.hasDefinedImage = false;
 		s.hasRenderFence = false;
+		s.renderFenceInFlight = false;
 		s.frameDueNs = 0;
 		return true;
 	}
@@ -2804,6 +2809,7 @@ void VulkanRenderer::ShutdownDecoupledPresent()
 	{
 		std::lock_guard<std::mutex> lock(st.stateMutex);
 		st.stopRequested = true;
+		st.stopRequestedAtomic.store(true, std::memory_order_release);
 	}
 	st.stateCv.notify_all();
 	if (st.presentThread.joinable())
@@ -2860,6 +2866,7 @@ bool VulkanRenderer::AcquireOffscreenSlot()
 		{
 			std::unique_lock<std::mutex> lock(st.stateMutex);
 			st.latestSlot = -1;
+			st.latestReadyAtomic.store(false, std::memory_order_release);
 			st.stateCv.wait(lock, [&] { return st.presentingSlot == -1 || st.stopRequested; });
 			WaitDeviceIdle();
 			for (int i = 0; i < DecoupledPresentState::kRingSize; ++i)
@@ -2899,10 +2906,10 @@ void VulkanRenderer::PublishOffscreenSlot()
 	const size_t currentFrameCmdBufferID = GetCurrentCommandBufferId();
 	SubmitCommandBuffer();
 
-	// When opt-in PresentHold is enabled during live rollback, record a per-slot GPU
-	// completion fence (0-submit fence signal happens-after the SubmitCommandBuffer above)
-	// so vkPresentThread measures true current-frame GPU completion without touching
-	// LatteThread-owned command buffer sync state. Zero overhead when PresentHold is OFF.
+	// When PresentHold is active during live rollback, record a per-slot GPU completion
+	// fence (0-submit fence signal happens-after the SubmitCommandBuffer above) so
+	// vkPresentThread measures true current-frame GPU completion without blocking LatteThread
+	// or touching LatteThread-owned command buffer sync state. Zero overhead when OFF/bypassed.
 	bool slotFenceArmed = false;
 	int64_t slotFrameDueNs = 0;
 	if (!st.nullPresent && slot.renderDoneFence != VK_NULL_HANDLE && m_mainSwapchainInfo)
@@ -2914,10 +2921,18 @@ void VulkanRenderer::PublishOffscreenSlot()
 			GetConfig().present_hold_ms.GetValue());
 		if (phPol.enabled)
 		{
-			if (slot.hasRenderFence)
-				vkWaitForFences(m_logicalDevice, 1, &slot.renderDoneFence, VK_TRUE, 100'000'000ULL);
-			if (vkResetFences(m_logicalDevice, 1, &slot.renderDoneFence) == VK_SUCCESS)
+			// Non-blocking readiness check: never stall LatteThread and never violate
+			// VUID-vkResetFences-pFences-01123 by resetting an unsignaled in-flight fence.
+			bool fenceReady = !slot.renderFenceInFlight;
+			if (!fenceReady)
 			{
+				const VkResult fst = vkGetFenceStatus(m_logicalDevice, slot.renderDoneFence);
+				if (fst == VK_SUCCESS)
+					fenceReady = true;
+			}
+			if (fenceReady && vkResetFences(m_logicalDevice, 1, &slot.renderDoneFence) == VK_SUCCESS)
+			{
+				slot.renderFenceInFlight = false;
 				VkResult sigRes = VK_SUCCESS;
 				{
 					std::lock_guard<std::mutex> queueLock(m_queueSubmitMutex);
@@ -2925,6 +2940,7 @@ void VulkanRenderer::PublishOffscreenSlot()
 				}
 				if (sigRes == VK_SUCCESS)
 				{
+					slot.renderFenceInFlight = true;
 					slotFenceArmed = true;
 					slotFrameDueNs = Rollback::GetCurrentFrameDueNs();
 				}
@@ -2942,6 +2958,7 @@ void VulkanRenderer::PublishOffscreenSlot()
 		slot.hasRenderFence = slotFenceArmed;
 		slot.frameDueNs = slotFrameDueNs;
 		st.latestSlot = st.drawingSlot;
+		st.latestReadyAtomic.store(st.latestSlot != -1, std::memory_order_release);
 		st.drawingSlot = -1;
 		++st.publishedSeq;
 	}
@@ -2996,6 +3013,7 @@ void VulkanRenderer::DecoupledPresentThreadFunc()
 			std::lock_guard<std::mutex> lock(st.stateMutex);
 			st.presentingSlot = -1;
 			st.stopRequested = true;
+			st.stopRequestedAtomic.store(true, std::memory_order_release);
 			st.stateCv.notify_all();
 		}
 		catch (...)
@@ -3064,6 +3082,7 @@ void VulkanRenderer::DecoupledPresentThreadLoop()
 				break;
 			st.presentingSlot = st.latestSlot;
 			st.latestSlot = -1;
+			st.latestReadyAtomic.store(false, std::memory_order_release);
 			st.presentedSeq = st.publishedSeq;
 			curPublishedSeq = st.publishedSeq;
 			srcImage = st.slots[st.presentingSlot].image;
@@ -3119,32 +3138,27 @@ void VulkanRenderer::DecoupledPresentThreadLoop()
 			presentHold.set_online(true);
 			presentHold.set_max_hold_ns(phPol.cap_ns);
 
-			// Critical: wait for THIS frame's GPU render completion before measuring elapsedNs.
+			// Critical: wait for THIS frame's GPU render completion (bounded 20 ms) before
+			// measuring elapsedNs. If the GPU is stalled past 20 ms, present immediately without hold.
+			bool gpuReady = true;
 			if (srcRenderFence != VK_NULL_HANDLE)
-				vkWaitForFences(m_logicalDevice, 1, &srcRenderFence, VK_TRUE, 100'000'000ULL);
+				gpuReady = (vkWaitForFences(m_logicalDevice, 1, &srcRenderFence, VK_TRUE, 20'000'000ULL) == VK_SUCCESS);
 
-			const int64_t nowNs = Rollback::SteadyClockNs();
-			const int64_t elapsedNs = nowNs - srcFrameDueNs;
-			presentHold.record_render_duration(elapsedNs, /*is_hidden_resim=*/false);
-
-			bool newerQueued = false;
+			if (gpuReady)
 			{
-				std::lock_guard<std::mutex> lock(st.stateMutex);
-				newerQueued = (st.latestSlot != -1) || st.stopRequested;
-			}
-			const size_t qDepth = (skippedDelta > 1u || newerQueued) ? 2u : 1u;
-			if (!presentHold.consume_backlog_pause(qDepth) && presentHold.is_warmed_up())
-			{
-				smoothedHoldNs = cafe::host::PresentHold::slew_smoothed_hold_ns(
-					smoothedHoldNs,
-					presentHold.adaptive_deadline_offset_ns(),
-					cafe::host::PresentHold::kMaxAdaptiveDeadlineNs,
-					!holdPrimed);
-				holdPrimed = true;
-				const int64_t sleepNs = presentHold.compute_present_hold_sleep_ns(
+				const int64_t nowNs = Rollback::SteadyClockNs();
+				const bool newerQueued =
+					st.latestReadyAtomic.load(std::memory_order_acquire) ||
+					st.stopRequestedAtomic.load(std::memory_order_acquire);
+				const size_t qDepth = (skippedDelta > 1u || newerQueued) ? 2u : 1u;
+				// BrawlOnline PresentStats.cpp:708-717 sample order: compute hold sleep strictly
+				// from the PRIOR rolling window, then record this frame's arrival duration.
+				const int64_t sleepNs = presentHold.compute_and_record_present_hold_sleep_ns(
 					srcFrameDueNs,
 					nowNs,
 					smoothedHoldNs,
+					holdPrimed,
+					qDepth,
 					phPol.cap_ns);
 				if (sleepNs > 0)
 				{
@@ -3159,13 +3173,12 @@ void VulkanRenderer::DecoupledPresentThreadLoop()
 							return st.stopRequested || st.latestSlot != -1;
 						});
 					}
+					// Lock-free atomic check during spin tail -> zero stateMutex contention with LatteThread.
 					while (Rollback::SteadyClockNs() < wakeNs)
 					{
-						{
-							std::lock_guard<std::mutex> lock(st.stateMutex);
-							if (st.stopRequested || st.latestSlot != -1)
-								break;
-						}
+						if (st.stopRequestedAtomic.load(std::memory_order_acquire) ||
+						    st.latestReadyAtomic.load(std::memory_order_acquire))
+							break;
 						std::this_thread::yield();
 					}
 				}

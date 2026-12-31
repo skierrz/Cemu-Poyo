@@ -594,27 +594,26 @@ inline bool axis_worse(int prev_zone, int sugg_zone, int real_zone) noexcept {
 inline uint32_t worse_cost(const Smash4Pad& previous, const Smash4Pad& suggested, const Smash4Pad& real) noexcept {
     const uint16_t prev_wrong = static_cast<uint16_t>((previous.buttons ^ real.buttons) & kActionButtons);
     const uint16_t sugg_wrong = static_cast<uint16_t>((suggested.buttons ^ real.buttons) & kActionButtons);
-    uint32_t cost = 0u;
     if ((sugg_wrong & ~prev_wrong) != 0u) {
-        cost += 3u;
+        return 3u;
+    }
+    if (sugg_wrong != prev_wrong) {
+        return 0u;
     }
 
     const ActionZones p = classify_zones(previous);
     const ActionZones s = classify_zones(suggested);
     const ActionZones r = classify_zones(real);
-    if (axis_worse(p.main_x, s.main_x, r.main_x)) cost += 1u;
-    if (axis_worse(p.main_y, s.main_y, r.main_y)) cost += 1u;
-    if (axis_worse(p.c_x, s.c_x, r.c_x)) cost += 1u;
-    if (axis_worse(p.c_y, s.c_y, r.c_y)) cost += 1u;
-    if (axis_worse(static_cast<int>(p.triggers & 0x01u), static_cast<int>(s.triggers & 0x01u),
-                   static_cast<int>(r.triggers & 0x01u))) {
-        cost += 1u;
-    }
-    if (axis_worse(static_cast<int>((p.triggers >> 1) & 0x01u), static_cast<int>((s.triggers >> 1) & 0x01u),
-                   static_cast<int>((r.triggers >> 1) & 0x01u))) {
-        cost += 1u;
-    }
-    return cost;
+    const bool analog_worse =
+        axis_worse(p.main_x, s.main_x, r.main_x) ||
+        axis_worse(p.main_y, s.main_y, r.main_y) ||
+        axis_worse(p.c_x, s.c_x, r.c_x) ||
+        axis_worse(p.c_y, s.c_y, r.c_y) ||
+        axis_worse(static_cast<int>(p.triggers & 0x01u), static_cast<int>(s.triggers & 0x01u),
+                   static_cast<int>(r.triggers & 0x01u)) ||
+        axis_worse(static_cast<int>((p.triggers >> 1) & 0x01u), static_cast<int>((s.triggers >> 1) & 0x01u),
+                   static_cast<int>((r.triggers >> 1) & 0x01u));
+    return analog_worse ? 1u : 0u;
 }
 
 inline bool test_lie_enabled() noexcept {
@@ -792,17 +791,18 @@ inline const InputClassifierVTable& generic_vpad_classifier() noexcept {
             const GenericVpadWireInput p = unpack_vpad_input(prev_b);
             const GenericVpadWireInput s = unpack_vpad_input(sugg_b);
             const GenericVpadWireInput r = unpack_vpad_input(real_b);
-            uint32_t cost = 0u;
             const uint32_t prev_wrong = p.buttons ^ r.buttons;
             const uint32_t sugg_wrong = s.buttons ^ r.buttons;
-            if ((sugg_wrong & ~prev_wrong) != 0u) cost += 3u;
-            if (axis_worse(vpad_axis_bucket(p.lx), vpad_axis_bucket(s.lx), vpad_axis_bucket(r.lx))) cost += 1u;
-            if (axis_worse(vpad_axis_bucket(p.ly), vpad_axis_bucket(s.ly), vpad_axis_bucket(r.ly))) cost += 1u;
-            if (axis_worse(vpad_axis_bucket(p.rx), vpad_axis_bucket(s.rx), vpad_axis_bucket(r.rx))) cost += 1u;
-            if (axis_worse(vpad_axis_bucket(p.ry), vpad_axis_bucket(s.ry), vpad_axis_bucket(r.ry))) cost += 1u;
-            if (axis_worse(vpad_trigger_bucket(p.tl), vpad_trigger_bucket(s.tl), vpad_trigger_bucket(r.tl))) cost += 1u;
-            if (axis_worse(vpad_trigger_bucket(p.tr), vpad_trigger_bucket(s.tr), vpad_trigger_bucket(r.tr))) cost += 1u;
-            return cost;
+            if ((sugg_wrong & ~prev_wrong) != 0u) return 3u;
+            if (sugg_wrong != prev_wrong) return 0u;
+            const bool analog_worse =
+                axis_worse(vpad_axis_bucket(p.lx), vpad_axis_bucket(s.lx), vpad_axis_bucket(r.lx)) ||
+                axis_worse(vpad_axis_bucket(p.ly), vpad_axis_bucket(s.ly), vpad_axis_bucket(r.ly)) ||
+                axis_worse(vpad_axis_bucket(p.rx), vpad_axis_bucket(s.rx), vpad_axis_bucket(r.rx)) ||
+                axis_worse(vpad_axis_bucket(p.ry), vpad_axis_bucket(s.ry), vpad_axis_bucket(r.ry)) ||
+                axis_worse(vpad_trigger_bucket(p.tl), vpad_trigger_bucket(s.tl), vpad_trigger_bucket(r.tl)) ||
+                axis_worse(vpad_trigger_bucket(p.tr), vpad_trigger_bucket(s.tr), vpad_trigger_bucket(r.tr));
+            return analog_worse ? 1u : 0u;
         },
         /*.same_action_zone =*/ [](const uint8_t* a_b, const uint8_t* b_b) noexcept -> bool {
             const GenericVpadWireInput a = unpack_vpad_input(a_b);

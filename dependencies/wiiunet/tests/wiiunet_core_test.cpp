@@ -3918,6 +3918,57 @@ void test_smash4_hpad_3stage_stick_thresholds() {
     // False crossing that falls back into deadzone is penalized
     CHECK(worse_cost(neutral, make_sx(13), make_sx(10)) > 0u);
 
+    // BrawlOnline WorseCost parity (InputSuggest.cpp:636-656 & MachineWorseCost:717-727):
+    // 1) A suggestion that fixes a button press/release (sugg_wrong != prev_wrong, no new wrong button)
+    //    MUST return 0u even when an analog stick or trigger axis crossed an extra zone.
+    // 2) When buttons are equally right/wrong, any number of worse analog axes MUST cap at 1u (not sum 2..6).
+    // 3) Introducing a wrong button that previous had right returns 3u.
+    {
+        Smash4Pad prev = neutral;
+        Smash4Pad sugg = make_sx(42);
+        sugg.buttons = kBtnA;
+        Smash4Pad real = neutral;
+        real.buttons = kBtnA;
+        CHECK(worse_cost(prev, sugg, real) == 0u);
+
+        Smash4Pad diag_sugg = make_sx(42);
+        diag_sugg.sy = 42;
+        diag_sugg.cx = 30;
+        diag_sugg.tl = 60u;
+        CHECK(worse_cost(neutral, diag_sugg, neutral) == 1u);
+
+        Smash4Pad wrong_btn = make_sx(42);
+        wrong_btn.buttons = kBtnB;
+        CHECK(worse_cost(neutral, wrong_btn, neutral) == 3u);
+
+        // Generic 14-byte VPAD classifier parity
+        const auto& vpad_vt = generic_vpad_classifier();
+        GenericVpadWireInput vp_prev{};
+        GenericVpadWireInput vp_sugg{};
+        vp_sugg.buttons = 0x8000u;
+        vp_sugg.lx = 25000;
+        vp_sugg.ly = 25000;
+        GenericVpadWireInput vp_real{};
+        vp_real.buttons = 0x8000u;
+        uint8_t b_prev[kGenericVpadInputSize]{};
+        uint8_t b_sugg[kGenericVpadInputSize]{};
+        uint8_t b_real[kGenericVpadInputSize]{};
+        pack_vpad_input(vp_prev, b_prev);
+        pack_vpad_input(vp_sugg, b_sugg);
+        pack_vpad_input(vp_real, b_real);
+        CHECK(vpad_vt.worse_cost(b_prev, b_sugg, b_real) == 0u);
+
+        vp_sugg.buttons = 0u;
+        vp_real.buttons = 0u;
+        pack_vpad_input(vp_sugg, b_sugg);
+        pack_vpad_input(vp_real, b_real);
+        CHECK(vpad_vt.worse_cost(b_prev, b_sugg, b_real) == 1u);
+
+        vp_sugg.buttons = 0x4000u;
+        pack_vpad_input(vp_sugg, b_sugg);
+        CHECK(vpad_vt.worse_cost(b_prev, b_sugg, b_real) == 3u);
+    }
+
     // C-stick activation at +/-21
     CHECK(!matters(make_cx(20), neutral));
     CHECK(!matters(make_cx(-20), neutral));
@@ -5193,6 +5244,274 @@ void test_bug421_lag_pacing_no_slowdown_yoyo() {
     std::printf("[PASS] test_bug421_lag_pacing_no_slowdown_yoyo\n");
 }
 
+// ---------------------------------------------------------------------------
+// Test 24: Mid-Game Live Delay Switching (set_local_delay UP, DOWN, 0<->6,
+//          rapid bounce 3->1->3, 2P & 4P under loss/rollbacks -> 0 desyncs
+//          & 100% bit-identical confirmed replay input stream across peers)
+// ---------------------------------------------------------------------------
+void test_mid_game_live_delay_switching_2p_and_4p() {
+    using namespace wiiunet::smash4;
+
+    auto make_pad_blob = [](uint16_t buttons, int8_t sx, int8_t sy) -> InputBlob {
+        Smash4Pad p{};
+        p.buttons = buttons;
+        p.sx = sx;
+        p.sy = sy;
+        return pack_smash4_blob(p, kInputFlagConnected);
+    };
+
+    auto hash_frame = [](int32_t f, const std::array<InputBlob, kMaxPlayers>& slots, int nplayers) -> uint64_t {
+        uint64_t h = 0xCBF29CE484222325ULL ^ static_cast<uint64_t>(f);
+        for (int p = 0; p < nplayers; ++p) {
+            for (size_t b = 0; b < kSmash4InputSize; ++b) {
+                h ^= static_cast<uint64_t>(slots[static_cast<size_t>(p)].data[b]);
+                h *= 0x100000001B3ULL;
+            }
+            h ^= static_cast<uint64_t>(slots[static_cast<size_t>(p)].flags);
+            h *= 0x100000001B3ULL;
+        }
+        return h;
+    };
+
+    // Part A: 2P mid-match UP (1->4), rapid bounce (4->1->4 zero extra repeats),
+    //         DOWN (4->1), DOWN to 0 (1->0), UP from 0 (0->6), with packet loss!
+    {
+        SessionConfig cfg0{};
+        cfg0.session_id = 0x77220001u;
+        cfg0.local_slot = 0;
+        cfg0.num_players = 2;
+        cfg0.local_delay = 1;
+        cfg0.max_rollback = 8;
+        cfg0.input_size = kSmash4InputSize;
+        cfg0.classifier = &smash4_hpad_classifier();
+        cfg0.enable_early_inputs = true;
+        cfg0.enable_early_piggyback = true;
+        cfg0.enable_time_sync = true;
+
+        SessionConfig cfg1 = cfg0;
+        cfg1.local_slot = 1;
+        cfg1.local_delay = 2; // asymmetric delay peer
+
+        RollbackSession s0(cfg0);
+        RollbackSession s1(cfg1);
+
+        // Pre-start set_local_delay behaves identically to set_local_delay_before_start.
+        CHECK(s0.set_local_delay(2));
+        CHECK(s0.config().local_delay == 2);
+        CHECK(s0.last_local_submitted_frame() == 1);
+        CHECK(s0.set_local_delay(1));
+        CHECK(s0.config().local_delay == 1);
+        CHECK(s0.last_local_submitted_frame() == 0);
+
+        constexpr int kTotalFrames = 140;
+        std::vector<std::array<InputBlob, kMaxPlayers>> exec0(static_cast<size_t>(kTotalFrames));
+        std::vector<std::array<InputBlob, kMaxPlayers>> exec1(static_cast<size_t>(kTotalFrames));
+        std::vector<FrameInputBlobs> replay0(static_cast<size_t>(kTotalFrames));
+        std::vector<FrameInputBlobs> replay1(static_cast<size_t>(kTotalFrames));
+        int32_t next_rec0 = 0;
+        int32_t next_rec1 = 0;
+        std::vector<uint64_t> chk0(static_cast<size_t>(kTotalFrames), 0ull);
+        std::vector<uint64_t> chk1(static_cast<size_t>(kTotalFrames), 0ull);
+
+        std::array<FixedDatagram, 64> out0{};
+        std::array<FixedDatagram, 64> out1{};
+        uint64_t now_us = 1'000'000ull;
+
+        for (int tick = 0; tick < kTotalFrames + 30; ++tick) {
+            now_us += 16683ull;
+
+            // Mid-match live delay transitions on P0 ONLY (P1 never notified over wire!):
+            if (s0.current_frame() == 15) {
+                CHECK(s0.set_local_delay(4)); // UP 1 -> 4
+                CHECK(s0.config().local_delay == 4);
+            } else if (s0.current_frame() == 30) {
+                // Rapid bounce 4 -> 1 -> 4 before frame 30 submits: zero extra repeats!
+                const int32_t before_last = s0.last_local_submitted_frame();
+                CHECK(s0.set_local_delay(1));
+                CHECK(s0.set_local_delay(4));
+                CHECK(s0.last_local_submitted_frame() == before_last);
+            } else if (s0.current_frame() == 45) {
+                CHECK(s0.set_local_delay(1)); // DOWN 4 -> 1 (drains 3 committed frames)
+            } else if (s0.current_frame() == 65) {
+                CHECK(s0.set_local_delay(0)); // DOWN 1 -> 0 (drains 1 committed frame)
+            } else if (s0.current_frame() == 80) {
+                CHECK(s0.set_local_delay(6)); // UP 0 -> 6 (largest +6 jump)
+            } else if (s0.current_frame() == 100) {
+                CHECK(s0.set_local_delay(2)); // DOWN 6 -> 2
+            }
+
+            const int32_t f0 = s0.current_frame();
+            const int32_t f1 = s1.current_frame();
+            if (f0 < kTotalFrames) {
+                const uint16_t b0 = static_cast<uint16_t>((f0 == 15) ? kBtnX : (f0 == 80) ? kBtnY : ((f0 % 7 == 0) ? kBtnA : 0u));
+                const InputBlob in0 = make_pad_blob(b0, static_cast<int8_t>((f0 % 5) * 10), 0);
+                CHECK(s0.submit_local_input(in0, now_us));
+            }
+            if (f1 < kTotalFrames) {
+                const uint16_t b1 = static_cast<uint16_t>((f1 % 5 == 0) ? kBtnB : 0u);
+                const InputBlob in1 = make_pad_blob(b1, 0, static_cast<int8_t>((f1 % 4) * 10));
+                CHECK(s1.submit_local_input(in1, now_us));
+            }
+
+            // Deliver packets with periodic loss (drop every 9th packet to force real rollbacks).
+            const size_t n0 = s0.poll_outgoing(out0);
+            const size_t n1 = s1.poll_outgoing(out1);
+            for (size_t i = 0; i < n0; ++i) {
+                if ((tick + static_cast<int>(i)) % 9 != 2) {
+                    (void)s1.on_packet_received(out0[i].span(), now_us + 8000ull, 0);
+                }
+            }
+            for (size_t i = 0; i < n1; ++i) {
+                if ((tick + static_cast<int>(i)) % 9 != 4) {
+                    (void)s0.on_packet_received(out1[i].span(), now_us + 8000ull, 1);
+                }
+            }
+
+            auto run_plan = [&](RollbackSession& sess,
+                                std::vector<std::array<InputBlob, kMaxPlayers>>& exec,
+                                std::vector<FrameInputBlobs>& replay,
+                                int32_t& next_rec,
+                                std::vector<uint64_t>& chks) {
+                const bool allow_adv = (sess.current_frame() < kTotalFrames);
+                const StepPlan plan = sess.plan_step(now_us, allow_adv);
+                for (int i = 0; i < plan.step_count; ++i) {
+                    const auto& step = plan.steps[static_cast<size_t>(i)];
+                    if (step.frame >= 0 && step.frame < kTotalFrames) {
+                        exec[static_cast<size_t>(step.frame)] = step.slots;
+                        chks[static_cast<size_t>(step.frame)] = hash_frame(step.frame, step.slots, 2);
+                    }
+                }
+                const int32_t cf = sess.confirmed_frame();
+                while (next_rec <= cf && next_rec < kTotalFrames) {
+                    CHECK(sess.get_confirmed_frame_inputs(next_rec, replay[static_cast<size_t>(next_rec)]));
+                    ++next_rec;
+                }
+                if (cf >= 0 && cf < kTotalFrames && (cf % 10 == 0)) {
+                    sess.record_confirmed_checksum(cf, chks[static_cast<size_t>(cf)],
+                                                   static_cast<uint32_t>(chks[static_cast<size_t>(cf)]));
+                }
+            };
+            run_plan(s0, exec0, replay0, next_rec0, chk0);
+            run_plan(s1, exec1, replay1, next_rec1, chk1);
+        }
+
+        CHECK(s0.current_frame() == kTotalFrames);
+        CHECK(s1.current_frame() == kTotalFrames);
+        CHECK(next_rec0 == kTotalFrames);
+        CHECK(next_rec1 == kTotalFrames);
+        CHECK(!s0.desync_info().detected);
+        CHECK(!s1.desync_info().detected);
+
+        // Verify exact delay-shifted frame placements:
+        // - Frame 15 submitted with new delay=4 -> kBtnX landed at frame 19 (15 + 4), NOT frame 16!
+        CHECK(unpack_smash4_blob(exec0[19][0]).buttons == kBtnX);
+        CHECK(unpack_smash4_blob(exec0[16][0]).buttons != kBtnX);
+        // - Frame 80 submitted with new delay=6 -> kBtnY landed at frame 86 (80 + 6)!
+        CHECK(unpack_smash4_blob(exec0[86][0]).buttons == kBtnY);
+
+        // Replay byte-exactness: EVERY frame [0..kTotalFrames-1] has bit-identical confirmed inputs & hash!
+        for (int f = 0; f < kTotalFrames; ++f) {
+            CHECK(chk0[static_cast<size_t>(f)] == chk1[static_cast<size_t>(f)]);
+            CHECK(exec0[static_cast<size_t>(f)][0].equals(exec1[static_cast<size_t>(f)][0], kSmash4InputSize));
+            CHECK(exec0[static_cast<size_t>(f)][1].equals(exec1[static_cast<size_t>(f)][1], kSmash4InputSize));
+            CHECK(replay0[static_cast<size_t>(f)].slots[0].equals(replay1[static_cast<size_t>(f)].slots[0], kSmash4InputSize));
+            CHECK(replay0[static_cast<size_t>(f)].slots[1].equals(replay1[static_cast<size_t>(f)].slots[1], kSmash4InputSize));
+            CHECK(replay0[static_cast<size_t>(f)].slots[0].equals(exec0[static_cast<size_t>(f)][0], kSmash4InputSize));
+            CHECK(replay0[static_cast<size_t>(f)].slots[1].equals(exec0[static_cast<size_t>(f)][1], kSmash4InputSize));
+        }
+    }
+
+    // Part B: 4P Room FFA/Teams live delay switching across multiple peers simultaneously
+    //         (P0 increases 1->4, P2 decreases 3->0, P3 jumps 2->5->1) -> 0 desyncs & bit-exact!
+    {
+        constexpr int kPlayers = 4;
+        constexpr int kTotalFrames = 96;
+        std::array<std::unique_ptr<RollbackSession>, kPlayers> sessions;
+        const int init_delays[kPlayers] = { 1, 2, 3, 2 };
+        for (int p = 0; p < kPlayers; ++p) {
+            SessionConfig cfg{};
+            cfg.session_id = 0x77220004u;
+            cfg.local_slot = p;
+            cfg.num_players = kPlayers;
+            cfg.local_delay = init_delays[p];
+            cfg.max_rollback = 8;
+            cfg.input_size = kSmash4InputSize;
+            cfg.classifier = &smash4_hpad_classifier();
+            cfg.enable_early_inputs = true;
+            cfg.enable_early_piggyback = true;
+            cfg.enable_time_sync = true;
+            sessions[static_cast<size_t>(p)] = std::make_unique<RollbackSession>(cfg);
+        }
+
+        std::array<std::vector<uint64_t>, kPlayers> hashes;
+        for (int p = 0; p < kPlayers; ++p) hashes[static_cast<size_t>(p)].assign(kTotalFrames, 0ull);
+
+        std::array<FixedDatagram, 64> out{};
+        uint64_t now_us = 2'000'000ull;
+        for (int tick = 0; tick < kTotalFrames + 30; ++tick) {
+            now_us += 16683ull;
+            if (sessions[0]->current_frame() == 16) CHECK(sessions[0]->set_local_delay(4));
+            if (sessions[2]->current_frame() == 20) CHECK(sessions[2]->set_local_delay(0));
+            if (sessions[3]->current_frame() == 28) CHECK(sessions[3]->set_local_delay(5));
+            if (sessions[3]->current_frame() == 50) CHECK(sessions[3]->set_local_delay(1));
+
+            for (int p = 0; p < kPlayers; ++p) {
+                const int32_t cf = sessions[static_cast<size_t>(p)]->current_frame();
+                if (cf < kTotalFrames) {
+                    const uint16_t btns = static_cast<uint16_t>(((cf + p) % 6 == 0) ? (kBtnA << (p % 4)) : 0u);
+                    CHECK(sessions[static_cast<size_t>(p)]->submit_local_input(
+                        make_pad_blob(btns, static_cast<int8_t>((cf + p * 7) % 40), 0), now_us));
+                }
+            }
+
+            for (int src = 0; src < kPlayers; ++src) {
+                const size_t n = sessions[static_cast<size_t>(src)]->poll_outgoing(out);
+                for (size_t i = 0; i < n; ++i) {
+                    const int dst = out[i].target_slot;
+                    if (dst < 0) {
+                        for (int q = 0; q < kPlayers; ++q) {
+                            if (q == src) continue;
+                            (void)sessions[static_cast<size_t>(q)]->on_packet_received(out[i].span(), now_us + 6000ull, src);
+                        }
+                    } else if (dst >= 0 && dst < kPlayers && dst != src) {
+                        (void)sessions[static_cast<size_t>(dst)]->on_packet_received(out[i].span(), now_us + 6000ull, src);
+                    }
+                }
+            }
+
+            for (int p = 0; p < kPlayers; ++p) {
+                const bool allow_adv = (sessions[static_cast<size_t>(p)]->current_frame() < kTotalFrames);
+                const StepPlan plan = sessions[static_cast<size_t>(p)]->plan_step(now_us, allow_adv);
+                for (int i = 0; i < plan.step_count; ++i) {
+                    const auto& step = plan.steps[static_cast<size_t>(i)];
+                    if (step.frame >= 0 && step.frame < kTotalFrames) {
+                        hashes[static_cast<size_t>(p)][static_cast<size_t>(step.frame)] =
+                            hash_frame(step.frame, step.slots, kPlayers);
+                    }
+                }
+                const int32_t cf = sessions[static_cast<size_t>(p)]->confirmed_frame();
+                if (cf >= 0 && cf < kTotalFrames && (cf % 12 == 0)) {
+                    const uint64_t h = hashes[static_cast<size_t>(p)][static_cast<size_t>(cf)];
+                    sessions[static_cast<size_t>(p)]->record_confirmed_checksum(cf, h, static_cast<uint32_t>(h));
+                }
+            }
+        }
+
+        for (int p = 0; p < kPlayers; ++p) {
+            CHECK(sessions[static_cast<size_t>(p)]->current_frame() == kTotalFrames);
+            CHECK(!sessions[static_cast<size_t>(p)]->desync_info().detected);
+        }
+        for (int f = 0; f < kTotalFrames; ++f) {
+            const uint64_t ref_h = hashes[0][static_cast<size_t>(f)];
+            for (int p = 1; p < kPlayers; ++p) {
+                CHECK(hashes[static_cast<size_t>(p)][static_cast<size_t>(f)] == ref_h);
+            }
+        }
+    }
+
+    std::printf("[PASS] test_mid_game_live_delay_switching_2p_and_4p\n");
+}
+
 } // namespace
 
 int main() {
@@ -5219,9 +5538,10 @@ int main() {
     test_early_input_local_delay_and_judge_integrity();
     test_bug420_asymmetric_direct_blackhole_failover();
     test_bug421_lag_pacing_no_slowdown_yoyo();
+    test_mid_game_live_delay_switching_2p_and_4p();
 
     if (g_failures == 0) {
-        std::printf("[PASS] wiiunet_core_test: all 23 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms+JpPppoeStride+VanillaDigitalClick+BrawlOnlineNatP0P1+3PSlowPeerJitterCutover+Smash4Hpad3Stage+EarlyInputDelayJudge+Bug420AsymFailover+Bug421LagPacing)\n");
+        std::printf("[PASS] wiiunet_core_test: all 24 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms+JpPppoeStride+VanillaDigitalClick+BrawlOnlineNatP0P1+3PSlowPeerJitterCutover+Smash4Hpad3Stage+EarlyInputDelayJudge+Bug420AsymFailover+Bug421LagPacing+LiveDelay2P4P)\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] wiiunet_core_test: %d failure(s)\n", g_failures);

@@ -424,7 +424,14 @@ namespace ForGloryOnline::CoreBackend
 				return;
 			g_lastDelayIpcReqId = reqId;
 			if (dec.hasOnlineSetting)
+			{
 				g_transport.ConfigureDelayPolicy(dec.onlinePolicy);
+				if (g_transport.IsConnected())
+				{
+					g_lastOnlineDelayFrames = std::clamp<int>(
+						g_transport.InputDelay(), kMinInputDelayFrames, kMaxInputDelayFrames);
+				}
+			}
 			if (dec.hasOfflineSetting)
 				g_offlineDelayPolicy = dec.offlinePolicy;
 

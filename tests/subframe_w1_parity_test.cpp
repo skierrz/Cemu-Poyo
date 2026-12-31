@@ -2,6 +2,7 @@
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #include "Cafe/Online/ForGlory/HighResPacingTimer.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
+#include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "Cafe/Rollback/SubframeInputHistory.h"
 #include "input/InputPollPacer.h"
 
@@ -12,6 +13,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <thread>
@@ -1687,6 +1690,344 @@ namespace
 
 		std::printf("[OK] TestW2_4_OfflineDelayIpcAndZeroInterference\n");
 	}
+
+	// =========================================================================
+	// W3.1: Red-Before-Fix BrawlOnline Subframe Parity & Live Delay Regression
+	//   - Piggybacked kEarlyInput deferred under holdRx (while non-piggybacked passes through)
+	//   - Stale pre-read async hardware/mapped report (nowUs < m_lastLiveSubmitUs) rejected
+	//   - Mid-match live input delay change via WiiuNetCoreTransport::SetInputDelay shifts
+	//     effective delay cleanly mid-match with 0 desyncs and byte-identical confirmed frames
+	// =========================================================================
+	void TestW3_1_LiveDelayAndPiggybackHoldRxParity()
+	{
+		// 1) PacketDeferrableUnderHoldRx must defer piggybacked kEarlyInput (confirmed piggyback
+		//    frames cannot trigger a tail rollback inside hold_rx!) while passing non-piggybacked
+		//    pure early suggestions straight through.
+		{
+			wiiunet::WirePacket pureEarly{};
+			pureEarly.type = wiiunet::PacketType::kEarlyInput;
+			pureEarly.session_id = 0x57330001u;
+			pureEarly.sender_slot = 0u;
+			pureEarly.early.frame = 20;
+			pureEarly.early.port = 0u;
+			pureEarly.early.flags = 0u;
+			pureEarly.early.seq = 1u;
+			std::array<uint8_t, wiiunet::kMaxDatagramBytes> pureBuf{};
+			size_t pureLen = 0u;
+			W1_CHECK(wiiunet::encode_wire_packet(pureEarly, pureBuf, pureLen, wiiunet::smash4::kSmash4InputSize));
+			W1_CHECK(!Rollback::PacketDeferrableUnderHoldRx(pureBuf.data(), pureLen));
+
+			wiiunet::WirePacket piggyEarly = pureEarly;
+			piggyEarly.has_early_piggyback = true;
+			piggyEarly.early.flags = wiiunet::kEarlyFlagHasPiggyback;
+			piggyEarly.piggy_latest_frame = 19;
+			piggyEarly.piggy_ack_frame = 18;
+			piggyEarly.piggy_count = 1u;
+			std::array<uint8_t, wiiunet::kMaxDatagramBytes> piggyBuf{};
+			size_t piggyLen = 0u;
+			W1_CHECK(wiiunet::encode_wire_packet(piggyEarly, piggyBuf, piggyLen, wiiunet::smash4::kSmash4InputSize));
+			W1_CHECK(Rollback::PacketDeferrableUnderHoldRx(piggyBuf.data(), piggyLen));
+		}
+
+		// 2) Stale pre-read hardware/mapped report (timestamp strictly before m_lastLiveSubmitUs)
+		//    MUST be rejected by SubmitAsyncEarlyInput (BrawlOnline InputSuggest.cpp:147).
+		{
+			Rollback::WiiuNetAdapter p0;
+			Rollback::WiiuNetAdapter p1;
+			const bool pairOk = OpenAndHandshakePair(p0, p1, /*localDelay=*/2, /*enableEarlyInputs=*/true);
+			W1_CHECK(pairOk);
+			if (pairOk)
+			{
+				auto noLoad = [](int32_t) -> bool { return true; };
+				std::vector<Rollback::WiiuNetAdvanceOp> ops0;
+				std::vector<Rollback::WiiuNetAdvanceOp> ops1;
+				const Rollback::PadInput neutral = MakeGcPadInput(0u);
+				const uint64_t t0 = Rollback::WiiuNetAdapter::NowUs();
+				W1_CHECK(p0.StepSession(neutral, t0, noLoad, ops0, false));
+				W1_CHECK(p1.StepSession(neutral, t0, noLoad, ops1, false));
+
+				// Timestamp 500 us BEFORE t0 (stale pre-read report) MUST be rejected!
+				W1_CHECK(!p0.SubmitAsyncEarlyInput(MakeGcPadInput(GameCube::BTN_A), t0 - 500ull));
+				W1_CHECK(p0.AsyncEarlyInputsSent() == 0u);
+
+				// Timestamp AFTER t0 MUST be accepted!
+				W1_CHECK(p0.SubmitAsyncEarlyInput(MakeGcPadInput(GameCube::BTN_A), t0 + 2000ull));
+				W1_CHECK(p0.AsyncEarlyInputsSent() == 1u);
+
+				// 2b) Real 2P piggybacked kEarlyInput arriving while P1 is under holdRx=true:
+				//     - P0 submits frame 1 live input (so P0 has unacked confirmed frame 3),
+				//       then sends a 1000 Hz async early press (BTN_B) -> piggybacks confirmed frames!
+				//     - P1 polls with holdRx=true: MUST peek the future early suggestion immediately
+				//       (DeferredEarlyPeeks >= 1) while deferring confirmed piggyback frames
+				//       (DeferredRxCount >= 1, P1's confirmed_frame does not advance yet)!
+				//     - When P1 subsequently polls with holdRx=false, deferred confirmed frames drain!
+				const uint64_t t1 = t0 + 16683ull;
+				W1_CHECK(p0.StepSession(MakeGcPadInput(GameCube::BTN_X), t1, noLoad, ops0, false));
+				W1_CHECK(p0.SubmitAsyncEarlyInput(MakeGcPadInput(GameCube::BTN_B), t1 + 3000ull));
+				const int32_t p1Peer0ConfirmedBeforeHold = p1.SessionStats().peers[0].last_confirmed_frame;
+				for (int tries = 0; tries < 20 && p1.DeferredEarlyPeeks() == 0u; ++tries)
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					p1.PollNetwork(t1 + 4000ull + static_cast<uint64_t>(tries) * 1000ull, /*holdRx=*/true);
+				}
+				W1_CHECK(p1.DeferredEarlyPeeks() >= 1u);
+				W1_CHECK(p1.DeferredRxCount() >= 1u);
+				W1_CHECK(p1.SessionStats().peers[0].last_confirmed_frame == p1Peer0ConfirmedBeforeHold);
+
+				// Draining with holdRx=false commits P0's deferred piggybacked confirmed frame 3!
+				p1.PollNetwork(t1 + 25000ull, /*holdRx=*/false);
+				W1_CHECK(p1.DeferredRxCount() == 0u);
+				W1_CHECK(p1.SessionStats().peers[0].last_confirmed_frame > p1Peer0ConfirmedBeforeHold);
+			}
+			p0.RequestStop();
+			p0.Shutdown(true);
+			p1.RequestStop();
+			p1.Shutdown(true);
+		}
+
+		// 3) Mid-match live delay switching via WiiuNetCoreTransport::SetInputDelay (UP 1 -> 3,
+		//    then DOWN 3 -> 0) MUST take effect on the live session (not stay frozen at 1f)
+		//    while keeping both peers' confirmed frame streams 100% bit-identical (0 desyncs)!
+		{
+			ForGloryOnline::CoreBackend::Detail::WiiuNetCoreTransport tr0;
+			ForGloryOnline::CoreBackend::Detail::WiiuNetCoreTransport tr1;
+			auto pickPort = []() -> uint16_t {
+				wiiunet::RollbackTransport probe;
+				std::string e;
+				if (!probe.open("127.0.0.1", 0u, {}, {}, e)) return 0u;
+				const uint16_t p = probe.bound_port();
+				probe.close();
+				return p;
+			};
+			const uint16_t port0 = pickPort();
+			const uint16_t port1 = pickPort();
+			W1_CHECK(port0 != 0u && port1 != 0u && port0 != port1);
+
+			ForGloryOnline::DelayPolicyConfig fixed1{};
+			fixed1.mode = ForGloryOnline::DelayMode::Fixed;
+			fixed1.fixedFrames = 1;
+			tr0.ConfigureDelayPolicy(fixed1);
+			tr1.ConfigureDelayPolicy(fixed1);
+
+			std::array<uint8_t, 32> manifest{};
+			manifest.fill(0x7Bu);
+			auto makeHo = [&](int localSlot, uint16_t lp, uint16_t rp) {
+				BrawlOnlineCore::MatchHandover ho{};
+				ho.matchId = "w3-live-delay-test";
+				ho.localSlot = localSlot;
+				ho.localPort = lp;
+				BrawlOnlineCore::MatchedPlayer mp0{};
+				mp0.slot = 0; mp0.isLocal = (localSlot == 0);
+				mp0.displayName = "P0"; mp0.connectCode = "P0#000";
+				if (!mp0.isLocal) { mp0.endpointIp = "127.0.0.1"; mp0.endpointPort = rp; }
+				BrawlOnlineCore::MatchedPlayer mp1{};
+				mp1.slot = 1; mp1.isLocal = (localSlot == 1);
+				mp1.displayName = "P1"; mp1.connectCode = "P1#001";
+				if (!mp1.isLocal) { mp1.endpointIp = "127.0.0.1"; mp1.endpointPort = rp; }
+				ho.players = { mp0, mp1 };
+				return ho;
+			};
+			std::string err0;
+			std::string err1;
+			W1_CHECK(tr0.ConfigureFromHandover(makeHo(0, port0, port1), manifest, 0x03u, nullptr, &err0));
+			W1_CHECK(tr1.ConfigureFromHandover(makeHo(1, port1, port0), manifest, 0x03u, nullptr, &err1));
+			bool c0 = false;
+			bool c1 = false;
+			std::thread ct0([&]() { c0 = tr0.StartSession(0u, 0u, 4000u); });
+			std::thread ct1([&]() { c1 = tr1.StartSession(0u, 0u, 4000u); });
+			ct0.join();
+			ct1.join();
+			W1_CHECK(c0 && c1);
+
+			if (c0 && c1)
+			{
+				auto onSave = [](int32_t, uint32_t*) {};
+				auto onLoad = [](int32_t) -> bool { return true; };
+				std::vector<std::array<uint16_t, 2>> log0;
+				std::vector<std::array<uint16_t, 2>> log1;
+				auto recordOps = [](const std::vector<Rollback::GekkoAdvanceOp>& ops, std::vector<std::array<uint16_t, 2>>& log) {
+					for (const auto& op : ops)
+					{
+						if (op.frame < 0) continue;
+						const size_t idx = static_cast<size_t>(op.frame);
+						if (log.size() <= idx) log.resize(idx + 1u);
+						log[idx][0] = op.gcInputs[0].buttons;
+						log[idx][1] = op.gcInputs[1].buttons;
+					}
+				};
+				auto stepBoth = [&](const Rollback::PadInput& in0, const Rollback::PadInput& in1) {
+					std::vector<Rollback::GekkoAdvanceOp> ops0;
+					std::vector<Rollback::GekkoAdvanceOp> ops1;
+					bool ok0 = false;
+					bool ok1 = false;
+					std::thread s0([&]() { ok0 = tr0.StepSession(in0, onSave, onLoad, ops0); });
+					std::thread s1([&]() { ok1 = tr1.StepSession(in1, onSave, onLoad, ops1); });
+					s0.join();
+					s1.join();
+					W1_CHECK(ok0 && ok1);
+					recordOps(ops0, log0);
+					recordOps(ops1, log1);
+					tr0.PollNetwork();
+					tr1.PollNetwork();
+				};
+
+				// Frames 0..9 at 1f delay (marker BTN_A on frame 5 -> executed at frame 6;
+				// frame 9 carries mapped VPAD hold 0x0000ABCD -> committed to frame 10).
+				Rollback::ResetDelayedLocalMappedVpadHold();
+				for (int f = 0; f < 10; ++f)
+				{
+					Rollback::PadInput p0In = MakeGcPadInput(f == 5 ? GameCube::BTN_A : 0u);
+					if (f == 9) p0In.rawMappedVpadButtons = 0x0000ABCDu;
+					stepBoth(p0In, MakeGcPadInput(0u));
+				}
+				W1_CHECK(log0.size() > 6u && log0[6][0] == GameCube::BTN_A);
+
+				// Mid-match switch UP: 1f -> 3f before frame 10!
+				// Frame 10 submits to target 13 (10 + 3) and fills intermediate repeated frames 11 & 12
+				// with frame 9's carried hold (0x0000ABCD), while placing 0x00001234 at frame 13.
+				tr0.SetInputDelay(3);
+				W1_CHECK(tr0.InputDelay() == 3);
+				for (int f = 10; f < 22; ++f)
+				{
+					Rollback::PadInput p0In = MakeGcPadInput(f == 10 ? GameCube::BTN_X : 0u);
+					p0In.rawMappedVpadButtons = (f == 10) ? 0x00001234u : 0u;
+					stepBoth(p0In, MakeGcPadInput(0u));
+					if (f == 10)
+					{
+						// Check immediately after frame 10 (before in-process tr1 advances to target 13).
+						W1_CHECK(Rollback::GetDelayedLocalMappedVpadHold(12u) == 0x0000ABCDu);
+						W1_CHECK(Rollback::GetDelayedLocalMappedVpadHold(13u) == 0x00001234u);
+					}
+				}
+				W1_CHECK(log0.size() > 13u);
+				if (log0.size() > 13u)
+				{
+					W1_CHECK(log0[11][0] == 0u);
+					W1_CHECK(log0[12][0] == 0u);
+					W1_CHECK(log0[13][0] == GameCube::BTN_X);
+				}
+
+				// Mid-match ConfigureDelayPolicy(Auto Smooth) also takes effect live!
+				ForGloryOnline::DelayPolicyConfig fixed4{};
+				fixed4.mode = ForGloryOnline::DelayMode::Fixed;
+				fixed4.fixedFrames = 4;
+				tr0.ConfigureDelayPolicy(fixed4);
+				W1_CHECK(tr0.InputDelay() == 4);
+				W1_CHECK(tr0.BuildNetHudMetrics().inputDelay == 4);
+
+				// Mid-match switch DOWN: 4f -> 0f before frame 22!
+				// Frames 22, 23, 24 are already committed (from frames 19, 20, 21 + 3f);
+				// frame 25 is the first live frame at 0f delay -> BTN_Y on frame 25 executes at frame 25!
+				tr0.SetInputDelay(0);
+				W1_CHECK(tr0.InputDelay() == 0);
+				W1_CHECK(tr0.BuildNetHudMetrics().inputDelay == 0);
+				for (int f = 22; f < 34; ++f)
+					stepBoth(MakeGcPadInput(f == 25 ? GameCube::BTN_Y : 0u), MakeGcPadInput(0u));
+				W1_CHECK(log0.size() > 25u);
+				if (log0.size() > 25u)
+					W1_CHECK(log0[25][0] == GameCube::BTN_Y);
+
+				// Verify post-switch 1000 Hz early input suggestion still fires cleanly at 0f delay!
+				const uint64_t earlyBefore = tr0.Stats().suggestionsSent;
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				W1_CHECK(tr0.OnMappedSubframeReport(MakeGcPadInput(GameCube::BTN_A), GameCube::Clock::now()));
+				W1_CHECK(tr0.Stats().suggestionsSent > earlyBefore);
+
+				// Drain tail frames so both peers have identical confirmed history.
+				for (int f = 34; f < 46; ++f)
+					stepBoth(MakeGcPadInput(0u), MakeGcPadInput(0u));
+
+				const size_t checkN = std::min<size_t>({ log0.size(), log1.size(), 36u });
+				W1_CHECK(checkN >= 30u);
+				for (size_t f = 0u; f < checkN; ++f)
+				{
+					W1_CHECK(log0[f][0] == log1[f][0]);
+					W1_CHECK(log0[f][1] == log1[f][1]);
+				}
+				W1_CHECK(tr0.Stats().desyncsDetected == 0u);
+				W1_CHECK(tr1.Stats().desyncsDetected == 0u);
+			}
+			tr0.Shutdown();
+			tr1.Shutdown();
+		}
+
+		// 4) Non-late PresentHold decoupling check: IsLocalFrameOwnLateUs never false-triggers
+		//    from vkPresentThread holding a frame (PPC cadence stays at 16.683 ms).
+		{
+			const uint64_t baseUs = 16683ull;
+			const uint64_t prevDue = 1'000'000ull;
+			W1_CHECK(!Rollback::IsLocalFrameOwnLateUs(prevDue + baseUs + 1500ull, prevDue, baseUs, baseUs, false));
+			W1_CHECK(Rollback::IsLocalFrameOwnLateUs(prevDue + baseUs + 2500ull, prevDue, baseUs, baseUs, false));
+		}
+
+		// 5) Real file-based online/input-delay.json -> PollInputDelayIpcLocked -> game-status.json
+		//    live update verification (both Fixed and Auto profiles + offline delay handoff).
+		{
+			namespace fs = std::filesystem;
+			const fs::path tmpDir = fs::temp_directory_path() / "forglory_w3_live_delay_ipc_test";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			{
+				std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+				const fs::path prevOnlineDir = ForGloryOnline::CoreBackend::Detail::g_onlineDir;
+				const std::string prevReqId = ForGloryOnline::CoreBackend::Detail::g_lastDelayIpcReqId;
+				const auto prevOffPol = ForGloryOnline::CoreBackend::Detail::g_offlineDelayPolicy;
+				const auto prevOnPol = ForGloryOnline::CoreBackend::Detail::g_transport.ActiveDelayPolicy();
+				const auto prevLastOn = ForGloryOnline::CoreBackend::Detail::g_lastOnlineDelayFrames;
+
+				ForGloryOnline::CoreBackend::Detail::g_onlineDir = tmpDir;
+				ForGloryOnline::CoreBackend::Detail::g_lastDelayIpcReqId.clear();
+
+				// Write Fixed 4f + offlineDelay 4f into online/input-delay.json
+				{
+					std::ofstream out(tmpDir / "input-delay.json", std::ios::binary | std::ios::trunc);
+					out << R"({"version":1,"id":"req-live-4f","inputDelay":4,"offlineDelay":4})";
+				}
+				ForGloryOnline::CoreBackend::Detail::PollInputDelayIpcLocked(true);
+				W1_CHECK(ForGloryOnline::CoreBackend::Detail::g_transport.ActiveDelayPolicy().mode == ForGloryOnline::DelayMode::Fixed);
+				W1_CHECK(ForGloryOnline::CoreBackend::Detail::g_transport.ActiveDelayPolicy().fixedFrames == 4);
+				W1_CHECK(ForGloryOnline::CoreBackend::Detail::g_offlineDelayPolicy.enabled);
+				W1_CHECK(ForGloryOnline::CoreBackend::Detail::g_offlineDelayPolicy.explicitFrames == 4);
+				W1_CHECK(!fs::exists(tmpDir / "input-delay.json", ec));
+
+				// Duplicate request ID MUST be ignored cleanly (idempotent)
+				{
+					std::ofstream out(tmpDir / "input-delay.json", std::ios::binary | std::ios::trunc);
+					out << R"({"version":1,"id":"req-live-4f","inputDelay":1,"offlineDelay":1})";
+				}
+				ForGloryOnline::CoreBackend::Detail::PollInputDelayIpcLocked(true);
+				W1_CHECK(ForGloryOnline::CoreBackend::Detail::g_transport.ActiveDelayPolicy().fixedFrames == 4);
+
+				// Switch live to Auto Smooth (-2) + offlineDelay 0 (off)
+				{
+					std::ofstream out(tmpDir / "input-delay.json", std::ios::binary | std::ios::trunc);
+					out << R"({"version":1,"id":"req-live-auto-smooth","inputDelay":-2,"offlineDelay":0})";
+				}
+				ForGloryOnline::CoreBackend::Detail::PollInputDelayIpcLocked(true);
+				W1_CHECK(ForGloryOnline::CoreBackend::Detail::g_transport.ActiveDelayPolicy().mode == ForGloryOnline::DelayMode::Auto);
+				W1_CHECK(ForGloryOnline::CoreBackend::Detail::g_transport.ActiveDelayPolicy().profile == ForGloryOnline::AutoDelayProfile::Smooth);
+				W1_CHECK(!ForGloryOnline::CoreBackend::Detail::g_offlineDelayPolicy.enabled);
+
+				// Verify game-status.json recorded the latest request ID cleanly
+				{
+					std::ifstream in(tmpDir / "game-status.json", std::ios::binary);
+					std::string statusJson((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+					W1_CHECK(statusJson.find("\"req-live-auto-smooth\"") != std::string::npos);
+				}
+
+				// Restore global CoreBackend state
+				ForGloryOnline::CoreBackend::Detail::g_onlineDir = prevOnlineDir;
+				ForGloryOnline::CoreBackend::Detail::g_lastDelayIpcReqId = prevReqId;
+				ForGloryOnline::CoreBackend::Detail::g_offlineDelayPolicy = prevOffPol;
+				ForGloryOnline::CoreBackend::Detail::g_transport.ConfigureDelayPolicy(prevOnPol);
+				ForGloryOnline::CoreBackend::Detail::g_lastOnlineDelayFrames = prevLastOn;
+			}
+			fs::remove_all(tmpDir, ec);
+		}
+
+		std::printf("[OK] TestW3_1_LiveDelayAndPiggybackHoldRxParity\n");
+	}
 } // namespace
 
 int main()
@@ -1704,6 +2045,7 @@ int main()
 	TestW2_2_PacedSleepLeadDeferredMidRerunCaptureAndReplayDeterminism();
 	TestW2_3_InputPollPacer1000HzCadenceAndLockFairness();
 	TestW2_4_OfflineDelayIpcAndZeroInterference();
+	TestW3_1_LiveDelayAndPiggybackHoldRxParity();
 
 	if (g_failures > 0)
 	{

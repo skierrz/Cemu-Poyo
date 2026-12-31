@@ -497,6 +497,8 @@ public:
     const SessionConfig& config() const noexcept { return cfg_; }
     void set_skip_final_resim_draw(bool skip) noexcept { cfg_.skip_final_resim_draw = skip; }
     bool set_local_delay_before_start(int delay) noexcept;
+    bool set_local_delay(int delay) noexcept;
+    int32_t last_local_submitted_frame() const noexcept { return last_local_submitted_frame_; }
 
     void set_peer_capabilities(int slot, uint8_t caps) noexcept;
     void set_all_peer_capabilities(uint8_t caps) noexcept;
