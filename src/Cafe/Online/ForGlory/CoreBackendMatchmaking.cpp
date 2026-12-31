@@ -5494,13 +5494,24 @@ namespace ForGloryOnline::CoreBackend
 				std::string rejoinErr;
 				if (!Detail::g_mmClient.join_room(prevRoomCode, &rejoinErr))
 				{
-					Detail::EmitLog("Post-match room rejoin failed for " + prevRoomCode + ": " + rejoinErr);
-					Detail::g_roomRejoin.Clear();
-					Detail::g_room.inRoom = false;
-					Detail::g_room.joining = false;
-					Detail::g_room.error = true;
-					Detail::g_room.code.clear();
-					Detail::g_room.statusText = rejoinErr.empty() ? "Failed to rejoin room" : rejoinErr;
+					Detail::EmitLog("Post-match room-back join failed for " + prevRoomCode +
+						": " + rejoinErr + " -> scheduling 2s BACKOFF_ROOM auto-rejoin");
+					if (Detail::g_roomRejoin.BeginRoomBackRetry(prevRoomCode, Detail::MonotonicNowMs()))
+					{
+						Detail::g_room.inRoom = true;
+						Detail::g_room.joining = true;
+						Detail::g_room.error = false;
+						Detail::g_room.statusText = "Reconnecting to room " + prevRoomCode + "...";
+					}
+					else
+					{
+						Detail::g_roomRejoin.Clear();
+						Detail::g_room.inRoom = false;
+						Detail::g_room.joining = false;
+						Detail::g_room.error = true;
+						Detail::g_room.code.clear();
+						Detail::g_room.statusText = rejoinErr.empty() ? "Failed to rejoin room" : rejoinErr;
+					}
 				}
 				else
 				{
@@ -5593,9 +5604,17 @@ namespace ForGloryOnline::CoreBackend
 				Detail::g_roomLobbySync.BeginPending(Detail::RoomLobbySyncState::PendingOp::Join, Detail::MonotonicNowMs());
 				Detail::FlushAndPumpMmLocked();
 			}
-			else if (!rejoinErr.empty())
+			else
 			{
-				Detail::EmitLog("RoomNotifyReturnedToLobby rejoin failed for " + Detail::g_room.code + ": " + rejoinErr);
+				if (!rejoinErr.empty())
+					Detail::EmitLog("RoomNotifyReturnedToLobby room-back failed for " + Detail::g_room.code +
+						": " + rejoinErr + " -> scheduling 2s BACKOFF_ROOM auto-rejoin");
+				if (Detail::g_roomRejoin.BeginRoomBackRetry(Detail::g_room.code, Detail::MonotonicNowMs()))
+				{
+					Detail::g_room.joining = true;
+					Detail::g_room.error = false;
+					Detail::g_room.statusText = "Reconnecting to room " + Detail::g_room.code + "...";
+				}
 			}
 		}
 		else

@@ -803,31 +803,39 @@ namespace coreinit
 		_debugVerifyCommand("FSCmdSubmitResult", fsCmdBlockBody);
 
 		FSClientBody_t* fsClientBody = fsCmdBlockBody->fsClientBody.GetPtr();
+		const bool usesResultQueue = static_cast<bool>(fsCmdBlockBody->asyncResult.fsAsyncParamsNew.ioMsgQueue);
 		OSFastMutex_Lock(&fsClientBody->fsCmdQueue.fastMutex);
 		fsCmdBlockBody->cancelState &= ~(1 << 0); // clear cancel bit
 		if (fsClientBody->currentCmdBlockBody.GetPtr() == fsCmdBlockBody)
 			fsClientBody->currentCmdBlockBody = nullptr;
-		fsCmdBlockBody->statusCode = _swapEndianU32(FSA_CMD_STATUS_CODE_D900A24);
+		if (!usesResultQueue)
+			fsCmdBlockBody->statusCode = _swapEndianU32(FSA_CMD_STATUS_CODE_D900A24);
 		OSFastMutex_Unlock(&fsClientBody->fsCmdQueue.fastMutex);
 		// send result via msg queue or callback
 		cemu_assert_debug(!fsCmdBlockBody->asyncResult.fsAsyncParamsNew.ioMsgQueue != !fsCmdBlockBody->asyncResult.fsAsyncParamsNew.userCallback); // either must be set
 		fsCmdBlockBody->ukn09EA = 0;
 		fsCmdBlockBody->ukn9F4_lastErrorRelated = 0;
-		if (fsCmdBlockBody->asyncResult.fsAsyncParamsNew.ioMsgQueue)
+		if (usesResultQueue)
 		{
 			// msg queue
 			_debugVerifyCommand("SubmitResultQueue", fsCmdBlockBody);
 			coreinit::OSMessageQueue* ioMsgQueue = fsCmdBlockBody->asyncResult.fsAsyncParamsNew.ioMsgQueue.GetPtr();
 			fsCmdBlockBody->asyncResult.fsCmdBlock = fsCmdBlockBody->selfCmdBlock;
 			fsCmdBlockBody->asyncResult.fsStatusNew = (uint32)result;
-			while (OSSendMessage(ioMsgQueue, &fsCmdBlockBody->asyncResult.msgUnion.osMsg, 0) == 0)
-			{
-				cemuLog_log(LogType::Force, "FS driver: Failed to add message to result queue. Retrying...");
-				if (PPCInterpreter_getCurrentInstance())
-					PPCCore_switchToScheduler();
-				else
-					std::this_thread::sleep_for(std::chrono::milliseconds(10));
-			}
+			SubmitFsaResultToQueueWithRollbackSafeStatus(
+				[fsCmdBlockBody](uint32_t hostStatusCode) {
+					fsCmdBlockBody->statusCode = _swapEndianU32(hostStatusCode);
+				},
+				[ioMsgQueue, fsCmdBlockBody]() {
+					return OSSendMessage(ioMsgQueue, &fsCmdBlockBody->asyncResult.msgUnion.osMsg, 0) != 0;
+				},
+				[]() {
+					cemuLog_log(LogType::Force, "FS driver: Failed to add message to result queue. Retrying...");
+					if (PPCInterpreter_getCurrentInstance())
+						PPCCore_switchToScheduler();
+					else
+						std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				});
 			IPC_MarkExcludedAudioCallbackDelivered(memory_getVirtualOffsetFromPointer(fsCmdBlockBody));
 		}
 		else

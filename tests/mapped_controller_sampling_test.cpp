@@ -2068,6 +2068,52 @@ namespace
 		CHECK(!slowOk);
 		CHECK(slowOut == -1);
 		CHECK(elapsedMs < 350);
+
+		// 3. P1-6 regression: RunWithScopedComRelease MUST release the captured COM handle
+		// strictly BEFORE CoUninitialize runs on both normal exit and exception unwind.
+		{
+			std::vector<std::string> events;
+			struct FakeComHandle
+			{
+				bool held = true;
+				void Reset() { held = false; }
+			};
+			FakeComHandle h{};
+			DirectInputEnumPolicy::RunWithScopedComRelease(
+				std::move(h),
+				[&]() { events.push_back("init"); return true; },
+				[&](FakeComHandle& ref) { CHECK(ref.held); events.push_back("enum"); },
+				[&](FakeComHandle& ref) { ref.Reset(); events.push_back("release"); },
+				[&]() { events.push_back("uninit"); });
+			CHECK(events.size() == 4u);
+			CHECK(events[0] == "init");
+			CHECK(events[1] == "enum");
+			CHECK(events[2] == "release");
+			CHECK(events[3] == "uninit");
+
+			std::vector<std::string> exEvents;
+			bool caught = false;
+			try
+			{
+				FakeComHandle h2{};
+				DirectInputEnumPolicy::RunWithScopedComRelease(
+					std::move(h2),
+					[&]() { exEvents.push_back("init"); return true; },
+					[&](FakeComHandle& ref) { CHECK(ref.held); exEvents.push_back("enum_throw"); throw std::runtime_error("boom"); },
+					[&](FakeComHandle& ref) { ref.Reset(); exEvents.push_back("release"); },
+					[&]() { exEvents.push_back("uninit"); });
+			}
+			catch (const std::runtime_error&)
+			{
+				caught = true;
+			}
+			CHECK(caught);
+			CHECK(exEvents.size() == 4u);
+			CHECK(exEvents[0] == "init");
+			CHECK(exEvents[1] == "enum_throw");
+			CHECK(exEvents[2] == "release");
+			CHECK(exEvents[3] == "uninit");
+		}
 	}
 } // namespace
 

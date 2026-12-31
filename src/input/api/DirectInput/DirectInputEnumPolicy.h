@@ -72,4 +72,40 @@ namespace DirectInputEnumPolicy
 			worker.detach();
 		return false;
 	}
+
+	// Guarantees that a worker-owned COM interface reference is explicitly released strictly
+	// BEFORE CoUninitialize runs on that worker thread (including on exception unwind), so
+	// COM Release() never executes after CoUninitialize().
+	template <typename HandleT, typename InitFn, typename EnumFn, typename ReleaseFn, typename UninitFn>
+	inline void RunWithScopedComRelease(
+		HandleT&& handle,
+		InitFn&& initFn,
+		EnumFn&& enumFn,
+		ReleaseFn&& releaseFn,
+		UninitFn&& uninitFn)
+	{
+		const bool comInitialized = static_cast<bool>(initFn());
+		struct UninitGuard
+		{
+			bool active;
+			UninitFn& uninit;
+			~UninitGuard()
+			{
+				if (active)
+					uninit();
+			}
+		} uninitGuard{ comInitialized, uninitFn };
+
+		struct ReleaseGuard
+		{
+			HandleT localHandle;
+			ReleaseFn& release;
+			~ReleaseGuard()
+			{
+				release(localHandle);
+			}
+		} releaseGuard{ std::move(handle), releaseFn };
+
+		enumFn(releaseGuard.localHandle);
+	}
 } // namespace DirectInputEnumPolicy

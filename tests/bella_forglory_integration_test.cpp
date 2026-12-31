@@ -24230,21 +24230,21 @@ namespace
 		fs::remove_all(tmpDir, ec);
 
 		std::printf("  [PASS] Suite 99: 0.3.31 Post-Set Ranked Chat Grace Window & Zero Cross-Opponent Leak (#361)\n");
+	}
 
 	void TestRoomAutoRejoinBackoffAndTimeoutParity()
 	{
 		using ForGloryOnline::CoreBackend::Detail::RoomRejoinState;
 
-		// 1. Pure RoomRejoinState unit proof: 1s..32s exponential backoff, 60s grace cap,
-		//    lobby liveness probe -> timeout -> rejoin, explicit clear cancellation.
+		// 1. Pure RoomRejoinState unit proof: 1s -> BACKOFF_ROOM (2s) capped backoff, 60s grace cap,
+		//    lobby liveness probe -> timeout -> rejoin, room-back retry, explicit clear cancellation.
 		{
+			BFG_CHECK(RoomRejoinState::kDefaultBackoffMaxMs == 2'000ull);
 			BFG_CHECK(RoomRejoinState::ComputeBackoffDelayMs(0u) == 1'000ull);
 			BFG_CHECK(RoomRejoinState::ComputeBackoffDelayMs(1u) == 2'000ull);
-			BFG_CHECK(RoomRejoinState::ComputeBackoffDelayMs(2u) == 4'000ull);
-			BFG_CHECK(RoomRejoinState::ComputeBackoffDelayMs(3u) == 8'000ull);
-			BFG_CHECK(RoomRejoinState::ComputeBackoffDelayMs(4u) == 16'000ull);
-			BFG_CHECK(RoomRejoinState::ComputeBackoffDelayMs(5u) == 32'000ull);
-			BFG_CHECK(RoomRejoinState::ComputeBackoffDelayMs(9u) == 32'000ull);
+			BFG_CHECK(RoomRejoinState::ComputeBackoffDelayMs(2u) == 2'000ull);
+			BFG_CHECK(RoomRejoinState::ComputeBackoffDelayMs(5u) == 2'000ull);
+			BFG_CHECK(RoomRejoinState::ComputeBackoffDelayMs(9u) == 2'000ull);
 
 			RoomRejoinState st{};
 			st.OnConfirmedRoomActivity("KFQB23", 10'000ull);
@@ -24260,7 +24260,7 @@ namespace
 			BFG_CHECK(st.rejoining);
 			BFG_CHECK(st.graceDeadlineMs == 85'000ull);
 
-			// Verify exact exponential backoff firing schedule: t+0 (Join), +1s, +3s, +7s, +15s, +31s (RebindAndJoin),
+			// Verify exact BACKOFF_ROOM (2s) capped firing schedule: t+0 (Join), +1s, +3s, +5s, +7s ...
 			// capped cleanly by 60s grace deadline at 85'000ms!
 			BFG_CHECK(st.TickRejoinAttempt(25'000ull) == RoomRejoinState::RejoinAction::Join);
 			BFG_CHECK(st.nextAttemptMs == 26'000ull);
@@ -24268,23 +24268,28 @@ namespace
 			BFG_CHECK(st.TickRejoinAttempt(26'000ull) == RoomRejoinState::RejoinAction::RebindAndJoin);
 			BFG_CHECK(st.nextAttemptMs == 28'000ull);
 			BFG_CHECK(st.TickRejoinAttempt(28'000ull) == RoomRejoinState::RejoinAction::RebindAndJoin);
+			BFG_CHECK(st.nextAttemptMs == 30'000ull);
+			BFG_CHECK(st.TickRejoinAttempt(30'000ull) == RoomRejoinState::RejoinAction::RebindAndJoin);
 			BFG_CHECK(st.nextAttemptMs == 32'000ull);
-			BFG_CHECK(st.TickRejoinAttempt(32'000ull) == RoomRejoinState::RejoinAction::RebindAndJoin);
-			BFG_CHECK(st.nextAttemptMs == 40'000ull);
-			BFG_CHECK(st.TickRejoinAttempt(40'000ull) == RoomRejoinState::RejoinAction::RebindAndJoin);
-			BFG_CHECK(st.nextAttemptMs == 56'000ull);
-			BFG_CHECK(st.TickRejoinAttempt(56'000ull) == RoomRejoinState::RejoinAction::RebindAndJoin);
-			BFG_CHECK(st.nextAttemptMs == 85'000ull); // Clamped to graceDeadlineMs (56s + 32s > 85s)
+			BFG_CHECK(st.TickRejoinAttempt(84'000ull) == RoomRejoinState::RejoinAction::RebindAndJoin);
+			BFG_CHECK(st.nextAttemptMs == 85'000ull); // Clamped to graceDeadlineMs (84s + 2s > 85s)
 			BFG_CHECK(st.TickRejoinAttempt(84'999ull) == RoomRejoinState::RejoinAction::None);
 			BFG_CHECK(st.TickRejoinAttempt(85'000ull) == RoomRejoinState::RejoinAction::GraceExpired);
 			BFG_CHECK(!st.IsArmed());
 			BFG_CHECK(!st.rejoining);
 
-			// OnMatchEntered preserves rejoinRoomCode while pausing lobby liveness probes; Clear cancels permanently.
+			// OnMatchEntered preserves rejoinRoomCode while pausing lobby liveness probes;
+			// BeginRoomBackRetry re-arms room-back retries cleanly at 1s -> 2s BACKOFF_ROOM; Clear cancels permanently.
 			st.OnConfirmedRoomActivity("REMTCH", 100'000ull);
 			st.OnMatchEntered();
 			BFG_CHECK(st.IsArmedFor("REMTCH"));
 			BFG_CHECK(st.TickLobbyLiveness(200'000ull) == RoomRejoinState::LivenessAction::None);
+			BFG_CHECK(st.BeginRoomBackRetry("REMTCH", 200'000ull));
+			BFG_CHECK(st.rejoining);
+			BFG_CHECK(st.TickRejoinAttempt(200'000ull) == RoomRejoinState::RejoinAction::Join);
+			BFG_CHECK(st.nextAttemptMs == 201'000ull);
+			BFG_CHECK(st.TickRejoinAttempt(201'000ull) == RoomRejoinState::RejoinAction::RebindAndJoin);
+			BFG_CHECK(st.nextAttemptMs == 203'000ull);
 			st.Clear();
 			BFG_CHECK(!st.IsArmed());
 			BFG_CHECK(!st.BeginRejoin(200'000ull));

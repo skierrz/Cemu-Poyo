@@ -2746,13 +2746,14 @@ namespace
 #else
 				std::filesystem::path(__FILE__).parent_path().parent_path();
 #endif
-			const std::array<const char*, 4> guardedFiles = {
-				"src/Cafe/Rollback/BrawlOnlineBridge.cpp",
-				"src/Cafe/Rollback/RollbackNet.cpp",
-				"src/Cafe/Rollback/RollbackHarness.cpp",
-				"src/Cafe/Online/Smash4/Smash4Session.cpp",
-			};
-			for (const char* relPath : guardedFiles)
+			const std::array<std::pair<const char*, bool>, 5> guardedFiles = {{
+				{ "src/Cafe/Rollback/BrawlOnlineBridge.cpp", true },
+				{ "src/Cafe/Rollback/RollbackNet.cpp", true },
+				{ "src/Cafe/Rollback/RollbackHarness.cpp", true },
+				{ "src/Cafe/Online/Smash4/Smash4Spectate.cpp", true },
+				{ "src/Cafe/Online/Smash4/Smash4Session.cpp", false },
+			}};
+			for (const auto& [relPath, requireAtLeastOne] : guardedFiles)
 			{
 				const std::filesystem::path fullPath = repoRoot / relPath;
 				std::ifstream in(fullPath);
@@ -2779,7 +2780,8 @@ namespace
 					}
 					SEV0_CHECK(hasGuard);
 				}
-				SEV0_CHECK(parseCalls >= 1u);
+				if (requireAtLeastOne)
+					SEV0_CHECK(parseCalls >= 1u);
 			}
 			REACHED("v0333_all_picojson_parse_sites_depth_guarded");
 		}

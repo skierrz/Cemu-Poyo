@@ -33,21 +33,27 @@ std::vector<std::shared_ptr<ControllerBase>> DirectInputControllerProvider::get_
 	Microsoft::WRL::ComPtr<IDirectInput8W> dinputRef = m_dinput8;
 	const bool completed = DirectInputEnumPolicy::RunBoundedEnumWithTimeout(
 		DirectInputEnumPolicy::kDefaultEnumTimeoutMs,
-		[dinputRef = std::move(dinputRef)](std::vector<FoundDevice>& out) {
-			const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-			dinputRef->EnumDevices(
-				DI8DEVCLASS_GAMECTRL,
-				[](LPCDIDEVICEINSTANCEW lpddi, LPVOID pvRef) -> BOOL
-				{
-					auto* devices = static_cast<std::vector<FoundDevice>*>(pvRef);
-					if (lpddi && devices)
-						devices->emplace_back(lpddi->guidInstance, boost::nowide::narrow(lpddi->tszProductName));
-					return DIENUM_CONTINUE;
+		[dinputRef = std::move(dinputRef)](std::vector<FoundDevice>& out) mutable {
+			DirectInputEnumPolicy::RunWithScopedComRelease(
+				std::move(dinputRef),
+				[]() { return SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)); },
+				[&out](Microsoft::WRL::ComPtr<IDirectInput8W>& di) {
+					if (!di)
+						return;
+					di->EnumDevices(
+						DI8DEVCLASS_GAMECTRL,
+						[](LPCDIDEVICEINSTANCEW lpddi, LPVOID pvRef) -> BOOL
+						{
+							auto* devices = static_cast<std::vector<FoundDevice>*>(pvRef);
+							if (lpddi && devices)
+								devices->emplace_back(lpddi->guidInstance, boost::nowide::narrow(lpddi->tszProductName));
+							return DIENUM_CONTINUE;
+						},
+						&out,
+						DIEDFL_ALLDEVICES);
 				},
-				&out,
-				DIEDFL_ALLDEVICES);
-			if (SUCCEEDED(coHr))
-				CoUninitialize();
+				[](Microsoft::WRL::ComPtr<IDirectInput8W>& di) { di.Reset(); },
+				[]() { CoUninitialize(); });
 		},
 		found);
 

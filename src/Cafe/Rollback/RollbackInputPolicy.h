@@ -1256,6 +1256,22 @@ namespace Rollback
 		       !hasHostController;
 	}
 
+	// Returns true when _KPADRead must bypass the 1ms host-clock sampling throttle because
+	// an authoritative rollback/replay/spectate input sample is being served. During fast
+	// resimulation or replay seek, consecutive frames run in < 1ms of host wall time, so
+	// throttling on OSGetTime() would return NO_SAMPLE_DATA and drop deterministic KPAD inputs.
+	inline constexpr bool ShouldBypassKpadRead1msThrottle(
+		bool hasRollbackInput,
+		bool isVirtualRollbackKpad,
+		bool isSessionRunning,
+		bool isNetConnected,
+		bool isReplayPlayback,
+		bool isSpectatePlayback) noexcept
+	{
+		return (hasRollbackInput || isVirtualRollbackKpad) &&
+		       (isSessionRunning || isNetConnected || isReplayPlayback || isSpectatePlayback);
+	}
+
 	inline constexpr PadscoreChannelExtAction ResolvePadscoreChannelExtStep(
 		const PadscoreChannelSyncInput& in,
 		PadscoreGuestChannelState& guest) noexcept

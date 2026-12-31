@@ -1005,9 +1005,17 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 		if (!hasRbInput && !Rollback::IsNetConnected() &&
 		    !Rollback::IsReplayPlaybackActive() && !Rollback::IsSpectatePlaybackActive())
 			ApplyScriptedKpad(rbPad);
+		const bool bypassRollbackThrottle = Rollback::ShouldBypassKpadRead1msThrottle(
+			hasRbInput,
+			isVirtual,
+			Rollback::IsSessionRunning(),
+			Rollback::IsNetConnected(),
+			Rollback::IsReplayPlaybackActive(),
+			Rollback::IsSpectatePlaybackActive());
 		uint64 currentTime = coreinit::OSGetTime();
 		uint64 timeDif = currentTime - g_kpadLastRead[channel];
-		if (length == 0 || timeDif < coreinit::EspressoTime::ConvertNsToTimerTicks(1000000))
+		if (length == 0 ||
+		    (!bypassRollbackThrottle && timeDif < coreinit::EspressoTime::ConvertNsToTimerTicks(1000000)))
 		{
 			if (errResult)
 				*errResult = KPAD_ERROR::NO_SAMPLE_DATA;

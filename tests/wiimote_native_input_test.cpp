@@ -939,6 +939,15 @@ int main()
 	TestPreservedTransportResetRefreshesPadTypesAndClassifier();
 	TestMixedWiimoteAndNonGcProNoChannelCollision();
 
+	// 1ms _KPADRead host-clock throttle bypass during rollback/net/replay/spectate so fast
+	// resimulation frames (< 1ms host wall time) never drop KPAD samples with NO_SAMPLE_DATA.
+	WII_CHECK(Rollback::ShouldBypassKpadRead1msThrottle(true, false, true, false, false, false));
+	WII_CHECK(Rollback::ShouldBypassKpadRead1msThrottle(false, true, false, true, false, false));
+	WII_CHECK(Rollback::ShouldBypassKpadRead1msThrottle(true, true, false, false, true, false));
+	WII_CHECK(Rollback::ShouldBypassKpadRead1msThrottle(false, true, false, false, false, true));
+	WII_CHECK(!Rollback::ShouldBypassKpadRead1msThrottle(true, true, false, false, false, false));
+	WII_CHECK(!Rollback::ShouldBypassKpadRead1msThrottle(false, false, true, true, true, true));
+
 	WII_CHECK(g_reached.mixedLoopbackConfirmed == 1);
 	WII_CHECK(g_reached.pureKpadLoopbackConfirmed == 1);
 	WII_CHECK(g_reached.pureGcLoopbackConfirmed == 1);

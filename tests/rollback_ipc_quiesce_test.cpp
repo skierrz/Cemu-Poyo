@@ -1124,6 +1124,54 @@ namespace
 			REACHED("fsa_response_callback_phase_idempotent");
 		}
 
+		// Subtest 10d (P1-5 regression): Full ioMsgQueue yield inside __FSCmdSubmitResult MUST
+		// revert statusCode back to D900A26 (SubmitResultOnly) across PPCCore_switchToScheduler()
+		// so a mid-yield rollback rescue re-runs __FSCmdSubmitResult instead of hitting SkipAlreadyDone
+		// and permanently hanging BnfaThread, while setting D900A24 before OSSendMessage succeeds
+		// and never mutating statusCode after delivery.
+		{
+			uint32_t cmdStatus = coreinit::kFsaCmdStatusSubmitPending;
+			int sendCalls = 0;
+			int yieldCalls = 0;
+			int writeCallsAfterDelivery = 0;
+			bool delivered = false;
+			coreinit::FsaResponseCallbackAction actionDuringYield = coreinit::FsaResponseCallbackAction::SkipAlreadyDone;
+			uint32_t statusSeenDuringSend = 0u;
+
+			coreinit::SubmitFsaResultToQueueWithRollbackSafeStatus(
+				[&](uint32_t st) {
+					if (delivered)
+						++writeCallsAfterDelivery;
+					cmdStatus = st;
+				},
+				[&]() -> bool {
+					++sendCalls;
+					statusSeenDuringSend = cmdStatus;
+					// First call simulates full ioMsgQueue (returns false); second call succeeds.
+					if (sendCalls == 1)
+						return false;
+					delivered = true;
+					return true;
+				},
+				[&]() {
+					++yieldCalls;
+					// While yielded on a full queue, rollback rescue MUST see SubmitResultOnly (D900A26),
+					// NEVER SkipAlreadyDone (D900A24).
+					actionDuringYield = coreinit::ResolveFsaResponseCallbackAction(cmdStatus);
+					IPC_CHECK(cmdStatus == coreinit::kFsaCmdStatusSubmitPending);
+				});
+
+			IPC_CHECK(sendCalls == 2);
+			IPC_CHECK(yieldCalls == 1);
+			IPC_CHECK(actionDuringYield == coreinit::FsaResponseCallbackAction::SubmitResultOnly);
+			IPC_CHECK(statusSeenDuringSend == coreinit::kFsaCmdStatusComplete);
+			IPC_CHECK(cmdStatus == coreinit::kFsaCmdStatusComplete);
+			IPC_CHECK(coreinit::ResolveFsaResponseCallbackAction(cmdStatus) ==
+			          coreinit::FsaResponseCallbackAction::SkipAlreadyDone);
+			IPC_CHECK(writeCallsAfterDelivery == 0);
+			REACHED("fsa_submit_full_queue_yield_rollback_safe");
+		}
+
 		std::printf("[OK] TestDirectAudioCallbackBrokerAndActiveMidCallbackRescue\n");
 	}
 }
@@ -1160,6 +1208,7 @@ int main()
 		"direct_audio_callback_broker_verified",
 		"active_excluded_audio_callback_rescued",
 		"fsa_response_callback_phase_idempotent",
+		"fsa_submit_full_queue_yield_rollback_safe",
 	};
 	for (const char* tag : requiredTags)
 	{

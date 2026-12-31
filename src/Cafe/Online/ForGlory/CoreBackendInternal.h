@@ -706,8 +706,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 	// BrawlOnline-parity client room auto-rejoin state machine:
 	// Persists `rejoinRoomCode` while confirmed in a room (cleared on explicit RoomLeave,
 	// Kick, RoomClosed, CancelSearch, Shutdown, or account change). On transient mm heartbeat
-	// silence (e.g. 4glory-mm deploy/restart or brief WiFi drop), retries RoomJoin with 1s..32s
-	// exponential backoff capped strictly within the server's 60s away grace window.
+	// silence (e.g. 4glory-mm deploy/restart or brief WiFi drop) or failed post-match room-back,
+	// retries RoomJoin with 1s -> BACKOFF_ROOM (2s) capped backoff within the server's 60s grace window.
 	struct RoomRejoinState
 	{
 		static constexpr uint64_t kDefaultLivenessProbeAfterMs = 8'000ull;
@@ -716,7 +716,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 		static constexpr uint64_t kDefaultPendingJoinTimeoutMs = 5'000ull;
 		static constexpr uint64_t kDefaultGraceWindowMs = 60'000ull;
 		static constexpr uint64_t kDefaultBackoffBaseMs = 1'000ull;
-		static constexpr uint64_t kDefaultBackoffMaxMs = 32'000ull;
+		static constexpr uint64_t kDefaultBackoffRoomMaxMs = 2'000ull;
+		static constexpr uint64_t kDefaultBackoffMaxMs = kDefaultBackoffRoomMaxMs;
 
 		enum class LivenessAction : uint8_t
 		{
@@ -812,6 +813,17 @@ namespace ForGloryOnline::CoreBackend::Detail
 			graceDeadlineMs = nowMs + graceWindowMs;
 			lastProbeTxMs = 0u;
 			return true;
+		}
+
+		// Re-arms and begins bounded BACKOFF_ROOM (2s) retry after a match returns to the room
+		// CSS ("room-back") if the initial RoomJoin packet could not be sent or went unconfirmed.
+		bool BeginRoomBackRetry(std::string_view code, uint64_t nowMs)
+		{
+			if (code.empty())
+				return false;
+			if (!IsArmedFor(code))
+				rejoinRoomCode.assign(code.data(), code.size());
+			return BeginRejoin(nowMs);
 		}
 
 		LivenessAction TickLobbyLiveness(uint64_t nowMs) noexcept

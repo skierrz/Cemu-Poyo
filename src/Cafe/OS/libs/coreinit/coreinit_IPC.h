@@ -255,16 +255,39 @@ namespace coreinit
 		SkipAlreadyDone = 2,
 	};
 
+	inline constexpr uint32_t kFsaCmdStatusComplete = 0xD900A24u;
+	inline constexpr uint32_t kFsaCmdStatusSubmitPending = 0xD900A26u;
+
 	// Idempotent phase classifier for __FSAIoctlResponseCallback so re-delivering an
 	// excluded-audio FSA callback interrupted mid-flight by a rollback never double-decrements
 	// FSClient::fsCmdQueue.numCommandsInFlight (0 -> 0xFFFFFFFF) or double-posts to syncTaskMsgQueue.
 	inline constexpr FsaResponseCallbackAction ResolveFsaResponseCallbackAction(uint32_t currentStatusCode) noexcept
 	{
-		if (currentStatusCode == 0xD900A24u)
+		if (currentStatusCode == kFsaCmdStatusComplete)
 			return FsaResponseCallbackAction::SkipAlreadyDone;
-		if (currentStatusCode == 0xD900A26u)
+		if (currentStatusCode == kFsaCmdStatusSubmitPending)
 			return FsaResponseCallbackAction::SubmitResultOnly;
 		return FsaResponseCallbackAction::RunFull;
+	}
+
+	// Sets cmd->statusCode to D900A24 immediately before trying OSSendMessage (so a consumer
+	// woken by a successful send always observes D900A24 and we never mutate cmd after send),
+	// while reverting cmd->statusCode back to D900A26 (SubmitResultOnly) across any scheduler
+	// yield on a full result queue so a mid-yield rollback rescue retries __FSCmdSubmitResult
+	// instead of hitting SkipAlreadyDone and hanging BnfaThread.
+	template <typename WriteStatusFn, typename TrySendFn, typename YieldFn>
+	inline void SubmitFsaResultToQueueWithRollbackSafeStatus(
+		WriteStatusFn&& writeStatus,
+		TrySendFn&& trySend,
+		YieldFn&& yieldFn)
+	{
+		writeStatus(kFsaCmdStatusComplete);
+		while (!trySend())
+		{
+			writeStatus(kFsaCmdStatusSubmitPending);
+			yieldFn();
+			writeStatus(kFsaCmdStatusComplete);
+		}
 	}
 
 	// Host-side per-(core, slot) broker allowing verified excluded-audio sync FSA requests
