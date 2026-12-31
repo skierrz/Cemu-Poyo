@@ -906,10 +906,19 @@ namespace ForGloryOnline::CoreBackend
 			}
 			if (!opened && rcfg.external_port != 0u)
 			{
+				const uint16_t failedPort = rcfg.external_port;
+				const std::string failedReason = err;
 				rcfg.external_port = 0u;
 				rcfg.external_port6 = 0u;
 				err.clear();
 				opened = relay->open(rcfg, err);
+				if (opened)
+				{
+					EmitLog("[4GloryNet] Manual/pinned UDP port " + std::to_string(failedPort) +
+						" is busy/unavailable (" + failedReason +
+						"); falling back to automatic ephemeral port " +
+						std::to_string(relay->external_bound_port()));
+				}
 			}
 			if (!opened || !relay->start(err))
 			{

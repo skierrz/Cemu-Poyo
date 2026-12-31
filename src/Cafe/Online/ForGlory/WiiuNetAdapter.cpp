@@ -1,4 +1,6 @@
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
+
+#include "wiiunet/udp_socket.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "smash4_online/kpad_codec.h"
@@ -832,8 +834,125 @@ namespace Rollback
 		m_disconnected.store(false, std::memory_order_release);
 		m_postMatchFastDetachTimedOut.store(false, std::memory_order_release);
 		m_postMatchStallTimeoutUs.store(0u, std::memory_order_release);
+		const auto ResolveManualPortFromEnvStandalone = []() noexcept -> uint16_t
+		{
+			static constexpr const char* kKeys[] = {
+				"FORGLORY_MANUAL_PORT",
+				"FOURGLORY_MANUAL_PORT",
+				"SM4SHNET_MANUAL_PORT",
+			};
+			for (const char* key : kKeys)
+			{
+				std::string raw;
+#if defined(_WIN32)
+				char* buf = nullptr;
+				size_t len = 0u;
+				if (_dupenv_s(&buf, &len, key) == 0 && buf)
+				{
+					raw.assign(buf);
+					std::free(buf);
+				}
+#else
+				if (const char* v = std::getenv(key); v && v[0])
+					raw.assign(v);
+#endif
+				if (raw.empty())
+					continue;
+				size_t b = 0u;
+				size_t e = raw.size();
+				while (b < e && (raw[b] == ' ' || raw[b] == '\t' || raw[b] == '\r' || raw[b] == '\n'))
+					++b;
+				while (e > b && (raw[e - 1u] == ' ' || raw[e - 1u] == '\t' || raw[e - 1u] == '\r' || raw[e - 1u] == '\n'))
+					--e;
+				const std::string trimmed = raw.substr(b, e - b);
+				if (trimmed.empty() || trimmed.size() > 5u)
+					return 0u;
+				for (char c : trimmed)
+				{
+					if (c < '0' || c > '9')
+						return 0u;
+				}
+				char* end = nullptr;
+				const long long val = std::strtoll(trimmed.c_str(), &end, 10);
+				if (end != trimmed.c_str() + trimmed.size() || val < 1024ll || val > 65535ll)
+					return 0u;
+				return static_cast<uint16_t>(val);
+			}
+			return 0u;
+		};
+
+		const auto IsLocalUdpPortAvailableStandalone = [](const std::string& bindHost,
+		                                                  uint16_t port,
+		                                                  int* outOsError) noexcept -> bool
+		{
+			if (outOsError)
+				*outOsError = 0;
+			if (port < 1024u)
+				return false;
+			wiiunet::udp::ensure_wsa();
+			wiiunet::udp::UdpSock s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			if (s == wiiunet::udp::kBadSock)
+			{
+				if (outOsError)
+				{
+#if defined(_WIN32)
+					*outOsError = ::WSAGetLastError();
+#else
+					*outOsError = errno;
+#endif
+				}
+				return false;
+			}
+#if defined(_WIN32)
+			const BOOL excl = TRUE;
+			(void)::setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+				reinterpret_cast<const char*>(&excl), sizeof(excl));
+#endif
+			sockaddr_in sa4{};
+			sa4.sin_family = AF_INET;
+			sa4.sin_port = htons(port);
+			if (bindHost.empty() || bindHost == "0.0.0.0")
+				sa4.sin_addr.s_addr = htonl(INADDR_ANY);
+			else if (wiiunet::udp::is_localhost_name(bindHost))
+				sa4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			else if (::inet_pton(AF_INET, bindHost.c_str(), &sa4.sin_addr) != 1)
+				sa4.sin_addr.s_addr = htonl(INADDR_ANY);
+			const int rc = ::bind(s, reinterpret_cast<const sockaddr*>(&sa4), sizeof(sa4));
+			if (rc != 0 && outOsError)
+			{
+#if defined(_WIN32)
+				*outOsError = ::WSAGetLastError();
+#else
+				*outOsError = errno;
+#endif
+			}
+			wiiunet::udp::close_sock(s);
+			return rc == 0;
+		};
+
 		m_lastError.clear();
 		m_effectiveBindHost = ResolveEffectiveBindHost(m_cfg);
+		const uint16_t envManualPort = !m_cfg.relayOnly ? ResolveManualPortFromEnvStandalone() : 0u;
+		uint16_t effectiveListenPort = m_cfg.listenPort;
+		if (effectiveListenPort == 0u && envManualPort != 0u)
+			effectiveListenPort = envManualPort;
+		const bool isManualPort = (effectiveListenPort != 0u && effectiveListenPort == envManualPort);
+		m_requestedListenPort = effectiveListenPort;
+		m_listenPortFellBackToEphemeral = false;
+		if (isManualPort && !m_cfg.adoptedRelay)
+		{
+			int portErr = 0;
+			if (!IsLocalUdpPortAvailableStandalone(m_effectiveBindHost, effectiveListenPort, &portErr))
+			{
+				m_listenPortFellBackToEphemeral = true;
+				std::fprintf(stderr,
+					"[4GloryNet] Manual UDP port %u is busy/unavailable (err=%d); "
+					"falling back to automatic ephemeral port\n",
+					static_cast<unsigned>(effectiveListenPort),
+					portErr);
+				effectiveListenPort = 0u;
+			}
+		}
 
 		bool hasAnyDirectIpv6Target = false;
 		if (!m_cfg.relayOnly)
@@ -854,7 +973,7 @@ namespace Rollback
 		{
 			wiiunet::RelayConfig rcfg{};
 			rcfg.bind_host = m_effectiveBindHost;
-			rcfg.external_port = m_cfg.listenPort;
+			rcfg.external_port = effectiveListenPort;
 			rcfg.relay_host = m_cfg.relayHost;
 			rcfg.relay_port = m_cfg.relayPort;
 			rcfg.relay_region = m_cfg.relayRegion;
@@ -975,9 +1094,23 @@ namespace Rollback
 					// Fallback to an ephemeral port if the reserved/previous UDP port cannot be rebound immediately.
 					if (rcfg.external_port != 0u || rcfg.external_port6 != 0u)
 					{
+						const uint16_t failedV4Port = rcfg.external_port;
+						const std::string failedReason = outErr;
 						const bool lostReservedV4Port = (rcfg.external_port != 0u);
 						rcfg.external_port = 0u;
 						rcfg.external_port6 = 0u;
+						if (lostReservedV4Port)
+						{
+							m_listenPortFellBackToEphemeral = true;
+							if (isManualPort)
+							{
+								std::fprintf(stderr,
+									"[4GloryNet] Manual UDP port %u failed to bind (%s); "
+									"falling back to automatic ephemeral port\n",
+									static_cast<unsigned>(failedV4Port),
+									failedReason.c_str());
+							}
+						}
 						if (lostReservedV4Port && !m_cfg.relayOnly && m_effectiveBindHost != "127.0.0.1" &&
 						    !wiiunet::nat_traversal_env_disabled())
 						{
@@ -1043,10 +1176,29 @@ namespace Rollback
 			return true;
 		}
 
-		if (!m_transport.open(m_effectiveBindHost, m_cfg.listenPort, m_cfg.peers, m_cfg.impairment, outErr))
+		if (!m_transport.open(m_effectiveBindHost, effectiveListenPort, m_cfg.peers, m_cfg.impairment, outErr))
 		{
-			m_lastError = outErr;
-			return false;
+			if (effectiveListenPort != 0u)
+			{
+				const std::string failedReason = outErr;
+				m_listenPortFellBackToEphemeral = true;
+				std::fprintf(stderr,
+					"[4GloryNet] Manual/pinned UDP port %u failed to bind (%s); "
+					"falling back to automatic ephemeral port\n",
+					static_cast<unsigned>(effectiveListenPort),
+					failedReason.c_str());
+				outErr.clear();
+				if (!m_transport.open(m_effectiveBindHost, 0u, m_cfg.peers, m_cfg.impairment, outErr))
+				{
+					m_lastError = outErr;
+					return false;
+				}
+			}
+			else
+			{
+				m_lastError = outErr;
+				return false;
+			}
 		}
 		if (attemptGen != 0u && IsAttemptCanceled(attemptGen))
 		{

@@ -203,6 +203,10 @@ namespace ForGloryOnline::CoreBackend::Detail
 		~MmUdpSocket();
 
 		bool ConfigureEndpoint(const std::string& host, uint16_t port);
+		void SetPreferredManualPort(uint16_t port) noexcept { m_preferredManualPort = port; }
+		uint16_t PreferredManualPort() const noexcept { return m_preferredManualPort; }
+		bool LastBindFellBackFromManualPort() const noexcept { return m_lastBindFellBack; }
+		int LastManualBindError() const noexcept { return m_lastManualBindError; }
 		bool EnsureOpen();
 		bool EnsureOpenWithLocalPort(uint16_t preferredLocalPort);
 		void Close() noexcept;
@@ -254,6 +258,9 @@ namespace ForGloryOnline::CoreBackend::Detail
 		bool m_lastPeerValid = false;
 		std::string m_host;
 		uint16_t m_port = 0u;
+		uint16_t m_preferredManualPort = 0u;
+		bool m_lastBindFellBack = false;
+		int m_lastManualBindError = 0;
 		uint32_t m_localIpv4Be = 0u;
 		std::atomic<uint64_t> m_txCount{ 0u };
 		std::atomic<uint64_t> m_rxCount{ 0u };
@@ -265,14 +272,16 @@ namespace ForGloryOnline::CoreBackend::Detail
 		GameplayPortReservation() = default;
 		~GameplayPortReservation();
 
-		uint16_t EnsureReserved() noexcept;
+		uint16_t EnsureReserved(uint16_t preferredPort = 0u) noexcept;
 		uint16_t ReleaseForBind() noexcept;
 		void Release() noexcept;
 		uint16_t Port() const noexcept { return m_port; }
+		bool LastBindFellBackFromManualPort() const noexcept { return m_fellBackToEphemeral; }
 
 	private:
 		wiiunet::udp::UdpSock m_sock = wiiunet::udp::kBadSock;
 		uint16_t m_port = 0u;
+		bool m_fellBackToEphemeral = false;
 	};
 
 	// Resolves the active local physical WUP-028 GameCube port (0..7 across Adapter #0/#1).
@@ -915,6 +924,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern std::vector<wiiunet::RelayRegionEndpoint> g_knownRelays;
 	extern bool g_relaysFetchInFlight;
 	extern std::string g_netplayNetworkCidr;
+	extern uint16_t g_manualPort;
 
 	extern bool g_roomMatchStartRequested;
 	extern RoomLobbySyncState g_roomLobbySync;

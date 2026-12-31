@@ -1045,7 +1045,7 @@ namespace ForGloryOnline::CoreBackend
 
 		bool MmUdpSocket::EnsureOpen()
 		{
-			return EnsureOpenWithLocalPort(0u);
+			return EnsureOpenWithLocalPort(m_preferredManualPort);
 		}
 
 		bool MmUdpSocket::EnsureOpenWithLocalPort(uint16_t preferredLocalPort)
@@ -1056,6 +1056,8 @@ namespace ForGloryOnline::CoreBackend
 					return true;
 				Close();
 			}
+			m_lastBindFellBack = false;
+			m_lastManualBindError = 0;
 			if (m_host.empty() || m_port == 0u)
 				return false;
 
@@ -1143,8 +1145,18 @@ namespace ForGloryOnline::CoreBackend
 				if (::bind(m_sock, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0 &&
 				    preferredLocalPort != 0u)
 				{
+#if defined(_WIN32)
+					const int bindErr = ::WSAGetLastError();
+#else
+					const int bindErr = errno;
+#endif
+					m_lastBindFellBack = true;
+					m_lastManualBindError = bindErr;
 					bindAddr.sin_port = 0;
 					(void)::bind(m_sock, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr));
+					EmitLog("[4GloryNet] Manual UDP port " + std::to_string(preferredLocalPort) +
+						" is busy/unavailable (err=" + std::to_string(bindErr) +
+						"); falling back to automatic ephemeral port " + std::to_string(LocalPort()));
 				}
 			}
 			else if (m_family == AF_INET6)
@@ -1158,8 +1170,18 @@ namespace ForGloryOnline::CoreBackend
 				if (::bind(m_sock, reinterpret_cast<const sockaddr*>(&bindAddr6), sizeof(bindAddr6)) != 0 &&
 				    preferredLocalPort != 0u)
 				{
+#if defined(_WIN32)
+					const int bindErr = ::WSAGetLastError();
+#else
+					const int bindErr = errno;
+#endif
+					m_lastBindFellBack = true;
+					m_lastManualBindError = bindErr;
 					bindAddr6.sin6_port = 0;
 					(void)::bind(m_sock, reinterpret_cast<const sockaddr*>(&bindAddr6), sizeof(bindAddr6));
+					EmitLog("[4GloryNet] Manual UDP port " + std::to_string(preferredLocalPort) +
+						" (IPv6) is busy/unavailable (err=" + std::to_string(bindErr) +
+						"); falling back to automatic ephemeral port " + std::to_string(LocalPort()));
 				}
 			}
 
@@ -1336,10 +1358,15 @@ namespace ForGloryOnline::CoreBackend
 			Release();
 		}
 
-		uint16_t GameplayPortReservation::EnsureReserved() noexcept
+		uint16_t GameplayPortReservation::EnsureReserved(uint16_t preferredPort) noexcept
 		{
 			if (m_sock != wiiunet::udp::kBadSock && m_port != 0u)
-				return m_port;
+			{
+				if (preferredPort == 0u || m_port == preferredPort)
+					return m_port;
+				Release();
+			}
+			m_fellBackToEphemeral = false;
 			wiiunet::udp::ensure_wsa();
 			wiiunet::udp::UdpSock s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 			if (s == wiiunet::udp::kBadSock)
@@ -1357,14 +1384,41 @@ namespace ForGloryOnline::CoreBackend
 						useLoopbackBind = IsLoopbackHost(parsedHost);
 				}
 			}
+			const uint16_t validPreferred = NatTraversal::NormalizeManualPort(preferredPort);
 			sockaddr_in addr{};
 			addr.sin_family = AF_INET;
 			addr.sin_addr.s_addr = htonl(useLoopbackBind ? INADDR_LOOPBACK : INADDR_ANY);
-			addr.sin_port = 0;
+			addr.sin_port = htons(validPreferred);
 			if (::bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0)
 			{
-				wiiunet::udp::close_sock(s);
-				return 0u;
+				if (validPreferred != 0u)
+				{
+#if defined(_WIN32)
+					const int bindErr = ::WSAGetLastError();
+#else
+					const int bindErr = errno;
+#endif
+					m_fellBackToEphemeral = true;
+					addr.sin_port = 0;
+					if (::bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0)
+					{
+						wiiunet::udp::close_sock(s);
+						return 0u;
+					}
+					sockaddr_in boundFb{};
+					wiiunet::udp::SockLen fbLen = static_cast<wiiunet::udp::SockLen>(sizeof(boundFb));
+					uint16_t fbPort = 0u;
+					if (::getsockname(s, reinterpret_cast<sockaddr*>(&boundFb), &fbLen) == 0)
+						fbPort = ntohs(boundFb.sin_port);
+					EmitLog("[4GloryNet] Manual UDP port " + std::to_string(validPreferred) +
+						" is busy/unavailable for gameplay reservation (err=" + std::to_string(bindErr) +
+						"); falling back to automatic ephemeral port " + std::to_string(fbPort));
+				}
+				else
+				{
+					wiiunet::udp::close_sock(s);
+					return 0u;
+				}
 			}
 			wiiunet::udp::SockLen len = static_cast<wiiunet::udp::SockLen>(sizeof(addr));
 			if (::getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) != 0)

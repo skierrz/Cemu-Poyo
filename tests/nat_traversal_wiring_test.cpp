@@ -2779,6 +2779,355 @@ namespace
 
 		std::printf("  [PASS] 11. Wave E PortBlock, Room Port Preservation, Frame0 Liveness, IPv6 Backup & ChosenAdapter\n");
 	}
+
+	void TestManualPortForwardingAndPortCheck()
+	{
+		using namespace ForGloryOnline::CoreBackend;
+		using namespace ForGloryOnline::CoreBackend::NatTraversal;
+		wiiunet::udp::ensure_wsa();
+
+		// 1. ParseManualPort / NormalizeManualPort / FORGLORY_MANUAL_PORT env resolution.
+		{
+			NAT_CHECK(NormalizeManualPort(0) == 0u);
+			NAT_CHECK(NormalizeManualPort(-1) == 0u);
+			NAT_CHECK(NormalizeManualPort(1023) == 0u);
+			NAT_CHECK(NormalizeManualPort(1024) == 1024u);
+			NAT_CHECK(NormalizeManualPort(41000) == 41000u);
+			NAT_CHECK(NormalizeManualPort(65535) == 65535u);
+			NAT_CHECK(NormalizeManualPort(65536) == 0u);
+
+			NAT_CHECK(ParseManualPort("") == 0u);
+			NAT_CHECK(ParseManualPort("0") == 0u);
+			NAT_CHECK(ParseManualPort("80") == 0u);
+			NAT_CHECK(ParseManualPort("1023") == 0u);
+			NAT_CHECK(ParseManualPort(" 41000 ") == 41000u);
+			NAT_CHECK(ParseManualPort("65535") == 65535u);
+			NAT_CHECK(ParseManualPort("65536") == 0u);
+			NAT_CHECK(ParseManualPort("41000abc") == 0u);
+			NAT_CHECK(ParseManualPort("-41000") == 0u);
+
+			{
+				ScopedEnvOverride e1("FORGLORY_MANUAL_PORT", "41234");
+				ScopedEnvOverride e2("SM4SHNET_MANUAL_PORT", "");
+				NAT_CHECK(ResolveManualPortFromEnv() == 41234u);
+			}
+			{
+				ScopedEnvOverride e1("FORGLORY_MANUAL_PORT", "500");
+				ScopedEnvOverride e2("SM4SHNET_MANUAL_PORT", "42000");
+				// Explicit FORGLORY_MANUAL_PORT=500 (invalid) resolves to 0 (Auto), never silently falling through.
+				NAT_CHECK(ResolveManualPortFromEnv() == 0u);
+			}
+		}
+
+		// 2. SM4P v1 codec parity & anti-amplification invariants.
+		{
+			const std::string tok = "0123456789abcdef0123456789abcdef";
+			std::vector<uint8_t> req;
+			NAT_CHECK(EncodePortCheckRequest(41000u, tok, req));
+			NAT_CHECK(req.size() == kPortCheckRequestLen);
+			uint16_t parsedPort = 0u;
+			std::string parsedTok;
+			NAT_CHECK(ParsePortCheckRequest(req.data(), req.size(), parsedPort, parsedTok));
+			NAT_CHECK(parsedPort == 41000u);
+			NAT_CHECK(parsedTok == tok);
+
+			const auto ans = BuildPortCheckAnswer(tok);
+			const auto prb = BuildPortCheckProbe(tok);
+			NAT_CHECK(ans.size() == 21u);
+			NAT_CHECK(prb.size() == 37u);
+			NAT_CHECK(ans.size() <= 64u && prb.size() <= 64u);
+			NAT_CHECK(ans.size() + prb.size() < req.size());
+
+			// Bad requests rejected: privileged port, truncated payload, short token.
+			std::vector<uint8_t> bad;
+			NAT_CHECK(!EncodePortCheckRequest(80u, tok, bad));
+			NAT_CHECK(!EncodePortCheckRequest(41000u, "short", bad));
+			NAT_CHECK(!ParsePortCheckRequest(req.data(), req.size() - 1u, parsedPort, parsedTok));
+		}
+
+		// Helper to allocate a currently free ephemeral loopback UDP port and release it for pinned testing.
+		auto pickFreePort = [](bool v6) -> uint16_t {
+			wiiunet::udp::UdpSock s = ::socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			if (s == wiiunet::udp::kBadSock)
+				return 0u;
+			uint16_t port = 0u;
+			if (!v6)
+			{
+				sockaddr_in sa{};
+				sa.sin_family = AF_INET;
+				sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+				sa.sin_port = 0;
+				if (::bind(s, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0)
+				{
+					wiiunet::udp::SockLen len = static_cast<wiiunet::udp::SockLen>(sizeof(sa));
+					if (::getsockname(s, reinterpret_cast<sockaddr*>(&sa), &len) == 0)
+						port = ntohs(sa.sin_port);
+				}
+			}
+			else
+			{
+				const int one = 1;
+				(void)::setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&one), sizeof(one));
+				sockaddr_in6 sa6{};
+				sa6.sin6_family = AF_INET6;
+				sa6.sin6_addr = in6addr_loopback;
+				sa6.sin6_port = 0;
+				if (::bind(s, reinterpret_cast<const sockaddr*>(&sa6), sizeof(sa6)) == 0)
+				{
+					wiiunet::udp::SockLen len = static_cast<wiiunet::udp::SockLen>(sizeof(sa6));
+					if (::getsockname(s, reinterpret_cast<sockaddr*>(&sa6), &len) == 0)
+						port = ntohs(sa6.sin6_port);
+				}
+			}
+			wiiunet::udp::close_sock(s);
+			return port;
+		};
+
+		// 3. Live SM4P PortCheck round-trip: Open (IPv4 & IPv6), Closed (blocked), InUse (busy), Unknown (unreachable).
+		auto runMockPortCheckServer = [](bool v6, bool sendProbe, uint16_t& outPort, std::atomic<bool>& stopFlag,
+		                                 std::atomic<uint16_t>& outProberPort) -> std::thread {
+			wiiunet::udp::UdpSock srv = ::socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			wiiunet::udp::UdpSock prober = ::socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			wiiunet::udp::set_nonblocking(srv);
+			wiiunet::udp::set_nonblocking(prober);
+			outPort = 0u;
+			if (!v6)
+			{
+				sockaddr_in sa{};
+				sa.sin_family = AF_INET;
+				sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+				sa.sin_port = 0;
+				(void)::bind(srv, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa));
+				wiiunet::udp::SockLen len = static_cast<wiiunet::udp::SockLen>(sizeof(sa));
+				if (::getsockname(srv, reinterpret_cast<sockaddr*>(&sa), &len) == 0)
+					outPort = ntohs(sa.sin_port);
+				sa.sin_port = 0;
+				(void)::bind(prober, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa));
+				len = static_cast<wiiunet::udp::SockLen>(sizeof(sa));
+				if (::getsockname(prober, reinterpret_cast<sockaddr*>(&sa), &len) == 0)
+					outProberPort.store(ntohs(sa.sin_port), std::memory_order_release);
+			}
+			else
+			{
+				const int one = 1;
+				(void)::setsockopt(srv, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&one), sizeof(one));
+				(void)::setsockopt(prober, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&one), sizeof(one));
+				sockaddr_in6 sa6{};
+				sa6.sin6_family = AF_INET6;
+				sa6.sin6_addr = in6addr_loopback;
+				sa6.sin6_port = 0;
+				(void)::bind(srv, reinterpret_cast<const sockaddr*>(&sa6), sizeof(sa6));
+				wiiunet::udp::SockLen len = static_cast<wiiunet::udp::SockLen>(sizeof(sa6));
+				if (::getsockname(srv, reinterpret_cast<sockaddr*>(&sa6), &len) == 0)
+					outPort = ntohs(sa6.sin6_port);
+				sa6.sin6_port = 0;
+				(void)::bind(prober, reinterpret_cast<const sockaddr*>(&sa6), sizeof(sa6));
+				len = static_cast<wiiunet::udp::SockLen>(sizeof(sa6));
+				if (::getsockname(prober, reinterpret_cast<sockaddr*>(&sa6), &len) == 0)
+					outProberPort.store(ntohs(sa6.sin6_port), std::memory_order_release);
+			}
+			return std::thread([srv, prober, v6, sendProbe, &stopFlag]() {
+				uint8_t buf[256]{};
+				while (!stopFlag.load(std::memory_order_acquire))
+				{
+					sockaddr_storage from{};
+					wiiunet::udp::SockLen fromLen = static_cast<wiiunet::udp::SockLen>(sizeof(from));
+					const int n = ::recvfrom(srv, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+						reinterpret_cast<sockaddr*>(&from), &fromLen);
+					if (n > 0)
+					{
+						uint16_t reqPort = 0u;
+						std::string tok;
+						if (ParsePortCheckRequest(buf, static_cast<size_t>(n), reqPort, tok))
+						{
+							const auto ans = BuildPortCheckAnswer(tok);
+							(void)::sendto(srv, reinterpret_cast<const char*>(ans.data()),
+								static_cast<int>(ans.size()), 0,
+								reinterpret_cast<const sockaddr*>(&from), fromLen);
+							if (sendProbe)
+							{
+								sockaddr_storage dst = from;
+								if (!v6)
+									reinterpret_cast<sockaddr_in*>(&dst)->sin_port = htons(reqPort);
+								else
+									reinterpret_cast<sockaddr_in6*>(&dst)->sin6_port = htons(reqPort);
+								const auto prb = BuildPortCheckProbe(tok);
+								(void)::sendto(prober, reinterpret_cast<const char*>(prb.data()),
+									static_cast<int>(prb.size()), 0,
+									reinterpret_cast<const sockaddr*>(&dst), fromLen);
+							}
+						}
+					}
+					else
+					{
+						std::this_thread::sleep_for(std::chrono::milliseconds(3));
+					}
+				}
+				wiiunet::udp::close_sock(prober);
+				wiiunet::udp::close_sock(srv);
+			});
+		};
+
+		// 3a. IPv4 Open
+		{
+			std::atomic<bool> stop{ false };
+			std::atomic<bool> cancel{ false };
+			std::atomic<uint16_t> proberPort{ 0u };
+			uint16_t srvPort = 0u;
+			std::thread srvThread = runMockPortCheckServer(/*v6=*/false, /*sendProbe=*/true, srvPort, stop, proberPort);
+			const uint16_t testPort = pickFreePort(false);
+			NAT_CHECK(srvPort != 0u && testPort >= kManualPortMin);
+			NAT_CHECK(proberPort.load(std::memory_order_acquire) != srvPort);
+			const auto res = CheckManualPortReachability(testPort, "127.0.0.1", srvPort, cancel, std::nullopt, 1500u, 300u, 200u);
+			NAT_CHECK(res == PortCheckResult::Open);
+			stop.store(true, std::memory_order_release);
+			srvThread.join();
+		}
+
+		// 3b. IPv6 Open
+		{
+			std::atomic<bool> stop{ false };
+			std::atomic<bool> cancel{ false };
+			std::atomic<uint16_t> proberPort{ 0u };
+			uint16_t srvPort = 0u;
+			std::thread srvThread = runMockPortCheckServer(/*v6=*/true, /*sendProbe=*/true, srvPort, stop, proberPort);
+			const uint16_t testPort = pickFreePort(true);
+			if (srvPort != 0u && testPort >= kManualPortMin)
+			{
+				const auto res = CheckManualPortReachability(testPort, "::1", srvPort, cancel, std::nullopt, 1500u, 300u, 200u);
+				NAT_CHECK(res == PortCheckResult::Open);
+			}
+			stop.store(true, std::memory_order_release);
+			srvThread.join();
+		}
+
+		// 3c. IPv4 Closed (answer arrives, probe dropped by simulated firewall/NAT)
+		{
+			std::atomic<bool> stop{ false };
+			std::atomic<bool> cancel{ false };
+			std::atomic<uint16_t> proberPort{ 0u };
+			uint16_t srvPort = 0u;
+			std::thread srvThread = runMockPortCheckServer(/*v6=*/false, /*sendProbe=*/false, srvPort, stop, proberPort);
+			const uint16_t testPort = pickFreePort(false);
+			const auto res = CheckManualPortReachability(testPort, "127.0.0.1", srvPort, cancel, std::nullopt, 1500u, 200u, 200u);
+			NAT_CHECK(res == PortCheckResult::Closed);
+			stop.store(true, std::memory_order_release);
+			srvThread.join();
+		}
+
+		// 3d. InUse when another socket holds the port
+		{
+			wiiunet::udp::UdpSock holder = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			sockaddr_in sa{};
+			sa.sin_family = AF_INET;
+			sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			sa.sin_port = 0;
+			NAT_CHECK(::bind(holder, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0);
+			wiiunet::udp::SockLen len = static_cast<wiiunet::udp::SockLen>(sizeof(sa));
+			NAT_CHECK(::getsockname(holder, reinterpret_cast<sockaddr*>(&sa), &len) == 0);
+			const uint16_t busyPort = ntohs(sa.sin_port);
+			std::atomic<bool> cancel{ false };
+			const auto res = CheckManualPortReachability(busyPort, "127.0.0.1", 43113u, cancel, std::nullopt, 500u, 150u, 80u);
+			NAT_CHECK(res == PortCheckResult::InUse);
+			wiiunet::udp::close_sock(holder);
+		}
+
+		// 3e. Unknown when server does not answer
+		{
+			wiiunet::udp::UdpSock blackhole = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			sockaddr_in sa{};
+			sa.sin_family = AF_INET;
+			sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			sa.sin_port = 0;
+			NAT_CHECK(::bind(blackhole, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0);
+			wiiunet::udp::SockLen len = static_cast<wiiunet::udp::SockLen>(sizeof(sa));
+			NAT_CHECK(::getsockname(blackhole, reinterpret_cast<sockaddr*>(&sa), &len) == 0);
+			const uint16_t silentSrvPort = ntohs(sa.sin_port);
+			const uint16_t testPort = pickFreePort(false);
+			std::atomic<bool> cancel{ false };
+			const auto res = CheckManualPortReachability(testPort, "127.0.0.1", silentSrvPort, cancel, std::nullopt, 150u, 100u, 80u);
+			NAT_CHECK(res == PortCheckResult::Unknown);
+			wiiunet::udp::close_sock(blackhole);
+		}
+
+		// 4. Pinned UDP bind & graceful busy-port fallback in MmUdpSocket, GameplayPortReservation, and WiiuNetAdapter.
+		{
+			const uint16_t freePort = pickFreePort(false);
+			NAT_CHECK(freePort >= kManualPortMin);
+
+			// 4a. MmUdpSocket pins freePort when free, falls back to ephemeral when busy.
+			Detail::MmUdpSocket mmSock;
+			mmSock.SetPreferredManualPort(freePort);
+			NAT_CHECK(mmSock.ConfigureEndpoint("127.0.0.1", 43113u));
+			NAT_CHECK(mmSock.EnsureOpen());
+			NAT_CHECK(mmSock.LocalPort() == freePort);
+			NAT_CHECK(!mmSock.LastBindFellBackFromManualPort());
+
+			// Hold `freePort` via `mmSock`, open a second MmUdpSocket requesting the same port -> graceful fallback!
+			Detail::MmUdpSocket mmSock2;
+			mmSock2.SetPreferredManualPort(freePort);
+			NAT_CHECK(mmSock2.ConfigureEndpoint("127.0.0.1", 43113u));
+			NAT_CHECK(mmSock2.EnsureOpen());
+			NAT_CHECK(mmSock2.LocalPort() != 0u);
+			NAT_CHECK(mmSock2.LocalPort() != freePort);
+			NAT_CHECK(mmSock2.LastBindFellBackFromManualPort());
+			mmSock2.Close();
+			mmSock.Close();
+
+			// 4b. GameplayPortReservation pins freePort when free, falls back gracefully when busy.
+			Detail::GameplayPortReservation res1;
+			{
+				ScopedEnvOverride lb("FORGLORY_LOOPBACK_BIND", "1");
+				NAT_CHECK(res1.EnsureReserved(freePort) == freePort);
+				NAT_CHECK(!res1.LastBindFellBackFromManualPort());
+				Detail::GameplayPortReservation res2;
+				const uint16_t fbPort = res2.EnsureReserved(freePort);
+				NAT_CHECK(fbPort != 0u && fbPort != freePort);
+				NAT_CHECK(res2.LastBindFellBackFromManualPort());
+				res2.Release();
+				res1.Release();
+			}
+
+			// 4c. WiiuNetAdapter honors FORGLORY_MANUAL_PORT when free and falls back gracefully when busy.
+			{
+				const std::string portStr = std::to_string(freePort);
+				ScopedEnvOverride mp("FORGLORY_MANUAL_PORT", portStr.c_str());
+
+				Rollback::WiiuNetConfig cfg{};
+				cfg.sessionId = 777u;
+				cfg.localSlot = 0;
+				cfg.numPlayers = 2;
+				cfg.bindHost = "127.0.0.1";
+				cfg.listenPort = 0u; // resolved from FORGLORY_MANUAL_PORT
+				wiiunet::PeerEndpoint ep{};
+				ep.slot = 1;
+				ep.host = "127.0.0.1";
+				ep.port = 49111u;
+				cfg.peers.push_back(ep);
+
+				Rollback::WiiuNetAdapter adapter1;
+				std::string err1;
+				NAT_CHECK(adapter1.OpenSocket(cfg, err1));
+				NAT_CHECK(adapter1.RequestedListenPort() == freePort);
+				NAT_CHECK(adapter1.BoundPort() == freePort);
+				NAT_CHECK(!adapter1.ListenPortFellBackToEphemeral());
+
+				// Now occupy freePort with adapter1 and open adapter2 requesting the same manual port -> fallback!
+				Rollback::WiiuNetAdapter adapter2;
+				std::string err2;
+				NAT_CHECK(adapter2.OpenSocket(cfg, err2));
+				NAT_CHECK(adapter2.RequestedListenPort() == freePort);
+				NAT_CHECK(adapter2.BoundPort() != 0u);
+				NAT_CHECK(adapter2.BoundPort() != freePort);
+				NAT_CHECK(adapter2.ListenPortFellBackToEphemeral());
+
+				adapter2.Shutdown(false);
+				adapter1.Shutdown(false);
+			}
+		}
+
+		std::printf("  [PASS] 12. Manual Port Forwarding (FORGLORY_MANUAL_PORT), Busy Fallback & Live SM4P PortCheck\n");
+	}
 } // namespace
 
 int main()
@@ -2795,6 +3144,7 @@ int main()
 	TestV0318RoomIpcAndRematchNatIpv6Parity();
 	TestBrawlOnlineP0P1NatFixes();
 	TestWaveENatPortBlockRelayStormFrame0AndChosenAdapter();
+	TestManualPortForwardingAndPortCheck();
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "CemuNatTraversalWiringTest FAILED (%d failures)\n", g_failures);

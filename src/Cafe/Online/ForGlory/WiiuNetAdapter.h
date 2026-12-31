@@ -1902,6 +1902,8 @@ namespace Rollback
 		bool IsPostMatchFastDetachTimedOut() const noexcept { return m_postMatchFastDetachTimedOut.load(std::memory_order_acquire); }
 		uint64_t CurrentStallMs() const noexcept;
 		uint16_t BoundPort() const noexcept { return m_transport.bound_port(); }
+		uint16_t RequestedListenPort() const noexcept { return m_requestedListenPort; }
+		bool ListenPortFellBackToEphemeral() const noexcept { return m_listenPortFellBackToEphemeral; }
 		bool RelayActive() const noexcept { return m_relayActive.load(std::memory_order_acquire); }
 		bool EffectivePeerFirstHoldback() const noexcept { return !m_cfg.relayOnly && (m_cfg.carrierChangedPortDslite || m_cfg.peerFirstHoldback); }
 		uint16_t ExternalBoundPort() const noexcept;
@@ -2290,5 +2292,7 @@ namespace Rollback
 		size_t m_cachedBarrierAckLen = 0u;
 		std::string m_effectiveBindHost;
 		std::string m_lastError;
+		uint16_t m_requestedListenPort = 0u;
+		bool m_listenPortFellBackToEphemeral = false;
 	};
 }

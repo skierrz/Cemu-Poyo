@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 
 namespace ForGloryOnline::CoreBackend::NatTraversal
 {
@@ -812,6 +814,512 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 
 		wiiunet::udp::close_sock(sock);
 		return reached;
+	}
+
+	const char* PortCheckResultName(PortCheckResult result) noexcept
+	{
+		switch (result)
+		{
+		case PortCheckResult::Open:    return "open";
+		case PortCheckResult::Closed:  return "closed";
+		case PortCheckResult::InUse:   return "inUse";
+		case PortCheckResult::Unknown: return "unknown";
+		}
+		return "unknown";
+	}
+
+	uint16_t NormalizeManualPort(int64_t rawPort) noexcept
+	{
+		if (rawPort >= static_cast<int64_t>(kManualPortMin) &&
+		    rawPort <= static_cast<int64_t>(kManualPortMax))
+		{
+			return static_cast<uint16_t>(rawPort);
+		}
+		return 0u;
+	}
+
+	uint16_t ParseManualPort(std::string_view raw) noexcept
+	{
+		const std::string s = TrimAsciiCopy(raw);
+		if (s.empty() || s.size() > 5u)
+			return 0u;
+		for (char c : s)
+		{
+			if (c < '0' || c > '9')
+				return 0u;
+		}
+		char* end = nullptr;
+		const long long val = std::strtoll(s.c_str(), &end, 10);
+		if (end != s.c_str() + s.size())
+			return 0u;
+		return NormalizeManualPort(static_cast<int64_t>(val));
+	}
+
+	uint16_t ResolveManualPortFromEnv() noexcept
+	{
+		static constexpr const char* kKeys[] = {
+			"FORGLORY_MANUAL_PORT",
+			"FOURGLORY_MANUAL_PORT",
+			"SM4SHNET_MANUAL_PORT",
+		};
+		std::string val;
+		for (const char* key : kKeys)
+		{
+			if (LookupEnvString(key, val))
+				return ParseManualPort(val);
+		}
+		return 0u;
+	}
+
+	bool IsLocalUdpPortAvailable(std::string_view bindHost,
+	                             uint16_t port,
+	                             int* outOsError) noexcept
+	{
+		if (outOsError)
+			*outOsError = 0;
+		if (port < kManualPortMin)
+			return false;
+		wiiunet::udp::ensure_wsa();
+
+		std::string host = TrimAsciiCopy(bindHost);
+		if (host.size() >= 2u && host.front() == '[' && host.back() == ']')
+			host = host.substr(1u, host.size() - 2u);
+
+		in6_addr v6Addr{};
+		const bool isV6 = !host.empty() && (::inet_pton(AF_INET6, host.c_str(), &v6Addr) == 1);
+		wiiunet::udp::UdpSock s = ::socket(isV6 ? AF_INET6 : AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		if (s == wiiunet::udp::kBadSock)
+		{
+			if (outOsError)
+			{
+#if defined(_WIN32)
+				*outOsError = ::WSAGetLastError();
+#else
+				*outOsError = errno;
+#endif
+			}
+			return false;
+		}
+#if defined(_WIN32)
+		const BOOL excl = TRUE;
+		(void)::setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+			reinterpret_cast<const char*>(&excl), sizeof(excl));
+#endif
+		int rc = -1;
+		if (isV6)
+		{
+			const int one = 1;
+			(void)::setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY,
+				reinterpret_cast<const char*>(&one), sizeof(one));
+			sockaddr_in6 sa6{};
+			sa6.sin6_family = AF_INET6;
+			sa6.sin6_addr = v6Addr;
+			sa6.sin6_port = htons(port);
+			rc = ::bind(s, reinterpret_cast<const sockaddr*>(&sa6), sizeof(sa6));
+		}
+		else
+		{
+			sockaddr_in sa4{};
+			sa4.sin_family = AF_INET;
+			sa4.sin_port = htons(port);
+			if (host.empty() || host == "0.0.0.0")
+				sa4.sin_addr.s_addr = htonl(INADDR_ANY);
+			else if (wiiunet::udp::is_localhost_name(host))
+				sa4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			else if (::inet_pton(AF_INET, host.c_str(), &sa4.sin_addr) != 1)
+				sa4.sin_addr.s_addr = htonl(INADDR_ANY);
+			rc = ::bind(s, reinterpret_cast<const sockaddr*>(&sa4), sizeof(sa4));
+		}
+		if (rc != 0 && outOsError)
+		{
+#if defined(_WIN32)
+			*outOsError = ::WSAGetLastError();
+#else
+			*outOsError = errno;
+#endif
+		}
+		wiiunet::udp::close_sock(s);
+		return rc == 0;
+	}
+
+	bool IsValidPortCheckToken(std::string_view token) noexcept
+	{
+		if (token.size() < kPortCheckTokenMin || token.size() > kPortCheckTokenMax)
+			return false;
+		for (unsigned char c : token)
+		{
+			const bool ok = (c >= '0' && c <= '9') ||
+			                (c >= 'a' && c <= 'z') ||
+			                (c >= 'A' && c <= 'Z') ||
+			                c == '_' || c == '-';
+			if (!ok)
+				return false;
+		}
+		return true;
+	}
+
+	bool EncodePortCheckRequest(uint16_t port, std::string_view token, std::vector<uint8_t>& out)
+	{
+		out.clear();
+		if (port < kManualPortMin || !IsValidPortCheckToken(token))
+			return false;
+		out.reserve(kPortCheckRequestLen);
+		out.insert(out.end(), kPortCheckMagic, kPortCheckMagic + 4u);
+		out.push_back(kPortCheckVersion);
+		out.push_back(static_cast<uint8_t>((port >> 8) & 0xFFu));
+		out.push_back(static_cast<uint8_t>(port & 0xFFu));
+		out.push_back(static_cast<uint8_t>(token.size()));
+		for (char c : token)
+			out.push_back(static_cast<uint8_t>(c));
+		if (out.size() < kPortCheckRequestLen)
+			out.resize(kPortCheckRequestLen, 0u);
+		return true;
+	}
+
+	bool ParsePortCheckRequest(const uint8_t* data, size_t len, uint16_t& outPort, std::string& outToken)
+	{
+		outPort = 0u;
+		outToken.clear();
+		if (!data || len < kPortCheckRequestLen)
+			return false;
+		if (std::memcmp(data, kPortCheckMagic, 4u) != 0 || data[4] != kPortCheckVersion)
+			return false;
+		const uint16_t port = static_cast<uint16_t>((static_cast<uint16_t>(data[5]) << 8) | data[6]);
+		if (port < kManualPortMin)
+			return false;
+		const size_t tokLen = static_cast<size_t>(data[7]);
+		if (tokLen < kPortCheckTokenMin || tokLen > kPortCheckTokenMax || 8u + tokLen > len)
+			return false;
+		const std::string_view tok(reinterpret_cast<const char*>(data + 8u), tokLen);
+		if (!IsValidPortCheckToken(tok))
+			return false;
+		outPort = port;
+		outToken.assign(tok);
+		return true;
+	}
+
+	std::vector<uint8_t> BuildPortCheckAnswer(std::string_view token)
+	{
+		const size_t take = std::min<size_t>(token.size(), kPortCheckAnswerTokenLen);
+		std::vector<uint8_t> out;
+		out.reserve(5u + take);
+		out.insert(out.end(), kPortCheckMagic, kPortCheckMagic + 4u);
+		out.push_back(kPortCheckAnswerKind);
+		for (size_t i = 0u; i < take; ++i)
+			out.push_back(static_cast<uint8_t>(token[i]));
+		return out;
+	}
+
+	std::vector<uint8_t> BuildPortCheckProbe(std::string_view token)
+	{
+		const size_t take = std::min<size_t>(token.size(), kPortCheckTokenMax);
+		std::vector<uint8_t> out;
+		out.reserve(5u + take);
+		out.insert(out.end(), kPortCheckMagic, kPortCheckMagic + 4u);
+		out.push_back(kPortCheckProbeKind);
+		for (size_t i = 0u; i < take; ++i)
+			out.push_back(static_cast<uint8_t>(token[i]));
+		return out;
+	}
+
+	namespace
+	{
+		std::string GeneratePortCheckNonceHex()
+		{
+			static constexpr char kHex[] = "0123456789abcdef";
+			uint8_t bytes[16]{};
+			try
+			{
+				std::random_device rd;
+				for (size_t i = 0u; i < 4u; ++i)
+				{
+					const uint32_t v = rd();
+					bytes[i * 4u + 0u] = static_cast<uint8_t>(v & 0xFFu);
+					bytes[i * 4u + 1u] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+					bytes[i * 4u + 2u] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+					bytes[i * 4u + 3u] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+				}
+			}
+			catch (...)
+			{
+				uint64_t seed = wiiunet::udp::steady_now_us() ^ 0x9E3779B97F4A7C15ull;
+				for (uint8_t& b : bytes)
+				{
+					seed ^= seed >> 12;
+					seed ^= seed << 25;
+					seed ^= seed >> 27;
+					b = static_cast<uint8_t>((seed * 2685821657736338717ull) >> 56);
+				}
+			}
+			std::string tok;
+			tok.resize(32u);
+			for (size_t i = 0u; i < 16u; ++i)
+			{
+				tok[i * 2u] = kHex[(bytes[i] >> 4) & 0xFu];
+				tok[i * 2u + 1u] = kHex[bytes[i] & 0xFu];
+			}
+			return tok;
+		}
+
+		bool SocketHasMatchingDatagram(wiiunet::udp::UdpSock sock,
+		                               const std::vector<uint8_t>& want) noexcept
+		{
+			if (sock == wiiunet::udp::kBadSock || want.empty())
+				return false;
+			uint8_t buf[256]{};
+			for (int i = 0; i < 64; ++i)
+			{
+				sockaddr_storage from{};
+				wiiunet::udp::SockLen fromLen = static_cast<wiiunet::udp::SockLen>(sizeof(from));
+				const int n = ::recvfrom(
+					sock,
+					reinterpret_cast<char*>(buf),
+					static_cast<int>(sizeof(buf)),
+					0,
+					reinterpret_cast<sockaddr*>(&from),
+					&fromLen);
+				if (n <= 0)
+					return false;
+				if (static_cast<size_t>(n) == want.size() &&
+				    std::memcmp(buf, want.data(), want.size()) == 0)
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+	} // namespace
+
+	PortCheckResult CheckManualPortReachability(
+		uint16_t port,
+		std::string_view mmHost,
+		uint16_t mmPort,
+		const std::atomic<bool>& cancelFlag,
+		const std::optional<wiiunet::NetworkAdapterInfo>& chosenAdapter,
+		uint32_t answerWaitMs,
+		uint32_t probeWaitMs,
+		uint32_t inUseWaitMs) noexcept
+	{
+		if (port < kManualPortMin || mmHost.empty() || mmPort == 0u ||
+		    cancelFlag.load(std::memory_order_acquire))
+		{
+			return PortCheckResult::Unknown;
+		}
+
+		std::string hostStr = TrimAsciiCopy(mmHost);
+		if (hostStr.size() >= 2u && hostStr.front() == '[' && hostStr.back() == ']')
+			hostStr = hostStr.substr(1u, hostStr.size() - 2u);
+		if (hostStr.empty())
+			return PortCheckResult::Unknown;
+
+		wiiunet::udp::ensure_wsa();
+		sockaddr_storage serverAddr{};
+		wiiunet::udp::SockLen serverLen = 0;
+		int family = AF_INET;
+		bool resolved = false;
+		bool isLoopback = false;
+
+		sockaddr_in sin4{};
+		sin4.sin_family = AF_INET;
+		sin4.sin_port = htons(mmPort);
+		sockaddr_in6 sin6{};
+		sin6.sin6_family = AF_INET6;
+		sin6.sin6_port = htons(mmPort);
+
+		if (wiiunet::udp::is_localhost_name(hostStr))
+		{
+			sin4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			std::memcpy(&serverAddr, &sin4, sizeof(sin4));
+			serverLen = static_cast<wiiunet::udp::SockLen>(sizeof(sin4));
+			family = AF_INET;
+			resolved = true;
+			isLoopback = true;
+		}
+		else if (::inet_pton(AF_INET, hostStr.c_str(), &sin4.sin_addr) == 1)
+		{
+			std::memcpy(&serverAddr, &sin4, sizeof(sin4));
+			serverLen = static_cast<wiiunet::udp::SockLen>(sizeof(sin4));
+			family = AF_INET;
+			resolved = true;
+			isLoopback = wiiunet::is_loopback_ipv4_addr(sin4.sin_addr.s_addr);
+		}
+		else if (::inet_pton(AF_INET6, hostStr.c_str(), &sin6.sin6_addr) == 1)
+		{
+			std::memcpy(&serverAddr, &sin6, sizeof(sin6));
+			serverLen = static_cast<wiiunet::udp::SockLen>(sizeof(sin6));
+			family = AF_INET6;
+			resolved = true;
+			isLoopback = (IN6_IS_ADDR_LOOPBACK(&sin6.sin6_addr) != 0);
+		}
+		else
+		{
+			addrinfo hints{};
+			hints.ai_family = AF_UNSPEC;
+			hints.ai_socktype = SOCK_DGRAM;
+			hints.ai_protocol = IPPROTO_UDP;
+			addrinfo* res = nullptr;
+			if (::getaddrinfo(hostStr.c_str(), nullptr, &hints, &res) == 0 && res)
+			{
+				addrinfo* chosen = nullptr;
+				for (addrinfo* p = res; p; p = p->ai_next)
+				{
+					if (p->ai_family == AF_INET)
+					{
+						chosen = p;
+						break;
+					}
+				}
+				if (!chosen)
+					chosen = res;
+				if (chosen->ai_addr && chosen->ai_addrlen <= sizeof(serverAddr))
+				{
+					std::memcpy(&serverAddr, chosen->ai_addr, chosen->ai_addrlen);
+					serverLen = static_cast<wiiunet::udp::SockLen>(chosen->ai_addrlen);
+					family = chosen->ai_family;
+					if (family == AF_INET)
+					{
+						auto* p4 = reinterpret_cast<sockaddr_in*>(&serverAddr);
+						p4->sin_port = htons(mmPort);
+						isLoopback = wiiunet::is_loopback_ipv4_addr(p4->sin_addr.s_addr);
+						resolved = true;
+					}
+					else if (family == AF_INET6)
+					{
+						auto* p6 = reinterpret_cast<sockaddr_in6*>(&serverAddr);
+						p6->sin6_port = htons(mmPort);
+						isLoopback = (IN6_IS_ADDR_LOOPBACK(&p6->sin6_addr) != 0);
+						resolved = true;
+					}
+				}
+				::freeaddrinfo(res);
+			}
+		}
+		if (!resolved || cancelFlag.load(std::memory_order_acquire))
+			return PortCheckResult::Unknown;
+
+		struct ScopedSock
+		{
+			wiiunet::udp::UdpSock s = wiiunet::udp::kBadSock;
+			~ScopedSock() noexcept
+			{
+				if (s != wiiunet::udp::kBadSock)
+					wiiunet::udp::close_sock(s);
+			}
+		};
+
+		auto openBound = [&](uint16_t bindPort, bool exclusive) -> wiiunet::udp::UdpSock {
+			wiiunet::udp::UdpSock s = ::socket(family, SOCK_DGRAM, IPPROTO_UDP);
+			if (s == wiiunet::udp::kBadSock)
+				return wiiunet::udp::kBadSock;
+			wiiunet::udp::set_nonblocking(s);
+			wiiunet::udp::disable_connreset(s);
+			wiiunet::udp::disable_sigpipe(s);
+#if defined(_WIN32)
+			if (exclusive)
+			{
+				const BOOL excl = TRUE;
+				(void)::setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+					reinterpret_cast<const char*>(&excl), sizeof(excl));
+			}
+#else
+			(void)exclusive;
+#endif
+			if (family == AF_INET)
+			{
+				sockaddr_in b4{};
+				b4.sin_family = AF_INET;
+				b4.sin_addr.s_addr = htonl(isLoopback ? INADDR_LOOPBACK : INADDR_ANY);
+				b4.sin_port = htons(bindPort);
+				if (::bind(s, reinterpret_cast<const sockaddr*>(&b4), sizeof(b4)) != 0)
+				{
+					wiiunet::udp::close_sock(s);
+					return wiiunet::udp::kBadSock;
+				}
+			}
+			else
+			{
+				const int one = 1;
+				(void)::setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY,
+					reinterpret_cast<const char*>(&one), sizeof(one));
+				sockaddr_in6 b6{};
+				b6.sin6_family = AF_INET6;
+				b6.sin6_addr = isLoopback ? in6addr_loopback : in6addr_any;
+				b6.sin6_port = htons(bindPort);
+				if (::bind(s, reinterpret_cast<const sockaddr*>(&b6), sizeof(b6)) != 0)
+				{
+					wiiunet::udp::close_sock(s);
+					return wiiunet::udp::kBadSock;
+				}
+			}
+			return s;
+		};
+
+		ScopedSock forwarded;
+		const uint64_t bindStartUs = wiiunet::udp::steady_now_us();
+		while (true)
+		{
+			forwarded.s = openBound(port, /*exclusive=*/true);
+			if (forwarded.s != wiiunet::udp::kBadSock)
+				break;
+			if (cancelFlag.load(std::memory_order_acquire))
+				return PortCheckResult::Unknown;
+			const uint64_t elapsedMs = (wiiunet::udp::steady_now_us() - bindStartUs) / 1000ull;
+			if (elapsedMs >= static_cast<uint64_t>(inUseWaitMs))
+				return PortCheckResult::InUse;
+			// TIMING-CONTRACT: bounded 5ms poll while waiting up to inUseWaitMs for just-ended session to release port
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+
+		ScopedSock asks;
+		asks.s = openBound(0u, /*exclusive=*/false);
+		if (asks.s == wiiunet::udp::kBadSock)
+			return PortCheckResult::Unknown;
+		if (!isLoopback && chosenAdapter.has_value())
+			(void)wiiunet::apply_chosen_adapter(asks.s, *chosenAdapter, family == AF_INET6);
+
+		const std::string token = GeneratePortCheckNonceHex();
+		std::vector<uint8_t> req;
+		if (!EncodePortCheckRequest(port, token, req))
+			return PortCheckResult::Unknown;
+		const std::vector<uint8_t> expectedProbe = BuildPortCheckProbe(token);
+		const std::vector<uint8_t> expectedAnswer = BuildPortCheckAnswer(token);
+
+		const std::array<uint64_t, 4> askAtMs{ 0ull, 250ull, 500ull, 1000ull };
+		const uint64_t startUs = wiiunet::udp::steady_now_us();
+		size_t asked = 0u;
+		std::optional<uint64_t> answeredMs;
+
+		while (!cancelFlag.load(std::memory_order_acquire))
+		{
+			const uint64_t nowMs = (wiiunet::udp::steady_now_us() - startUs) / 1000ull;
+			if (asked < askAtMs.size() && nowMs >= askAtMs[asked])
+			{
+				++asked;
+				(void)::sendto(
+					asks.s,
+					reinterpret_cast<const char*>(req.data()),
+					static_cast<int>(req.size()),
+					wiiunet::udp::kSendNoSigPipeFlags,
+					reinterpret_cast<const sockaddr*>(&serverAddr),
+					serverLen);
+			}
+			if (SocketHasMatchingDatagram(forwarded.s, expectedProbe))
+				return PortCheckResult::Open;
+			if (!answeredMs.has_value() && SocketHasMatchingDatagram(asks.s, expectedAnswer))
+				answeredMs = nowMs;
+			if (answeredMs.has_value())
+			{
+				if (nowMs >= *answeredMs + static_cast<uint64_t>(probeWaitMs))
+					return PortCheckResult::Closed;
+			}
+			else if (nowMs >= static_cast<uint64_t>(answerWaitMs))
+			{
+				return PortCheckResult::Unknown;
+			}
+			// TIMING-CONTRACT: bounded 5ms non-blocking UDP poll cadence matching BrawlOnline PortCheck.cpp
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		return PortCheckResult::Unknown;
 	}
 
 	NatTraversalManager::NatTraversalManager() = default;

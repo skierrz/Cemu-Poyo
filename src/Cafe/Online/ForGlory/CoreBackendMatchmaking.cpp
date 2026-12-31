@@ -135,6 +135,7 @@ namespace ForGloryOnline::CoreBackend
 		std::vector<wiiunet::RelayRegionEndpoint> g_knownRelays;
 		bool g_relaysFetchInFlight = false;
 		std::string g_netplayNetworkCidr;
+		uint16_t g_manualPort = 0u;
 		namespace
 		{
 			// Leaf synchronization primitives (NEVER nest g_mtx or m_mtx inside g_natMetaMtx).
@@ -2064,6 +2065,22 @@ namespace ForGloryOnline::CoreBackend
 					netCidr = ReadLauncherSettingsNetplayNetwork(g_onlineDir);
 				g_netplayNetworkCidr = std::move(netCidr);
 				PublishNetplayNetworkLeaf(g_netplayNetworkCidr);
+
+				uint16_t nextManualPort = NatTraversal::ResolveManualPortFromEnv();
+				if (nextManualPort == 0u)
+				{
+					if (auto itMp = obj.find("manualPort"); itMp != obj.end() && itMp->second.is<double>())
+					{
+						const double d = itMp->second.get<double>();
+						if (d >= static_cast<double>(NatTraversal::kManualPortMin) &&
+						    d <= static_cast<double>(NatTraversal::kManualPortMax))
+						{
+							nextManualPort = static_cast<uint16_t>(d);
+						}
+					}
+				}
+				g_manualPort = nextManualPort;
+				g_mmSock.SetPreferredManualPort(g_relayOnly ? 0u : g_manualPort);
 			}
 
 			if (g_userIdentity.uid_str != prevUid)
@@ -2215,7 +2232,9 @@ namespace ForGloryOnline::CoreBackend
 			}
 			const uint16_t effectiveLocalPort = g_relayOnly
 				? 0u
-				: (g_sharedMmGameplayPort != 0u ? g_sharedMmGameplayPort : g_portRes.EnsureReserved());
+				: (g_sharedMmGameplayPort != 0u
+					? g_sharedMmGameplayPort
+					: g_portRes.EnsureReserved(g_manualPort));
 			if (!g_relayOnly)
 			{
 				auto& nat = NatTraversal::GlobalNatTraversal();
@@ -4537,6 +4556,9 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_offlineOnlyLaunch = offlineOnlyLaunch;
 		if (!offlineOnlyLaunch)
 		{
+			if (Detail::g_manualPort == 0u)
+				Detail::g_manualPort = NatTraversal::ResolveManualPortFromEnv();
+			Detail::g_mmSock.SetPreferredManualPort(Detail::g_relayOnly ? 0u : Detail::g_manualPort);
 			(void)Detail::g_mmSock.ConfigureEndpoint(Detail::g_mmHost, Detail::g_mmPort);
 			(void)Detail::g_mmSock.EnsureOpen();
 			{
