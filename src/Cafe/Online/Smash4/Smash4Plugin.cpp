@@ -6,6 +6,7 @@
 #include "Cafe/Online/Smash4/Smash4OverlayUi.h"
 #include "Cafe/Online/Smash4/Smash4Replay.h"
 #include "Cafe/Rollback/Rollback.h"
+#include "config/ActiveSettings.h"
 #include "config/LaunchSettings.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
@@ -17,7 +18,10 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace Smash4Online
@@ -31,6 +35,26 @@ namespace Smash4Online
 
 	namespace
 	{
+		bool HasExistingSdAlbumDatabase()
+		{
+			std::error_code ec;
+			const auto appDir = ActiveSettings::GetUserDataPath("sdcard/") / "private" / "Nintendo Wii U" / "app";
+			for (const char* regionDir : { "AXFE", "AXFJ", "AXFP" })
+			{
+				ec.clear();
+				if (std::filesystem::is_regular_file(appDir / regionDir / "AXxx_Album.dat", ec) && !ec)
+					return true;
+			}
+			return false;
+		}
+
+		bool IsTrackedSaveDataPath(std::string_view sv)
+		{
+			constexpr std::string_view kName = "system_data.bin";
+			return sv.size() >= kName.size() && sv.substr(sv.size() - kName.size()) == kName &&
+			       (sv.size() == kName.size() || sv[sv.size() - kName.size() - 1] == '/' || sv[sv.size() - kName.size() - 1] == '\\');
+		}
+
 		std::string GetStrArg(const picojson::object& o, const char* key, const std::string& def = {})
 		{
 			auto it = o.find(key);
@@ -941,12 +965,25 @@ namespace Smash4Online
 #endif
 			}
 
-			bool ShouldSuppressEmptySdDuringBoot() const override
+			bool ShouldSuppressSdMountSource() const override
 			{
 #if defined(ENABLE_4GLORY_PLUGIN)
+				// Suppress empty-SD "Create new album data?" prompt during boot phase only;
+				// post-boot SD mounting and existing album databases remain untouched.
 				return LaunchSettings::IsForGloryEnabled() &&
-				       ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().ShouldSuppressEmptySdDuringBoot();
+				       ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().ShouldSuppressEmptySdDuringBoot() &&
+				       !HasExistingSdAlbumDatabase();
 #else
+				return false;
+#endif
+			}
+
+			bool ShouldTrackSaveDataPath(std::string_view path) const override
+			{
+#if defined(ENABLE_4GLORY_PLUGIN)
+				return LaunchSettings::IsForGloryEnabled() && IsTrackedSaveDataPath(path);
+#else
+				(void)path;
 				return false;
 #endif
 			}

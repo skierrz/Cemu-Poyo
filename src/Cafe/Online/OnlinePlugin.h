@@ -8,9 +8,11 @@
 #include "input/api/GameCube/GCPadStatus.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -124,17 +126,11 @@ namespace OnlinePlugin
 		virtual float GetBottomRightReservedHeightPx(bool /*padView*/) const { return 0.0f; }
 		virtual void ReleaseOverlayGpuResources() {}
 
-		// Optional save-data baseline capture & write sanitization hooks (no-ops by default)
-		virtual void OnSaveDataRead(uint64_t /*filePos*/, const uint8_t* /*data*/, size_t /*len*/) {}
-		virtual void OnSaveDataWriteBegin(const void* /*token*/, uint64_t /*filePos*/, uint8_t* /*data*/, size_t /*len*/) {}
-		virtual void OnSaveDataWriteEnd(const void* /*token*/) {}
-
 		// Optional crossplay/input policy hooks (default false preserves upstream behavior)
 		virtual bool UseRetailHpadClamp() const { return false; }
 		virtual bool ShouldStripOnlineStartButton() const { return false; }
 		virtual bool SuppressVpadInGcMode() const { return false; }
 		virtual bool IsRumbleDisabled() const { return false; }
-		virtual bool ShouldSuppressEmptySdDuringBoot() const { return false; }
 		virtual bool ShouldForceSyncPipelineCompile() const { return false; }
 		virtual bool ShouldForceFullFrameMiiCaptureSync() const { return false; }
 		// True while remote peers are in an active online session (pause/speed/step hotkeys disabled).
@@ -163,6 +159,13 @@ namespace OnlinePlugin
 		// Harness IPC dispatch
 		virtual HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
 		                                           picojson::object& res, std::string& errOut) = 0;
+
+		// Optional filesystem & save-data observation (default no-ops)
+		virtual bool ShouldSuppressSdMountSource() const { return false; }
+		virtual bool ShouldTrackSaveDataPath(std::string_view /*path*/) const { return false; }
+		virtual void OnSaveDataRead(uint64_t /*filePos*/, const uint8_t* /*data*/, size_t /*len*/) {}
+		virtual void OnSaveDataWriteBegin(const void* /*token*/, uint64_t /*filePos*/, uint8_t* /*data*/, size_t /*len*/) {}
+		virtual void OnSaveDataWriteEnd(const void* /*token*/) {}
 	};
 
 	// Registry & dispatch helpers (safe no-ops when no plugin is armed for the current title).
@@ -223,15 +226,10 @@ namespace OnlinePlugin
 	float GetBottomRightReservedHeightPx(bool padView);
 	void ReleaseOverlayGpuResources();
 
-	void OnSaveDataRead(uint64_t filePos, const uint8_t* data, size_t len);
-	void OnSaveDataWriteBegin(const void* token, uint64_t filePos, uint8_t* data, size_t len);
-	void OnSaveDataWriteEnd(const void* token);
-
 	bool UseRetailHpadClamp();
 	bool ShouldStripOnlineStartButton();
 	bool SuppressVpadInGcMode();
 	bool IsRumbleDisabled();
-	bool ShouldSuppressEmptySdDuringBoot();
 	bool ShouldForceSyncPipelineCompile();
 	bool ShouldForceFullFrameMiiCaptureSync();
 	bool IsOnlineSessionActive();
@@ -255,4 +253,10 @@ namespace OnlinePlugin
 
 	HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
 	                                   picojson::object& res, std::string& errOut);
+
+	bool ShouldSuppressSdMountSource();
+	bool ShouldTrackSaveDataPath(std::string_view path);
+	void OnSaveDataRead(uint64_t filePos, const uint8_t* data, size_t len);
+	void OnSaveDataWriteBegin(const void* token, uint64_t filePos, uint8_t* data, size_t len);
+	void OnSaveDataWriteEnd(const void* token);
 } // namespace OnlinePlugin

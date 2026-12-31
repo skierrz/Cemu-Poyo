@@ -21,6 +21,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -5650,6 +5651,108 @@ void TestReplayAndSpectate50FpsNoAutoSlowPitchDrop()
 	std::printf("  [PASS] #430 Replay & Live Spectate 50 FPS bypasses auto-slow pitch-drop and restores offline behavior on exit\n");
 }
 
+void TestParallelCore2HardeningAndThreadSafety()
+{
+	// 1. Default-OFF production gate and replay/spectate/full-RAM exclusions.
+	CHECK(!RollbackGameOpt::kDefaultAutoEnableParallelCore2);
+	{
+		RollbackGameOpt::ParallelCore2AutoEnableInputs base{};
+		base.optLevel = 1;
+		base.hardwareThreads = 12u;
+		base.titleId = RollbackGameOpt::kSmash4UsaTitleId;
+		base.rpxHash = RollbackGameOpt::kSmash4UsaV304RpxHash;
+		// Default (autoOptIn = false) MUST remain OFF even on Smash 4 USA v304 + optLevel=1.
+		CHECK(!RollbackGameOpt::EvaluateParallelCore2AutoEnable(base));
+
+		// Explicit opt-in enables only when all safety preconditions hold.
+		base.autoOptIn = true;
+		CHECK(RollbackGameOpt::EvaluateParallelCore2AutoEnable(base));
+
+		auto chkBlocked = [&](auto mutator) {
+			auto copy = base;
+			mutator(copy);
+			CHECK(!RollbackGameOpt::EvaluateParallelCore2AutoEnable(copy));
+		};
+		chkBlocked([](auto& x) { x.optLevel = 0; });
+		chkBlocked([](auto& x) { x.isMachineSession = true; });
+		chkBlocked([](auto& x) { x.isReplayOrSpectate = true; });
+		chkBlocked([](auto& x) { x.gpRollbackDisabled = true; });
+		chkBlocked([](auto& x) { x.gpTestEnabled = true; });
+		chkBlocked([](auto& x) { x.skipDspDisabled = true; });
+		chkBlocked([](auto& x) { x.forceFullChecksum = true; });
+		chkBlocked([](auto& x) { x.fuzzVerify = true; });
+		chkBlocked([](auto& x) { x.hardwareThreads = 2u; });
+		chkBlocked([](auto& x) { x.titleId = 0x0005000010145000ULL; });
+		chkBlocked([](auto& x) { x.rpxHash = 0xdeadbeefu; });
+
+		// Audio worker allowlist: only verified Core 2 audio workers pass.
+		CHECK(RollbackGameOpt::EvaluateParallelCore2AudioThread(
+			RollbackGameOpt::kSmash4UsaTitleId, RollbackGameOpt::kSmash4UsaV304RpxHash,
+			0x03699bdcu, ""));
+		CHECK(RollbackGameOpt::EvaluateParallelCore2AudioThread(
+			RollbackGameOpt::kSmash4UsaTitleId, RollbackGameOpt::kSmash4UsaV304RpxHash,
+			0x00000000u, "nus::DeviceUpdateThread"));
+		CHECK(!RollbackGameOpt::EvaluateParallelCore2AudioThread(
+			0x0005000010145000ULL, RollbackGameOpt::kSmash4UsaV304RpxHash,
+			0x03699bdcu, "nus::DeviceUpdateThread"));
+		CHECK(!RollbackGameOpt::EvaluateParallelCore2AudioThread(
+			RollbackGameOpt::kSmash4UsaTitleId, RollbackGameOpt::kSmash4UsaV304RpxHash,
+			0x02000000u, "ResourceSystem"));
+		CHECK(!RollbackGameOpt::EvaluateParallelCore2AudioThread(
+			RollbackGameOpt::kSmash4UsaTitleId, RollbackGameOpt::kSmash4UsaV304RpxHash,
+			0x02000000u, "GsbResourceManager"));
+		CHECK(!RollbackGameOpt::EvaluateParallelCore2AudioThread(
+			RollbackGameOpt::kSmash4UsaTitleId, RollbackGameOpt::kSmash4UsaV304RpxHash,
+			0x02000000u, "MultitaskEngine"));
+		CHECK(!RollbackGameOpt::EvaluateParallelCore2AudioThread(
+			RollbackGameOpt::kSmash4UsaTitleId, RollbackGameOpt::kSmash4UsaV304RpxHash,
+			0x02000000u, "NU::CPUSkinningManager"));
+		CHECK(!RollbackGameOpt::EvaluateParallelCore2AudioThread(
+			RollbackGameOpt::kSmash4UsaTitleId, RollbackGameOpt::kSmash4UsaV304RpxHash,
+			0x02000000u, "render_parallel"));
+		REACHED("core2_policy_default_off_and_allowlist");
+	}
+
+	// 2. Concurrent multi-thread safety of Smash4AudioRollback::FiberDepthTable
+	//    (simulates Core 0 gameplay thread racing Core 2 nus::DeviceUpdateThread on NUSound2 hooks).
+	{
+		Smash4AudioRollback::FiberDepthTable tbl;
+		std::atomic<bool> start{ false };
+		std::atomic<int> raceErrors{ 0 };
+		auto worker = [&](uint32_t threadVa, int iters) {
+			while (!start.load(std::memory_order_acquire))
+			{
+			}
+			for (int i = 0; i < iters; ++i)
+			{
+				if (tbl.Depth(threadVa) != 0)
+					raceErrors.fetch_add(1, std::memory_order_relaxed);
+				tbl.Enter(threadVa);
+				if (tbl.Depth(threadVa) != 1)
+					raceErrors.fetch_add(1, std::memory_order_relaxed);
+				tbl.Enter(threadVa);
+				if (tbl.Depth(threadVa) != 2)
+					raceErrors.fetch_add(1, std::memory_order_relaxed);
+				tbl.Leave(threadVa);
+				if (tbl.Depth(threadVa) != 1)
+					raceErrors.fetch_add(1, std::memory_order_relaxed);
+				tbl.Leave(threadVa);
+				if (tbl.Depth(threadVa) != 0)
+					raceErrors.fetch_add(1, std::memory_order_relaxed);
+			}
+		};
+		std::thread tCore0(worker, 0x10400010u, 25000);
+		std::thread tCore2(worker, Smash4AudioRollback::V304::kNusDeviceThreadVa, 25000);
+		start.store(true, std::memory_order_release);
+		tCore0.join();
+		tCore2.join();
+		CHECK(raceErrors.load() == 0);
+		CHECK(tbl.Depth(0x10400010u) == 0);
+		CHECK(tbl.Depth(Smash4AudioRollback::V304::kNusDeviceThreadVa) == 0);
+		REACHED("core2_fiber_depth_concurrent_safety");
+	}
+}
+
 } // namespace
 
 int main()
@@ -5682,6 +5785,7 @@ int main()
 	TestSuddenDeathBankUnloadRollbackAndBgmFixes();
 	TestBgmStreamIsolationSetVolFadeAndLoopWrapGuard();
 	TestReplayAndSpectate50FpsNoAutoSlowPitchDrop();
+	TestParallelCore2HardeningAndThreadSafety();
 
 	// Verify all required deep-path REACHED() counters fired
 	const char* requiredTags[] = {
@@ -5779,6 +5883,8 @@ int main()
 		"replay_spectate_audio_bypass_truth_table",
 		"replay_50fps_no_pitch_drop_and_clean_exit",
 		"spectate_50fps_no_pitch_drop_and_clean_exit",
+		"core2_policy_default_off_and_allowlist",
+		"core2_fiber_depth_concurrent_safety",
 	};
 	for (const char* tag : requiredTags)
 	{

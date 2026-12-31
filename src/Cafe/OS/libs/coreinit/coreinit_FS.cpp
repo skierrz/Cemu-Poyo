@@ -15,6 +15,12 @@
 #include "Cafe/TitleList/TitleInfo.h"
 #include "Cafe/Online/OnlinePlugin.h"
 
+#include <atomic>
+#include <cstring>
+#include <mutex>
+#include <string_view>
+#include <unordered_map>
+
 #define FS_CB_PLACEHOLDER_FINISHCMD (MPTR)(0xF122330E)
 
 // return false if src+'\0' does not fit into dst
@@ -91,19 +97,6 @@ namespace coreinit
 		return FS_RESULT::END_ITERATION;
 	}
 
-	static bool HasExistingSdAlbumDatabase()
-	{
-		std::error_code ec;
-		const auto appDir = ActiveSettings::GetUserDataPath("sdcard/") / "private" / "Nintendo Wii U" / "app";
-		for (const char* regionDir : { "AXFE", "AXFJ", "AXFP" })
-		{
-			ec.clear();
-			if (fs::is_regular_file(appDir / regionDir / "AXxx_Album.dat", ec) && !ec)
-				return true;
-		}
-		return false;
-	}
-
 	FS_RESULT FSGetMountSource(FSClient_t* fsClient, FSCmdBlock_t* fsCmdBlock, MOUNT_TYPE mountSourceType, FS_MOUNT_SOURCE* mountSourceInfo, FS_ERROR_MASK errMask)
 	{
 		// This implementation is simplified A LOT compared to what the Wii U is actually doing. On Cemu we expect to only have one mountable source (SD Card) anyway,
@@ -118,9 +111,7 @@ namespace coreinit
 				cemuLog_logOnce(LogType::Force, "Title is trying to access SD card mount info without having SD card permissions. This may not be a bug");
 				return FS_RESULT::END_ITERATION;
 			}
-			// Suppress empty-SD "Create new album data?" prompt during boot phase only;
-			// post-boot SD mounting and existing album databases remain untouched.
-			if (OnlinePlugin::ShouldSuppressEmptySdDuringBoot() && !HasExistingSdAlbumDatabase())
+			if (OnlinePlugin::ShouldSuppressSdMountSource())
 			{
 				return FS_RESULT::NOT_FOUND;
 			}
@@ -520,13 +511,6 @@ namespace coreinit
 	static std::unordered_map<uint32, uint64> s_saveHandlePos;
 	static std::atomic<uint32_t> s_trackedSaveHandleCount{ 0u };
 
-	static bool IsTrackedSaveDataPath(std::string_view sv)
-	{
-		constexpr std::string_view kName = "system_data.bin";
-		return sv.size() >= kName.size() && sv.substr(sv.size() - kName.size()) == kName &&
-		       (sv.size() == kName.size() || sv[sv.size() - kName.size() - 1] == '/' || sv[sv.size() - kName.size() - 1] == '\\');
-	}
-
 	static void NotifySaveWriteBegin(FSCmdBlockBody* cmd)
 	{
 		if (s_trackedSaveHandleCount.load(std::memory_order_relaxed) == 0u)
@@ -576,7 +560,7 @@ namespace coreinit
 		{
 			*fsCmdBlockBody->returnValues.cmdOpenFile.handlePtr = fsCmdBlockBody->fsaShimBuffer.response.cmdOpenFile.fileHandleOutput;
 			const char* rawPath = reinterpret_cast<const char*>(fsCmdBlockBody->fsaShimBuffer.request.cmdOpenFile.path);
-			if (result == FS_RESULT::SUCCESS && IsTrackedSaveDataPath(std::string_view(rawPath, strnlen(rawPath, FSA_CMD_PATH_MAX_LENGTH))))
+			if (result == FS_RESULT::SUCCESS && OnlinePlugin::ShouldTrackSaveDataPath(std::string_view(rawPath, strnlen(rawPath, FSA_CMD_PATH_MAX_LENGTH))))
 			{
 				std::lock_guard lk(s_saveHandleMtx);
 				s_saveHandlePos[fsCmdBlockBody->fsaShimBuffer.response.cmdOpenFile.fileHandleOutput.value()] = 0;
@@ -660,7 +644,7 @@ namespace coreinit
 		case FSA_CMD_OPERATION_TYPE::WRITE:
 		{
 			// Always notify write completion even if CLOSEFILE raced ahead and dropped
-			// s_trackedSaveHandleCount to 0, preventing pendingSaveRestores leaks.
+			// s_trackedSaveHandleCount to 0, preventing leaked write-begin guards.
 			OnlinePlugin::OnSaveDataWriteEnd(fsCmdBlockBody);
 			if (s_trackedSaveHandleCount.load(std::memory_order_relaxed) != 0u)
 			{
@@ -2797,7 +2781,11 @@ namespace coreinit
 
 	void ResetFS()
 	{
-		{ std::lock_guard lk(s_saveHandleMtx); s_saveHandlePos.clear(); s_trackedSaveHandleCount.store(0u, std::memory_order_relaxed); }
+		{
+			std::lock_guard lk(s_saveHandleMtx);
+			s_saveHandlePos.clear();
+			s_trackedSaveHandleCount.store(0u, std::memory_order_relaxed);
+		}
 		if (_sdCard01Mounted)
 			fsc_unmount(s_sdCardMountPath, FSC_PRIORITY_BASE);
 		if (_mlc01Mounted)

@@ -3297,7 +3297,8 @@ namespace Smash4Spectate
 			if (needDisengage)
 			{
 				g_hostAudioMute.SetMuted(false);
-				Rollback::SetSpectatePlayback(false, 0u, 0u, {});
+				// DisengageGameplayMatchRollback clears spectate playback atomically with
+				// g_sessionRunning inside ScopedParallelCore2Pause.
 				Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
 			}
 			if (needCloseApp && !g_shutdownRequestedAtomic.load(std::memory_order_acquire))
@@ -3553,7 +3554,8 @@ namespace Smash4Spectate
 		{
 			// Keep host audio muted across between-game BaseSnapshot resets (only unmute on close/shutdown).
 			g_hostAudioMute.SetMuted(!needCloseApp);
-			Rollback::SetSpectatePlayback(false, 0u, 0u, {});
+			// DisengageGameplayMatchRollback clears spectate playback atomically with
+			// g_sessionRunning inside ScopedParallelCore2Pause.
 			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
 		}
 		if (needLaunch)

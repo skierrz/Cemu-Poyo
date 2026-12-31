@@ -281,6 +281,7 @@ namespace snd_core
 
 	void resetNumProcessedFrames();
 	uint32 getNumProcessedFrames();
+	uint32 getPendingQueuedFrames();
 
 	void AXOut_Init();
 
@@ -293,7 +294,7 @@ namespace snd_core
 
 	sint32 AXGetDeviceModeInternal(sint32 device);
 
-	extern uint32 numProcessedFrames;
+	extern std::atomic<uint32> numProcessedFrames;
 
 	// AUX
 
@@ -391,6 +392,7 @@ namespace snd_core
 	void AXOut_init();
 	void AXOut_reset();
 	void AXOut_update();
+	OSThread_t* AXIst_GetThread();
 
 	COSModule* GetModuleSndCore1();
 	COSModule* GetModuleSndCore2();

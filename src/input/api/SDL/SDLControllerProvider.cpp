@@ -5,6 +5,10 @@
 #include "input/api/SDL/SDLGuidMatch.h"
 #include "util/helpers/TempState.h"
 
+#include <chrono>
+#include <string>
+#include <string_view>
+
 #include <SDL3/SDL.h>
 
 struct SDL_JoystickGUIDHash
@@ -335,6 +339,8 @@ void SDLControllerProvider::event_thread()
 			SDL_Event event{};
 			if (SDL_WaitEvent(&event))
 				HandleSDLEvent(event);
+			else if (s_running.load(std::memory_order_relaxed))
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
 		}
 	}
 	catch (const std::exception& ex)

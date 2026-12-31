@@ -257,24 +257,28 @@ void CachedFBOVk::PrepareUninitializedAttachments(VulkanRenderer* vkr)
 		if (mipCount == 0 || maxLayer == 0)
 			continue;
 		const uint32 mip = std::min<uint32>(static_cast<uint32>(std::max<sint32>(0, view->firstMip)), mipCount - 1u);
-		const uint32 slice = texVk->Is3DTexture()
-			? 0u
-			: std::min<uint32>(static_cast<uint32>(std::max<sint32>(0, view->firstSlice)), maxLayer - 1u);
-		VkImageSubresource subresource{};
-		subresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-		subresource.mipLevel = mip;
-		subresource.arrayLayer = slice;
-		if (texVk->GetImageLayout(subresource) == VK_IMAGE_LAYOUT_UNDEFINED)
+		if (texVk->Is3DTexture())
 		{
-			if (texVk->Is3DTexture())
-			{
+			VkImageSubresource subresource{};
+			subresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			subresource.mipLevel = mip;
+			subresource.arrayLayer = 0u;
+			if (texVk->GetImageLayout(subresource) == VK_IMAGE_LAYOUT_UNDEFINED)
 				vkr->ClearColorImageMipToZero(texVk, mip);
-			}
-			else
-			{
-				static constexpr VkClearColorValue kZeroColor = { { 0.0f, 0.0f, 0.0f, 0.0f } };
+			continue;
+		}
+		const uint32 firstSlice = std::min<uint32>(static_cast<uint32>(std::max<sint32>(0, view->firstSlice)), maxLayer - 1u);
+		const uint32 sliceCount = std::clamp<uint32>(static_cast<uint32>(std::max<sint32>(1, view->numSlice)), 1u, maxLayer - firstSlice);
+		static constexpr VkClearColorValue kZeroColor = { { 0.0f, 0.0f, 0.0f, 0.0f } };
+		for (uint32 layerOffset = 0; layerOffset < sliceCount; ++layerOffset)
+		{
+			const uint32 slice = firstSlice + layerOffset;
+			VkImageSubresource subresource{};
+			subresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			subresource.mipLevel = mip;
+			subresource.arrayLayer = slice;
+			if (texVk->GetImageLayout(subresource) == VK_IMAGE_LAYOUT_UNDEFINED)
 				vkr->ClearColorImage(texVk, slice, mip, kZeroColor, texVk->GetDefaultLayout());
-			}
 		}
 	}
 	if (depthBuffer.texture && depthBuffer.texture->baseTexture)
@@ -288,14 +292,17 @@ void CachedFBOVk::PrepareUninitializedAttachments(VulkanRenderer* vkr)
 			if (mipCount > 0 && maxLayer > 0)
 			{
 				const uint32 mip = std::min<uint32>(static_cast<uint32>(std::max<sint32>(0, view->firstMip)), mipCount - 1u);
-				const uint32 slice = std::min<uint32>(static_cast<uint32>(std::max<sint32>(0, view->firstSlice)), maxLayer - 1u);
-				VkImageSubresource subresource{};
-				subresource.aspectMask = depthTexVk->GetImageAspect();
-				subresource.mipLevel = mip;
-				subresource.arrayLayer = slice;
-				if (depthTexVk->GetImageLayout(subresource) == VK_IMAGE_LAYOUT_UNDEFINED)
+				const uint32 firstSlice = std::min<uint32>(static_cast<uint32>(std::max<sint32>(0, view->firstSlice)), maxLayer - 1u);
+				const uint32 sliceCount = std::clamp<uint32>(static_cast<uint32>(std::max<sint32>(1, view->numSlice)), 1u, maxLayer - firstSlice);
+				for (uint32 layerOffset = 0; layerOffset < sliceCount; ++layerOffset)
 				{
-					vkr->texture_clearDepthSlice(depthTexVk, slice, mip, true, depthTexVk->hasStencil, 0.0f, 0);
+					const uint32 slice = firstSlice + layerOffset;
+					VkImageSubresource subresource{};
+					subresource.aspectMask = depthTexVk->GetImageAspect();
+					subresource.mipLevel = mip;
+					subresource.arrayLayer = slice;
+					if (depthTexVk->GetImageLayout(subresource) == VK_IMAGE_LAYOUT_UNDEFINED)
+						vkr->texture_clearDepthSlice(depthTexVk, slice, mip, true, depthTexVk->hasStencil, 0.0f, 0);
 				}
 			}
 		}

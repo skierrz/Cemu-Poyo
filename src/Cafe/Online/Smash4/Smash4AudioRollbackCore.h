@@ -477,8 +477,10 @@ namespace Smash4AudioRollback
 		}
 	}
 
-	// Cooperative-fiber-safe per-guest-thread nesting depth table (avoids thread_local
-	// bleeding across Windows fibers when a guest mutex yields inside CallOriginal).
+	// Thread-safe & cooperative-fiber-safe per-guest-thread nesting depth table
+	// (avoids thread_local bleeding across Windows fibers when a guest mutex yields
+	// inside CallOriginal, and synchronizes concurrent accesses when Core 2 audio
+	// threads run on a dedicated parallel host scheduler thread).
 	class FiberDepthTable
 	{
 	public:
@@ -486,6 +488,7 @@ namespace Smash4AudioRollback
 
 		void Enter(uint32_t threadVa) noexcept
 		{
+			std::lock_guard lk(m_mtx);
 			for (size_t i = 0; i < m_count; ++i)
 			{
 				if (m_entries[i].threadVa == threadVa)
@@ -500,6 +503,7 @@ namespace Smash4AudioRollback
 
 		void Leave(uint32_t threadVa) noexcept
 		{
+			std::lock_guard lk(m_mtx);
 			for (size_t i = 0; i < m_count; ++i)
 			{
 				if (m_entries[i].threadVa == threadVa)
@@ -519,6 +523,7 @@ namespace Smash4AudioRollback
 
 		int Depth(uint32_t threadVa) const noexcept
 		{
+			std::lock_guard lk(m_mtx);
 			for (size_t i = 0; i < m_count; ++i)
 			{
 				if (m_entries[i].threadVa == threadVa)
@@ -527,7 +532,11 @@ namespace Smash4AudioRollback
 			return 0;
 		}
 
-		void Clear() noexcept { m_count = 0; }
+		void Clear() noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			m_count = 0;
+		}
 
 	private:
 		struct Entry
@@ -535,6 +544,7 @@ namespace Smash4AudioRollback
 			uint32_t threadVa = 0u;
 			int depth = 0;
 		};
+		mutable std::mutex m_mtx;
 		std::array<Entry, kCapacity> m_entries{};
 		size_t m_count = 0;
 	};

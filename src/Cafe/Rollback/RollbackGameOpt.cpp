@@ -10,6 +10,8 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
+#include <thread>
 #include <vector>
 
 namespace RollbackGameOpt
@@ -160,6 +162,40 @@ namespace RollbackGameOpt
 	bool ShouldSkipDspOnResim()
 	{
 		return g_skipDsp.load(std::memory_order_relaxed);
+	}
+
+	bool ShouldAutoEnableParallelCore2()
+	{
+		ParallelCore2AutoEnableInputs in{};
+		if (const char* v = std::getenv("CEMU_PARALLEL_CORE2_AUTO"); v && v[0] && v[0] != '0')
+			in.autoOptIn = true;
+		in.optLevel = ParseRequestedLevel();
+		in.isMachineSession = LaunchSettings::GetMachineSessionJson().has_value();
+		in.isReplayOrSpectate = LaunchSettings::GetReplayFile().has_value() ||
+			LaunchSettings::GetSpectateFile().has_value();
+		if (const char* v = std::getenv("CEMU_SMASH4_GP_ROLLBACK"); v && v[0] == '0')
+			in.gpRollbackDisabled = true;
+		if (const char* v = std::getenv("CEMU_SMASH4_GP_TEST"); v && v[0] && v[0] != '0')
+			in.gpTestEnabled = true;
+		if (const char* v = std::getenv("CEMU_ROLLBACK_SKIP_DSP"); v && v[0] == '0')
+			in.skipDspDisabled = true;
+		if (const char* v = std::getenv("CEMU_ROLLBACK_FORCE_FULL_CHECKSUM"); v && v[0] && v[0] != '0')
+			in.forceFullChecksum = true;
+		if (const char* v = std::getenv("CEMU_ROLLBACK_FUZZ_VERIFY"); v && v[0] && v[0] != '0')
+			in.fuzzVerify = true;
+		in.hardwareThreads = std::thread::hardware_concurrency();
+		in.titleId = CafeSystem::GetForegroundTitleId();
+		in.rpxHash = CafeSystem::GetRPXHashUpdated();
+		return EvaluateParallelCore2AutoEnable(in);
+	}
+
+	bool IsParallelCore2AudioThread(uint32_t entryPc, const char* threadName)
+	{
+		return EvaluateParallelCore2AudioThread(
+			CafeSystem::GetForegroundTitleId(),
+			CafeSystem::GetRPXHashUpdated(),
+			entryPc,
+			threadName ? std::string_view(threadName) : std::string_view{});
 	}
 
 	std::span<const ResimSkipHookDesc> GetActiveResimSkipHooks()

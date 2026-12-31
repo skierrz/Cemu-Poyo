@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <bit>
 #include <zlib.h>
 
 #include "Cafe/OS/common/OSCommon.h"
@@ -2749,14 +2751,10 @@ SimpleHeap<uint32, uint32> heapCodeCaveArea(MEMORY_CODECAVEAREA_ADDR, MEMORY_COD
 
 MEMPTR<void> RPLLoader_AllocateCodeCaveMem(uint32 alignment, uint32 size)
 {
-	uint32 effAlignment = (alignment > 256u) ? alignment : 256u;
-	if ((effAlignment & (effAlignment - 1u)) != 0u)
-	{
-		uint32 p2 = 256u;
-		while (p2 < effAlignment && p2 < 0x100000u)
-			p2 <<= 1u;
-		effAlignment = p2;
-	}
+	uint32 effAlignment = std::max<uint32>(alignment, 256u);
+	if (effAlignment > MEMORY_CODECAVEAREA_SIZE)
+		return MEMPTR<void>{0u};
+	effAlignment = std::bit_ceil(effAlignment);
 	uint32 addr = heapCodeCaveArea.alloc(size, effAlignment);
 	return MEMPTR<void>{addr};
 }

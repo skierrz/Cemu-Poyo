@@ -379,10 +379,6 @@ if(ENABLE_4GLORY_PLUGIN)
 	endif()
 endif()
 
-if(CEMU_BUILD_TESTS)
-	enable_testing()
-endif()
-
 if(CEMU_BUILD_TESTS AND WIN32)
 	add_executable(CemuWindowsGuestMemoryTest tests/WindowsGuestMemoryTest.cpp)
 	target_link_libraries(CemuWindowsGuestMemoryTest PRIVATE poyo_mem)
@@ -430,7 +426,6 @@ if(CEMU_BUILD_TESTS AND WIN32)
 endif()
 
 if(CEMU_BUILD_TESTS)
-	enable_testing()
 	add_executable(CemuRollbackCodeCaveSpansTest
 		tests/rollback_codecave_spans_test.cpp
 	)
@@ -1025,6 +1020,19 @@ if(CEMU_BUILD_TESTS AND ENABLE_VULKAN)
 		set_property(TARGET CemuVkrDeferredImguiDeleteTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuVkrDeferredImguiDelete COMMAND CemuVkrDeferredImguiDeleteTest)
+endif()
+
+if(CEMU_BUILD_TESTS AND WIN32)
+	add_executable(CemuWin32LongPathTest
+		tests/win32_long_path_test.cpp
+	)
+	target_include_directories(CemuWin32LongPathTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	if(MSVC)
+		set_property(TARGET CemuWin32LongPathTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuWin32LongPath COMMAND CemuWin32LongPathTest)
 endif()
 
 add_subdirectory(src)

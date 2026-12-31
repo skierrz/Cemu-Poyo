@@ -255,7 +255,14 @@ namespace
 		bool UseRetailHpadClamp() const override { return true; }
 		bool IsRumbleDisabled() const override { return true; }
 		bool ShouldForceSyncPipelineCompile() const override { return forceSyncCompile; }
-		bool ShouldSuppressEmptySdDuringBoot() const override { return suppressSd; }
+		bool ShouldSuppressSdMountSource() const override { return suppressSd; }
+		bool ShouldTrackSaveDataPath(std::string_view path) const override
+		{
+			constexpr std::string_view kName = "system_data.bin";
+			return path.size() >= kName.size() &&
+			       path.substr(path.size() - kName.size()) == kName &&
+			       (path.size() == kName.size() || path[path.size() - kName.size() - 1] == '/' || path[path.size() - kName.size() - 1] == '\\');
+		}
 		void OnSaveDataRead(uint64_t, const uint8_t*, size_t len) override { saveReadBytes += len; }
 		void OnSaveDataWriteBegin(const void*, uint64_t, uint8_t*, size_t len) override { saveWriteBegins += len; }
 		void OnSaveDataWriteEnd(const void*) override { ++saveWriteEnds; }
@@ -282,9 +289,13 @@ int main()
 	FG_CHECK(OnlinePlugin::GetActiveLocalGcPort() == 1u);
 	FG_CHECK(OnlinePlugin::UseRetailHpadClamp());
 	FG_CHECK(OnlinePlugin::IsRumbleDisabled());
-	FG_CHECK(OnlinePlugin::ShouldSuppressEmptySdDuringBoot());
+	FG_CHECK(OnlinePlugin::ShouldSuppressSdMountSource());
 	dp.suppressSd = false;
-	FG_CHECK(!OnlinePlugin::ShouldSuppressEmptySdDuringBoot());
+	FG_CHECK(!OnlinePlugin::ShouldSuppressSdMountSource());
+	FG_CHECK(OnlinePlugin::ShouldTrackSaveDataPath("/vol/save/80000001/system_data.bin"));
+	FG_CHECK(OnlinePlugin::ShouldTrackSaveDataPath("system_data.bin"));
+	FG_CHECK(!OnlinePlugin::ShouldTrackSaveDataPath("/vol/save/80000001/not_system_data.bin"));
+	FG_CHECK(!OnlinePlugin::ShouldTrackSaveDataPath("/vol/save/80000001/other.bin"));
 	uint8_t dummySaveBuf[8]{};
 	OnlinePlugin::OnSaveDataRead(0u, dummySaveBuf, sizeof(dummySaveBuf));
 	OnlinePlugin::OnSaveDataWriteBegin(&dp, 0u, dummySaveBuf, sizeof(dummySaveBuf));

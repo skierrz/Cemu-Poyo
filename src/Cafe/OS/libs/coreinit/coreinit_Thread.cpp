@@ -5,6 +5,7 @@
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/Rollback/Rollback.h"
+#include "Cafe/Rollback/RollbackGameOpt.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
 #include "Cafe/OS/libs/coreinit/coreinit_GHS.h"
@@ -74,8 +75,88 @@ namespace coreinit
 
 	CafeStaticVar<OSThreadQueue, 3> g_coreRunQueue{coreinit::g_coreinitStaticData};
 	CounterSemaphore g_coreRunQueueThreadCount[3];
+	CounterSemaphore g_core2AudioRunQueueCount;
 
 	bool g_isMulticoreMode;
+	bool g_parallelCore2 = false;
+
+	namespace
+	{
+		std::mutex g_core2StateMtx;
+		std::condition_variable g_core2StateCv;
+		std::atomic<bool> g_core2PauseReq{false};
+		std::atomic<bool> g_core2Running{false};
+		uint32_t g_core2PauseDepth = 0;
+
+		// Threads currently counted in g_core2AudioRunQueueCount (protected by __OSLockScheduler).
+		std::vector<OSThread_t*> s_queuedOnAudioWorker;
+
+		bool IsParallelCore2AudioActive()
+		{
+			return g_parallelCore2 && Rollback::IsSessionRunning() &&
+				!Rollback::IsReplayPlaybackActive() && !Rollback::IsSpectatePlaybackActive();
+		}
+
+		bool IsOffloadedCore2AudioThread(OSThread_t* thread)
+		{
+			if (!IsParallelCore2AudioActive() || !thread)
+				return false;
+			if (thread->context.affinity != 4u)
+				return false;
+			if (thread == snd_core::AXIst_GetThread())
+				return true;
+			return RollbackGameOpt::IsParallelCore2AudioThread(
+				thread->entrypoint.GetMPTR(),
+				thread->threadName.GetPtr());
+		}
+
+		bool IsQueuedOnAudioWorker(OSThread_t* thread)
+		{
+			for (OSThread_t* t : s_queuedOnAudioWorker)
+				if (t == thread)
+					return true;
+			return false;
+		}
+
+		bool RemoveQueuedOnAudioWorker(OSThread_t* thread)
+		{
+			for (size_t i = 0; i < s_queuedOnAudioWorker.size(); ++i)
+			{
+				if (s_queuedOnAudioWorker[i] == thread)
+				{
+					s_queuedOnAudioWorker[i] = s_queuedOnAudioWorker.back();
+					s_queuedOnAudioWorker.pop_back();
+					return true;
+				}
+			}
+			return false;
+		}
+	}
+
+	void PauseParallelCore2()
+	{
+		if (!g_parallelCore2)
+			return;
+		std::unique_lock lk(g_core2StateMtx);
+		++g_core2PauseDepth;
+		g_core2PauseReq.store(true, std::memory_order_release);
+		g_core2StateCv.wait(lk, [] {
+			return !g_core2Running.load(std::memory_order_acquire) || !sSchedulerActive.load(std::memory_order_relaxed);
+		});
+	}
+
+	void ResumeParallelCore2()
+	{
+		if (!g_parallelCore2)
+			return;
+		{
+			std::lock_guard lk(g_core2StateMtx);
+			cemu_assert_debug(g_core2PauseDepth > 0);
+			if (g_core2PauseDepth > 0 && --g_core2PauseDepth == 0)
+				g_core2PauseReq.store(false, std::memory_order_release);
+		}
+		g_core2StateCv.notify_all();
+	}
 
 #if BOOST_OS_WINDOWS
 	namespace
@@ -87,6 +168,12 @@ namespace coreinit
 		}
 
 		DWORD GetSchedulerFiberTlsSlot() noexcept
+		{
+			static const DWORD s_slot = ::TlsAlloc();
+			return s_slot;
+		}
+
+		DWORD GetCurrentOSThreadTlsSlot() noexcept
 		{
 			static const DWORD s_slot = ::TlsAlloc();
 			return s_slot;
@@ -111,15 +198,28 @@ namespace coreinit
 		{
 			::TlsSetValue(GetSchedulerFiberTlsSlot(), fiber);
 		}
+
+		TLS_WORKAROUND_NOINLINE OSThread_t* GetCurrentOSThread() noexcept
+		{
+			return static_cast<OSThread_t*>(::TlsGetValue(GetCurrentOSThreadTlsSlot()));
+		}
+
+		TLS_WORKAROUND_NOINLINE void SetCurrentOSThread(OSThread_t* thread) noexcept
+		{
+			::TlsSetValue(GetCurrentOSThreadTlsSlot(), thread);
+		}
 	}
 #else
 	thread_local uint32 t_assignedCoreIndex;
 	thread_local Fiber* t_schedulerFiber;
+	thread_local OSThread_t* t_currentOSThread;
 
 	TLS_WORKAROUND_NOINLINE uint32 GetAssignedCoreIndex() noexcept { return t_assignedCoreIndex; }
 	TLS_WORKAROUND_NOINLINE void SetAssignedCoreIndex(uint32 coreIndex) noexcept { t_assignedCoreIndex = coreIndex; }
 	TLS_WORKAROUND_NOINLINE Fiber* GetSchedulerFiber() noexcept { return t_schedulerFiber; }
 	TLS_WORKAROUND_NOINLINE void SetSchedulerFiber(Fiber* fiber) noexcept { t_schedulerFiber = fiber; }
+	TLS_WORKAROUND_NOINLINE OSThread_t* GetCurrentOSThread() noexcept { return t_currentOSThread; }
+	TLS_WORKAROUND_NOINLINE void SetCurrentOSThread(OSThread_t* thread) noexcept { t_currentOSThread = thread; }
 #endif
 
 	struct OSHostThread;
@@ -144,7 +244,9 @@ namespace coreinit
 		};
 
 		uint32 lehmerLcg[PPC_CORE_COUNT]{};
+		uint32 lehmerLcgAudio = 0;
 		OSThread_t* currentCoreThread[Espresso::CORE_COUNT]{};
+		OSThread_t* currentCore2AudioThread = nullptr;
 		std::vector<Entry> entries;
 		size_t totalBytes = 0;
 	};
@@ -189,6 +291,7 @@ namespace coreinit
 	};
 
 	extern OSThread_t* __currentCoreThread[3];
+	extern OSThread_t* __currentCore2AudioThread;
 	std::unordered_map<OSThread_t*, OSHostThread*> s_threadToFiber;
 	std::vector<OSHostThread*> s_rollbackThreadGraveyard;
 	OSHostThread* s_deferredDeleteHostThread = nullptr;
@@ -203,12 +306,19 @@ namespace coreinit
 			if (__currentCoreThread[c] == ht->m_thread)
 				return true;
 		}
+		if (__currentCore2AudioThread == ht->m_thread)
+			return true;
 		return false;
 	}
 
 	bool __CemuIsMulticoreMode()
 	{
 		return g_isMulticoreMode;
+	}
+
+	bool __CemuIsParallelCore2()
+	{
+		return g_parallelCore2;
 	}
 
 	// create host thread (fiber) that will be used to run the PPC instance
@@ -316,9 +426,16 @@ namespace coreinit
 
 	// thread
 	OSThread_t* __currentCoreThread[3] = {};
+	OSThread_t* __currentCore2AudioThread = nullptr;
 
 	void OSSetCurrentThread(uint32 coreIndex, OSThread_t* thread)
 	{
+		SetCurrentOSThread(thread);
+		if (g_parallelCore2 && GetAssignedCoreIndex() == 2)
+		{
+			__currentCore2AudioThread = thread;
+			return;
+		}
 		if (coreIndex < 3)
 			__currentCoreThread[coreIndex] = thread;
 	}
@@ -328,6 +445,8 @@ namespace coreinit
 		PPCInterpreter_t* currentInstance = PPCInterpreter_getCurrentInstance();
 		if (currentInstance == nullptr)
 			return nullptr;
+		if (g_parallelCore2)
+			return GetCurrentOSThread();
 		return __currentCoreThread[currentInstance->spr.UPIR];
 	}
 
@@ -877,7 +996,15 @@ namespace coreinit
 				continue;
 			g_coreRunQueue.GetPtr()[i].addThread(thread, thread->linkRun + i);
 			thread->currentRunQueue[i] = (g_coreRunQueue.GetPtr() + i);
-			g_coreRunQueueThreadCount[i].increment();
+			if (i == 2 && IsOffloadedCore2AudioThread(thread))
+			{
+				s_queuedOnAudioWorker.push_back(thread);
+				g_core2AudioRunQueueCount.increment();
+			}
+			else
+			{
+				g_coreRunQueueThreadCount[i].increment();
+			}
 		}
 	}
 
@@ -890,7 +1017,10 @@ namespace coreinit
 				continue;
 			g_coreRunQueue.GetPtr()[i].removeThread(thread, thread->linkRun + i);
 			thread->currentRunQueue[i] = nullptr;
-			g_coreRunQueueThreadCount[i].decrement();
+			if (i == 2 && RemoveQueuedOnAudioWorker(thread))
+				g_core2AudioRunQueueCount.decrement();
+			else
+				g_coreRunQueueThreadCount[i].decrement();
 		}
 	}
 
@@ -899,6 +1029,9 @@ namespace coreinit
 	{
 		uint32 coreIndex = OSGetCoreId();
 		if (!newThread->context.hasCoreAffinitySet(coreIndex))
+			return false;
+		if (IsParallelCore2AudioActive() && coreIndex == 2 &&
+		    IsOffloadedCore2AudioThread(currentThread) != IsOffloadedCore2AudioThread(newThread))
 			return false;
 		// special case: if current and new thread are running only on the same core then reschedule even if priority is equal
 		// this resolves a deadlock in Just Dance 2019 where one thread would always reacquire the same mutex within it's timeslice, blocking another thread on the same core from acquiring it
@@ -1259,7 +1392,7 @@ namespace coreinit
 		else
 			executedCycles -= hCPU->skippedCycles;
 		thread->totalCycles += (uint64)executedCycles;
-		if (Rollback::IsActive())
+		if (Rollback::IsActive() && (!g_parallelCore2 || GetAssignedCoreIndex() != 2))
 		{
 			const uint64 adv = (uint64)std::max<sint64>(100, executedCycles) * 2ULL;
 			Rollback::AdvanceExecutedCycles(adv);
@@ -1289,6 +1422,7 @@ namespace coreinit
 	}
 
 	uint32 s_lehmer_lcg[PPC_CORE_COUNT] = { 0 };
+	uint32 s_lehmer_lcg_audio = 0;
 
 	void __OSThreadStartTimeslice(OSThread_t* thread, PPCInterpreter_t* hCPU)
 	{
@@ -1298,13 +1432,14 @@ namespace coreinit
 		hCPU->skippedCycles = 0;
 		// we add a slight randomized variance to the thread quantum to avoid getting stuck in repeated code sequences where one or multiple threads always unload inside a lock
 		// this was seen in Mario Party 10 during early boot where several OSLockMutex operations would align in such a way that one thread would never successfully acquire the lock
-		if (s_lehmer_lcg[coreIndex] == 0)
-			s_lehmer_lcg[coreIndex] = 12345;
-		hCPU->remainingCycles += (s_lehmer_lcg[coreIndex] & 0x7F);
-		s_lehmer_lcg[coreIndex] = (uint32)((uint64)s_lehmer_lcg[coreIndex] * 279470273ull % 0xfffffffbull);
+		uint32& lcg = (g_parallelCore2 && GetAssignedCoreIndex() == 2) ? s_lehmer_lcg_audio : s_lehmer_lcg[coreIndex];
+		if (lcg == 0)
+			lcg = 12345;
+		hCPU->remainingCycles += (lcg & 0x7F);
+		lcg = (uint32)((uint64)lcg * 279470273ull % 0xfffffffbull);
 	}
 
-	OSThread_t* __OSGetNextRunableThread(uint32 coreIndex)
+	OSThread_t* __OSGetNextRunableThread(uint32 coreIndex, bool audioWorker = false)
 	{
 		cemu_assert_debug(__OSHasSchedulerLock());
 		// pick thread, then remove from run queue
@@ -1312,16 +1447,20 @@ namespace coreinit
 
 		OSThread_t* threadItr = runQueue->head.GetPtr();
 		OSThread_t* selectedThread = nullptr;
-		if (!threadItr)
-			return nullptr;
-		selectedThread = threadItr;
+		const bool filterAudio = IsParallelCore2AudioActive() && coreIndex == 2;
 
 		while (threadItr)
 		{
-			if (threadItr->effectivePriority < selectedThread->effectivePriority)
-				selectedThread = threadItr;
+			if (!filterAudio || IsQueuedOnAudioWorker(threadItr) == audioWorker)
+			{
+				if (!selectedThread || threadItr->effectivePriority < selectedThread->effectivePriority)
+					selectedThread = threadItr;
+			}
 			threadItr = threadItr->linkRun[coreIndex].next.GetPtr();
 		}
+
+		if (!selectedThread)
+			return nullptr;
 
 		cemu_assert_debug(selectedThread->state == OSThread_t::THREAD_STATE::STATE_READY);
 
@@ -1361,23 +1500,72 @@ namespace coreinit
 	// this is necessary since we can't block in __OSThreadSwitchToNext() (__OSStoreThread + thread switch must happen inside same scheduler lock)
 	void __OSThreadCoreIdle(void* unusedParam)
 	{
-		bool isMainCore = g_isMulticoreMode == false || GetAssignedCoreIndex() == 1;
-		sint32 coreIndex = GetAssignedCoreIndex();
+		const uint32 assignedCore = GetAssignedCoreIndex();
+		const bool isParallelCore2Worker = g_parallelCore2 && assignedCore == 2;
+		bool isMainCore = isParallelCore2Worker ? false : (g_isMulticoreMode == false || assignedCore == 1);
+		sint32 coreIndex = static_cast<sint32>(assignedCore);
 		__OSUnlockScheduler();
-		if (g_isMulticoreMode == false)
+		if (g_isMulticoreMode == false && !g_parallelCore2)
 			SetCurrentThreadIsSingleCoreSched(true);
+		if (isParallelCore2Worker)
+		{
+			while (true)
+			{
+				{
+					std::unique_lock lk(g_core2StateMtx);
+					g_core2StateCv.wait(lk, [] {
+						return !g_core2PauseReq.load(std::memory_order_acquire) || !sSchedulerActive.load(std::memory_order_relaxed);
+					});
+					if (!sSchedulerActive.load(std::memory_order_relaxed))
+						break;
+					g_core2Running.store(true, std::memory_order_release);
+				}
+				while (!g_core2PauseReq.load(std::memory_order_acquire) &&
+				       sSchedulerActive.load(std::memory_order_relaxed) &&
+				       !g_core2AudioRunQueueCount.isZero())
+				{
+					__OSLockScheduler();
+					OSThread_t* nextThread = __OSGetNextRunableThread(2, true);
+					if (nextThread)
+					{
+						cemu_assert_debug(nextThread->state == OSThread_t::THREAD_STATE::STATE_RUNNING);
+						FrameTelemetry::CoreBusyBegin(2);
+						__OSSwitchToThreadFiber(nextThread, 2);
+						FrameTelemetry::CoreBusyEnd(2);
+					}
+					__OSUnlockScheduler();
+				}
+				const bool pausedNow = g_core2PauseReq.load(std::memory_order_acquire);
+				{
+					std::lock_guard lk(g_core2StateMtx);
+					g_core2Running.store(false, std::memory_order_release);
+				}
+				g_core2StateCv.notify_all();
+				if (!sSchedulerActive.load(std::memory_order_relaxed))
+					break;
+				if (!pausedNow && g_core2AudioRunQueueCount.isZero())
+					g_core2AudioRunQueueCount.waitUntilNonZero();
+				if (!sSchedulerActive.load(std::memory_order_relaxed))
+					break;
+			}
+			Fiber::Switch(*GetSchedulerFiber());
+			return;
+		}
 		while (true)
 		{
 			if (!g_coreRunQueueThreadCount[coreIndex].isZero()) // avoid hammering the lock on the main core if there is no runable thread
 			{
 				__OSLockScheduler();
-				OSThread_t* nextThread = __OSGetNextRunableThread(coreIndex);
+				OSThread_t* nextThread = __OSGetNextRunableThread(coreIndex, false);
 				if (nextThread)
 				{
 					cemu_assert_debug(nextThread->state == OSThread_t::THREAD_STATE::STATE_RUNNING);
-					FrameTelemetry::CoreBusyBegin(coreIndex);
+					const bool trackBusy = !(IsParallelCore2AudioActive() && coreIndex == 2);
+					if (trackBusy)
+						FrameTelemetry::CoreBusyBegin(coreIndex);
 					__OSSwitchToThreadFiber(nextThread, coreIndex);
-					FrameTelemetry::CoreBusyEnd(coreIndex);
+					if (trackBusy)
+						FrameTelemetry::CoreBusyEnd(coreIndex);
 				}
 				__OSUnlockScheduler();
 			}
@@ -1387,23 +1575,52 @@ namespace coreinit
 					Fiber::Switch(*GetSchedulerFiber()); // exit cleanly in singlecore mode when OSSchedulerEnd() runs
 				if (Rollback::HasPendingBoundary())
 				{
+					ScopedParallelCore2Pause pauseCore2;
 					Rollback::HandleBoundary(coreIndex);
 				}
 				if (Rollback::IsActive())
 				{
-					if (g_coreRunQueueThreadCount[0].isZero() &&
+					// Note: in parallel Core 2 audio mode, g_coreRunQueueThreadCount[2] counts only
+					// non-audio Core 2 threads that still run on the main scheduler thread in 0->1->2
+					// rotation (offloaded audio workers live in g_core2AudioRunQueueCount).
+					const bool parallelCore2 = IsParallelCore2AudioActive();
+					const bool mainIdle = g_coreRunQueueThreadCount[0].isZero() &&
 						g_coreRunQueueThreadCount[1].isZero() &&
-						g_coreRunQueueThreadCount[2].isZero())
+						g_coreRunQueueThreadCount[2].isZero();
+					bool backpressureWait = false;
+					if (mainIdle)
 					{
-						Rollback::AdvanceIdleToNextEvent(coreinit::Rollback_GetSoonestAlarmTick());
+						if (!parallelCore2)
+						{
+							Rollback::AdvanceIdleToNextEvent(coreinit::Rollback_GetSoonestAlarmTick());
+						}
+						else
+						{
+							const uint32 pendingAx = snd_core::isInitialized() ? snd_core::getPendingQueuedFrames() : 0u;
+							const bool audioWorkerActive = !g_core2AudioRunQueueCount.isZero() ||
+								g_core2Running.load(std::memory_order_acquire);
+							if (pendingAx >= 6u && audioWorkerActive && sSchedulerActive.load(std::memory_order_relaxed))
+							{
+								// Pure host-wall-clock backpressure while Core 2 drains queued AX frames:
+								// never mutate g_virtualCycles here (wall-clock-dependent advances shift
+								// deterministic VSync/alarm timing asymmetrically across rollback peers).
+								std::this_thread::sleep_for(std::chrono::microseconds(50));
+								backpressureWait = true;
+							}
+							else
+							{
+								Rollback::AdvanceIdleToNextEvent(coreinit::Rollback_GetSoonestAlarmTick());
+							}
+						}
 					}
-					Rollback::TickDeterministicEvents();
+					if (!backpressureWait)
+						Rollback::TickDeterministicEvents();
 				}
 				else
 				{
 					__OSCheckSystemEvents();
 				}
-				if(g_isMulticoreMode == false)
+				if (g_isMulticoreMode == false)
 					coreIndex = (coreIndex + 1) % 3;
 			}
 			else
@@ -1452,8 +1669,8 @@ namespace coreinit
 		bool isMainThread = g_isMulticoreMode == false || assignedCore == 1;
 
 		// find next thread to run
-		// for main thread we force switching to the idle loop since it calls __OSCheckSystemEvents()
-		if(isMainThread)
+		// for main thread (and parallel-Core-2 worker) we force switching to the idle loop
+		if (isMainThread || (g_parallelCore2 && assignedCore == 2))
 			Fiber::Switch(*g_idleLoopFiber[assignedCore]);
 		else if (OSThread_t* nextThread = __OSGetNextRunableThread(coreIndex))
 		{
@@ -1521,6 +1738,10 @@ namespace coreinit
 #if BOOST_OS_LINUX
 	#include <unistd.h>
 	#include <sys/prctl.h>
+	#include <sched.h>
+	#include <pthread.h>
+	#include <fstream>
+	#include <set>
 
 	std::vector<pid_t> g_schedulerThreadIds;
 	std::mutex g_schedulerThreadIdsLock;
@@ -1532,11 +1753,247 @@ namespace coreinit
 	}
 #endif
 
+	namespace
+	{
+		struct SharedL3PinTarget
+		{
+			bool active = false;
+#if BOOST_OS_LINUX
+			cpu_set_t mask{};
+#elif BOOST_OS_WINDOWS
+			GROUP_AFFINITY groupAffinity{};
+#endif
+		};
+
+		SharedL3PinTarget g_parallelCore2L3Pin;
+
+#if BOOST_OS_LINUX
+		uint64_t ParseSysfsSizeKiB(const std::string& s)
+		{
+			char* end = nullptr;
+			const unsigned long long val = std::strtoull(s.c_str(), &end, 10);
+			if (!end || end == s.c_str())
+				return 0;
+			if (*end == 'M' || *end == 'm')
+				return static_cast<uint64_t>(val) * 1024ULL;
+			if (*end == 'G' || *end == 'g')
+				return static_cast<uint64_t>(val) * 1024ULL * 1024ULL;
+			return static_cast<uint64_t>(val);
+		}
+
+		bool ParseCpuListToMask(const std::string& list, const cpu_set_t& allowed, cpu_set_t& outMask, int& outCount)
+		{
+			CPU_ZERO(&outMask);
+			outCount = 0;
+			const char* p = list.c_str();
+			while (*p)
+			{
+				while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n' || *p == '\r')
+					++p;
+				if (!*p)
+					break;
+				char* end = nullptr;
+				const long a = std::strtol(p, &end, 10);
+				if (end == p)
+					break;
+				long b = a;
+				p = end;
+				if (*p == '-')
+				{
+					++p;
+					b = std::strtol(p, &end, 10);
+					if (end == p)
+						break;
+					p = end;
+				}
+				for (long cpu = a; cpu <= b; ++cpu)
+				{
+					if (cpu >= 0 && cpu < CPU_SETSIZE && CPU_ISSET(static_cast<int>(cpu), &allowed))
+					{
+						if (!CPU_ISSET(static_cast<int>(cpu), &outMask))
+						{
+							CPU_SET(static_cast<int>(cpu), &outMask);
+							++outCount;
+						}
+					}
+				}
+			}
+			return outCount > 0;
+		}
+#endif
+
+		void InitParallelCore2L3Pin()
+		{
+			g_parallelCore2L3Pin = {};
+			if (const char* env = std::getenv("CEMU_PARALLEL_CORE2_PIN"); env && env[0] == '0')
+				return;
+
+#if BOOST_OS_LINUX
+			cpu_set_t allowed{};
+			CPU_ZERO(&allowed);
+			if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0)
+				return;
+
+			struct Domain
+			{
+				cpu_set_t mask{};
+				int cpuCount = 0;
+				uint64_t l3KiB = 0;
+				int firstCpu = CPU_SETSIZE;
+			};
+			std::vector<Domain> domains;
+			std::set<std::string> seenLists;
+
+			for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+			{
+				if (!CPU_ISSET(cpu, &allowed))
+					continue;
+				for (int idx = 0; idx < 8; ++idx)
+				{
+					const std::string base = fmt::format("/sys/devices/system/cpu/cpu{}/cache/index{}", cpu, idx);
+					std::ifstream fLevel(base + "/level");
+					if (!fLevel)
+						break;
+					int level = 0;
+					fLevel >> level;
+					if (level != 3)
+						continue;
+					std::ifstream fList(base + "/shared_cpu_list");
+					std::string listStr;
+					if (!fList || !std::getline(fList, listStr) || listStr.empty())
+						break;
+					if (!seenLists.insert(listStr).second)
+						break;
+					cpu_set_t dmask{};
+					int cnt = 0;
+					if (!ParseCpuListToMask(listStr, allowed, dmask, cnt) || cnt < 2)
+						break;
+					uint64_t sizeKiB = 0;
+					if (std::ifstream fSize(base + "/size"); fSize)
+					{
+						std::string szStr;
+						if (std::getline(fSize, szStr))
+							sizeKiB = ParseSysfsSizeKiB(szStr);
+					}
+					int firstCpu = CPU_SETSIZE;
+					for (int c = 0; c < CPU_SETSIZE; ++c)
+					{
+						if (CPU_ISSET(c, &dmask))
+						{
+							firstCpu = c;
+							break;
+						}
+					}
+					domains.push_back({dmask, cnt, sizeKiB, firstCpu});
+					break;
+				}
+			}
+
+			if (domains.size() < 2)
+				return;
+
+			// Pick the L3 domain with the largest cache (prefers 3D V-Cache CCD on dual-CCD X3D),
+			// breaking ties by most allowed CPUs, then lowest CPU index.
+			const Domain* best = &domains[0];
+			for (size_t i = 1; i < domains.size(); ++i)
+			{
+				const Domain& d = domains[i];
+				if (d.l3KiB > best->l3KiB ||
+				    (d.l3KiB == best->l3KiB && d.cpuCount > best->cpuCount) ||
+				    (d.l3KiB == best->l3KiB && d.cpuCount == best->cpuCount && d.firstCpu < best->firstCpu))
+				{
+					best = &d;
+				}
+			}
+
+			g_parallelCore2L3Pin.active = true;
+			g_parallelCore2L3Pin.mask = best->mask;
+			cemuLog_log(LogType::Force,
+				"[Core2Parallel] Pinning OSSched[core=0] and OSSched[core=2] to shared L3 domain ({} CPUs, L3={} KiB, domains={})",
+				best->cpuCount, best->l3KiB, domains.size());
+#elif BOOST_OS_WINDOWS
+			DWORD len = 0;
+			GetLogicalProcessorInformationEx(RelationCache, nullptr, &len);
+			if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || len == 0)
+				return;
+			std::vector<uint8_t> buf(len);
+			if (!GetLogicalProcessorInformationEx(RelationCache,
+			                                      reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
+			                                      &len))
+				return;
+
+			DWORD_PTR procMask = 0, sysMask = 0;
+			const bool hasProcMask = GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask) != 0;
+
+			struct Domain
+			{
+				GROUP_AFFINITY ga{};
+				int cpuCount = 0;
+				uint32_t l3Bytes = 0;
+			};
+			std::vector<Domain> domains;
+
+			size_t offset = 0;
+			while (offset < len)
+			{
+				const auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + offset);
+				if (info->Size == 0)
+					break;
+				if (info->Relationship == RelationCache && info->Cache.Level == 3)
+				{
+					GROUP_AFFINITY ga = info->Cache.GroupMask;
+					if (hasProcMask && ga.Group == 0)
+						ga.Mask &= static_cast<KAFFINITY>(procMask);
+					int cnt = 0;
+					for (KAFFINITY m = ga.Mask; m; m &= (m - 1))
+						++cnt;
+					if (cnt >= 2)
+						domains.push_back({ga, cnt, info->Cache.CacheSize});
+				}
+				offset += info->Size;
+			}
+
+			if (domains.size() < 2)
+				return;
+
+			const Domain* best = &domains[0];
+			for (size_t i = 1; i < domains.size(); ++i)
+			{
+				const Domain& d = domains[i];
+				if (d.l3Bytes > best->l3Bytes ||
+				    (d.l3Bytes == best->l3Bytes && d.cpuCount > best->cpuCount))
+				{
+					best = &d;
+				}
+			}
+
+			g_parallelCore2L3Pin.active = true;
+			g_parallelCore2L3Pin.groupAffinity = best->ga;
+			cemuLog_log(LogType::Force,
+				"[Core2Parallel] Pinning OSSched[core=0] and OSSched[core=2] to shared L3 domain ({} CPUs, L3={} KiB, domains={})",
+				best->cpuCount, best->l3Bytes >> 10, domains.size());
+#endif
+		}
+
+		void ApplyParallelCore2L3PinToCurrentThread()
+		{
+			if (!g_parallelCore2L3Pin.active)
+				return;
+#if BOOST_OS_LINUX
+			pthread_setaffinity_np(pthread_self(), sizeof(g_parallelCore2L3Pin.mask), &g_parallelCore2L3Pin.mask);
+#elif BOOST_OS_WINDOWS
+			SetThreadGroupAffinity(GetCurrentThread(), &g_parallelCore2L3Pin.groupAffinity, nullptr);
+#endif
+		}
+	}
+
 	void OSSchedulerCoreEmulationThread(void* _assignedCoreIndex)
 	{
 		SetThreadName(fmt::format("OSSched[core={}]", (uintptr_t)_assignedCoreIndex).c_str());
 		const uint32 assignedCore = static_cast<uint32>(reinterpret_cast<uintptr_t>(_assignedCoreIndex));
 		SetAssignedCoreIndex(assignedCore);
+		if (g_parallelCore2)
+			ApplyParallelCore2L3PinToCurrentThread();
 
 		ConfigureHostFloatingPointEnvironment();
 
@@ -1586,7 +2043,26 @@ namespace coreinit
 		}
 		cemu_assert_debug(numCPUEmulationThreads == 1 || numCPUEmulationThreads == 3);
 		g_isMulticoreMode = numCPUEmulationThreads > 1;
+		const char* pc2Env = std::getenv("CEMU_PARALLEL_CORE2");
+		const bool pc2Explicit = (pc2Env && pc2Env[0]);
 		if (numCPUEmulationThreads == 1)
+		{
+			g_parallelCore2 = pc2Explicit ? (pc2Env[0] != '0') : RollbackGameOpt::ShouldAutoEnableParallelCore2();
+		}
+		else
+		{
+			g_parallelCore2 = false;
+		}
+		if (g_parallelCore2)
+		{
+			SetSingleThreadSchedulerBypass(false);
+			InitParallelCore2L3Pin();
+			cemuLog_log(LogType::Force, "[Core2Parallel] Running Core 2 audio threads on dedicated scheduler thread during rollback sessions (all other threads on main thread; source={})",
+				pc2Explicit ? "CEMU_PARALLEL_CORE2=1" : "auto:CEMU_PARALLEL_CORE2_AUTO");
+			sSchedulerThreads.emplace_back(OSSchedulerCoreEmulationThread, (void*)0);
+			sSchedulerThreads.emplace_back(OSSchedulerCoreEmulationThread, (void*)2);
+		}
+		else if (numCPUEmulationThreads == 1)
 			sSchedulerThreads.emplace_back(OSSchedulerCoreEmulationThread, (void*)0);
 		else if (numCPUEmulationThreads == 3)
 		{
@@ -1604,6 +2080,13 @@ namespace coreinit
 	{
 		std::unique_lock _lock(sSchedulerStateMtx);
 		sSchedulerActive.store(false);
+		{
+			std::lock_guard lk(g_core2StateMtx);
+			g_core2PauseDepth = 0;
+			g_core2PauseReq.store(false, std::memory_order_release);
+		}
+		g_core2StateCv.notify_all();
+		g_core2AudioRunQueueCount.increment();
 		for (size_t i = 0; i < Espresso::CORE_COUNT; i++)
 			g_coreRunQueueThreadCount[i].increment(); // make sure to wake up cores if they are paused and waiting for runnable threads
 		// wait for threads to stop execution
@@ -1826,8 +2309,12 @@ namespace coreinit
 			g_coreRunQueueThreadCount[i].reset();
 			OSInitThreadQueue(g_coreRunQueue.GetPtr() + i);
 		}
+		g_core2AudioRunQueueCount.reset();
+		s_queuedOnAudioWorker.clear();
+		s_lehmer_lcg_audio = 0;
 		for (sint32 i = 0; i < Espresso::CORE_COUNT; i++)
 			__currentCoreThread[i] = nullptr;
+		__currentCore2AudioThread = nullptr;
 		__OSInitDefaultThreads();
 		__OSInitTerminatorThreads();
 	}
@@ -1922,8 +2409,10 @@ namespace coreinit
 
 		for (int i = 0; i < PPC_CORE_COUNT; ++i)
 			snap.lehmerLcg[i] = s_lehmer_lcg[i];
+		snap.lehmerLcgAudio = s_lehmer_lcg_audio;
 		for (int i = 0; i < Espresso::CORE_COUNT; ++i)
 			snap.currentCoreThread[i] = __currentCoreThread[i];
+		snap.currentCore2AudioThread = __currentCore2AudioThread;
 
 		const size_t poyoStateSize = PoyoBridge::IsEnabled() ? PoyoBridge::GetThreadStateByteSize() : 0u;
 		snap.entries.reserve(s_activeThreads.size());
@@ -2010,6 +2499,11 @@ namespace coreinit
 			s_lehmer_lcg[i] = snap.lehmerLcg[i];
 		for (int i = 0; i < Espresso::CORE_COUNT; ++i)
 			__currentCoreThread[i] = snap.currentCoreThread[i];
+		if (excludedThreadVas.empty())
+		{
+			s_lehmer_lcg_audio = snap.lehmerLcgAudio;
+			__currentCore2AudioThread = snap.currentCore2AudioThread;
+		}
 
 		s_activeThreadListSRWLock.LockWrite();
 		s_activeThreads.clear();
@@ -2148,14 +2642,24 @@ namespace coreinit
 	void Rollback_RebuildCoreRunQueueCounts()
 	{
 		__OSLockScheduler();
-		// Rebuild g_coreRunQueueThreadCount[0..2] from the restored guest g_coreRunQueue[0..2] linked lists!
+		// Rebuild g_coreRunQueueThreadCount[0..2] (and g_core2AudioRunQueueCount) from the restored guest g_coreRunQueue[0..2] linked lists!
+		g_core2AudioRunQueueCount.reset();
+		s_queuedOnAudioWorker.clear();
 		for (sint32 c = 0; c < Espresso::CORE_COUNT; ++c)
 		{
 			g_coreRunQueueThreadCount[c].reset();
 			OSThread_t* itr = g_coreRunQueue.GetPtr()[c].head.GetPtr();
 			while (itr)
 			{
-				g_coreRunQueueThreadCount[c].increment();
+				if (c == 2 && IsOffloadedCore2AudioThread(itr))
+				{
+					s_queuedOnAudioWorker.push_back(itr);
+					g_core2AudioRunQueueCount.increment();
+				}
+				else
+				{
+					g_coreRunQueueThreadCount[c].increment();
+				}
 				itr = itr->linkRun[c].next.GetPtr();
 			}
 		}

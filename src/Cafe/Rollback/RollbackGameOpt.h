@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <string_view>
 
 namespace RollbackGameOpt
 {
@@ -232,6 +233,66 @@ namespace RollbackGameOpt
 
 	// Whether the active profile recommends skipping Core 2 AX/DSP work during resimulation.
 	bool ShouldSkipDspOnResim();
+
+	// Default auto-enable policy for parallel Core 2 audio scheduling. Kept false by default
+	// until determinism + mixed Core2-ON/OFF soak passes; opt-in via CEMU_PARALLEL_CORE2=1
+	// (or CEMU_PARALLEL_CORE2_AUTO=1 for profile-gated auto-enable).
+	inline constexpr bool kDefaultAutoEnableParallelCore2 = false;
+
+	struct ParallelCore2AutoEnableInputs
+	{
+		bool autoOptIn = kDefaultAutoEnableParallelCore2;
+		int optLevel = 0;
+		bool isMachineSession = false;
+		bool isReplayOrSpectate = false;
+		bool gpRollbackDisabled = false;
+		bool gpTestEnabled = false;
+		bool skipDspDisabled = false;
+		bool forceFullChecksum = false;
+		bool fuzzVerify = false;
+		unsigned int hardwareThreads = 0u;
+		uint64_t titleId = 0ULL;
+		uint32_t rpxHash = 0u;
+	};
+
+	inline constexpr bool EvaluateParallelCore2AutoEnable(const ParallelCore2AutoEnableInputs& in) noexcept
+	{
+		if (!in.autoOptIn)
+			return false;
+		if (in.optLevel <= 0)
+			return false;
+		if (in.isMachineSession || in.isReplayOrSpectate)
+			return false;
+		if (in.gpRollbackDisabled || in.gpTestEnabled || in.skipDspDisabled ||
+		    in.forceFullChecksum || in.fuzzVerify)
+			return false;
+		if (in.hardwareThreads < 4u)
+			return false;
+		if (in.titleId != kSmash4UsaTitleId)
+			return false;
+		return in.rpxHash == kSmash4UsaBaseRpxHash || in.rpxHash == kSmash4UsaV304RpxHash;
+	}
+
+	inline constexpr bool EvaluateParallelCore2AudioThread(
+		uint64_t titleId, uint32_t rpxHash, uint32_t entryPc, std::string_view threadName) noexcept
+	{
+		if (titleId != kSmash4UsaTitleId)
+			return false;
+		if (rpxHash == kSmash4UsaV304RpxHash && entryPc == 0x03699bdcu)
+			return true;
+		if (threadName == "nus::DeviceUpdateThread")
+			return true;
+		return false;
+	}
+
+	// Whether the active profile can safely auto-enable parallel Core 2 execution alongside
+	// Cores 0+1 (gated OFF by default until determinism + mixed-mode soak passes).
+	bool ShouldAutoEnableParallelCore2();
+
+	// Whether a Core-2-exclusive guest thread is a verified audio-only worker eligible to run
+	// on the parallel Core 2 host thread (keeps ResourceSystem, MultitaskEngine, render_parallel,
+	// etc. deterministic on the main scheduler thread).
+	bool IsParallelCore2AudioThread(uint32_t entryPc, const char* threadName);
 
 	// Guest PCs to skip with a zero-overhead Poyo leaf hook while Rollback::IsResimulating() is true.
 	std::span<const ResimSkipHookDesc> GetActiveResimSkipHooks();

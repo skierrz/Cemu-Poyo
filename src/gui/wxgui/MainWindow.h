@@ -185,6 +185,10 @@ private:
 	bool m_game_launched = false;
 	bool m_suppressNextEscKeyUp = false;
 
+#if BOOST_OS_WINDOWS
+	std::atomic<bool> m_deviceChangePending{ false };
+#endif
+
 	#ifdef ENABLE_DISCORD_RPC
 	std::unique_ptr<DiscordPresence> m_discord;
 	#endif
@@ -247,9 +251,6 @@ private:
 	wxMenuItem* m_asyncCompile{};
 
 	bool m_isClosing{ false };
-#if BOOST_OS_WINDOWS
-	std::atomic<bool> m_deviceChangePending{ false };
-#endif
 
 wxDECLARE_EVENT_TABLE();
 };

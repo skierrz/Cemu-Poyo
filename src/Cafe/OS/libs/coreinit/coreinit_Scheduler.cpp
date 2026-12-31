@@ -1,6 +1,7 @@
 #include "Cafe/OS/common/OSCommon.h"
 #include "coreinit_Scheduler.h"
 #include "coreinit_SchedulerLock.h"
+#include "coreinit_Thread.h"
 
 namespace coreinit
 {
@@ -42,7 +43,7 @@ namespace coreinit
 	void SetSingleThreadSchedulerBypass(bool enabled)
 	{
 		cemu_assert_debug(GetSchedulerLockCount() == 0);
-		g_singleThreadSchedulerBypass = enabled;
+		g_singleThreadSchedulerBypass = enabled && !__CemuIsParallelCore2();
 	}
 
 	TLS_WORKAROUND_NOINLINE void SetCurrentThreadIsSingleCoreSched(bool isSched)
@@ -56,7 +57,7 @@ namespace coreinit
 	void SetSingleThreadSchedulerBypass(bool enabled)
 	{
 		cemu_assert_debug(s_schedulerLockCount == 0);
-		g_singleThreadSchedulerBypass = enabled;
+		g_singleThreadSchedulerBypass = enabled && !__CemuIsParallelCore2();
 	}
 
 	void SetCurrentThreadIsSingleCoreSched(bool isSched)

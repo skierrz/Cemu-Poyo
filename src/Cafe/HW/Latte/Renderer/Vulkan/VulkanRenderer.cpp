@@ -1540,7 +1540,6 @@ VulkanRenderer::~VulkanRenderer()
 		vkDestroyDescriptorSetLayout(m_logicalDevice, m_swapchainDescriptorSetLayout, nullptr);
 		m_swapchainDescriptorSetLayout = VK_NULL_HANDLE;
 	}
-
 	// Drain deferred ImGui texture deletes before tearing down ImGui device objects / descriptor pool.
 	ProcessDeferredImguiTextureDeletes(/*forceDrainAfterIdle=*/true);
 
@@ -3242,7 +3241,7 @@ void VulkanRenderer::DecoupledPresentThreadLoop()
 			const uint64 nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
 				std::chrono::steady_clock::now().time_since_epoch()).count();
 			uint64 prevNs = s_lastAcquireErrLogNs.load(std::memory_order_relaxed);
-			if (nowNs - prevNs >= 2'000'000'000ULL &&
+			if ((prevNs == 0 || (nowNs >= prevNs && nowNs - prevNs >= 2'000'000'000ULL)) &&
 				s_lastAcquireErrLogNs.compare_exchange_strong(prevNs, nowNs, std::memory_order_relaxed))
 			{
 				cemuLog_log(LogType::Force, "[Vulkan] DecoupledPresent AcquireImage failed ({}); marking swapchain for recreate", ex.what());
