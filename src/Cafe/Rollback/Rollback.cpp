@@ -7,6 +7,7 @@
 #include "Cafe/Rollback/RollbackNet.h"
 #include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/Online/ForGlory/HighResPacingTimer.h"
+#include "Cafe/Online/ForGlory/SubframeSelfTestInjector.h"
 #include "Cafe/Online/Smash4/Smash4AudioRollbackCore.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
@@ -1418,6 +1419,21 @@ namespace Rollback
 
 		bool SampleLiveNonGcMappedPad(OnlinePlugin::LocalPadSource activeSrc, PadInput& out)
 		{
+			if (auto& sfRt = GetSubframeSelfTestRuntime();
+			    sfRt.armed.load(std::memory_order_acquire) &&
+			    sfRt.activeMode.load(std::memory_order_acquire) == static_cast<uint8_t>(SubframeSelfTestMode::Mapped1000Hz)) [[unlikely]]
+			{
+				VirtualMappedSubframeState mp{};
+				if (sfRt.core.TryReadLatestMapped(mp))
+				{
+					out.buttons = mp.vpadButtons;
+					out.lx = mp.lx;
+					out.ly = mp.ly;
+					out.rx = mp.rx;
+					out.ry = mp.ry;
+					return true;
+				}
+			}
 			auto sampleVpad = [&](bool requireConnected) -> bool {
 				auto& im = InputManager::instance();
 				for (size_t ch = 0u; ch < InputManager::kMaxVPADControllers; ++ch)
@@ -2690,6 +2706,8 @@ namespace Rollback
 		PadInput pad{};
 		if (!g_net.TryGetMappedPadAt(due, pad) || !pad.hasRawGC)
 			return false;
+		if (auto& sfRt = GetSubframeSelfTestRuntime(); sfRt.armed.load(std::memory_order_acquire)) [[unlikely]]
+			sfRt.core.NoteMappedHistoryHit();
 		outPad = pad.rawGC;
 		if (rawMappedVpadOut)
 			*rawMappedVpadOut = pad.rawMappedVpadButtons;
@@ -4741,6 +4759,11 @@ namespace Rollback
 				PadInput localIn{};
 				if (!g_net.TakeDeferredLocalInput(nextLocalIdx, localIn))
 					localIn = SampleLocalNetInput(nextLocalIdx, 0.0, /*useScheduledDue=*/true);
+				if (auto& sfRt = GetSubframeSelfTestRuntime();
+				    sfRt.armed.load(std::memory_order_acquire) && localIn.hasRawGC) [[unlikely]]
+				{
+					sfRt.core.ObserveCommittedLocalInput(GetCurrentFrameDueNs(), localIn.rawGC);
+				}
 				stepped = g_net.StepSession(localIn, saveFrameSlot, onLoad, g_netOps);
 			}
 			if (stepped)

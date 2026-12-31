@@ -80,6 +80,11 @@ public:
 
 	std::atomic<float> m_mouse_wheel;
 
+	// Opt-in lock-free 1000 Hz poll hook driven from InputManager::update_thread()'s InputPollPacer
+	// (strictly nullptr / zero-cost outside opt-in subframe self-tests).
+	using SelfTestPollHook = bool (*)(uint64_t steadyNowUs) noexcept;
+	static void SetSelfTestPollHook(SelfTestPollHook hook) noexcept;
+
 private:
 	bool load_internal(size_t player_index, std::string_view filename);
 	void sync_sdl_configured_guids_locked() const;

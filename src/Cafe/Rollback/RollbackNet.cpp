@@ -1,7 +1,11 @@
 #include "Cafe/Rollback/RollbackNet.h"
+#include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
+#include "Cafe/Rollback/RollbackHarness.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "Cafe/Online/OnlinePlugin.h"
+#include "Cafe/Online/ForGlory/SubframeSelfTestInjector.h"
+#include "Cafe/Online/Smash4/Smash4Online.h"
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
 #include "Cafe/CafeSystem.h"
 #include "Cafe/OS/libs/gx2/GX2_Event.h"
@@ -40,6 +44,71 @@ namespace Rollback
 		{
 			return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
 				std::chrono::steady_clock::now().time_since_epoch()).count();
+		}
+
+		bool SubframeMappedPollHook(uint64_t /*steadyNowUs*/) noexcept
+		{
+			auto& rt = GetSubframeSelfTestRuntime();
+			if (!rt.armed.load(std::memory_order_acquire) ||
+			    rt.activeMode.load(std::memory_order_acquire) != static_cast<uint8_t>(SubframeSelfTestMode::Mapped1000Hz))
+				return false;
+			const bool sessionActive = Rollback::IsNetConnected() &&
+			                           Rollback::IsSessionRunning() &&
+			                           !RollbackHarness::IsVirtualControllerActive();
+			if (!sessionActive)
+				return false;
+			const auto step = rt.core.Step1000Hz(
+				GameCube::Clock::now(),
+				Rollback::GetCurrentFrameDueNs(),
+				/*sessionActive=*/true);
+			return step.active;
+		}
+
+		void StopSubframeSelfTestFeeder() noexcept
+		{
+			auto& rt = GetSubframeSelfTestRuntime();
+			rt.gcFeeder.Stop();
+			InputManager::SetSelfTestPollHook(nullptr);
+			rt.armed.store(false, std::memory_order_release);
+			rt.activeMode.store(0u, std::memory_order_release);
+		}
+
+		void MaybeStartSubframeSelfTestFeeder(int localSlot, uint32_t fallbackGcPort) noexcept
+		{
+			StopSubframeSelfTestFeeder();
+			const auto stPad = Smash4Online::GetCachedSelfTestPadConfig();
+			const auto sfCfg = GetCachedSubframeSelfTestConfig(static_cast<uint8_t>(stPad.mode));
+			if (!sfCfg.Enabled())
+				return;
+			auto& rt = GetSubframeSelfTestRuntime();
+			rt.core.Reset(sfCfg);
+			rt.localPlayerSlot.store(static_cast<uint32_t>(std::max(0, localSlot)), std::memory_order_release);
+			rt.activeMode.store(static_cast<uint8_t>(sfCfg.mode), std::memory_order_release);
+			rt.armed.store(true, std::memory_order_release);
+
+			if (sfCfg.mode == SubframeSelfTestMode::Gc1000Hz)
+			{
+				const uint32_t gcChan = (stPad.mode == Smash4Online::SelfTestPadMode::GcPort)
+					? (stPad.gcPort & 7u)
+					: (fallbackGcPort & 7u);
+				(void)rt.gcFeeder.Start(
+					&rt.core,
+					gcChan,
+					sfCfg.periodUs,
+					[]() noexcept -> int64_t { return Rollback::GetCurrentFrameDueNs(); },
+					[]() noexcept -> bool {
+						return Rollback::IsNetConnected() &&
+						       Rollback::IsSessionRunning() &&
+						       !RollbackHarness::IsVirtualControllerActive();
+					},
+					[](uint32_t adapterIdx, uint32_t port, const GameCube::PadStatus& pad, GameCube::Clock::time_point at) {
+						nsyshid::GameCubeAdapterDevice::OnHardwareGCReport(adapterIdx, port, pad, at);
+					});
+			}
+			else if (sfCfg.mode == SubframeSelfTestMode::Mapped1000Hz)
+			{
+				InputManager::SetSelfTestPollHook(&SubframeMappedPollHook);
+			}
 		}
 
 		// BrawlOnline.net InputSuggest wire header ('S', version 1, s32 frame, u32 seq)
@@ -1379,6 +1448,7 @@ namespace Rollback
 
 	void RollbackNet::StopSession(bool preserveTransport)
 	{
+		StopSubframeSelfTestFeeder();
 		m_mappedSampler.Stop();
 		if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
 		{
@@ -1849,6 +1919,7 @@ namespace Rollback
 
 	bool RollbackNet::StartSession(uint64_t localRamHash, uint64_t localThrHash, uint64_t timeoutMs)
 	{
+		StopSubframeSelfTestFeeder();
 		m_mappedSampler.Stop();
 		nsyshid::GameCubeAdapterDevice::FlushSubframeRings();
 		nsyshid::GameCubeAdapterDevice::ResetPadMonotonicHistory();
@@ -1863,6 +1934,7 @@ namespace Rollback
 					nsyshid::GameCubeAdapterDevice::InstallHardwareReportHook();
 					nsyshid::GameCubeAdapterDevice::SetNetReportHook(&RollbackNet::OnHardwareGCReport);
 				}
+				MaybeStartSubframeSelfTestFeeder(tr->LocalPlayer(), tr->GcLocalPort());
 				if (m_mappedSamplerFn)
 				{
 					m_mappedSampler.Start(

@@ -1,5 +1,6 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
 #include "Cafe/Online/ForGlory/CoreBackendNatTraversal.h"
+#include "Cafe/Online/ForGlory/SubframeSelfTestInjector.h"
 
 #include <algorithm>
 #include <chrono>
@@ -2461,6 +2462,29 @@ namespace ForGloryOnline::CoreBackend
 			EmitLog(buf);
 			const auto perfSnap = m_adapter.PerfSnapshot();
 			EmitLog(Rollback::FormatRollbackPerfLine(m_cfg.localSlot, perfSnap));
+
+			Rollback::InputSuggestSummarySnapshot isSnap{};
+			isSnap.ruleMode = Rollback::EarlySuggestRuleModeName(m_adapter.ActiveEarlyRuleMode());
+			isSnap.earlyInputsSent = st.suggestionsSent;
+			isSnap.asyncEarlyInputsSent = m_adapter.AsyncEarlyInputsSent();
+			isSnap.earlyPiggybackTx = sess.early_piggyback_packets_tx;
+			isSnap.earlyPiggybackRx = sess.early_piggyback_packets_rx;
+			isSnap.earlyPiggybackConfirmed = sess.early_piggyback_frames_confirmed;
+			for (int i = 0; i < m_cfg.numPlayers && i < wiiunet::kMaxPlayers; ++i)
+			{
+				if (i == m_cfg.localSlot)
+					continue;
+				isSnap.earlyInputHits += sess.peers[static_cast<size_t>(i)].early_predictions_used;
+				isSnap.earlyWorseCount += sess.peers[static_cast<size_t>(i)].early_worse_count;
+			}
+			EmitLog(Rollback::FormatInputSuggestSummaryLine(m_cfg.localSlot, isSnap));
+
+			auto& sfRt = Rollback::GetSubframeSelfTestRuntime();
+			if (sfRt.armed.load(std::memory_order_acquire))
+			{
+				const auto sfSnap = sfRt.core.FinalizeAndSnapshot();
+				EmitLog(Rollback::FormatSubframeAuditLine(m_cfg.localSlot, sfSnap));
+			}
 		}
 
 		void WiiuNetCoreTransport::RequestStop() noexcept

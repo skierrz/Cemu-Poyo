@@ -10,6 +10,7 @@
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "Cafe/Rollback/SubframeInputHistory.h"
 #include "Cafe/Online/OnlinePlugin.h"
+#include "Cafe/Online/ForGlory/SubframeSelfTestInjector.h"
 #include "Cafe/Online/Smash4/Smash4Online.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
@@ -376,7 +377,8 @@ namespace nsyshid
 		void ProjectVirtualMappedPadToGc(RollbackHarness::VirtualDeviceKind kind,
 		                                 const Rollback::PadInput& in,
 		                                 GameCube::PadStatus& outPad,
-		                                 uint32_t* rawMappedVpadOut = nullptr) noexcept
+		                                 uint32_t* rawMappedVpadOut = nullptr,
+		                                 bool updateGlobalHold = true) noexcept
 		{
 			if (rawMappedVpadOut)
 				*rawMappedVpadOut = 0u;
@@ -430,7 +432,8 @@ namespace nsyshid
 				return;
 			}
 
-			Rollback::SetLastLocalMappedVpadHold(v);
+			if (updateGlobalHold)
+				Rollback::SetLastLocalMappedVpadHold(v);
 			if (rawMappedVpadOut)
 				*rawMappedVpadOut = v;
 			uint16_t btns = 0u;
@@ -508,6 +511,32 @@ namespace nsyshid
 		{
 			if (rawMappedVpadOut)
 				*rawMappedVpadOut = 0u;
+			// Opt-in 1000 Hz virtual mapped (KPAD/VPAD) self-test feed driven by InputManager::update_thread().
+			// Strictly inert unless FORGLORY_SELFTEST_SUBFRAME_SCRIPT is explicitly armed in Mapped1000Hz mode.
+			{
+				auto& sfRt = Rollback::GetSubframeSelfTestRuntime();
+				if (sfRt.armed.load(std::memory_order_acquire) &&
+				    sfRt.activeMode.load(std::memory_order_acquire) == static_cast<uint8_t>(Rollback::SubframeSelfTestMode::Mapped1000Hz)) [[unlikely]]
+				{
+					Rollback::VirtualMappedSubframeState mp{};
+					if (sfRt.core.TryReadLatestMapped(mp))
+					{
+						Rollback::PadInput vpad{};
+						vpad.buttons = mp.vpadButtons;
+						vpad.lx = mp.lx;
+						vpad.ly = mp.ly;
+						vpad.rx = mp.rx;
+						vpad.ry = mp.ry;
+						ProjectVirtualMappedPadToGc(
+							RollbackHarness::VirtualDeviceKind::MappedPro,
+							vpad,
+							outPad,
+							rawMappedVpadOut,
+							updateGlobalHold);
+						return true;
+					}
+				}
+			}
 			auto& im = InputManager::instance();
 			const bool preferGlobal = (port == 0u) ||
 			                          Rollback::IsNetConnected() ||
@@ -948,7 +977,11 @@ namespace nsyshid
 		const bool virtualRawPort = validPort &&
 		                            RollbackHarness::IsVirtualControllerActive() &&
 		                            RollbackHarness::GetVirtualControllerHub().HasRawWup028Slot(static_cast<int>(chan));
-		if (IsPhysicalGcUsbDisabledByEnv() && !virtualRawPort)
+		const auto stPad = Smash4Online::GetCachedSelfTestPadConfig();
+		const bool selfTestGcPort = validPort &&
+		                            stPad.mode == Smash4Online::SelfTestPadMode::GcPort &&
+		                            chan == stPad.gcPort;
+		if (IsPhysicalGcUsbDisabledByEnv() && !virtualRawPort && !selfTestGcPort)
 			return;
 		const NetReportHook netHook = g_netReportHook.load(std::memory_order_acquire);
 		const bool pushRing = (validPort && IsLiveSubframeRingAllowed());
@@ -968,7 +1001,7 @@ namespace nsyshid
 			{
 				(void)RollbackHarness::GetVirtualControllerHub().TryGetRawWup028Origin(static_cast<int>(chan), orig);
 			}
-			else
+			else if (!selfTestGcPort)
 			{
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
 				if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
@@ -1058,30 +1091,6 @@ namespace nsyshid
 				}
 			}
 
-			// Opt-in Virtual GameCube HPAD E2E self-test mode (FORGLORY_SELFTEST_PAD=gc_port1..gc_port8|mapped_kpad).
-			// Strictly inert (SelfTestPadMode::Off) during normal gameplay.
-			const auto stPad = Smash4Online::GetCachedSelfTestPadConfig();
-			if (stPad.mode == Smash4Online::SelfTestPadMode::GcPort) [[unlikely]]
-			{
-				if (chan != stPad.gcPort)
-					return false;
-				GameCube::PadStatus virt = GameCube::PadStatus::Neutral();
-				if (!SampleFromMappedController(0u, virt))
-					virt = GameCube::PadStatus::Neutral();
-				virt.type = GameCube::ControllerType::Wired;
-				virt.rumblePower = true;
-				virt.bootZeroInvalid = false;
-				GameCubeAdapterDevice::NormalizeLocalPhysicalPad(virt, GameCube::PadStatus::Neutral());
-				if (chan == 0u)
-					Rollback::SetLastLocalMappedVpadHold(0u);
-				outPad = virt;
-				return true;
-			}
-			if (stPad.mode == Smash4Online::SelfTestPadMode::MappedKpad) [[unlikely]]
-			{
-				return allowMappedFallback ? SampleFromMappedController(chan, outPad, rawMappedVpadOut, /*updateGlobalHold=*/true) : false;
-			}
-
 			const auto now = useScheduledDue ? GameCube::Clock::now() : GameCube::Clock::time_point{};
 			const bool wantHistory = useScheduledDue &&
 				Rollback::PadMonotonicTracker<GameCube::PadStatus, GameCubeAdapterDevice::kTotalGcPorts>::ShouldQueryHistoricalAt(due, now);
@@ -1119,6 +1128,57 @@ namespace nsyshid
 				}
 				return false;
 			};
+
+			// Opt-in Virtual GameCube HPAD E2E self-test mode (FORGLORY_SELFTEST_PAD=gc_port1..gc_port8|mapped_kpad).
+			// Strictly inert (SelfTestPadMode::Off) during normal gameplay.
+			const auto stPad = Smash4Online::GetCachedSelfTestPadConfig();
+			if (stPad.mode == Smash4Online::SelfTestPadMode::GcPort) [[unlikely]]
+			{
+				if (chan != stPad.gcPort)
+					return false;
+				auto& sfRt = Rollback::GetSubframeSelfTestRuntime();
+				if (sfRt.armed.load(std::memory_order_acquire) &&
+				    sfRt.activeMode.load(std::memory_order_acquire) == static_cast<uint8_t>(Rollback::SubframeSelfTestMode::Gc1000Hz))
+				{
+					GameCube::PadStatus raw = GameCube::PadStatus::Neutral();
+					GameCube::Clock::time_point dataAt = now;
+					bool gotHistory = false;
+					if (wantHistory && sfRt.core.TrySampleGcAt(due, raw))
+					{
+						dataAt = due;
+						gotHistory = true;
+					}
+					if (!gotHistory)
+					{
+						if (!sfRt.core.TrySampleGcLatest(raw))
+							raw = GameCube::PadStatus::Neutral();
+					}
+					raw.type = GameCube::ControllerType::Wired;
+					raw.rumblePower = true;
+					raw.bootZeroInvalid = false;
+					GameCubeAdapterDevice::NormalizeLocalPhysicalPad(raw, GameCube::PadStatus::Neutral());
+					applyMonotonicIfScheduled(raw, nullptr, dataAt);
+					if (chan == 0u)
+						Rollback::SetLastLocalMappedVpadHold(0u);
+					outPad = raw;
+					return true;
+				}
+				GameCube::PadStatus virt = GameCube::PadStatus::Neutral();
+				if (!SampleFromMappedController(0u, virt))
+					virt = GameCube::PadStatus::Neutral();
+				virt.type = GameCube::ControllerType::Wired;
+				virt.rumblePower = true;
+				virt.bootZeroInvalid = false;
+				GameCubeAdapterDevice::NormalizeLocalPhysicalPad(virt, GameCube::PadStatus::Neutral());
+				if (chan == 0u)
+					Rollback::SetLastLocalMappedVpadHold(0u);
+				outPad = virt;
+				return true;
+			}
+			if (stPad.mode == Smash4Online::SelfTestPadMode::MappedKpad) [[unlikely]]
+			{
+				return allowMappedFallback ? sampleMappedScheduled(outPad) : false;
+			}
 
 			// When an online/gameplay-rollback player is actively using VPAD or KPAD (Pro/Classic/
 			// Wiimote/Keyboard), sample their mapped controller BEFORE checking physical WUP-028 so an

@@ -1,10 +1,12 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #include "Cafe/Online/ForGlory/HighResPacingTimer.h"
+#include "Cafe/Online/ForGlory/SubframeSelfTestInjector.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "Cafe/Rollback/SubframeInputHistory.h"
 #include "input/InputPollPacer.h"
+#include "wiiunet/smash4/hpad_policy.h"
 
 #include <algorithm>
 #include <array>
@@ -978,6 +980,7 @@ namespace
 		const std::string line = Rollback::FormatRollbackPerfLine(0, snap);
 		W1_CHECK(line.find("[RollbackPerf] P0 frameWallMs(") == 0u);
 		W1_CHECK(line.find("resimMs(") != std::string::npos);
+		W1_CHECK(line.find("prepaidBursts=") != std::string::npos);
 		W1_CHECK(line.find("prepaidOverruns=5") != std::string::npos);
 		W1_CHECK(line.find("holdRxDefers=12") != std::string::npos);
 		W1_CHECK(line.find("discreteCatchups=2") != std::string::npos);
@@ -2028,6 +2031,271 @@ namespace
 
 		std::printf("[OK] TestW3_1_LiveDelayAndPiggybackHoldRxParity\n");
 	}
+
+	// =========================================================================
+	// Subframe GC (nn_hpad / OnHardwareGCReport + TimedHistory) & Mapped
+	// (InputPollPacer + MappedHistory) 1000 Hz Self-Test Injector + Auditor
+	// =========================================================================
+	void TestSubframeGcAndMappedSelfTestInjectorAndTapAuditor()
+	{
+		static_assert(Rollback::kSubframeTriggerShieldLine == wiiunet::smash4::kTriggerLine,
+			"Trigger shield threshold must match retail Smash 4 hpad_policy");
+		static_assert(Rollback::kSubframeTriggerMax == wiiunet::smash4::kTriggerMax,
+			"Trigger max must match retail nn_hpad HPAD_TRIGGER_MAX");
+
+		// 1. Env parsing: strictly inert when unset / off / invalid; deterministic mode & modifier resolution.
+		W1_CHECK(!Rollback::ParseSubframeSelfTestEnv(nullptr, 1u).Enabled());
+		W1_CHECK(!Rollback::ParseSubframeSelfTestEnv("", 1u).Enabled());
+		W1_CHECK(!Rollback::ParseSubframeSelfTestEnv("0", 1u).Enabled());
+		W1_CHECK(!Rollback::ParseSubframeSelfTestEnv("off", 2u).Enabled());
+		W1_CHECK(!Rollback::ParseSubframeSelfTestEnv("bogus_mode", 1u).Enabled());
+		W1_CHECK(!Rollback::ParseSubframeSelfTestEnv("auto", 0u).Enabled());
+
+		{
+			const auto cGc = Rollback::ParseSubframeSelfTestEnv("gc_subframe,seed=3,period_us=1000", 0u);
+			W1_CHECK(cGc.mode == Rollback::SubframeSelfTestMode::Gc1000Hz);
+			W1_CHECK(cGc.seed == 3u);
+			W1_CHECK(cGc.periodUs == 1000u);
+
+			const auto cMp = Rollback::ParseSubframeSelfTestEnv("mapped_subframe;seed=7", 0u);
+			W1_CHECK(cMp.mode == Rollback::SubframeSelfTestMode::Mapped1000Hz);
+			W1_CHECK(cMp.seed == 7u);
+
+			const auto cAutoGc = Rollback::ParseSubframeSelfTestEnv("auto", 1u);
+			W1_CHECK(cAutoGc.mode == Rollback::SubframeSelfTestMode::Gc1000Hz);
+			const auto cAutoMp = Rollback::ParseSubframeSelfTestEnv("1", 2u);
+			W1_CHECK(cAutoMp.mode == Rollback::SubframeSelfTestMode::Mapped1000Hz);
+		}
+
+		// 2. 1000 Hz Virtual GC simulation over 144 frames with simulated 8 ms late frame reads:
+		//    TimedHistory::At(due) MUST recover 100% of 1-frame short taps (0 dropped) and deliver
+		//    analog stick zone crossings + half-press & full-press GC triggers without LRAS chords.
+		{
+			Rollback::SubframeSelfTestCore core{};
+			Rollback::SubframeSelfTestConfig cfg{};
+			cfg.mode = Rollback::SubframeSelfTestMode::Gc1000Hz;
+			cfg.seed = 1u;
+			core.Reset(cfg);
+
+			const auto t0 = GameCube::Clock::now();
+			constexpr int64_t kPeriodNs = 16'683'000LL;
+			constexpr int64_t kStepNs = 1'000'000LL; // 1000 Hz
+			int64_t currentDueNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+				t0.time_since_epoch()).count();
+			uint64_t midFrameEarlyCrossings = 0ull;
+			GameCube::PadStatus prevReport = GameCube::PadStatus::Neutral();
+
+			for (int frame = 0; frame < 144; ++frame)
+			{
+				const int64_t frameStartNs = currentDueNs;
+				const int64_t nextDueNs = frameStartNs + kPeriodNs;
+				// Simulate 1000 Hz ticks across this frame + 8 ms late overhang into next frame
+				for (int ms = 0; ms < 17; ++ms)
+				{
+					const int64_t tickNs = frameStartNs + static_cast<int64_t>(ms) * kStepNs;
+					const auto tickTp = GameCube::Clock::time_point(std::chrono::nanoseconds(tickNs));
+					const auto step = core.Step1000Hz(tickTp, frameStartNs, /*sessionActive=*/true);
+					W1_CHECK(step.active);
+					// Never emit accidental LRAS chord (L+R+A+START)
+					constexpr uint16_t kLras = GameCube::BTN_L | GameCube::BTN_R | GameCube::BTN_A | GameCube::BTN_START;
+					W1_CHECK((step.gcPad.buttons & kLras) != kLras);
+					W1_CHECK((step.gcPad.buttons & GameCube::BTN_START) == 0u);
+
+					// Verify mid-frame changes cross Smash4HpadClassifier Rules::Cross!
+					if (ms >= 3 && ms <= 15)
+					{
+						Rollback::PadInput pCur{}, pPrev{};
+						pCur.hasRawGC = true; pCur.rawGC = step.gcPad;
+						pPrev.hasRawGC = true; pPrev.rawGC = prevReport;
+						const auto bCur = Rollback::PackPadInputToWiiuNetBlob(pCur, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, true);
+						const auto bPrev = Rollback::PackPadInputToWiiuNetBlob(pPrev, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, true);
+						if (wiiunet::smash4::smash4_hpad_classifier().meaningful_change(
+						        bCur.data.data(), bPrev.data.data(), static_cast<uint8_t>(wiiunet::EarlyRules::kAllEdges)))
+						{
+							++midFrameEarlyCrossings;
+						}
+					}
+					prevReport = step.gcPad;
+				}
+				// Advance 8 ms past nextDueNs (simulating a late read after a rollback burst that
+				// occurs AFTER +4 ms short taps already released!)
+				for (int lateMs = 1; lateMs <= 8; ++lateMs)
+				{
+					const int64_t tickNs = nextDueNs + static_cast<int64_t>(lateMs) * kStepNs;
+					const auto tickTp = GameCube::Clock::time_point(std::chrono::nanoseconds(tickNs));
+					(void)core.Step1000Hz(tickTp, nextDueNs, /*sessionActive=*/true);
+				}
+
+				// Now read at scheduled due(frame + 1) using TimedHistory::At(nextDueTp)!
+				GameCube::PadStatus sampled{};
+				const auto nextDueTp = GameCube::Clock::time_point(std::chrono::nanoseconds(nextDueNs));
+				W1_CHECK(core.TrySampleGcAt(nextDueTp, sampled));
+				core.ObserveCommittedLocalInput(nextDueNs, sampled);
+				core.ObserveHpadRead(
+					sampled.buttons,
+					Rollback::ClampSubframeTrigger(sampled.triggerL),
+					Rollback::ClampSubframeTrigger(sampled.triggerR));
+				currentDueNs = nextDueNs;
+			}
+
+			const auto snap = core.FinalizeAndSnapshot();
+			W1_CHECK(midFrameEarlyCrossings >= 40u);
+			W1_CHECK(snap.reportsInjected >= 2000u);
+			W1_CHECK(snap.timedHistoryHits == 144u);
+			W1_CHECK(snap.tapsInjected >= 20u);
+			W1_CHECK(snap.tapsCaptured == snap.tapsInjected);
+			W1_CHECK(snap.tapsDropped == 0u);
+			W1_CHECK(snap.stickCrossings >= 12u);
+			W1_CHECK(snap.halfTriggers >= 6u);
+			W1_CHECK(snap.analogOnlyHalfTriggers >= 6u);
+			W1_CHECK(snap.fullTriggers >= 6u);
+			W1_CHECK(snap.hpadHalfTriggers >= 6u);
+			W1_CHECK(snap.hpadFullTriggers >= 6u);
+			W1_CHECK(snap.confirmedFramesAudited == 144u);
+
+			// Verify formatting of [SubframeAudit] and [InputSuggest] summary lines (plain ASCII).
+			const std::string auditLine = Rollback::FormatSubframeAuditLine(0, snap);
+			W1_CHECK(auditLine.find("[SubframeAudit] P0 mode=gc_1000hz ") == 0u);
+			W1_CHECK(auditLine.find("tapsDropped=0 ") != std::string::npos);
+			W1_CHECK(auditLine.find("hpadHalfTriggers=") != std::string::npos);
+			for (unsigned char ch : auditLine)
+				W1_CHECK(ch < 0x80u && ch != '\n' && ch != '\r');
+
+			Rollback::InputSuggestSummarySnapshot isSnap{};
+			isSnap.ruleMode = "cross";
+			isSnap.earlyInputsSent = 75u;
+			isSnap.asyncEarlyInputsSent = 60u;
+			isSnap.earlyInputHits = 32u;
+			isSnap.earlyPiggybackTx = 44u;
+			isSnap.earlyPiggybackRx = 41u;
+			isSnap.earlyPiggybackConfirmed = 28u;
+			const std::string isLine = Rollback::FormatInputSuggestSummaryLine(0, isSnap);
+			W1_CHECK(isLine.find("[InputSuggest] P0 rule=cross earlyInputsSent=75 asyncEarlySent=60 earlyInputHits=32") == 0u);
+			for (unsigned char ch : isLine)
+				W1_CHECK(ch < 0x80u && ch != '\n' && ch != '\r');
+		}
+
+		// 3. Red-before-fix negative test: reading latest (post-release) instead of TimedHistory::At(due)
+		//    when running 8 ms late MUST register tapsDropped > 0!
+		{
+			Rollback::SubframeSelfTestCore core{};
+			Rollback::SubframeSelfTestConfig cfg{};
+			cfg.mode = Rollback::SubframeSelfTestMode::Gc1000Hz;
+			cfg.seed = 1u;
+			core.Reset(cfg);
+
+			const auto t0 = GameCube::Clock::now();
+			constexpr int64_t kPeriodNs = 16'683'000LL;
+			int64_t currentDueNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+				t0.time_since_epoch()).count();
+
+			for (int frame = 0; frame < 72; ++frame)
+			{
+				const int64_t frameStartNs = currentDueNs;
+				const int64_t nextDueNs = frameStartNs + kPeriodNs;
+				for (int ms = 0; ms < 17; ++ms)
+				{
+					const auto tp = GameCube::Clock::time_point(std::chrono::nanoseconds(frameStartNs + ms * 1'000'000LL));
+					(void)core.Step1000Hz(tp, frameStartNs, true);
+				}
+				// Advance 10 ms past nextDueNs so +4 ms and +8 ms short taps ALREADY released!
+				for (int lateMs = 1; lateMs <= 10; ++lateMs)
+				{
+					const auto tp = GameCube::Clock::time_point(std::chrono::nanoseconds(nextDueNs + lateMs * 1'000'000LL));
+					(void)core.Step1000Hz(tp, nextDueNs, true);
+				}
+				// Deliberately buggy late live read instead of TimedHistory::At(nextDueNs):
+				GameCube::PadStatus buggyLatest{};
+				W1_CHECK(core.TrySampleGcLatest(buggyLatest));
+				core.ObserveCommittedLocalInput(nextDueNs, buggyLatest);
+				currentDueNs = nextDueNs;
+			}
+			const auto badSnap = core.FinalizeAndSnapshot();
+			W1_CHECK(badSnap.tapsInjected >= 10u);
+			W1_CHECK(badSnap.tapsDropped > 0u);
+		}
+
+		// 4. Live 1000 Hz VirtualGc1000HzFeeder + WiiuNetAdapter loopback proof:
+		//    Verifies real 1000 Hz feeder pushes async kEarlyInput + InputSuggest v2 piggyback packets.
+		{
+			Rollback::WiiuNetAdapter p0{};
+			Rollback::WiiuNetAdapter p1{};
+			W1_CHECK(OpenAndHandshakePair(p0, p1, /*localDelay=*/2, /*enableEarlyInputs=*/true));
+			if (g_failures > 0)
+				return;
+
+			Rollback::SubframeSelfTestCore gcCore{};
+			Rollback::SubframeSelfTestConfig gcCfg{};
+			gcCfg.mode = Rollback::SubframeSelfTestMode::Gc1000Hz;
+			gcCfg.seed = 1u;
+			gcCore.Reset(gcCfg);
+
+			std::atomic<int64_t> anchorDueNs{
+				std::chrono::duration_cast<std::chrono::nanoseconds>(
+					GameCube::Clock::now().time_since_epoch()).count()
+			};
+			std::atomic<uint64_t> hwReports{ 0ull };
+
+			Rollback::VirtualGc1000HzFeeder feeder{};
+			W1_CHECK(feeder.Start(
+				&gcCore,
+				/*gcChan=*/0u,
+				/*periodUs=*/1000u,
+				[&]() noexcept -> int64_t { return anchorDueNs.load(std::memory_order_acquire); },
+				[]() noexcept -> bool { return true; },
+				[&](uint32_t, uint32_t, const GameCube::PadStatus& pad, GameCube::Clock::time_point at) {
+					hwReports.fetch_add(1ull, std::memory_order_relaxed);
+					Rollback::PadInput in{};
+					in.hasRawGC = true;
+					in.rawGC = pad;
+					const int64_t tsUs = std::chrono::duration_cast<std::chrono::microseconds>(
+						at.time_since_epoch()).count();
+					(void)p0.SubmitAsyncEarlyInput(in, static_cast<uint64_t>(std::max<int64_t>(1LL, tsUs)));
+				}));
+
+			std::vector<Rollback::WiiuNetAdvanceOp> ops0, ops1;
+			auto noopLoad = [](int32_t) { return true; };
+			for (int f = 0; f < 36; ++f)
+			{
+				const auto nowTp = GameCube::Clock::now();
+				anchorDueNs.store(
+					std::chrono::duration_cast<std::chrono::nanoseconds>(nowTp.time_since_epoch()).count(),
+					std::memory_order_release);
+				const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+				GameCube::PadStatus gc0 = GameCube::PadStatus::Neutral();
+				(void)gcCore.TrySampleGcLatest(gc0);
+				Rollback::PadInput in0{};
+				in0.hasRawGC = true;
+				in0.rawGC = gc0;
+				Rollback::PadInput in1{};
+				in1.hasRawGC = true;
+				in1.rawGC = GameCube::PadStatus::Neutral();
+				if ((f % 4) == 1) in1.rawGC.buttons = GameCube::BTN_B;
+
+				(void)p0.StepSession(in0, nowUs, noopLoad, ops0, false);
+				(void)p1.StepSession(in1, nowUs, noopLoad, ops1, false);
+				std::this_thread::sleep_for(std::chrono::milliseconds(16));
+				(void)p0.PollNetwork(Rollback::WiiuNetAdapter::NowUs(), false);
+				(void)p1.PollNetwork(Rollback::WiiuNetAdapter::NowUs(), false);
+			}
+
+			feeder.Stop();
+			const auto st0 = p0.AdapterStats();
+			const auto ss0 = p0.SessionStats();
+			W1_CHECK(hwReports.load(std::memory_order_acquire) >= 100u);
+			W1_CHECK(st0.suggestionsSent > 0u);
+			W1_CHECK(p0.AsyncEarlyInputsSent() > 0u);
+			W1_CHECK(ss0.early_piggyback_packets_tx > 0u);
+			W1_CHECK(st0.desyncsDetected == 0u);
+
+			p0.RequestStop();
+			p0.Shutdown(true);
+			p1.RequestStop();
+			p1.Shutdown(true);
+		}
+
+		std::printf("[OK] TestSubframeGcAndMappedSelfTestInjectorAndTapAuditor\n");
+	}
 } // namespace
 
 int main()
@@ -2046,6 +2314,7 @@ int main()
 	TestW2_3_InputPollPacer1000HzCadenceAndLockFairness();
 	TestW2_4_OfflineDelayIpcAndZeroInterference();
 	TestW3_1_LiveDelayAndPiggybackHoldRxParity();
+	TestSubframeGcAndMappedSelfTestInjectorAndTapAuditor();
 
 	if (g_failures > 0)
 	{

@@ -26,6 +26,16 @@
 #include "Cafe/GameProfile/GameProfile.h"
 #include "util/EventService.h"
 
+namespace
+{
+	std::atomic<InputManager::SelfTestPollHook> g_inputManagerSelfTestPollHook{ nullptr };
+}
+
+void InputManager::SetSelfTestPollHook(SelfTestPollHook hook) noexcept
+{
+	g_inputManagerSelfTestPollHook.store(hook, std::memory_order_release);
+}
+
 InputManager::InputManager()
 {
 	/*
@@ -861,6 +871,12 @@ void InputManager::update_thread()
 					hadActivePad = true;
 				}
 			}
+		}
+
+		if (const auto selfTestHook = g_inputManagerSelfTestPollHook.load(std::memory_order_acquire)) [[unlikely]]
+		{
+			if (selfTestHook(startUs))
+				hadActivePad = true;
 		}
 
 		const uint64_t endUs = InputPollPacer::SteadyNowUs();

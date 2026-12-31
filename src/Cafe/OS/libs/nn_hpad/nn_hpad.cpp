@@ -6,6 +6,7 @@
 #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
 #include "Cafe/Online/OnlinePlugin.h"
+#include "Cafe/Online/ForGlory/SubframeSelfTestInjector.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #endif
@@ -378,6 +379,16 @@ namespace nn::hpad
 
 			Rollback::EnsureWritable(buffers, sizeof(HPADStatus));
 			FillHPADStatus(chan, ports[port], buffers[0]);
+			if (auto& sfRt = Rollback::GetSubframeSelfTestRuntime();
+			    sfRt.armed.load(std::memory_order_acquire) &&
+			    !Rollback::IsResimulating() &&
+			    chan == sfRt.localPlayerSlot.load(std::memory_order_acquire)) [[unlikely]]
+			{
+				sfRt.core.ObserveHpadRead(
+					static_cast<uint32_t>(static_cast<sint32>(buffers[0].hold)),
+					buffers[0].triggerL,
+					buffers[0].triggerR);
+			}
 			return 1;
 		}
 

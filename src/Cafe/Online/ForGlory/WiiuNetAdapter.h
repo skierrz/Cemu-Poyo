@@ -1465,9 +1465,9 @@ namespace Rollback
 		const double slowPct = (s.frameSamples > 0ull)
 			? (100.0 * static_cast<double>(s.slowPaceFrames) / static_cast<double>(s.frameSamples))
 			: 0.0;
-		char buf[384]{};
+		char buf[512]{};
 		std::snprintf(buf, sizeof(buf),
-			"[RollbackPerf] P%d frameWallMs(p50=%.1f p95=%.1f p99=%.1f max=%.1f n=%llu) resimMs(p95=%.1f max=%.1f n=%llu) prepaidOverruns=%llu holdRxDefers=%llu discreteCatchups=%llu maxAhead=%.2f stallMaxMs=%llu slowPacePct=%.1f%%",
+			"[RollbackPerf] P%d frameWallMs(p50=%.1f p95=%.1f p99=%.1f max=%.1f n=%llu) resimMs(p95=%.1f max=%.1f n=%llu) prepaidBursts=%llu prepaidOverruns=%llu holdRxDefers=%llu discreteCatchups=%llu maxAhead=%.2f stallMaxMs=%llu slowPacePct=%.1f%%",
 			localSlot,
 			s.frameWallP50Ms,
 			s.frameWallP95Ms,
@@ -1477,12 +1477,42 @@ namespace Rollback
 			s.resimP95Ms,
 			s.resimMaxMs,
 			static_cast<unsigned long long>(s.resimSamples),
+			static_cast<unsigned long long>(s.prepaidBursts),
 			static_cast<unsigned long long>(s.prepaidOverruns),
 			static_cast<unsigned long long>(s.holdRxDefers),
 			static_cast<unsigned long long>(s.discreteCatchups),
 			s.maxAbsFramesAhead,
 			static_cast<unsigned long long>(s.stallMaxMs),
 			slowPct);
+		return std::string(buf);
+	}
+
+	struct InputSuggestSummarySnapshot
+	{
+		const char* ruleMode = "cross";
+		uint64_t earlyInputsSent = 0ull;
+		uint64_t asyncEarlyInputsSent = 0ull;
+		uint64_t earlyInputHits = 0ull;
+		uint64_t earlyPiggybackTx = 0ull;
+		uint64_t earlyPiggybackRx = 0ull;
+		uint64_t earlyPiggybackConfirmed = 0ull;
+		uint64_t earlyWorseCount = 0ull;
+	};
+
+	inline std::string FormatInputSuggestSummaryLine(int localSlot, const InputSuggestSummarySnapshot& s)
+	{
+		char buf[384]{};
+		std::snprintf(buf, sizeof(buf),
+			"[InputSuggest] P%d rule=%s earlyInputsSent=%llu asyncEarlySent=%llu earlyInputHits=%llu piggyTx=%llu piggyRx=%llu piggyConfirmed=%llu earlyWorse=%llu",
+			localSlot,
+			s.ruleMode ? s.ruleMode : "cross",
+			static_cast<unsigned long long>(s.earlyInputsSent),
+			static_cast<unsigned long long>(s.asyncEarlyInputsSent),
+			static_cast<unsigned long long>(s.earlyInputHits),
+			static_cast<unsigned long long>(s.earlyPiggybackTx),
+			static_cast<unsigned long long>(s.earlyPiggybackRx),
+			static_cast<unsigned long long>(s.earlyPiggybackConfirmed),
+			static_cast<unsigned long long>(s.earlyWorseCount));
 		return std::string(buf);
 	}
 
