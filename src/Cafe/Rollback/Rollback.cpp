@@ -2796,7 +2796,16 @@ namespace Rollback
 		if (!g_matchPerfArmed.exchange(false, std::memory_order_acq_rel))
 			return g_lastMatchPerf;
 		g_matchPerf.CancelPendingFrameAndBurst();
-		const MatchPerfTelemetry snap = g_matchPerf.Snapshot();
+		MatchPerfTelemetry snap = g_matchPerf.Snapshot();
+		const LivePresentTelemetrySnapshot livePresent = SnapshotLivePresentTelemetry();
+		snap.liveSimFrames = livePresent.liveSimFrames;
+		snap.liveSwapsPresented = livePresent.liveSwapsPresented;
+		snap.liveSwapsAborted = livePresent.liveSwapsAborted;
+		snap.presentHoldNegElapsed = livePresent.presentHoldNegElapsed;
+		snap.presentIntervalSamples = livePresent.presentIntervalSamples;
+		snap.presentP50Ms = livePresent.presentIntervalP50Ms;
+		snap.presentP95Ms = livePresent.presentIntervalP95Ms;
+		snap.presentP99Ms = livePresent.presentIntervalP99Ms;
 		g_matchPerf.Reset();
 		g_lastMatchPerf = snap;
 		g_hasLastMatchPerf.store(true, std::memory_order_release);

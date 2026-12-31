@@ -505,6 +505,13 @@ namespace
 		p.frameMaxMs = 24.85;
 		p.hitches20ms = 3;
 		p.hitches33ms = 0;
+		p.liveSimFrames = 3600u;
+		p.liveSwapsPresented = 3598u;
+		p.liveSwapsAborted = 2u;
+		p.presentHoldNegElapsed = 0u;
+		p.presentP50Ms = 16.67;
+		p.presentP95Ms = 17.24;
+		p.presentP99Ms = 18.88;
 		p.cpuModel = "  AMD   Ryzen 9 9900X  ";
 		p.cpuCores = 12;
 		p.gpuName = "NVIDIA GeForce RTX 5080";
@@ -529,6 +536,13 @@ namespace
 		CHECK(std::fabs(o.at("frame_max_ms").get<double>() - 24.9) < 1e-6);
 		CHECK(o.at("hitches_20ms").get<double>() == 3.0);
 		CHECK(o.at("hitches_33ms").get<double>() == 0.0);
+		CHECK(o.at("live_sim_frames").get<double>() == 3600.0);
+		CHECK(o.at("live_swaps_presented").get<double>() == 3598.0);
+		CHECK(o.at("live_swaps_aborted").get<double>() == 2.0);
+		CHECK(o.at("present_hold_neg_elapsed").get<double>() == 0.0);
+		CHECK(std::fabs(o.at("present_p50_ms").get<double>() - 16.7) < 1e-6);
+		CHECK(std::fabs(o.at("present_p95_ms").get<double>() - 17.2) < 1e-6);
+		CHECK(std::fabs(o.at("present_p99_ms").get<double>() - 18.9) < 1e-6);
 		CHECK(o.at("shader_sync_stalls_in_match").get<double>() == 1.0);
 		CHECK(o.at("cpu_model").get<std::string>() == "AMD Ryzen 9 9900X");
 		CHECK(o.at("cpu_cores").get<double>() == 12.0);
@@ -571,6 +585,11 @@ namespace
 		hostile.frameP95Ms = std::numeric_limits<double>::infinity();
 		hostile.frameP99Ms = -15.0;
 		hostile.frameMaxMs = 999999.0;
+		hostile.liveSimFrames = 99999999ull;
+		hostile.liveSwapsAborted = 99999999ull;
+		hostile.presentP50Ms = std::numeric_limits<double>::quiet_NaN();
+		hostile.presentP95Ms = -4.0;
+		hostile.presentP99Ms = 999999.0;
 		hostile.shaderSyncStalls = 2;
 		hostile.shaderSyncStallsInMatch = 99;
 		hostile.cpuCores = 0;
@@ -583,9 +602,36 @@ namespace
 		CHECK(ho.at("frame_p95_ms").is<picojson::null>());
 		CHECK(ho.at("frame_p99_ms").get<double>() == 0.0);
 		CHECK(ho.at("frame_max_ms").get<double>() == 60000.0);
+		CHECK(ho.at("live_sim_frames").get<double>() == 10000000.0);
+		CHECK(ho.at("live_swaps_aborted").get<double>() == 10000000.0);
+		CHECK(ho.at("present_p50_ms").is<picojson::null>());
+		CHECK(ho.at("present_p95_ms").get<double>() == 0.0);
+		CHECK(ho.at("present_p99_ms").get<double>() == 60000.0);
 		CHECK(ho.at("shader_sync_stalls_in_match").get<double>() == 2.0);
 		CHECK(ho.at("cpu_cores").is<picojson::null>());
 		CHECK(ho.at("ram_gb").is<picojson::null>());
+
+		// 4b. Legacy-absent presented-frame fields serialize cleanly as null
+		{
+			MatchTelemetryPayload noPresent = p;
+			noPresent.liveSimFrames.reset();
+			noPresent.liveSwapsPresented.reset();
+			noPresent.liveSwapsAborted.reset();
+			noPresent.presentHoldNegElapsed.reset();
+			noPresent.presentP50Ms.reset();
+			noPresent.presentP95Ms.reset();
+			noPresent.presentP99Ms.reset();
+			picojson::value npv;
+			CHECK(picojson::parse(npv, BuildMatchTelemetryJson(noPresent)).empty() && npv.is<picojson::object>());
+			const auto& npo = npv.get<picojson::object>();
+			CHECK(npo.at("live_sim_frames").is<picojson::null>());
+			CHECK(npo.at("live_swaps_presented").is<picojson::null>());
+			CHECK(npo.at("live_swaps_aborted").is<picojson::null>());
+			CHECK(npo.at("present_hold_neg_elapsed").is<picojson::null>());
+			CHECK(npo.at("present_p50_ms").is<picojson::null>());
+			CHECK(npo.at("present_p95_ms").is<picojson::null>());
+			CHECK(npo.at("present_p99_ms").is<picojson::null>());
+		}
 
 		// 5. JSON escaping round-trip with '"' and '\' in cpuModel and gpuName
 		MatchTelemetryPayload escaped = p;

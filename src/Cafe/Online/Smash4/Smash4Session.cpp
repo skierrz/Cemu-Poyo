@@ -882,6 +882,22 @@ namespace Smash4Online::Detail
 				p.hitches20ms = perfTel.hitches20ms;
 				p.hitches33ms = perfTel.hitches33ms;
 			}
+			if (perfTel.liveSimFrames > 0u ||
+			    perfTel.liveSwapsPresented > 0u ||
+			    perfTel.liveSwapsAborted > 0u ||
+			    perfTel.presentHoldNegElapsed > 0u)
+			{
+				p.liveSimFrames = perfTel.liveSimFrames;
+				p.liveSwapsPresented = perfTel.liveSwapsPresented;
+				p.liveSwapsAborted = perfTel.liveSwapsAborted;
+				p.presentHoldNegElapsed = perfTel.presentHoldNegElapsed;
+			}
+			if (perfTel.presentIntervalSamples > 0u)
+			{
+				p.presentP50Ms = perfTel.presentP50Ms;
+				p.presentP95Ms = perfTel.presentP95Ms;
+				p.presentP99Ms = perfTel.presentP99Ms;
+			}
 		}
 		{
 			const std::string cpuClean = ForGloryOnline::CoreBackend::SanitizeMatchTelemetryHardwareLabel(

@@ -412,6 +412,13 @@ namespace ForGloryOnline::CoreBackend
 		std::optional<double> frameMaxMs;
 		std::optional<uint32_t> hitches20ms;
 		std::optional<uint32_t> hitches33ms;
+		std::optional<uint64_t> liveSimFrames;
+		std::optional<uint64_t> liveSwapsPresented;
+		std::optional<uint64_t> liveSwapsAborted;
+		std::optional<uint64_t> presentHoldNegElapsed;
+		std::optional<double> presentP50Ms;
+		std::optional<double> presentP95Ms;
+		std::optional<double> presentP99Ms;
 		std::optional<std::string> cpuModel;
 		std::optional<uint32_t> cpuCores;
 		std::optional<std::string> gpuName;
