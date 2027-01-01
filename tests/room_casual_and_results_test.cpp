@@ -207,6 +207,11 @@ namespace
 		ScratchArenaLayout lay{ 0x01800000u };
 		CHECK(lay.VaEquipSlotScratch() == 0x01800000u + kOffEquipSlotScratch);
 		CHECK(kVaApplyCustomSlotEquipment == 0x03012270u);
+		CHECK(kVaResultInitControllers == 0x02181DCCu);
+		CHECK(kSig4ResultInitControllers[0] == 0x9421FFE0u);
+		CHECK(kSig4ResultInitControllers[1] == 0xBF810010u);
+		CHECK(kSig4ResultInitControllers[2] == 0x7C0802A6u);
+		CHECK(kSig4ResultInitControllers[3] == 0x90010024u);
 		CHECK(kVaResultIsPerPlayerReadyMode == 0x02181D68u);
 		CHECK(kVaResultCanSaveReplay == 0x02186DD8u);
 		CHECK(kVaAppStateStaminaHpBase == 0x1048901Cu);

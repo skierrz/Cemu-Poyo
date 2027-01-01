@@ -41,7 +41,8 @@ namespace Smash4Online::Addresses
 		{ 0x02FBC9F8u, { 0x9421FF38u, 0xBF0100A8u, 0x7C0802A6u, 0x900100CCu }, "MeleeScene::updateResult", true },
 		{ 0x02FBD100u, { 0x7C0802A6u, 0x9421FFE0u, 0x93E1001Cu, 0x7C7F1B78u }, "MeleeScene::isResultFinished", true },
 		{ 0x02FBD1E0u, { 0x7C0802A6u, 0x9421FFD8u, 0x93C10020u, 0x93810018u }, "MeleeScene::onExitResult", true },
-		// Opt-In Room Results Screen (MeleeViewResultScene): single-local-controller advance & hide retail Save Replay
+		// Opt-In Room Results Screen (MeleeViewResultScene): native single-viewer init, single-local-controller advance & hide retail Save Replay
+		{ 0x02181DCCu, { 0x9421FFE0u, 0xBF810010u, 0x7C0802A6u, 0x90010024u }, "MeleeViewResultScene::initControllers", false },
 		{ 0x02181D68u, { 0x7C0802A6u, 0x90010004u, 0x7C691B78u, 0x9421FFF8u }, "MeleeViewResultScene::isPerPlayerReadyMode", false },
 		{ 0x02186DD8u, { 0x7C0802A6u, 0x90010004u, 0x9421FFF8u, 0x89830148u }, "MeleeViewResultScene::canSaveReplay", false },
 		{ 0x02FC5A24u, { 0x9421FFA8u, 0xBF21003Cu, 0x7C0802A6u, 0x9001005Cu }, "MeleePause::UpdatePaused", true },
@@ -451,6 +452,19 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaFadeManagerGlobalPtr = 0x102F704Cu;
 	constexpr uint32_t kVaFadeManagerSetMode = 0x03023C70u;
 	constexpr uint32_t kVaFadeManagerStartDefault = 0x03023AA8u;
+	constexpr uint32_t kVaResultInitControllers = 0x02181DCCu;
+	constexpr std::array<uint32_t, 4> kSig4ResultInitControllers = {
+		0x9421FFE0u, 0xBF810010u, 0x7C0802A6u, 0x90010024u
+	};
+	constexpr uint32_t kResultSceneIsSingleViewerOff = 0x150u;
+	constexpr uint32_t kResultSceneSlotsPtrOff = 0x158u;
+	constexpr uint32_t kResultSceneSlotCountOff = 0x178u;
+	constexpr uint32_t kResultSceneMinAccessibleBytes = 0x310u;
+	constexpr uint32_t kResultSceneSlotStride = 0x384u;
+	constexpr uint32_t kResultSceneSlotCtrlPtrOff = 0x340u;
+	constexpr uint32_t kResultSceneSlotPadIdOff = 0x344u;
+	constexpr uint32_t kResultSceneMaxSlots = 8u;
+	constexpr uint32_t kResultSceneNoPadId = 0xFFFFFFFFu;
 	constexpr uint32_t kVaResultIsPerPlayerReadyMode = 0x02181D68u;
 	constexpr std::array<uint32_t, 4> kSig4ResultIsPerPlayerReadyMode = {
 		0x7C0802A6u, 0x90010004u, 0x7C691B78u, 0x9421FFF8u

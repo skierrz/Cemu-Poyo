@@ -129,6 +129,7 @@ namespace Smash4Online::Detail
 			g_viewingResultsFrames = 0u;
 			g_viewingResultsBo3 = false;
 			g_viewingResultsPendingRoomReturn = false;
+			g_resultSingleViewerAppliedSceneVa.store(0u, std::memory_order_release);
 			g_recordedResultForGame = 0u;
 			g_finalizeWinnerSeen = false;
 			g_matchEndedSeen = false;
@@ -152,6 +153,7 @@ namespace Smash4Online::Detail
 		else if (next == MatchLifecyclePhase::ViewingResults)
 		{
 			g_viewingResultsFrames = 0u;
+			g_resultSingleViewerAppliedSceneVa.store(0u, std::memory_order_release);
 			g_peerDisconnectedLatched = false;
 			g_remoteLrasAbortLatched = false;
 			g_disconnectCountdownFrames = 0;
@@ -244,8 +246,10 @@ namespace Smash4Online::Detail
 	bool g_hasPopupManagerForceClose = false;
 	bool g_hasBattleHudClosePause = false;
 	bool g_hasApplyCustomSlotEquipment = false;
+	bool g_hasResultInitControllersHook = false;
 	bool g_hasResultIsPerPlayerReadyHook = false;
 	bool g_hasResultCanSaveReplayHook = false;
+	std::atomic<uint32_t> g_resultSingleViewerAppliedSceneVa{ 0u };
 	uint32_t g_viewingResultsFrames = 0u;
 	bool g_viewingResultsBo3 = false;
 	bool g_viewingResultsPendingRoomReturn = false;

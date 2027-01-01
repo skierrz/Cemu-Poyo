@@ -8,6 +8,7 @@
 
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
+#include "Cafe/Online/Smash4/Smash4Addresses.h"
 #include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
 #include "Cafe/Online/Smash4/Smash4RoomCodeUi.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
@@ -1455,6 +1456,117 @@ namespace Smash4Online
 		if (remFrames > smash4_online::kViewingResultsBo3CountdownShowFrames)
 			return 0;
 		return static_cast<int>((remFrames + 59u) / 60u);
+	}
+
+	// Retail MeleeViewResultScene (USA v304) coupled slot invariant:
+	//   setupResultData (0x02180C54) sets this->0x150 = isReplay(ruleSetup) and, for each slot,
+	//   slot->0x344 = (isHuman && !this->0x150) ? padSlot : -1.
+	//   initControllers (0x02181DCC) then calls isPerPlayerReadyMode (0x02181D68):
+	//     - If != 0: allocates slot->0x340 for every slot with slot->0x344 != -1.
+	//     - If == 0: populates all 26 all-port pollers in this->0x300 and leaves slot->0x340 == NULL.
+	//   Two unguarded retail dereferences rely solely on (slot->0x344 != -1 ==> slot->0x340 != NULL):
+	//     1. updateStatsScroll (0x02188690): 0x021886E4 checks slot->0x344 != -1, then 0x0218870C reads *(slot->0x340).
+	//     2. 0x021879E4: 0x02187A38 checks slot->0x344 != -1, then 0x02187A48 reads *(slot->0x340).
+	// Setting this->0x150 = 1 and clearing slot[i]->0x344 = -1 (and slot[i]->0x340 = 0) at
+	// initControllers (0x02181DCC) entry enforces the exact retail single-viewer invariant across
+	// 0x02181D68, 0x02186DD8 (canSaveReplay), 0x02181FA4, 0x02183D14, 0x02187A38, and 0x021886E4.
+	struct ResultSceneSingleViewerInitOutcome
+	{
+		bool applied = false;
+		uint32_t clearedSlots = 0u;
+	};
+
+	inline constexpr bool ShouldApplyResultSceneSingleViewerInit(MatchLifecyclePhase phase) noexcept
+	{
+		return phase == MatchLifecyclePhase::ViewingResults;
+	}
+
+	inline constexpr bool ShouldOverrideResultIsPerPlayerReadyMode(
+		MatchLifecyclePhase phase,
+		bool hasInitControllersHook,
+		bool singleViewerAppliedForScene) noexcept
+	{
+		return phase == MatchLifecyclePhase::ViewingResults &&
+		       hasInitControllersHook &&
+		       singleViewerAppliedForScene;
+	}
+
+	struct ResultSceneSlotControllerPair
+	{
+		uint32_t ctrlPtr = 0u;
+		uint32_t padId = 0xFFFFFFFFu;
+	};
+
+	inline constexpr bool VerifyResultSceneSlotControllerInvariant(
+		bool isPerPlayerReadyMode,
+		const ResultSceneSlotControllerPair* slots,
+		uint32_t slotCount) noexcept
+	{
+		if (slotCount == 0u)
+			return true;
+		if (!slots)
+			return false;
+		const uint32_t n = (slotCount > Addresses::kResultSceneMaxSlots)
+			? Addresses::kResultSceneMaxSlots
+			: slotCount;
+		for (uint32_t i = 0u; i < n; ++i)
+		{
+			// Retail 0x021886E4..0x0218870C and 0x02187A38..0x02187A48 unconditionally
+			// dereference *(uint32_t*)slot.ctrlPtr whenever slot.padId != -1.
+			if (!isPerPlayerReadyMode &&
+			    slots[i].padId != Addresses::kResultSceneNoPadId &&
+			    slots[i].ctrlPtr == 0u)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	template <typename IsAccessibleFn, typename ReadBE32Fn, typename WriteU8Fn, typename WriteBE32Fn>
+	inline ResultSceneSingleViewerInitOutcome ApplyResultSceneSingleViewerInit(
+		MatchLifecyclePhase phase,
+		uint32_t sceneVa,
+		IsAccessibleFn&& isAccessible,
+		ReadBE32Fn&& readBE32,
+		WriteU8Fn&& writeU8,
+		WriteBE32Fn&& writeBE32) noexcept
+	{
+		ResultSceneSingleViewerInitOutcome out{};
+		if (!ShouldApplyResultSceneSingleViewerInit(phase))
+			return out;
+		if (sceneVa < 0x10000000u ||
+		    sceneVa > (UINT32_MAX - Addresses::kResultSceneMinAccessibleBytes) ||
+		    !isAccessible(sceneVa, Addresses::kResultSceneMinAccessibleBytes))
+		{
+			return out;
+		}
+		const uint32_t slotsBase = readBE32(sceneVa + Addresses::kResultSceneSlotsPtrOff);
+		const uint32_t rawSlotCount = readBE32(sceneVa + Addresses::kResultSceneSlotCountOff);
+		const uint32_t slotCount = (rawSlotCount > Addresses::kResultSceneMaxSlots)
+			? Addresses::kResultSceneMaxSlots
+			: rawSlotCount;
+		if (slotCount > 0u)
+		{
+			const uint32_t totalSlotBytes = slotCount * Addresses::kResultSceneSlotStride;
+			if (slotsBase < 0x10000000u ||
+			    slotsBase > (UINT32_MAX - totalSlotBytes) ||
+			    !isAccessible(slotsBase, totalSlotBytes))
+			{
+				// Fail closed: never set this->0x150 = 1 if slot->0x344 cannot be cleared to -1.
+				return out;
+			}
+		}
+		writeU8(sceneVa + Addresses::kResultSceneIsSingleViewerOff, 1u);
+		for (uint32_t i = 0u; i < slotCount; ++i)
+		{
+			const uint32_t slotVa = slotsBase + i * Addresses::kResultSceneSlotStride;
+			writeBE32(slotVa + Addresses::kResultSceneSlotCtrlPtrOff, 0u);
+			writeBE32(slotVa + Addresses::kResultSceneSlotPadIdOff, Addresses::kResultSceneNoPadId);
+		}
+		out.applied = true;
+		out.clearedSlots = slotCount;
+		return out;
 	}
 
 	// Scope post-SceneReplace PopupManager battle cleanup strictly to transitions leaving MeleeScene

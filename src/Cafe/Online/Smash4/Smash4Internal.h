@@ -443,8 +443,10 @@ namespace Smash4Online::Detail
 	extern bool g_hasPopupManagerForceClose;
 	extern bool g_hasBattleHudClosePause;
 	extern bool g_hasApplyCustomSlotEquipment;
+	extern bool g_hasResultInitControllersHook;
 	extern bool g_hasResultIsPerPlayerReadyHook;
 	extern bool g_hasResultCanSaveReplayHook;
+	extern std::atomic<uint32_t> g_resultSingleViewerAppliedSceneVa;
 	extern uint32_t g_viewingResultsFrames;
 	extern bool g_viewingResultsBo3;
 	extern bool g_viewingResultsPendingRoomReturn;

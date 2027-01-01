@@ -27580,7 +27580,216 @@ int main()
 
 			std::printf("  [PASS] Suite 121: #618/#619 S4CP Teardown Race, Pre-Connect S4SK Ordering & DesyncReport Setup Forensics\n");
 		}
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 121 SUITES PASSED\n");
+		// =========================================================================
+		// Suite 122: #626-#630 MeleeViewResultScene::initControllers (0x02181DCC)
+		//            Single-Viewer Coupled Invariant (slot->0x344 != -1 ==> slot->0x340 != NULL)
+		// =========================================================================
+		{
+			using namespace Smash4Online;
+			using namespace Smash4Online::Addresses;
+
+			struct MockGuestMem
+			{
+				uint32_t baseVa = 0x13000000u;
+				std::vector<uint8_t> bytes;
+				explicit MockGuestMem(size_t size) : bytes(size, 0u) {}
+
+				bool IsAccessible(uint32_t va, uint32_t len) const noexcept
+				{
+					if (va < baseVa || len > bytes.size())
+						return false;
+					const uint64_t off = static_cast<uint64_t>(va - baseVa);
+					return off + static_cast<uint64_t>(len) <= bytes.size();
+				}
+				uint8_t ReadU8(uint32_t va) const noexcept
+				{
+					return bytes[va - baseVa];
+				}
+				uint32_t ReadBE32(uint32_t va) const noexcept
+				{
+					const size_t o = va - baseVa;
+					return (static_cast<uint32_t>(bytes[o]) << 24) |
+					       (static_cast<uint32_t>(bytes[o + 1]) << 16) |
+					       (static_cast<uint32_t>(bytes[o + 2]) << 8) |
+					       static_cast<uint32_t>(bytes[o + 3]);
+				}
+				void WriteU8(uint32_t va, uint8_t v) noexcept
+				{
+					bytes[va - baseVa] = v;
+				}
+				void WriteBE32(uint32_t va, uint32_t v) noexcept
+				{
+					const size_t o = va - baseVa;
+					bytes[o] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+					bytes[o + 1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+					bytes[o + 2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+					bytes[o + 3] = static_cast<uint8_t>(v & 0xFFu);
+				}
+			};
+
+			// Helper modeling the exact retail 0x021886E4..0x0218870C (updateStatsScroll) &
+			// 0x02187A38..0x02187A48 coupled deref invariant on guest memory.
+			auto checkRetailStatsScrollAndClearSafe = [](const MockGuestMem& mem, uint32_t sceneVa, bool forcedPerPlayerZero) {
+				const bool isSingleViewer = (mem.ReadU8(sceneVa + kResultSceneIsSingleViewerOff) != 0u);
+				const bool isPerPlayerReady = (!isSingleViewer && !forcedPerPlayerZero);
+				const uint32_t slotsVa = mem.ReadBE32(sceneVa + kResultSceneSlotsPtrOff);
+				const uint32_t rawCnt = mem.ReadBE32(sceneVa + kResultSceneSlotCountOff);
+				const uint32_t cnt = (rawCnt > kResultSceneMaxSlots) ? kResultSceneMaxSlots : rawCnt;
+				std::array<ResultSceneSlotControllerPair, kResultSceneMaxSlots> pairs{};
+				for (uint32_t i = 0u; i < cnt; ++i)
+				{
+					const uint32_t slotVa = slotsVa + i * kResultSceneSlotStride;
+					pairs[i].ctrlPtr = mem.ReadBE32(slotVa + kResultSceneSlotCtrlPtrOff);
+					pairs[i].padId = mem.ReadBE32(slotVa + kResultSceneSlotPadIdOff);
+				}
+				return VerifyResultSceneSlotControllerInvariant(isPerPlayerReady, pairs.data(), cnt);
+			};
+
+			// (a) RED regression proof of v0.3.42 (#626-#630) + GREEN fix across 2P, 4P, and 8P matches:
+			for (uint32_t numPlayers : { 2u, 4u, 8u })
+			{
+				MockGuestMem mem(0x4000u);
+				const uint32_t sceneVa = mem.baseVa + 0x100u;
+				const uint32_t slotsVa = mem.baseVa + 0x800u;
+				mem.WriteU8(sceneVa + kResultSceneIsSingleViewerOff, 0u);
+				mem.WriteBE32(sceneVa + kResultSceneSlotsPtrOff, slotsVa);
+				mem.WriteBE32(sceneVa + kResultSceneSlotCountOff, numPlayers);
+				for (uint32_t i = 0u; i < numPlayers; ++i)
+				{
+					const uint32_t slotVa = slotsVa + i * kResultSceneSlotStride;
+					mem.WriteBE32(slotVa + kResultSceneSlotCtrlPtrOff, 0u);
+					mem.WriteBE32(slotVa + kResultSceneSlotPadIdOff, i); // human pad ports 0..N-1
+				}
+
+				// v0.3.42 bug: forcing isPerPlayerReadyMode==0 without clearing slot->0x344 violates
+				// the retail invariant (NULL deref at 0x0218870C and 0x02187A48!).
+				BFG_CHECK(!checkRetailStatsScrollAndClearSafe(mem, sceneVa, /*forcedPerPlayerZero=*/true));
+
+				// Structural fix at initControllers (0x02181DCC) when ViewingResults:
+				const auto res = ApplyResultSceneSingleViewerInit(
+					MatchLifecyclePhase::ViewingResults,
+					sceneVa,
+					[&](uint32_t va, uint32_t len) noexcept { return mem.IsAccessible(va, len); },
+					[&](uint32_t va) noexcept { return mem.ReadBE32(va); },
+					[&](uint32_t va, uint8_t v) noexcept { mem.WriteU8(va, v); },
+					[&](uint32_t va, uint32_t v) noexcept { mem.WriteBE32(va, v); });
+				BFG_CHECK(res.applied);
+				BFG_CHECK(res.clearedSlots == numPlayers);
+				BFG_CHECK(mem.ReadU8(sceneVa + kResultSceneIsSingleViewerOff) == 1u);
+				for (uint32_t i = 0u; i < numPlayers; ++i)
+				{
+					const uint32_t slotVa = slotsVa + i * kResultSceneSlotStride;
+					BFG_CHECK(mem.ReadBE32(slotVa + kResultSceneSlotCtrlPtrOff) == 0u);
+					BFG_CHECK(mem.ReadBE32(slotVa + kResultSceneSlotPadIdOff) == kResultSceneNoPadId);
+				}
+				// Retail 0x021886E4 and 0x02187A38 invariant now holds natively!
+				BFG_CHECK(checkRetailStatsScrollAndClearSafe(mem, sceneVa, /*forcedPerPlayerZero=*/false));
+				BFG_CHECK(checkRetailStatsScrollAndClearSafe(mem, sceneVa, /*forcedPerPlayerZero=*/true));
+			}
+
+			// (b) Boundary & hostile pointer safety: null/low/OOB thisPtr, bad slotsBase, slotCount=0, slotCount>8.
+			{
+				MockGuestMem mem(0x4000u);
+				auto isAcc = [&](uint32_t va, uint32_t len) noexcept { return mem.IsAccessible(va, len); };
+				auto rd32 = [&](uint32_t va) noexcept { return mem.ReadBE32(va); };
+				auto wr8 = [&](uint32_t va, uint8_t v) noexcept { mem.WriteU8(va, v); };
+				auto wr32 = [&](uint32_t va, uint32_t v) noexcept { mem.WriteBE32(va, v); };
+
+				// Null / below-MEM2 / uint32-wrap / unmapped thisPtr
+				BFG_CHECK(!ApplyResultSceneSingleViewerInit(MatchLifecyclePhase::ViewingResults, 0u, isAcc, rd32, wr8, wr32).applied);
+				BFG_CHECK(!ApplyResultSceneSingleViewerInit(MatchLifecyclePhase::ViewingResults, 0x00100000u, isAcc, rd32, wr8, wr32).applied);
+				BFG_CHECK(!ApplyResultSceneSingleViewerInit(MatchLifecyclePhase::ViewingResults, 0xFFFFFF00u, isAcc, rd32, wr8, wr32).applied);
+				BFG_CHECK(!ApplyResultSceneSingleViewerInit(MatchLifecyclePhase::ViewingResults, 0x15000000u, isAcc, rd32, wr8, wr32).applied);
+
+				// Bad / unmapped slotsBase with slotCount=2 MUST fail closed and NOT set this->0x150!
+				const uint32_t sceneVa = mem.baseVa + 0x100u;
+				mem.WriteU8(sceneVa + kResultSceneIsSingleViewerOff, 0u);
+				mem.WriteBE32(sceneVa + kResultSceneSlotsPtrOff, 0u);
+				mem.WriteBE32(sceneVa + kResultSceneSlotCountOff, 2u);
+				BFG_CHECK(!ApplyResultSceneSingleViewerInit(MatchLifecyclePhase::ViewingResults, sceneVa, isAcc, rd32, wr8, wr32).applied);
+				BFG_CHECK(mem.ReadU8(sceneVa + kResultSceneIsSingleViewerOff) == 0u);
+
+				mem.WriteBE32(sceneVa + kResultSceneSlotsPtrOff, 0xFFFFF000u);
+				BFG_CHECK(!ApplyResultSceneSingleViewerInit(MatchLifecyclePhase::ViewingResults, sceneVa, isAcc, rd32, wr8, wr32).applied);
+				BFG_CHECK(mem.ReadU8(sceneVa + kResultSceneIsSingleViewerOff) == 0u);
+
+				// slotCount == 0 succeeds safely without touching slotsBase
+				mem.WriteBE32(sceneVa + kResultSceneSlotsPtrOff, 0u);
+				mem.WriteBE32(sceneVa + kResultSceneSlotCountOff, 0u);
+				const auto zeroRes = ApplyResultSceneSingleViewerInit(MatchLifecyclePhase::ViewingResults, sceneVa, isAcc, rd32, wr8, wr32);
+				BFG_CHECK(zeroRes.applied && zeroRes.clearedSlots == 0u);
+				BFG_CHECK(mem.ReadU8(sceneVa + kResultSceneIsSingleViewerOff) == 1u);
+
+				// slotCount > 8 clamps to 8 and NEVER overwrites memory past slot 7!
+				const uint32_t slotsVa = mem.baseVa + 0x800u;
+				const uint32_t sentinelVa = slotsVa + kResultSceneMaxSlots * kResultSceneSlotStride + kResultSceneSlotPadIdOff;
+				mem.WriteU8(sceneVa + kResultSceneIsSingleViewerOff, 0u);
+				mem.WriteBE32(sceneVa + kResultSceneSlotsPtrOff, slotsVa);
+				mem.WriteBE32(sceneVa + kResultSceneSlotCountOff, 15u);
+				for (uint32_t i = 0u; i < kResultSceneMaxSlots; ++i)
+					mem.WriteBE32(slotsVa + i * kResultSceneSlotStride + kResultSceneSlotPadIdOff, i + 1u);
+				mem.WriteBE32(sentinelVa, 0xCAFEBABEu);
+				const auto clampRes = ApplyResultSceneSingleViewerInit(MatchLifecyclePhase::ViewingResults, sceneVa, isAcc, rd32, wr8, wr32);
+				BFG_CHECK(clampRes.applied && clampRes.clearedSlots == kResultSceneMaxSlots);
+				BFG_CHECK(mem.ReadBE32(sentinelVa) == 0xCAFEBABEu);
+			}
+
+			// (c) Non-ViewingResults phases (offline / menus / active match / returning) MUST remain 100% untouched!
+			for (MatchLifecyclePhase nonViewPhase : {
+				     MatchLifecyclePhase::Disabled,
+				     MatchLifecyclePhase::CssInteractive,
+				     MatchLifecyclePhase::InMatchActive,
+				     MatchLifecyclePhase::MatchEndedPendingExit,
+				     MatchLifecyclePhase::ReturningToCss })
+			{
+				MockGuestMem mem(0x2000u);
+				const uint32_t sceneVa = mem.baseVa + 0x100u;
+				const uint32_t slotsVa = mem.baseVa + 0x800u;
+				mem.WriteU8(sceneVa + kResultSceneIsSingleViewerOff, 0u);
+				mem.WriteBE32(sceneVa + kResultSceneSlotsPtrOff, slotsVa);
+				mem.WriteBE32(sceneVa + kResultSceneSlotCountOff, 2u);
+				mem.WriteBE32(slotsVa + kResultSceneSlotPadIdOff, 0u);
+				mem.WriteBE32(slotsVa + kResultSceneSlotStride + kResultSceneSlotPadIdOff, 9u);
+				const auto r = ApplyResultSceneSingleViewerInit(
+					nonViewPhase,
+					sceneVa,
+					[&](uint32_t va, uint32_t len) noexcept { return mem.IsAccessible(va, len); },
+					[&](uint32_t va) noexcept { return mem.ReadBE32(va); },
+					[&](uint32_t va, uint8_t v) noexcept { mem.WriteU8(va, v); },
+					[&](uint32_t va, uint32_t v) noexcept { mem.WriteBE32(va, v); });
+				BFG_CHECK(!r.applied && r.clearedSlots == 0u);
+				BFG_CHECK(mem.ReadU8(sceneVa + kResultSceneIsSingleViewerOff) == 0u);
+				BFG_CHECK(mem.ReadBE32(slotsVa + kResultSceneSlotPadIdOff) == 0u);
+				BFG_CHECK(mem.ReadBE32(slotsVa + kResultSceneSlotStride + kResultSceneSlotPadIdOff) == 9u);
+			}
+
+			// (d) Fail-closed HookResultIsPerPlayerReadyMode guard: never overrides unless initControllers ran.
+			BFG_CHECK(ShouldOverrideResultIsPerPlayerReadyMode(MatchLifecyclePhase::ViewingResults, true, true));
+			BFG_CHECK(!ShouldOverrideResultIsPerPlayerReadyMode(MatchLifecyclePhase::ViewingResults, false, true));
+			BFG_CHECK(!ShouldOverrideResultIsPerPlayerReadyMode(MatchLifecyclePhase::ViewingResults, true, false));
+			BFG_CHECK(!ShouldOverrideResultIsPerPlayerReadyMode(MatchLifecyclePhase::Disabled, true, true));
+
+			// (e) Source-wiring proof: Smash4Addresses.h + Smash4MatchHooks.cpp register 0x02181DCC & call ApplyResultSceneSingleViewerInit.
+			{
+				auto readSrc = [](const char* rel) {
+					std::ifstream ifs(fs::path(CEMU_REPO_ROOT_DIR) / rel, std::ios::binary);
+					BFG_CHECK(ifs.is_open());
+					std::ostringstream oss;
+					oss << ifs.rdbuf();
+					return oss.str();
+				};
+				const std::string addrSrc = readSrc("src/Cafe/Online/Smash4/Smash4Addresses.h");
+				const std::string hooksSrc = readSrc("src/Cafe/Online/Smash4/Smash4MatchHooks.cpp");
+				BFG_CHECK(addrSrc.find("0x02181DCCu") != std::string::npos);
+				BFG_CHECK(addrSrc.find("MeleeViewResultScene::initControllers") != std::string::npos);
+				BFG_CHECK(hooksSrc.find("HookResultInitControllers") != std::string::npos);
+				BFG_CHECK(hooksSrc.find("ApplyResultSceneSingleViewerInit(") != std::string::npos);
+				BFG_CHECK(hooksSrc.find("ShouldOverrideResultIsPerPlayerReadyMode(") != std::string::npos);
+			}
+
+			std::printf("  [PASS] Suite 122: #626-#630 MeleeViewResultScene::initControllers (0x02181DCC) Single-Viewer Coupled Invariant\n");
+		}
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 122 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
