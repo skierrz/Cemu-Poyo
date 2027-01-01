@@ -2292,8 +2292,7 @@ namespace Smash4Online::Detail
 		g_pairedRematchState = PairedRematchState::Idle;
 		g_pendingClearHandoverOnReturn = true;
 
-		if (g_activeSetup.rankedMode && validWinner && BrawlOnlineCore::IsAvailable() && g_coreInited)
-		{
+		auto buildReportedGameResult = [&]() -> BrawlOnlineCore::ReportedGameResult {
 			BrawlOnlineCore::ReportedGameResult rep{};
 			rep.end = 0u;
 			rep.game = gameNum;
@@ -2312,7 +2311,12 @@ namespace Smash4Online::Detail
 					rep.place[s] = mr.players[s].rank;
 				}
 			}
-			BrawlOnlineCore::RankedOnGameResult(rep);
+			return rep;
+		};
+
+		if (g_activeSetup.rankedMode && validWinner && BrawlOnlineCore::IsAvailable() && g_coreInited)
+		{
+			BrawlOnlineCore::RankedOnGameResult(buildReportedGameResult());
 			BrawlOnlineCore::StageSetupOnGameResult(mr.winnerSlot, g_activeSetup.stageId);
 			if (!BrawlOnlineCore::StageSetupSetDone())
 			{
@@ -2450,13 +2454,31 @@ namespace Smash4Online::Detail
 				}
 			}
 		}
-		else if (ShouldStayPairedAfterMatch(g_activeSetup.rankedMode, g_inRoomSessionMode,
-		                                    g_activeHandover.mode, g_hasActiveHandover,
-		                                    g_peerDisconnectedLatched, g_desyncDetectedInGame))
+		else
 		{
-			g_pairedRematchState = PairedRematchState::StayAfterGameEnd;
-			g_pendingClearHandoverOnReturn = false;
-			g_pairedLastStageId = g_activeSetup.stageId;
+			if (ShouldReportPublicCasualGameResult(
+			        g_activeSetup.startNetSession,
+			        g_activeSetup.rankedMode,
+			        g_inRoomSessionMode,
+			        g_mockRoomActive,
+			        g_hasActiveHandover,
+			        g_activeHandover.mode,
+			        validWinner,
+			        endReason,
+			        Rollback::IsReplayPlaybackActive(),
+			        Rollback::IsSpectatePlaybackActive()) &&
+			    BrawlOnlineCore::IsAvailable() && g_coreInited)
+			{
+				BrawlOnlineCore::PublicCasualOnGameResult(g_activeHandover, buildReportedGameResult());
+			}
+			if (ShouldStayPairedAfterMatch(g_activeSetup.rankedMode, g_inRoomSessionMode,
+			                               g_activeHandover.mode, g_hasActiveHandover,
+			                               g_peerDisconnectedLatched, g_desyncDetectedInGame))
+			{
+				g_pairedRematchState = PairedRematchState::StayAfterGameEnd;
+				g_pendingClearHandoverOnReturn = false;
+				g_pairedLastStageId = g_activeSetup.stageId;
+			}
 		}
 
 		// Phase B Room Rotation: report authoritative outcome when a Free-Play match or completed
@@ -2646,6 +2668,9 @@ namespace Smash4Online
 			for (auto& e : g_gpTraceRing)
 				e.frame = -1;
 		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		ClearFighterTelemetryRing();
+#endif
 	}
 
 	uint32_t ComputeCanonicalBattleInitSeed(uint64_t matchSeed) noexcept
@@ -2745,11 +2770,259 @@ namespace Smash4Online
 		return canonicalized;
 	}
 
+#if defined(ENABLE_4GLORY_PLUGIN)
+	namespace
+	{
+		struct TelemetryRingEntry
+		{
+			int32_t frame = -1;
+			smash4_online::ReplayFighterTelemetryFrame data{};
+		};
+
+		std::mutex g_telemetryRingMtx;
+		std::array<TelemetryRingEntry, 64> g_telemetryRing{};
+
+		inline bool ReadGuestBe32Safe(uint32_t va, uint32_t& out) noexcept
+		{
+			uint8_t b[4]{};
+			if (!ReadGuestMemSafeForDigest(va, 4u, b))
+				return false;
+			out = (static_cast<uint32_t>(b[0]) << 24) |
+			      (static_cast<uint32_t>(b[1]) << 16) |
+			      (static_cast<uint32_t>(b[2]) << 8) |
+			      static_cast<uint32_t>(b[3]);
+			return true;
+		}
+
+		inline bool ReadGuestBeF32Safe(uint32_t va, float& out) noexcept
+		{
+			uint32_t bits = 0u;
+			if (!ReadGuestBe32Safe(va, bits))
+				return false;
+			float v = 0.0f;
+			std::memcpy(&v, &bits, sizeof(v));
+			out = std::isfinite(v) ? v : 0.0f;
+			return true;
+		}
+
+		inline bool IsValidGuestMem2Ptr(uint32_t va) noexcept
+		{
+			return va >= wiiunet::smash4::kMem2ValidStart &&
+			       va < wiiunet::smash4::kMem2ValidEnd &&
+			       (va & 3u) == 0u;
+		}
+
+		// Strictly read-only USA v304 cross_f.rpx FighterManager -> Fighter telemetry probe.
+		// Never mutates guest RAM, RNG, or rollback state.
+		bool SampleFighterTelemetrySnapshot(int32_t simFrame,
+		                                    smash4_online::ReplayFighterTelemetryFrame& out) noexcept
+		{
+			namespace gl = smash4_online::guest_layout;
+			out = {};
+			out.frame_index = simFrame;
+			uint32_t fmPtr = 0u;
+			if (!ReadGuestBe32Safe(gl::kAddrFighterManagerPtr, fmPtr) || !IsValidGuestMem2Ptr(fmPtr))
+				return false;
+			uint32_t rawSlots = 0u;
+			if (!ReadGuestBe32Safe(fmPtr + gl::kFighterMgrSlotCountOff, rawSlots))
+				return false;
+			const uint32_t slotCount = std::min<uint32_t>(rawSlots, 8u);
+			if (slotCount == 0u)
+				return false;
+
+			std::array<uint32_t, 8> entryPtrs{};
+			std::array<uint32_t, 8> accPtrs{};
+			std::array<uint32_t, 8> slotObjectIds{};
+			slotObjectIds.fill(gl::kBattleObjectIdInvalid);
+
+			for (uint32_t s = 0u; s < slotCount; ++s)
+			{
+				uint32_t entry = 0u;
+				if (!ReadGuestBe32Safe(fmPtr + gl::kFighterMgrEntriesOff + s * 4u, entry) ||
+				    !IsValidGuestMem2Ptr(entry))
+					continue;
+				entryPtrs[s] = entry;
+				uint32_t fighterPtr = 0u;
+				uint32_t accPtr = 0u;
+				if (ReadGuestBe32Safe(entry + gl::kFighterEntryFighterPtrOff, fighterPtr) &&
+				    IsValidGuestMem2Ptr(fighterPtr) &&
+				    ReadGuestBe32Safe(fighterPtr + gl::kFighterAccessorOff, accPtr) &&
+				    IsValidGuestMem2Ptr(accPtr))
+				{
+					accPtrs[s] = accPtr;
+					uint32_t objId = gl::kBattleObjectIdInvalid;
+					if (ReadGuestBe32Safe(accPtr + gl::kAccBattleObjectIdOff, objId))
+						slotObjectIds[s] = objId;
+				}
+			}
+
+			auto findSlotByObjectId = [&](uint32_t objId, uint32_t selfSlot) noexcept -> uint8_t {
+				if (objId == 0u || objId == gl::kBattleObjectIdInvalid)
+					return smash4_online::kReplayNoSlot;
+				for (uint32_t i = 0u; i < slotCount; ++i)
+				{
+					if (i != selfSlot && slotObjectIds[i] == objId)
+						return static_cast<uint8_t>(i);
+				}
+				return smash4_online::kReplayNoSlot;
+			};
+
+			for (uint32_t s = 0u; s < slotCount; ++s)
+			{
+				auto& sl = out.slots[s];
+				const uint32_t entry = entryPtrs[s];
+				if (entry == 0u)
+					continue;
+
+				uint8_t entryState = 0u;
+				if (!ReadGuestMemSafeForDigest(entry + gl::kFighterEntryStateOff, 1u, &entryState))
+					continue;
+				sl.entry_state = entryState;
+
+				uint32_t rawStocks = 0u;
+				if (ReadGuestBe32Safe(entry + gl::kFighterEntryStocksOff, rawStocks))
+				{
+					const int32_t st = static_cast<int32_t>(rawStocks);
+					sl.stocks = static_cast<int8_t>(std::clamp<int32_t>(st, -1, 99));
+				}
+
+				uint8_t useAlt = 0u;
+				(void)ReadGuestMemSafeForDigest(entry + gl::kFighterEntryUseAltDamageOff, 1u, &useAlt);
+				const uint32_t dmgOff = (useAlt != 0u) ? gl::kFighterEntryDamageAltOff
+				                                       : gl::kFighterEntryDamageMainOff;
+				float dmg = 0.0f;
+				if (ReadGuestBeF32Safe(entry + dmgOff, dmg))
+					sl.damage = std::clamp(dmg, 0.0f, 999.9f);
+
+				const uint32_t acc = accPtrs[s];
+				if (acc == 0u || entryState == 0u || entryState == 7u)
+					continue;
+
+				uint32_t posture = 0u;
+				if (ReadGuestBe32Safe(acc + gl::kAccPostureOff, posture) && IsValidGuestMem2Ptr(posture))
+				{
+					(void)ReadGuestBeF32Safe(posture + gl::kPosturePosXOff, sl.pos_x);
+					(void)ReadGuestBeF32Safe(posture + gl::kPosturePosYOff, sl.pos_y);
+					float lr = 0.0f;
+					if (ReadGuestBeF32Safe(posture + gl::kPostureLrOff, lr) && lr > 0.0f)
+						sl.flags |= smash4_online::kS4ftSlotFlagFacingRight;
+				}
+
+				uint32_t status = 0u;
+				if (ReadGuestBe32Safe(acc + gl::kAccStatusOff, status) && IsValidGuestMem2Ptr(status))
+				{
+					uint32_t sk = 0u, psk = 0u, sit = 5u;
+					if (ReadGuestBe32Safe(status + gl::kStatusKindOff, sk))
+						sl.status_kind = static_cast<uint16_t>(sk & 0xFFFFu);
+					if (ReadGuestBe32Safe(status + gl::kStatusPrevKindOff, psk))
+						sl.prev_status_kind = static_cast<uint16_t>(psk & 0xFFFFu);
+					if (ReadGuestBe32Safe(status + gl::kStatusSituationKindOff, sit))
+						sl.situation_kind = static_cast<uint8_t>(std::min<uint32_t>(sit, 5u));
+				}
+
+				uint32_t motion = 0u;
+				if (ReadGuestBe32Safe(acc + gl::kAccMotionOff, motion) && IsValidGuestMem2Ptr(motion))
+				{
+					(void)ReadGuestBe32Safe(motion + gl::kMotionKindOff, sl.motion_kind);
+					(void)ReadGuestBeF32Safe(motion + gl::kMotionAnimFrameOff, sl.anim_frame);
+				}
+
+				uint32_t stopMod = 0u;
+				if (ReadGuestBe32Safe(acc + gl::kAccStopOff, stopMod) && IsValidGuestMem2Ptr(stopMod))
+				{
+					uint32_t hitStopRaw = 0u;
+					if (ReadGuestBe32Safe(stopMod + gl::kStopHitStopFrameOff, hitStopRaw))
+					{
+						const int32_t hs = static_cast<int32_t>(hitStopRaw);
+						sl.hitstop_frames = static_cast<uint8_t>(std::clamp<int32_t>(hs, 0, 255));
+					}
+					uint8_t isHitStop = 0u, isDmgStop = 0u;
+					if (ReadGuestMemSafeForDigest(stopMod + gl::kStopIsHitStopOff, 1u, &isHitStop) && isHitStop != 0u)
+						sl.flags |= smash4_online::kS4ftSlotFlagHitStop;
+					if (ReadGuestMemSafeForDigest(stopMod + gl::kStopIsDamageStopOff, 1u, &isDmgStop) && isDmgStop != 0u)
+						sl.flags |= smash4_online::kS4ftSlotFlagDamageStop;
+				}
+
+				uint32_t dmgMod = 0u;
+				if (ReadGuestBe32Safe(acc + gl::kAccDamageOff, dmgMod) && IsValidGuestMem2Ptr(dmgMod))
+				{
+					uint8_t attacker = smash4_online::kReplayNoSlot;
+					uint32_t indirectId = gl::kBattleObjectIdInvalid;
+					uint8_t indirectCat = 0xFFu;
+					if (ReadGuestBe32Safe(dmgMod + gl::kDamageIndirectAttackerIdOff, indirectId) &&
+					    ReadGuestMemSafeForDigest(dmgMod + gl::kDamageIndirectAttackerCategoryOff, 1u, &indirectCat) &&
+					    indirectCat == gl::kBattleObjectCategoryFighter)
+					{
+						attacker = findSlotByObjectId(indirectId, s);
+						if (attacker == smash4_online::kReplayNoSlot)
+						{
+							uint32_t indirectEntry = 0xFFFFFFFFu;
+							if (ReadGuestBe32Safe(dmgMod + gl::kDamageIndirectAttackerEntryIdOff, indirectEntry) &&
+							    indirectEntry < slotCount && indirectEntry != s)
+							{
+								attacker = static_cast<uint8_t>(indirectEntry);
+							}
+						}
+					}
+					if (attacker == smash4_online::kReplayNoSlot)
+					{
+						uint32_t lastId = gl::kBattleObjectIdInvalid;
+						if (ReadGuestBe32Safe(dmgMod + gl::kDamageLastAttackerIdOff, lastId))
+							attacker = findSlotByObjectId(lastId, s);
+					}
+					if (attacker == smash4_online::kReplayNoSlot)
+					{
+						uint32_t directId = gl::kBattleObjectIdInvalid;
+						if (ReadGuestBe32Safe(dmgMod + gl::kDamageDirectAttackerIdOff, directId))
+							attacker = findSlotByObjectId(directId, s);
+					}
+					sl.last_attacker_slot = attacker;
+				}
+			}
+			return true;
+		}
+	} // namespace
+
+	namespace Detail
+	{
+		void ClearFighterTelemetryRing() noexcept
+		{
+			std::lock_guard lk(g_telemetryRingMtx);
+			for (auto& e : g_telemetryRing)
+				e.frame = -1;
+		}
+
+		bool LookupFighterTelemetryForFrame(int32_t simFrame,
+		                                    smash4_online::ReplayFighterTelemetryFrame& out)
+		{
+			if (simFrame < 0)
+				return false;
+			std::lock_guard lk(g_telemetryRingMtx);
+			const auto& slot = g_telemetryRing[static_cast<uint32_t>(simFrame) & 63u];
+			if (slot.frame != simFrame)
+				return false;
+			out = slot.data;
+			return true;
+		}
+	} // namespace Detail
+#endif
+
 	uint32_t ComputeGameplayChecksum(int32_t simFrame)
 	{
 		std::string desc;
 		const uint32_t chk = SnapshotGameplayState(desc);
 #if defined(ENABLE_4GLORY_PLUGIN)
+		if (simFrame >= 0 && IsForGloryMode() && !Rollback::IsReplayPlaybackActive())
+		{
+			smash4_online::ReplayFighterTelemetryFrame tf{};
+			if (SampleFighterTelemetrySnapshot(simFrame, tf))
+			{
+				std::lock_guard lk(g_telemetryRingMtx);
+				auto& slot = g_telemetryRing[static_cast<uint32_t>(simFrame) & 63u];
+				slot.frame = simFrame;
+				slot.data = tf;
+			}
+		}
 		if (simFrame >= 0 && (simFrame % 30) == 0 && IsForGloryMode())
 		{
 			const auto xv2 = wiiunet::smash4::compute_crossplay_digest_v2(

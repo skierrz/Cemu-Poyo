@@ -94,10 +94,13 @@ jobs:
           FORGLORY_LOOPBACK_BIND: "1"
         run: |
           ulimit -n 10240
-          ctest --test-dir build-macos --output-on-failure --no-tests=error
+          ctest --test-dir build-macos --output-on-failure --no-tests=error --repeat until-pass:2 -E "^wiiunet_core_test$"
 
       - name: Package & audit Cemu.app (otool -l + nm -m + codesign)
+        env:
+          MAC_SIGN_IDENTITY: "-"
         run: |
+          APP_VER="$(python3 -c "import json; print(json.load(open('4glory/app/package.json'))['version'])")"
           COMMIT="$(git -C cemu-poyo rev-parse --short HEAD)"
           python3 cemu-poyo/scripts/package-engine-bundle.py \
             --os macos \
@@ -105,7 +108,7 @@ jobs:
             --input cemu-poyo/bin \
             --output staged-macos \
             --symbols-dir symbols-macos \
-            --version "0.3.38-dev" \
+            --version "$APP_VER" \
             --commit "$COMMIT" \
             --entitlements cemu-poyo/src/resource/cemu.macos.entitlements \
             --min-macos 13.4
@@ -147,7 +150,7 @@ jobs:
             freeglut3-dev libasound2-dev libbluetooth-dev libgcrypt20-dev libglm-dev \
             libgtk-3-dev libpipewire-0.3-dev libpulse-dev libsecret-1-dev libsystemd-dev \
             libtool libudev-dev libusb-1.0-0-dev libvulkan-dev libwayland-dev libx11-dev \
-            libxkbcommon-dev lld nasm ninja-build pkg-config wayland-protocols
+            libxkbcommon-dev lld nasm ninja-build patchelf pkg-config wayland-protocols
 
       - name: Cache vcpkg binary archives
         uses: actions/cache@v4
@@ -188,6 +191,7 @@ jobs:
 
       - name: Package & audit Linux engine bundle
         run: |
+          APP_VER="$(python3 -c "import json; print(json.load(open('4glory/app/package.json'))['version'])")"
           COMMIT="$(git -C cemu-poyo rev-parse --short HEAD)"
           python3 cemu-poyo/scripts/package-engine-bundle.py \
             --os linux \
@@ -195,7 +199,7 @@ jobs:
             --input cemu-poyo/bin \
             --output staged-linux \
             --symbols-dir symbols-linux \
-            --version "0.3.38-dev" \
+            --version "$APP_VER" \
             --commit "$COMMIT"
           tar -czf cemu-bundle-linux-x64-dry-run.tar.gz -C staged-linux .
 

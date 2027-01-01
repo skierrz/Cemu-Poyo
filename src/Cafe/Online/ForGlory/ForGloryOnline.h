@@ -696,6 +696,66 @@ namespace ForGloryOnline
 		return ho;
 	}
 
+	inline std::string FormatCanonicalHex16Lower(uint64_t value)
+	{
+		static constexpr char kHex[] = "0123456789abcdef";
+		std::string out(16u, '0');
+		for (int i = 15; i >= 0; --i)
+		{
+			out[static_cast<size_t>(i)] = kHex[value & 0xFu];
+			value >>= 4u;
+		}
+		return out;
+	}
+
+	inline bool IsValidUuid36(std::string_view raw) noexcept
+	{
+		if (raw.size() != 36u)
+			return false;
+		for (size_t i = 0u; i < 36u; ++i)
+		{
+			const char c = raw[i];
+			if (i == 8u || i == 13u || i == 18u || i == 23u)
+			{
+				if (c != '-')
+					return false;
+			}
+			else
+			{
+				const bool isHex = (c >= '0' && c <= '9') ||
+				                   (c >= 'a' && c <= 'f') ||
+				                   (c >= 'A' && c <= 'F');
+				if (!isHex)
+					return false;
+			}
+		}
+		return true;
+	}
+
+	// Resolve canonical "m-{match_id}-{session_seed:016x}" for public Unranked 1v1 and 2v2 Doubles
+	// POST /v1/ranked/report-game requests so accounts hits mm_matches.match_id directly by primary key.
+	inline std::string ResolveCanonicalPublicMatchId(std::string_view handoverMatchId,
+	                                                 bool hasStoredAssignment,
+	                                                 uint32_t storedMatchId,
+	                                                 std::string_view storedCanonicalMatchId,
+	                                                 uint64_t storedSessionSeed)
+	{
+		const std::string ho = detail::TrimAsciiCopy(handoverMatchId);
+		const std::string canon = detail::TrimAsciiCopy(storedCanonicalMatchId);
+		const bool matchesStoredNumeric = (storedMatchId != 0u && ho == std::to_string(storedMatchId));
+		if (hasStoredAssignment && !canon.empty())
+		{
+			if (ho.empty() || ho == canon || matchesStoredNumeric)
+				return canon;
+		}
+		if (hasStoredAssignment && storedMatchId != 0u && storedSessionSeed != 0ull)
+		{
+			if (ho.empty() || matchesStoredNumeric)
+				return "m-" + std::to_string(storedMatchId) + "-" + FormatCanonicalHex16Lower(storedSessionSeed);
+		}
+		return ho;
+	}
+
 	// ---- Strict Single-Shot Menu -> Online CSS Transition State Machine ----
 	// Prevents:
 	//   1. Double-fire OnButtonDecide re-entering MenuExit(0x03) or reopening views mid-exit.

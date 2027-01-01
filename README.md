@@ -13,6 +13,8 @@
 - **Deterministic, Rollbackable Fibers (`src/util/Fiber/`):**
   - Stock Cemu executes guest CafeOS threads on host OS fibers whose stacks and control state live outside the emulator's rollback state.
   - Cemu-Poyo replaces this with **snapshot-capable user-space fibers**: each fiber runs on a tracked user-space stack with custom register/context switching so live fiber stacks, CPU contexts, and single-core CafeOS scheduling can be captured and rolled back deterministically.
+- **Direct SPIR-V Shader Compiler & Stateless Vulkan GPL Pipeline (`src/Cafe/HW/Latte/SpirvTranslator/`, `VulkanGplCache`):**
+  - Translates Latte bytecode directly to SPIR-V 1.3 (no GLSL/`glslang`), compiles vertex and pixel stages separately via `VK_EXT_graphics_pipeline_library` + `VK_KHR_dynamic_rendering`, and precompiles shaders in the background at GX2 bind/load time to eliminate draw-time stutter.
 - **Decoupled Vulkan Presentation:**
   - Renders to a 3-slot offscreen Vulkan ring handed off to a dedicated Present thread so display VBlank pacing never stalls rollback catch-up frames.
 - **BrawlOnline.net & GekkoNet Integration:**

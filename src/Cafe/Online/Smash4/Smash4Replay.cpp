@@ -18,6 +18,9 @@
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#include "smash4_online/clip_encoder.h"
+#include "smash4_online/clip_recorder.h"
 #include "smash4_online/kpad_codec.h"
 #include "smash4_online/mii_sync.h"
 #include "smash4_online/nametag_filter.h"
@@ -170,10 +173,29 @@ namespace Smash4Online
 			return Rollback::MapGcButtonsToVpadDefault(hpad);
 		}
 
+		std::filesystem::path ResolveReplayCommFilePath()
+		{
+			try
+			{
+				if (auto comm = LaunchSettings::GetReplayCommFile(); comm.has_value() && !comm->empty())
+					return *comm;
+			}
+			catch (...)
+			{
+			}
+			return {};
+		}
+
 		std::filesystem::path ResolvePlaybackStatusFilePath()
 		{
 			try
 			{
+				if (auto comm = ResolveReplayCommFilePath(); !comm.empty())
+				{
+					auto p = comm;
+					p += ".status.json";
+					return p;
+				}
 				if (const char* p = std::getenv("FORGLORY_PLAYBACK_STATUS_FILE"); p && p[0])
 					return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(p), std::strlen(p)));
 				if (const char* p = std::getenv("SM4SHNET_PLAYBACK_STATUS_FILE"); p && p[0])
@@ -187,6 +209,102 @@ namespace Smash4Online
 			return {};
 		}
 
+		std::filesystem::path ResolvePlaybackOverlayFilePath()
+		{
+			try
+			{
+				if (auto comm = ResolveReplayCommFilePath(); !comm.empty())
+				{
+					auto p = comm;
+					p += ".overlay.json";
+					return p;
+				}
+				if (const char* p = std::getenv("FORGLORY_PLAYBACK_OVERLAY_FILE"); p && p[0])
+					return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(p), std::strlen(p)));
+				if (auto onlineDir = LaunchSettings::GetBrawlOnlineDir(); onlineDir.has_value() && !onlineDir->empty())
+					return *onlineDir / "playback-overlay.json";
+			}
+			catch (...)
+			{
+			}
+			return {};
+		}
+
+		struct SavedClipOutboxEntry
+		{
+			std::string path;
+			int32_t startFrame = 0;
+			int32_t endFrame = 0;
+		};
+
+		struct RenderRequestOutboxEntry
+		{
+			uint32_t seq = 0;
+			std::string path;
+			int32_t startFrame = 0;
+			int32_t endFrame = 0;
+			bool music = true;
+			bool clip = true;
+			std::string label;
+		};
+
+		struct ReplayOverlayBridgeState
+		{
+			std::mutex mtx;
+			std::vector<ReplayOverlayMark> marks;
+			std::vector<ReplayOverlayToast> toasts;
+			std::vector<SavedClipOutboxEntry> savedClips;
+			std::vector<RenderRequestOutboxEntry> renderRequests;
+			uint32_t nextRenderReqSeq = 1;
+			uint32_t showRenderSeq = 0;
+			std::string showRenderId;
+			std::string localToastText;
+			uint64_t localToastUntilMs = 0;
+			std::atomic<bool> statusDirty{ false };
+		};
+		ReplayOverlayBridgeState s_overlayBridge{};
+
+		struct CommQueueEntry
+		{
+			std::string path;
+			int32_t startFrame = 0;
+			int32_t endFrame = -1;
+		};
+
+		struct CommRequestData
+		{
+			std::string commandId;
+			std::string mode = "normal"; // normal | queue | highlights | render
+			std::string output;
+			int height = 720;
+			std::string preset;
+			bool music = true;
+			std::vector<CommQueueEntry> queue;
+			std::vector<ReplayOverlayMark> marks;
+		};
+
+		// Cohesive CLI `--replay` / `--replay-comm` / `--render` lifecycle state.
+		struct CliReplayLifecycleState
+		{
+			std::atomic<bool> launched{ false };
+			std::atomic<bool> cssTransitionSent{ false };
+			std::string lastStatusState;
+			uint64_t lastStatusWriteMs = 0u;
+			uint64_t lastCommPollMs = 0u;
+			uint64_t lastOverlayPollMs = 0u;
+			std::string activeCommandId;
+			std::string activeMode;
+			std::string activeOutput;
+			std::string currentReplayPath;
+			std::vector<CommQueueEntry> queue;
+			size_t queueIndex = 0u;
+			size_t renderedCount = 0u;
+			bool activeRenderOpen = false;
+			bool isCommDriven = false;
+			bool commIdleWaiting = false;
+		};
+		CliReplayLifecycleState s_cliReplay{};
+
 		void WritePlaybackStatusJsonAtomic(const std::string& state,
 		                                   const std::string& replayPath,
 		                                   int32_t frame,
@@ -194,7 +312,10 @@ namespace Smash4Online
 		                                   bool paused,
 		                                   float speed,
 		                                   uint32_t mismatches,
-		                                   const std::string& errorMsg = {})
+		                                   const std::string& errorMsg = {},
+		                                   int32_t clipStart = -1,
+		                                   int32_t clipEnd = -1,
+		                                   int32_t seekFrom = -1)
 		{
 			try
 			{
@@ -202,16 +323,90 @@ namespace Smash4Online
 				if (statusPath.empty())
 					return;
 				picojson::object o;
+				if (!s_cliReplay.activeCommandId.empty())
+					o["commandId"] = picojson::value(s_cliReplay.activeCommandId);
 				o["state"] = picojson::value(state);
 				if (!replayPath.empty())
 					o["replay"] = picojson::value(replayPath);
 				o["frame"] = picojson::value(static_cast<double>(std::max<int32_t>(0, frame)));
+				o["first_frame"] = picojson::value(0.0);
+				o["last_frame"] = picojson::value(static_cast<double>(totalFrames));
 				o["totalFrames"] = picojson::value(static_cast<double>(totalFrames));
 				o["paused"] = picojson::value(paused);
 				o["speed"] = picojson::value(static_cast<double>(speed));
 				o["mismatches"] = picojson::value(static_cast<double>(mismatches));
+				if (!s_cliReplay.queue.empty())
+				{
+					o["index"] = picojson::value(static_cast<double>(s_cliReplay.queueIndex));
+					o["count"] = picojson::value(static_cast<double>(s_cliReplay.queue.size()));
+				}
+				if (s_cliReplay.activeMode == "highlights" || s_cliReplay.activeMode == "render")
+				{
+					o["highlights"] = picojson::value(true);
+					if (clipStart >= 0)
+						o["clipStart"] = picojson::value(static_cast<double>(clipStart));
+					if (clipEnd >= 0)
+						o["clipEnd"] = picojson::value(static_cast<double>(clipEnd));
+					if (seekFrom >= 0)
+						o["seekFrom"] = picojson::value(static_cast<double>(seekFrom));
+				}
+				if (s_cliReplay.activeMode == "render" || LaunchSettings::RenderModeEnabled())
+				{
+					o["render"] = picojson::value(true);
+					if (!s_cliReplay.activeOutput.empty())
+						o["output"] = picojson::value(s_cliReplay.activeOutput);
+					o["rendered"] = picojson::value(static_cast<double>(s_cliReplay.renderedCount));
+#if defined(ENABLE_4GLORY_PLUGIN)
+					o["framesWritten"] = picojson::value(static_cast<double>(smash4_online::global_clip_recorder().frames_written()));
+#endif
+				}
 				if (!errorMsg.empty())
 					o["error"] = picojson::value(errorMsg);
+
+				// Append interactive Clip Mode outbox (savedClips, renderRequests, showRender).
+				{
+					std::lock_guard lk(s_overlayBridge.mtx);
+					if (!s_overlayBridge.savedClips.empty())
+					{
+						picojson::array arr;
+						for (const auto& sc : s_overlayBridge.savedClips)
+						{
+							picojson::object so;
+							so["path"] = picojson::value(sc.path);
+							so["startFrame"] = picojson::value(static_cast<double>(sc.startFrame));
+							so["endFrame"] = picojson::value(static_cast<double>(sc.endFrame));
+							arr.emplace_back(std::move(so));
+						}
+						o["savedClips"] = picojson::value(std::move(arr));
+					}
+					if (!s_overlayBridge.renderRequests.empty())
+					{
+						picojson::array arr;
+						for (const auto& rr : s_overlayBridge.renderRequests)
+						{
+							picojson::object ro;
+							ro["seq"] = picojson::value(static_cast<double>(rr.seq));
+							ro["path"] = picojson::value(rr.path);
+							ro["startFrame"] = picojson::value(static_cast<double>(rr.startFrame));
+							ro["endFrame"] = picojson::value(static_cast<double>(rr.endFrame));
+							ro["music"] = picojson::value(rr.music);
+							ro["clip"] = picojson::value(rr.clip);
+							if (!rr.label.empty())
+								ro["label"] = picojson::value(rr.label);
+							arr.emplace_back(std::move(ro));
+						}
+						o["renderRequests"] = picojson::value(std::move(arr));
+					}
+					if (s_overlayBridge.showRenderSeq > 0u && !s_overlayBridge.showRenderId.empty())
+					{
+						picojson::object sr;
+						sr["seq"] = picojson::value(static_cast<double>(s_overlayBridge.showRenderSeq));
+						sr["id"] = picojson::value(s_overlayBridge.showRenderId);
+						o["showRender"] = picojson::value(std::move(sr));
+					}
+				}
+				s_overlayBridge.statusDirty.store(false, std::memory_order_release);
+
 				const std::string body = picojson::value(o).serialize();
 
 				std::error_code ec;
@@ -244,15 +439,164 @@ namespace Smash4Online
 			}
 		}
 
-		// Cohesive CLI `--replay` auto-boot & status writer state.
-		struct CliReplayLifecycleState
+		bool ReadTextFileSmall(const std::filesystem::path& path, std::string& out, size_t maxBytes = 1024u * 1024u)
 		{
-			std::atomic<bool> launched{ false };
-			std::atomic<bool> cssTransitionSent{ false };
-			std::string lastStatusState;
-			uint64_t lastStatusWriteMs = 0u;
-		};
-		CliReplayLifecycleState s_cliReplay{};
+			std::error_code ec;
+			if (!std::filesystem::exists(path, ec) || ec)
+				return false;
+			std::ifstream in(path, std::ios::in | std::ios::binary);
+			if (!in.is_open())
+				return false;
+			in.seekg(0, std::ios::end);
+			const auto sz = in.tellg();
+			if (sz <= 0 || static_cast<size_t>(sz) > maxBytes)
+				return false;
+			in.seekg(0, std::ios::beg);
+			out.resize(static_cast<size_t>(sz));
+			in.read(out.data(), sz);
+			return in.good() || in.eof();
+		}
+
+		bool ParseReplayCommFile(const std::filesystem::path& commPath, CommRequestData& out)
+		{
+			std::string raw;
+			if (!ReadTextFileSmall(commPath, raw))
+				return false;
+			picojson::value root;
+			if (!picojson::parse(root, raw).empty() || !root.is<picojson::object>())
+				return false;
+			const auto& o = root.get<picojson::object>();
+			auto getStr = [&](const char* k, const std::string& def = {}) -> std::string {
+				auto it = o.find(k);
+				return (it != o.end() && it->second.is<std::string>()) ? it->second.get<std::string>() : def;
+			};
+			auto getInt = [&](const char* k, int32_t def) -> int32_t {
+				auto it = o.find(k);
+				return (it != o.end() && it->second.is<double>() && std::isfinite(it->second.get<double>()))
+					? static_cast<int32_t>(it->second.get<double>())
+					: def;
+			};
+			auto getBool = [&](const char* k, bool def) -> bool {
+				auto it = o.find(k);
+				return (it != o.end() && it->second.is<bool>()) ? it->second.get<bool>() : def;
+			};
+
+			out = {};
+			out.commandId = getStr("commandId");
+			out.mode = getStr("mode", "normal");
+			out.output = getStr("output");
+			out.height = getInt("height", 720);
+			out.preset = getStr("preset");
+			out.music = getBool("music", true);
+
+			if (auto qit = o.find("queue"); qit != o.end() && qit->second.is<picojson::array>())
+			{
+				for (const auto& iv : qit->second.get<picojson::array>())
+				{
+					if (!iv.is<picojson::object>())
+						continue;
+					const auto& io = iv.get<picojson::object>();
+					auto pit = io.find("path");
+					if (pit == io.end() || !pit->second.is<std::string>() || pit->second.get<std::string>().empty())
+						continue;
+					CommQueueEntry e{};
+					e.path = pit->second.get<std::string>();
+					if (auto sit = io.find("startFrame"); sit != io.end() && sit->second.is<double>())
+						e.startFrame = std::max<int32_t>(0, static_cast<int32_t>(sit->second.get<double>()));
+					if (auto eit = io.find("endFrame"); eit != io.end() && eit->second.is<double>())
+						e.endFrame = static_cast<int32_t>(eit->second.get<double>());
+					out.queue.push_back(std::move(e));
+				}
+			}
+			else if (const std::string singlePath = getStr("replay"); !singlePath.empty())
+			{
+				CommQueueEntry e{};
+				e.path = singlePath;
+				e.startFrame = std::max<int32_t>(0, getInt("startFrame", 0));
+				e.endFrame = getInt("endFrame", -1);
+				out.queue.push_back(std::move(e));
+			}
+
+			if (auto mit = o.find("marks"); mit != o.end() && mit->second.is<picojson::array>())
+			{
+				for (const auto& mv : mit->second.get<picojson::array>())
+				{
+					if (!mv.is<picojson::object>())
+						continue;
+					const auto& mo = mv.get<picojson::object>();
+					ReplayOverlayMark m{};
+					if (auto it = mo.find("startFrame"); it != mo.end() && it->second.is<double>())
+						m.startFrame = static_cast<int32_t>(it->second.get<double>());
+					if (auto it = mo.find("endFrame"); it != mo.end() && it->second.is<double>())
+						m.endFrame = static_cast<int32_t>(it->second.get<double>());
+					if (auto it = mo.find("kind"); it != mo.end() && it->second.is<std::string>())
+						m.kind = it->second.get<std::string>();
+					if (auto it = mo.find("label"); it != mo.end() && it->second.is<std::string>())
+						m.label = it->second.get<std::string>();
+					if (auto it = mo.find("path"); it != mo.end() && it->second.is<std::string>())
+						m.path = it->second.get<std::string>();
+					out.marks.push_back(std::move(m));
+				}
+			}
+
+			if (out.commandId.empty())
+			{
+				// Synthesize a stable ID when launcher omitted commandId.
+				out.commandId = out.mode + "|" + out.output + "|" + (out.queue.empty() ? std::string() : out.queue.front().path);
+			}
+			return !out.queue.empty();
+		}
+
+		void PollPlaybackOverlayFileIfDue(uint64_t nowMs)
+		{
+			if (nowMs - s_cliReplay.lastOverlayPollMs < 250u)
+				return;
+			s_cliReplay.lastOverlayPollMs = nowMs;
+			const auto overlayPath = ResolvePlaybackOverlayFilePath();
+			if (overlayPath.empty())
+				return;
+			std::string raw;
+			if (!ReadTextFileSmall(overlayPath, raw))
+				return;
+			picojson::value root;
+			if (!picojson::parse(root, raw).empty() || !root.is<picojson::object>())
+				return;
+			const auto& o = root.get<picojson::object>();
+			std::vector<ReplayOverlayToast> parsedToasts;
+			if (auto tit = o.find("toasts"); tit != o.end() && tit->second.is<picojson::array>())
+			{
+				for (const auto& tv : tit->second.get<picojson::array>())
+				{
+					if (!tv.is<picojson::object>())
+						continue;
+					const auto& to = tv.get<picojson::object>();
+					ReplayOverlayToast t{};
+					if (auto it = to.find("id"); it != to.end() && it->second.is<std::string>())
+						t.id = it->second.get<std::string>();
+					if (auto it = to.find("path"); it != to.end() && it->second.is<std::string>())
+						t.path = it->second.get<std::string>();
+					if (auto it = to.find("startFrame"); it != to.end() && it->second.is<double>())
+						t.startFrame = static_cast<int32_t>(it->second.get<double>());
+					if (auto it = to.find("endFrame"); it != to.end() && it->second.is<double>())
+						t.endFrame = static_cast<int32_t>(it->second.get<double>());
+					if (auto it = to.find("label"); it != to.end() && it->second.is<std::string>())
+						t.label = it->second.get<std::string>();
+					if (auto it = to.find("text"); it != to.end() && it->second.is<std::string>())
+						t.text = it->second.get<std::string>();
+					if (auto it = to.find("progress"); it != to.end() && it->second.is<double>())
+						t.progress = std::clamp(static_cast<float>(it->second.get<double>()), 0.0f, 1.0f);
+					if (auto it = to.find("state"); it != to.end() && it->second.is<std::string>())
+						t.state = it->second.get<std::string>();
+					if (auto it = to.find("toast"); it != to.end() && it->second.is<bool>())
+						t.toast = it->second.get<bool>();
+					if (auto it = to.find("folder"); it != to.end() && it->second.is<bool>())
+						t.folder = it->second.get<bool>();
+					parsedToasts.push_back(std::move(t));
+				}
+			}
+			std::lock_guard lk(s_overlayBridge.mtx);
+			s_overlayBridge.toasts = std::move(parsedToasts);
+		}
 
 		bool DeserializeMatchSetupJson(const std::string& json, MatchSetup& out, uint8_t& gcMaskOut,
 		                               ReplayRuleOverrides* ruleOverridesOut = nullptr)
@@ -581,8 +925,99 @@ namespace Smash4Online
 
 	bool IsCliReplayModeEnabled() noexcept
 	{
+		if (LaunchSettings::RenderModeEnabled())
+			return true;
+		if (auto comm = LaunchSettings::GetReplayCommFile(); comm.has_value() && !comm->empty())
+			return true;
 		const auto rf = LaunchSettings::GetReplayFile();
 		return rf.has_value() && !rf->empty();
+	}
+
+	ReplayOverlaySnapshot GetReplayOverlaySnapshot()
+	{
+		ReplayOverlaySnapshot snap{};
+		const uint64_t nowMs = SteadyNowMs();
+		std::lock_guard lk(s_overlayBridge.mtx);
+		snap.marks = s_overlayBridge.marks;
+		snap.toasts = s_overlayBridge.toasts;
+		if (!s_overlayBridge.localToastText.empty() && nowMs < s_overlayBridge.localToastUntilMs)
+		{
+			snap.localToastText = s_overlayBridge.localToastText;
+			snap.localToastActive = true;
+		}
+		return snap;
+	}
+
+	void NotifyReplayClipSaved(const std::string& replayPath, int32_t startFrame, int32_t endFrame)
+	{
+		if (replayPath.empty() || endFrame <= startFrame)
+			return;
+		const uint64_t nowMs = SteadyNowMs();
+		{
+			std::lock_guard lk(s_overlayBridge.mtx);
+			bool exists = false;
+			for (const auto& sc : s_overlayBridge.savedClips)
+			{
+				if (sc.path == replayPath && sc.startFrame == startFrame && sc.endFrame == endFrame)
+				{
+					exists = true;
+					break;
+				}
+			}
+			if (!exists)
+				s_overlayBridge.savedClips.push_back({ replayPath, startFrame, endFrame });
+			ReplayOverlayMark m{};
+			m.startFrame = startFrame;
+			m.endFrame = endFrame;
+			m.kind = "manual";
+			m.label = "Manual Clip";
+			m.path = replayPath;
+			s_overlayBridge.marks.push_back(std::move(m));
+			s_overlayBridge.localToastText = "Clip Saved";
+			s_overlayBridge.localToastUntilMs = nowMs + 2200u;
+		}
+		s_overlayBridge.statusDirty.store(true, std::memory_order_release);
+	}
+
+	void NotifyReplayClipRenderRequested(const std::string& replayPath,
+	                                     int32_t startFrame,
+	                                     int32_t endFrame,
+	                                     bool music,
+	                                     bool isManualClip,
+	                                     const std::string& label)
+	{
+		if (replayPath.empty() || endFrame <= startFrame)
+			return;
+		if (isManualClip)
+			NotifyReplayClipSaved(replayPath, startFrame, endFrame);
+		const uint64_t nowMs = SteadyNowMs();
+		{
+			std::lock_guard lk(s_overlayBridge.mtx);
+			RenderRequestOutboxEntry rr{};
+			rr.seq = s_overlayBridge.nextRenderReqSeq++;
+			rr.path = replayPath;
+			rr.startFrame = startFrame;
+			rr.endFrame = endFrame;
+			rr.music = music;
+			rr.clip = isManualClip;
+			rr.label = label;
+			s_overlayBridge.renderRequests.push_back(std::move(rr));
+			s_overlayBridge.localToastText = "Rendering...";
+			s_overlayBridge.localToastUntilMs = nowMs + 2600u;
+		}
+		s_overlayBridge.statusDirty.store(true, std::memory_order_release);
+	}
+
+	void NotifyReplayShowRender(const std::string& jobId)
+	{
+		if (jobId.empty())
+			return;
+		{
+			std::lock_guard lk(s_overlayBridge.mtx);
+			++s_overlayBridge.showRenderSeq;
+			s_overlayBridge.showRenderId = jobId;
+		}
+		s_overlayBridge.statusDirty.store(true, std::memory_order_release);
 	}
 
 	BrawlOnlineCore::ReplaySessionMeta BuildReplaySessionMetaLocked(const std::string& matchId,
@@ -808,6 +1243,14 @@ namespace Smash4Online
 				PackPadSlot(rec.padSlots[s].data(), (gcSlotMask & (1u << s)) != 0u, inputs[s], gcInputs[s]);
 		}
 		BrawlOnlineCore::ReplayRecordFrame(rec);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			smash4_online::ReplayFighterTelemetryFrame tf{};
+			if (LookupFighterTelemetryForFrame(static_cast<int32_t>(frame), tf))
+				ForGloryOnline::CoreBackend::ReplayRecordFighterTelemetry(tf);
+		}
+#endif
 	}
 
 	namespace
@@ -815,11 +1258,14 @@ namespace Smash4Online
 		std::atomic<uint32_t> g_activeReplaySimVersion{ 0u };
 		std::atomic<uint32_t> g_activeReplayFormatVersion{ 0u };
 
+		void TickReplayHostBridge();
+
 		bool LaunchReplayInternal(const std::string& path,
 		                          bool isCliReplay,
 		                          int32_t startFrame,
 		                          int32_t endFrame,
 		                          bool exitOnEnd,
+		                          bool renderMode,
 		                          std::string& errOut)
 		{
 			try
@@ -843,6 +1289,7 @@ namespace Smash4Online
 			opts.endFrame = endFrame;
 			opts.exitOnEnd = exitOnEnd;
 			opts.isCliReplay = isCliReplay;
+			opts.renderMode = renderMode;
 
 #if defined(ENABLE_4GLORY_PLUGIN)
 			smash4_online::ParsedSm4Rep parsed{};
@@ -1144,6 +1591,8 @@ namespace Smash4Online
 			PublishRollbackSlotPadTypesFromSetup(setup);
 			const uint32_t totalFrames = static_cast<uint32_t>(playFrames.size());
 			const size_t digestCount = opts.syncDigests.size();
+			const bool wasAlreadyInReplay = Rollback::IsReplayPlaybackActive();
+			Rollback::RegisterReplayHostTickCallback(&TickReplayHostBridge);
 			Rollback::SetReplayPlayback(true, portsMask, gcMask, std::move(playFrames), std::move(opts));
 			cemuLog_log(LogType::Force,
 				"[Smash4Replay] Starting playback of '{}' (frames={}, digests={}, fmtVer={}, simVer={}, style={}, dmgRatio={}, items={}, hcPct={}, stage={}, seed=0x{:016x}, ports=0x{:x}, gcMask=0x{:x}, start={}, end={}, exitOnEnd={})",
@@ -1161,11 +1610,14 @@ namespace Smash4Online
 					errOut = "Failed to queue replay match launch";
 				return false;
 			}
+			if (wasAlreadyInReplay)
+				Rollback::RequestReplayMatchSwitch();
+			s_cliReplay.currentReplayPath = path;
 			if (isCliReplay)
 			{
 				WritePlaybackStatusJsonAtomic(
 					startFrame > 0 ? "seeking" : "loading",
-					path, 0, totalFrames, false, 1.0f, 0u);
+					path, 0, totalFrames, false, 1.0f, 0u, {}, startFrame, endFrame, 0);
 				s_cliReplay.lastStatusState = startFrame > 0 ? "seeking" : "loading";
 				s_cliReplay.lastStatusWriteMs = SteadyNowMs();
 			}
@@ -1216,13 +1668,133 @@ namespace Smash4Online
 
 	bool StartReplayPlayback(const std::string& path, std::string& errOut)
 	{
-		return LaunchReplayInternal(path, /*isCliReplay=*/false, 0, -1, /*exitOnEnd=*/false, errOut);
+		return LaunchReplayInternal(path, /*isCliReplay=*/false, 0, -1, /*exitOnEnd=*/false, /*renderMode=*/false, errOut);
 	}
+
+	namespace
+	{
+		double EstimateCommRenderDurationSec(const std::vector<CommQueueEntry>& queue)
+		{
+			double totalFrames = 0.0;
+			for (const auto& item : queue)
+			{
+				if (item.endFrame > item.startFrame)
+				{
+					totalFrames += static_cast<double>(item.endFrame - item.startFrame);
+				}
+				else
+				{
+					totalFrames += 1800.0; // Conservative 30s fallback when endFrame is open
+				}
+			}
+			return std::max(1.0, totalFrames / 60.0);
+		}
+
+		bool ExecuteCommRequest(const CommRequestData& req, bool isCommDriven, std::string& errOut)
+		{
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (s_cliReplay.activeRenderOpen)
+			{
+				(void)smash4_online::global_clip_recorder().close(true);
+				s_cliReplay.activeRenderOpen = false;
+			}
+			ForGloryOnline::Extensions::SetMuteMusicEnabled(!req.music);
+#endif
+			s_cliReplay.activeCommandId = req.commandId;
+			s_cliReplay.activeMode = req.mode;
+			s_cliReplay.activeOutput = req.output;
+			s_cliReplay.queue = req.queue;
+			s_cliReplay.queueIndex = 0u;
+			s_cliReplay.renderedCount = 0u;
+			s_cliReplay.isCommDriven = isCommDriven;
+			s_cliReplay.commIdleWaiting = false;
+
+			{
+				std::lock_guard lk(s_overlayBridge.mtx);
+				s_overlayBridge.marks = req.marks;
+			}
+
+			const bool isRender = (req.mode == "render");
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (isRender)
+			{
+				if (req.output.empty())
+				{
+					errOut = "Render request is missing output MP4 path";
+					return false;
+				}
+				const auto spec = smash4_online::parse_clip_preset(req.preset, req.height);
+				smash4_online::ClipRecorderOpenOptions openOpts{};
+				openOpts.height = spec.height;
+				openOpts.size_preset = spec.size_preset;
+				openOpts.estimated_duration_sec = EstimateCommRenderDurationSec(req.queue);
+				openOpts.fps_num = 60;
+				openOpts.fps_den = 1;
+				openOpts.audio_rate = smash4_online::kClipDefaultAudioRate;
+				openOpts.allow_hardware = true;
+
+				if (auto openErr = smash4_online::global_clip_recorder().open(req.output, openOpts))
+				{
+					errOut = *openErr;
+					return false;
+				}
+				s_cliReplay.activeRenderOpen = true;
+				cemuLog_log(LogType::Force,
+					"[Smash4Replay] Render opened '{}' ({}p, preset='{}', clips={}, estSec={:.1f}, backend='{}')",
+					req.output, spec.height, req.preset.empty() ? "auto" : req.preset,
+					req.queue.size(), openOpts.estimated_duration_sec,
+					smash4_online::global_clip_recorder().backend_name());
+			}
+#else
+			if (isRender)
+			{
+				errOut = "Video rendering requires ENABLE_4GLORY_PLUGIN";
+				return false;
+			}
+#endif
+			const auto& first = req.queue.front();
+			const bool exitOnEnd = (!isRender && !isCommDriven && LaunchSettings::ReplayExitOnEndEnabled());
+			const bool ok = LaunchReplayInternal(
+				first.path, /*isCliReplay=*/true, first.startFrame, first.endFrame, exitOnEnd, isRender, errOut);
+			if (!ok && s_cliReplay.activeRenderOpen)
+			{
+#if defined(ENABLE_4GLORY_PLUGIN)
+				(void)smash4_online::global_clip_recorder().close(true);
+#endif
+				s_cliReplay.activeRenderOpen = false;
+			}
+			return ok;
+		}
+	} // namespace
 
 	bool StartReplayPlaybackFromLaunchSettings(std::string* errOut)
 	{
 		try
 		{
+			if (const auto commPath = ResolveReplayCommFilePath(); !commPath.empty())
+			{
+				CommRequestData req{};
+				if (!ParseReplayCommFile(commPath, req))
+				{
+					s_cliReplay.isCommDriven = true;
+					s_cliReplay.commIdleWaiting = true;
+					WritePlaybackStatusJsonAtomic("idle", {}, 0, 0u, false, 1.0f, 0u);
+					s_cliReplay.lastStatusState = "idle";
+					s_cliReplay.lastStatusWriteMs = SteadyNowMs();
+					return true;
+				}
+				std::string err;
+				const bool ok = ExecuteCommRequest(req, /*isCommDriven=*/true, err);
+				if (!ok)
+				{
+					cemuLog_log(LogType::Force, "[Smash4Replay] Comm request '{}' failed: {}", req.commandId, err);
+					WritePlaybackStatusJsonAtomic("error", req.queue.empty() ? std::string() : req.queue.front().path, 0, 0u, false, 1.0f, 0u, err);
+					s_cliReplay.commIdleWaiting = true;
+					if (errOut) *errOut = err;
+				}
+				return ok;
+			}
+
 			const auto rf = LaunchSettings::GetReplayFile();
 			if (!rf.has_value() || rf->empty())
 			{
@@ -1249,9 +1821,42 @@ namespace Smash4Online
 			const int32_t endFrame = LaunchSettings::GetReplayEndFrame().has_value()
 				? static_cast<int32_t>(*LaunchSettings::GetReplayEndFrame())
 				: -1;
+
+			if (LaunchSettings::RenderModeEnabled())
+			{
+				const auto outPathOpt = LaunchSettings::GetRenderOutputPath();
+				if (!outPathOpt.has_value() || outPathOpt->empty())
+				{
+					const std::string err = "Headless --render requires --render-out <path.mp4> or --replay-comm <path.json>";
+					cemuLog_log(LogType::Force, "[Smash4Replay] {}", err);
+					WritePlaybackStatusJsonAtomic("error", pathUtf8, 0, 0u, false, 1.0f, 0u, err);
+					if (errOut) *errOut = err;
+					return false;
+				}
+				const auto u8Out = outPathOpt->u8string();
+				CommRequestData req{};
+				req.commandId = "cli-render";
+				req.mode = "render";
+				req.output.assign(reinterpret_cast<const char*>(u8Out.data()), u8Out.size());
+				req.preset = LaunchSettings::GetRenderPreset().value_or("720p");
+				req.height = 720;
+				const char* envMusicOff = std::getenv("FORGLORY_MUSIC_OFF");
+				req.music = !(envMusicOff && envMusicOff[0] && envMusicOff[0] != '0');
+				req.queue.push_back({ pathUtf8, startFrame, endFrame });
+				std::string err;
+				const bool ok = ExecuteCommRequest(req, /*isCommDriven=*/false, err);
+				if (!ok)
+				{
+					cemuLog_log(LogType::Force, "[Smash4Replay] CLI --render launch failed: {}", err);
+					WritePlaybackStatusJsonAtomic("error", pathUtf8, 0, 0u, false, 1.0f, 0u, err);
+					if (errOut) *errOut = err;
+				}
+				return ok;
+			}
+
 			const bool exitOnEnd = LaunchSettings::ReplayExitOnEndEnabled();
 			std::string err;
-			const bool ok = LaunchReplayInternal(pathUtf8, /*isCliReplay=*/true, startFrame, endFrame, exitOnEnd, err);
+			const bool ok = LaunchReplayInternal(pathUtf8, /*isCliReplay=*/true, startFrame, endFrame, exitOnEnd, /*renderMode=*/false, err);
 			if (!ok)
 			{
 				cemuLog_log(LogType::Force, "[Smash4Replay] Failed to launch CLI replay '{}': {}", pathUtf8, err);
@@ -1297,6 +1902,141 @@ namespace Smash4Online
 		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
 		ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
 	}
+
+	namespace
+	{
+		void TickReplayHostBridge()
+		{
+			// 3. Poll `<comm>.overlay.json` (in-game render toasts) and `<comm>` (new launcher commands).
+			const uint64_t nowMs = SteadyNowMs();
+			PollPlaybackOverlayFileIfDue(nowMs);
+
+			if (const auto commPath = ResolveReplayCommFilePath(); !commPath.empty() && (nowMs - s_cliReplay.lastCommPollMs) >= 200u)
+			{
+				s_cliReplay.lastCommPollMs = nowMs;
+				CommRequestData nextReq{};
+				if (ParseReplayCommFile(commPath, nextReq) && nextReq.commandId != s_cliReplay.activeCommandId)
+				{
+					std::string err;
+					if (!ExecuteCommRequest(nextReq, /*isCommDriven=*/true, err))
+					{
+						cemuLog_log(LogType::Force, "[Smash4Replay] Hot-reload comm '{}' failed: {}", nextReq.commandId, err);
+						WritePlaybackStatusJsonAtomic("error", nextReq.queue.empty() ? std::string() : nextReq.queue.front().path, 0, 0u, false, 1.0f, 0u, err);
+						s_cliReplay.lastStatusState = "error";
+						s_cliReplay.lastStatusWriteMs = nowMs;
+					}
+					return;
+				}
+			}
+
+			// 4. Advance headless render queue segments and finalize MP4 atomically when done.
+			const auto hud = Rollback::GetReplayPlaybackHudState();
+			if (s_cliReplay.activeRenderOpen && hud.renderSegmentDone)
+			{
+				++s_cliReplay.renderedCount;
+				if (s_cliReplay.queueIndex + 1u < s_cliReplay.queue.size())
+				{
+					++s_cliReplay.queueIndex;
+					const auto& nextItem = s_cliReplay.queue[s_cliReplay.queueIndex];
+					if (nextItem.path == s_cliReplay.currentReplayPath)
+					{
+						Rollback::ReplayControlStartRenderSegment(nextItem.startFrame, nextItem.endFrame);
+					}
+					else
+					{
+						std::string err;
+						if (!LaunchReplayInternal(nextItem.path, /*isCliReplay=*/true, nextItem.startFrame, nextItem.endFrame,
+						                          /*exitOnEnd=*/false, /*renderMode=*/true, err))
+						{
+#if defined(ENABLE_4GLORY_PLUGIN)
+							(void)smash4_online::global_clip_recorder().close(true);
+#endif
+							s_cliReplay.activeRenderOpen = false;
+							WritePlaybackStatusJsonAtomic("error", nextItem.path, 0, 0u, false, 1.0f, 0u, err);
+							if (!s_cliReplay.isCommDriven)
+							{
+								TCL::Rollback_WaitGpuIdle(true);
+								cemuLog_waitForFlush();
+								std::_Exit(1);
+							}
+						}
+					}
+					return;
+				}
+
+				// Final clip rendered: close MP4 atomically (<output>.part -> <output>).
+				std::optional<std::string> closeErr;
+				uint64_t writtenFrames = 0u;
+#if defined(ENABLE_4GLORY_PLUGIN)
+				writtenFrames = smash4_online::global_clip_recorder().frames_written();
+				closeErr = smash4_online::global_clip_recorder().close(false);
+#endif
+				s_cliReplay.activeRenderOpen = false;
+				if (closeErr.has_value())
+				{
+					cemuLog_log(LogType::Force, "[Smash4Replay] Render finalize FAILED for '{}': {}", s_cliReplay.activeOutput, *closeErr);
+					WritePlaybackStatusJsonAtomic("error", hud.replayPath, hud.currentFrame, hud.totalFrames, true, 1.0f, hud.driftCount, *closeErr,
+					                              hud.startFrame, hud.endFrame, hud.seekFromFrame);
+					s_cliReplay.lastStatusState = "error";
+				}
+				else
+				{
+					cemuLog_log(LogType::Force, "[Smash4Replay] Render COMPLETE '{}' (clips={}, framesWritten={})",
+					            s_cliReplay.activeOutput, s_cliReplay.renderedCount, writtenFrames);
+					WritePlaybackStatusJsonAtomic("ended", hud.replayPath, hud.currentFrame, hud.totalFrames, true, 1.0f, hud.driftCount, {},
+					                              hud.startFrame, hud.endFrame, hud.seekFromFrame);
+					s_cliReplay.lastStatusState = "ended";
+				}
+				s_cliReplay.lastStatusWriteMs = nowMs;
+
+				if (!s_cliReplay.isCommDriven)
+				{
+					Rollback::ResetReplayPlaybackAudioMute();
+					TCL::Rollback_WaitGpuIdle(true);
+					cemuLog_waitForFlush();
+					std::_Exit(closeErr.has_value() ? 1 : 0);
+				}
+				return;
+			}
+
+			// 5. Keep `<comm>.status.json` / `FORGLORY_PLAYBACK_STATUS_FILE` fresh and handle clean exit.
+			if (hud.exitRequested)
+			{
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (s_cliReplay.activeRenderOpen)
+				{
+					(void)smash4_online::global_clip_recorder().close(true);
+					s_cliReplay.activeRenderOpen = false;
+				}
+#endif
+				WritePlaybackStatusJsonAtomic(
+					"close", hud.replayPath, hud.currentFrame, hud.totalFrames,
+					hud.paused, hud.speed, hud.driftCount, {}, hud.startFrame, hud.endFrame, hud.seekFromFrame);
+				cemuLog_log(LogType::Force,
+					"[Smash4Replay] Clean exit requested (frame={}/{}, mismatches={})",
+					hud.currentFrame, hud.totalFrames, hud.driftCount);
+				Rollback::ResetReplayPlaybackAudioMute();
+				TCL::Rollback_WaitGpuIdle(true);
+				cemuLog_waitForFlush();
+				std::_Exit(0);
+			}
+
+			if (hud.active)
+			{
+				const std::string curStateStr = hud.seeking ? "seeking" : (hud.reachedEnd ? "ended" : "playing");
+				const bool dirty = s_overlayBridge.statusDirty.load(std::memory_order_acquire);
+				const uint64_t intervalMs = hud.renderMode ? 200u : 400u;
+				if (dirty || curStateStr != s_cliReplay.lastStatusState || (nowMs - s_cliReplay.lastStatusWriteMs) >= intervalMs)
+				{
+					WritePlaybackStatusJsonAtomic(
+						curStateStr, hud.replayPath, hud.currentFrame, hud.totalFrames,
+						hud.paused, hud.speed, hud.driftCount, {}, hud.startFrame, hud.endFrame, hud.seekFromFrame);
+					s_cliReplay.lastStatusState = curStateStr;
+					s_cliReplay.lastStatusWriteMs = nowMs;
+				}
+			}
+		}
+	} // namespace
 
 	void TickCliReplayLifecycle(uint64_t /*bootFrame*/, const std::string& curScene)
 	{
@@ -1377,34 +2117,6 @@ namespace Smash4Online
 			return;
 		}
 
-		// 3. Keep `<comm>.status.json` / `FORGLORY_PLAYBACK_STATUS_FILE` fresh and handle clean exit.
-		const auto hud = Rollback::GetReplayPlaybackHudState();
-		if (hud.exitRequested)
-		{
-			WritePlaybackStatusJsonAtomic(
-				"close", hud.replayPath, hud.currentFrame, hud.totalFrames,
-				hud.paused, hud.speed, hud.driftCount);
-			cemuLog_log(LogType::Force,
-				"[Smash4Replay] Clean exit requested (frame={}/{}, mismatches={})",
-				hud.currentFrame, hud.totalFrames, hud.driftCount);
-			Rollback::ResetReplayPlaybackAudioMute();
-			TCL::Rollback_WaitGpuIdle(true);
-			cemuLog_waitForFlush();
-			std::_Exit(0);
-		}
-
-		if (hud.active)
-		{
-			const std::string curStateStr = hud.seeking ? "seeking" : (hud.reachedEnd ? "ended" : "playing");
-			const uint64_t nowMs = SteadyNowMs();
-			if (curStateStr != s_cliReplay.lastStatusState || (nowMs - s_cliReplay.lastStatusWriteMs) >= 500u)
-			{
-				WritePlaybackStatusJsonAtomic(
-					curStateStr, hud.replayPath, hud.currentFrame, hud.totalFrames,
-					hud.paused, hud.speed, hud.driftCount);
-				s_cliReplay.lastStatusState = curStateStr;
-				s_cliReplay.lastStatusWriteMs = nowMs;
-			}
-		}
+		TickReplayHostBridge();
 	}
 } // namespace Smash4Online

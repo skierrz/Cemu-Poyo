@@ -483,6 +483,7 @@ namespace BrawlOnlineCore
 	void RankedOnStageSelect();
 	void RankedOnLiveSimFrame(uint64_t simFrame);
 	void RankedOnGameResult(const ReportedGameResult& res);
+	void PublicCasualOnGameResult(const MatchHandover& handover, const ReportedGameResult& res);
 	void RankedOnPeerGone(bool early);
 	void RankedOnMatchAbort(bool isDesyncAbort, bool isPeerDiscAbort, bool isLocalLrasAbort,
 	                        bool replayStage, uint32_t gameNumber, uint16_t stageId,

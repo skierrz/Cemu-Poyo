@@ -3,6 +3,7 @@
 #include "Cafe/Online/Smash4/Smash4Online.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#include "Cafe/Online/Smash4/Smash4Spectate.h"
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
 #endif
 #include "Cafe/Rollback/Rollback.h"
@@ -1435,6 +1436,10 @@ void MainWindow::LoadSettings()
 
 void MainWindow::SaveSettings()
 {
+#if defined(ENABLE_4GLORY_PLUGIN)
+	if (Smash4Spectate::IsMultiviewMode())
+		return;
+#endif
 	auto lock = GetConfigHandle().Lock();
 	auto& config = GetWxGUIConfig();
 
@@ -2031,6 +2036,39 @@ void MainWindow::OnTimer(wxTimerEvent& event)
 {
 	if (m_isClosing)
 		return;
+#if defined(ENABLE_4GLORY_PLUGIN)
+	if (Smash4Spectate::IsMultiviewMode())
+	{
+		Smash4Spectate::MultiviewWindowPlacement place{};
+		bool shouldRaise = false;
+		if (Smash4Spectate::PollAndConsumeMultiviewWindowPlacement(place, shouldRaise))
+		{
+			const long curStyle = GetWindowStyleFlag();
+			if ((curStyle & (wxCAPTION | wxRESIZE_BORDER | wxSYSTEM_MENU)) != 0)
+			{
+				SetMenuBar(nullptr);
+				SetWindowStyleFlag((curStyle & ~(wxCAPTION | wxRESIZE_BORDER | wxSYSTEM_MENU | wxMAXIMIZE_BOX | wxMINIMIZE_BOX | wxCLOSE_BOX)) | wxBORDER_NONE);
+			}
+#if BOOST_OS_WINDOWS
+			if (HWND hwnd = static_cast<HWND>(GetHWND()))
+			{
+				UINT flags = SWP_NOACTIVATE | (shouldRaise ? 0u : SWP_NOZORDER);
+				::SetWindowPos(hwnd, shouldRaise ? HWND_TOPMOST : nullptr, place.x, place.y, place.width, place.height, flags);
+				if (shouldRaise)
+					::SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+			}
+			else
+			{
+				SetPosition(wxPoint(place.x, place.y));
+				SetSize(wxSize(place.width, place.height));
+			}
+#else
+			SetPosition(wxPoint(place.x, place.y));
+			SetSize(wxSize(place.width, place.height));
+#endif
+		}
+	}
+#endif
 	if(m_update_available.valid() && future_is_ready(m_update_available))
 	{
 		if(m_update_available.get())

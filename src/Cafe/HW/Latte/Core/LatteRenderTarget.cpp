@@ -1,5 +1,6 @@
 #include "Cafe/HW/Latte/ISA/RegDefines.h"
 
+#include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/Core/LatteDraw.h"
 #include "Cafe/HW/Latte/Core/LatteShader.h"
@@ -1012,6 +1013,7 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
 	cemu_assert(shader);
 	g_renderer->DrawBackbufferQuad(textureView, shader, filter==LatteTextureView::MagFilter::kLinear, imageX, imageY, imageWidth, imageHeight, isPadView, clearBackground);
 	g_renderer->HandleScreenshotRequest(textureView, isPadView);
+	g_renderer->HandleClipReadback(textureView, isPadView);
 	OnlinePlugin::PrepareOverlay(isPadView,
 	                             static_cast<float>(imageX), static_cast<float>(imageY),
 	                             static_cast<float>(imageWidth), static_cast<float>(imageHeight),
@@ -1078,6 +1080,8 @@ void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uin
 	{
 		return;
 	}
+	if (FrameTelemetry::Enabled() && texView->baseTexture) [[unlikely]]
+		FrameTelemetry::OnScanBufferTarget(texView->baseTexture->physAddress);
 
 	auto getVPADScreenActive = [](size_t n) -> std::pair<bool, bool> {
 		auto controller = InputManager::instance().get_vpad_controller(n);

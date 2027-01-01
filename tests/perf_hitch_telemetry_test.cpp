@@ -515,6 +515,8 @@ namespace
 		p.cpuModel = "  AMD   Ryzen 9 9900X  ";
 		p.cpuCores = 12;
 		p.gpuName = "NVIDIA GeForce RTX 5080";
+		p.gpuDriver = "582.78";
+		p.shaderPipelineMode = "stateless_gpl_spirv";
 		p.ramGb = 64;
 		p.perfMode = "1080P";
 		p.core2Enabled = false;
@@ -547,6 +549,8 @@ namespace
 		CHECK(o.at("cpu_model").get<std::string>() == "AMD Ryzen 9 9900X");
 		CHECK(o.at("cpu_cores").get<double>() == 12.0);
 		CHECK(o.at("gpu_name").get<std::string>() == "NVIDIA GeForce RTX 5080");
+		CHECK(o.at("gpu_driver").get<std::string>() == "582.78");
+		CHECK(o.at("shader_pipeline_mode").get<std::string>() == "stateless_gpl_spirv");
 		CHECK(o.at("ram_gb").get<double>() == 64.0);
 		CHECK(o.at("perf_mode").get<std::string>() == "1080p");
 		CHECK(o.at("core2_enabled").get<bool>() == false);
@@ -594,6 +598,8 @@ namespace
 		hostile.shaderSyncStallsInMatch = 99;
 		hostile.cpuCores = 0;
 		hostile.ramGb = 0;
+		hostile.gpuDriver = "  582.78<script>/../\x01  ";
+		hostile.shaderPipelineMode = "invalid_driver_mode";
 		const std::string hJson = BuildMatchTelemetryJson(hostile);
 		picojson::value hv;
 		CHECK(picojson::parse(hv, hJson).empty() && hv.is<picojson::object>());
@@ -610,6 +616,8 @@ namespace
 		CHECK(ho.at("shader_sync_stalls_in_match").get<double>() == 2.0);
 		CHECK(ho.at("cpu_cores").is<picojson::null>());
 		CHECK(ho.at("ram_gb").is<picojson::null>());
+		CHECK(ho.at("gpu_driver").get<std::string>() == "582.78script..");
+		CHECK(ho.at("shader_pipeline_mode").get<std::string>() == "unknown");
 
 		// 4b. Legacy-absent presented-frame fields serialize cleanly as null
 		{

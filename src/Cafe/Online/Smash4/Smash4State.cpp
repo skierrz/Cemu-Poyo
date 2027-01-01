@@ -234,6 +234,7 @@ namespace Smash4Online::Detail
 	bool g_hasHomeButtonSetLock = false;
 	bool g_hasPopupManagerForceClose = false;
 	bool g_hasBattleHudClosePause = false;
+	bool g_hasOsSleepMsWrapper = false;
 	std::atomic<bool> g_bootToOnlinePending{ false };
 	std::atomic<bool> g_bootToOnlineWantWifiView{ false };
 	std::atomic<bool> g_returnToOnlineMenuOnExit{ false };

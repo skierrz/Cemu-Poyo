@@ -637,7 +637,7 @@ namespace Smash4Online::Detail
 		}
 		const bool showStreak = (rm.rotationPolicy == 1u && rm.winStreakSlot == static_cast<uint8_t>(rslot) && rm.winStreakCount >= 2u);
 		const std::string streakSuffix = showStreak ? (" " + std::to_string(rm.winStreakCount) + "W") : std::string{};
-		const bool isRdy = (rslot == rm.localSlot) ? localReady : sl.ready;
+		const bool isRdy = (rslot == rm.localSlot) ? (localReady && !rm.joining) : sl.ready;
 		if (isRdy)
 			return baseName + streakSuffix + " [RDY]";
 		if (sl.host)
@@ -670,7 +670,7 @@ namespace Smash4Online::Detail
 		if (sl.inGame)
 			return "BRAWLING...";
 		if (rslot == rm.localSlot)
-			return localReady ? "READY" : (localCoinPlaced ? "CHOOSING..." : "PICK FIGHTER");
+			return (localReady && !rm.joining) ? "READY" : (localCoinPlaced ? "CHOOSING..." : "PICK FIGHTER");
 		return sl.ready ? "READY" : "CHOOSING...";
 	}
 
@@ -5287,6 +5287,11 @@ namespace Smash4Online::Detail
 		}
 		if (inRoom)
 		{
+			if (rm.joining)
+			{
+				g_pendingCssSfx.store(3u, std::memory_order_release);
+				return;
+			}
 			if (!autoDropped && (IsLocalCoinHeldInHandForSlot(localSlot) || ReadU8(sb + 0x1Eu) != 2u))
 			{
 				g_pendingCssSfx.store(3u, std::memory_order_release);
@@ -5515,15 +5520,17 @@ namespace Smash4Online::Detail
 		}
 		int roomSlot = 0;
 		bool localSittingOut = false;
+		bool roomJoining = false;
 		if (inRoom)
 		{
 			const auto rm = GetEffectiveRoomSnapshot();
 			roomSlot = rm.localSlot;
+			roomJoining = rm.joining;
 			localSittingOut = (roomSlot >= 0 && roomSlot < static_cast<int>(rm.slots.size()) &&
 			                   (rm.slots[roomSlot].sittingOut || rm.slots[roomSlot].watching));
 		}
 		const bool wantBanner = ShouldShowOnlineCssReadyBanner(
-			inRoom, roomSlot, localSittingOut, coinPlaced, cssLock || passThroughSss, roomReady, mayLock, miiPickerOpen);
+			inRoom, roomSlot, localSittingOut, coinPlaced, cssLock || passThroughSss, roomReady, mayLock, miiPickerOpen, roomJoining);
 		{
 			std::lock_guard lk(g_mtx);
 			g_cssReadyBannerShown = wantBanner;
@@ -5571,15 +5578,17 @@ namespace Smash4Online::Detail
 		{
 			int roomSlot = 0;
 			bool localSittingOut = false;
+			bool roomJoining = false;
 			if (inRoom)
 			{
 				const auto rm = GetEffectiveRoomSnapshot();
 				roomSlot = rm.localSlot;
+				roomJoining = rm.joining;
 				localSittingOut = (roomSlot >= 0 && roomSlot < static_cast<int>(rm.slots.size()) &&
 				                   (rm.slots[roomSlot].sittingOut || rm.slots[roomSlot].watching));
 			}
 			const bool wantBanner = ShouldShowOnlineCssReadyBanner(
-				inRoom, roomSlot, localSittingOut, coinPlaced, cssLock || passThroughSss, roomReady, mayLock, miiPickerOpen);
+				inRoom, roomSlot, localSittingOut, coinPlaced, cssLock || passThroughSss, roomReady, mayLock, miiPickerOpen, roomJoining);
 			ctx.gpr[4] = wantBanner ? 1u : 0u;
 			std::lock_guard lk(g_mtx);
 			g_cssReadyBannerShown = wantBanner;
@@ -5777,28 +5786,74 @@ namespace Smash4Online::Detail
 				static_cast<unsigned>(rm.rotationPolicy), static_cast<unsigned>(rm.activeSeatCap),
 				static_cast<unsigned>(rm.maxWinStreak), static_cast<unsigned>(rm.winStreakSlot),
 				static_cast<unsigned>(rm.winStreakCount), rm.benchQueueSlots.size());
-			std::lock_guard lk(g_mtx);
-			if (rm.inRoom && rm.localSlot >= 0 && rm.localSlot < static_cast<int>(rm.slots.size()))
+			bool needFreshReadyCheck = false;
 			{
-				const auto& localSl = rm.slots[static_cast<size_t>(rm.localSlot)];
-				if (ReconcileRoomLocalReadyAndCssLock(
-				        true, rm.localSlot, localSl.sittingOut, localSl.watching,
-				        g_charPickActive, g_roomLocalReady, g_onlineCssLock))
+				std::lock_guard lk(g_mtx);
+				if (rm.inRoom)
 				{
-					lockedNow = g_onlineCssLock || g_roomLocalReady;
-					BumpFilterSnapEpoch();
+					const bool hasLocalSl =
+						(rm.localSlot >= 0 && rm.localSlot < static_cast<int>(rm.slots.size()));
+					const bool localSittingOutRec = hasLocalSl && rm.slots[static_cast<size_t>(rm.localSlot)].sittingOut;
+					const bool localWatchingRec = hasLocalSl && rm.slots[static_cast<size_t>(rm.localSlot)].watching;
+					const bool liveBackend = (!g_mockRoomActive && BrawlOnlineCore::IsAvailable() && g_coreInited);
+					const bool authLocalReady = (!liveBackend || !hasLocalSl)
+						? true
+						: rm.slots[static_cast<size_t>(rm.localSlot)].ready;
+					if (localSittingOutRec || localWatchingRec || rm.joining)
+					{
+						if (ReconcileRoomLocalReadyAndCssLock(
+						        true, rm.localSlot, localSittingOutRec, localWatchingRec,
+						        g_charPickActive, g_roomLocalReady, g_onlineCssLock,
+						        rm.joining, authLocalReady))
+						{
+							g_lastReportedRoomReady = false;
+							g_cssLastRoomLockSig = 0u;
+							lockedNow = g_onlineCssLock || g_roomLocalReady;
+							BumpFilterSnapEpoch();
+							needMsbtRefresh = true;
+						}
+					}
+					else if ((g_roomLocalReady || (!g_charPickActive && g_onlineCssLock)) && !authLocalReady)
+					{
+						// Re-check with a fresh snapshot captured AFTER observing g_roomLocalReady
+						// (outside g_mtx) so a concurrent RoomSetReady(true) can never be clobbered.
+						needFreshReadyCheck = true;
+					}
+				}
+				if (g_cssLastRoomRenderKey != rkey)
+				{
+					g_cssLastRoomRenderKey = rkey;
+					if (rm.inRoom && !g_mockRoomActive)
+					{
+						if (g_roomOptHasTeams && rm.teamsMode == g_roomOptTeamsMode) g_roomOptHasTeams = false;
+						if (g_roomOptHasVis && rm.visibility == g_roomOptVisibility) g_roomOptHasVis = false;
+					}
 					needMsbtRefresh = true;
 				}
 			}
-			if (g_cssLastRoomRenderKey != rkey)
+			if (needFreshReadyCheck)
 			{
-				g_cssLastRoomRenderKey = rkey;
-				if (rm.inRoom && !g_mockRoomActive)
+				const auto rmFresh = GetEffectiveRoomSnapshot();
+				std::lock_guard lk(g_mtx);
+				if (rmFresh.inRoom && !g_mockRoomActive && BrawlOnlineCore::IsAvailable() && g_coreInited)
 				{
-					if (g_roomOptHasTeams && rm.teamsMode == g_roomOptTeamsMode) g_roomOptHasTeams = false;
-					if (g_roomOptHasVis && rm.visibility == g_roomOptVisibility) g_roomOptHasVis = false;
+					const bool hasLocalSl =
+						(rmFresh.localSlot >= 0 && rmFresh.localSlot < static_cast<int>(rmFresh.slots.size()));
+					const bool localSittingOutRec = hasLocalSl && rmFresh.slots[static_cast<size_t>(rmFresh.localSlot)].sittingOut;
+					const bool localWatchingRec = hasLocalSl && rmFresh.slots[static_cast<size_t>(rmFresh.localSlot)].watching;
+					const bool authLocalReady = hasLocalSl ? rmFresh.slots[static_cast<size_t>(rmFresh.localSlot)].ready : true;
+					if (ReconcileRoomLocalReadyAndCssLock(
+					        true, rmFresh.localSlot, localSittingOutRec, localWatchingRec,
+					        g_charPickActive, g_roomLocalReady, g_onlineCssLock,
+					        rmFresh.joining, authLocalReady))
+					{
+						g_lastReportedRoomReady = false;
+						g_cssLastRoomLockSig = 0u;
+						lockedNow = g_onlineCssLock || g_roomLocalReady;
+						BumpFilterSnapEpoch();
+						needMsbtRefresh = true;
+					}
 				}
-				needMsbtRefresh = true;
 			}
 		}
 		if (!inRoom && activeSearchMode == BrawlOnlineCore::SearchMode::Ranked &&
@@ -5901,6 +5956,8 @@ namespace Smash4Online::Detail
 						g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 						g_cssVisitMiiRestore.Reset();
 						g_roomLocalReady = false;
+						g_lastReportedRoomReady = false;
+						g_cssLastRoomLockSig = 0u;
 						if (!g_charPickActive)
 							g_onlineCssLock = false;
 						g_panelTexts.fill({});
@@ -6212,6 +6269,8 @@ namespace Smash4Online::Detail
 						g_lastRoomLocalSlot = rmSlotProbe.localSlot;
 						g_roomSlotTransitionFrame = cssF;
 						g_roomLocalReady = false;
+						g_lastReportedRoomReady = false;
+						g_cssLastRoomLockSig = 0u;
 						if (!g_charPickActive)
 							g_onlineCssLock = false;
 						g_panelTexts.fill({});
@@ -6677,7 +6736,7 @@ namespace Smash4Online::Detail
 			const bool miiPickerOpenNow = IsCssMiiSpecialsPickerOpenLocked();
 			const bool wantBanner = ShouldShowOnlineCssReadyBanner(
 				inRoom, localSlotIdx, localSittingOut, coinPlaced, lockedNow || passThroughSssNow,
-				roomLocalReadyNow, mayLockNow, miiPickerOpenNow);
+				roomLocalReadyNow, mayLockNow, miiPickerOpenNow, inRoom && rmSlotProbe.joining);
 			if (ShouldSyncCssReadyBannerNow(wantBanner, g_cssReadyBannerShown, cssF))
 			{
 				g_cssReadyBannerShown = wantBanner;

@@ -190,8 +190,23 @@ def audit_linux_binary(binary: pathlib.Path, max_glibc: str) -> List[str]:
 
     rc, out, err = run_capture(["readelf", "-d", str(binary)])
     if rc == 0:
-        if "$ORIGIN/lib" not in out:
-            errors.append(f"{binary.name}: missing $ORIGIN/lib RPATH/RUNPATH")
+        rpath_m = re.search(r"\(RPATH\)\s+Library rpath:\s+\[([^\]]+)\]", out)
+        runpath_m = re.search(r"\(RUNPATH\)\s+Library runpath:\s+\[([^\]]+)\]", out)
+        if runpath_m and not rpath_m:
+            errors.append(
+                f"{binary.name}: uses DT_RUNPATH [{runpath_m.group(1)}] instead of DT_RPATH "
+                "(link with -Wl,--disable-new-dtags)"
+            )
+        elif not rpath_m:
+            errors.append(f"{binary.name}: missing DT_RPATH [$ORIGIN/lib]")
+        else:
+            entries = [e.strip() for e in rpath_m.group(1).split(":") if e.strip()]
+            if "$ORIGIN/lib" not in entries or not all(
+                e == "$ORIGIN" or e.startswith("$ORIGIN/") for e in entries
+            ):
+                errors.append(
+                    f"{binary.name}: DT_RPATH [{rpath_m.group(1)}] must contain $ORIGIN/lib and only $ORIGIN-relative paths"
+                )
     else:
         errors.append(f"readelf -d failed on {binary.name}: {err.strip()}")
 

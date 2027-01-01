@@ -276,11 +276,13 @@ if(APPLE)
 endif()
 
 if(UNIX AND NOT APPLE)
-	# Relocatable RPATH so bundled helper libraries next to Cemu_release load cleanly across distros/AppImages.
+	# Relocatable DT_RPATH (--disable-new-dtags) so bundled helper libraries in $ORIGIN/lib
+	# take precedence over Steam/AppImage LD_LIBRARY_PATH and apply transitively.
 	set_target_properties(CemuBin PROPERTIES
 		BUILD_WITH_INSTALL_RPATH TRUE
 		INSTALL_RPATH "\$ORIGIN/lib"
 	)
+	target_link_options(CemuBin PRIVATE "LINKER:--disable-new-dtags")
 	# due to nasm output some linkers will make stack executable
 	# cemu does not require this so we explicity disable it
 	target_link_options(CemuBin PRIVATE -z noexecstack)

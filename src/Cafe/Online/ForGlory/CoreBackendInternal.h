@@ -693,6 +693,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 
 		PendingOp pendingOp = PendingOp::None;
 		bool localIntendedReady = false;
+		bool serverConfirmedReady = false;
 		bool ipv6RefreshQueued = false;
 		bool lastSentWatching = false;
 		uint8_t lastSentMaxPlayers = 0u;
@@ -704,6 +705,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		{
 			pendingOp = PendingOp::None;
 			localIntendedReady = false;
+			serverConfirmedReady = false;
 			ipv6RefreshQueued = false;
 			lastSentWatching = false;
 			lastSentMaxPlayers = 0u;
@@ -724,6 +726,22 @@ namespace ForGloryOnline::CoreBackend::Detail
 			pendingOp = PendingOp::None;
 			unconfirmedTxMs = 0u;
 			unconfirmedSinceMs = 0u;
+		}
+
+		// Explicit retry-op resolution so PendingOp::None NEVER silently falls through to RoomJoin
+		// when a host's initial RoomCreate UDP datagram is dropped (#554).
+		static constexpr PendingOp ResolveRetryOp(PendingOp op, bool isHost) noexcept
+		{
+			switch (op)
+			{
+			case PendingOp::Create:
+				return PendingOp::Create;
+			case PendingOp::Join:
+				return PendingOp::Join;
+			case PendingOp::None:
+			default:
+				return isHost ? PendingOp::Create : PendingOp::Join;
+			}
 		}
 	};
 
@@ -953,6 +971,9 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern std::string g_lastIpcMsg;
 	extern std::string g_lastDelayIpcReqId;
 	extern std::string g_lastMusicOffIpcReqId;
+	extern std::string g_lastClipHotkeyIpcReqId;
+	extern smash4_online::ClipHotkeyConfig g_clipHotkeyConfig;
+	extern ClipSavedToastFn g_clipSavedToastCb;
 	extern bool g_requestUpdateLatched;
 	extern std::string g_requestUpdateVersion;
 	extern bool g_seenLauncherIpcThisRun;
@@ -1226,6 +1247,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	void PollJoinRoomIpcLocked(bool force);
 	void PollInputDelayIpcLocked(bool force);
 	void PollMusicOffIpcLocked(bool force);
+	void PollClipHotkeyIpcLocked(bool force);
 	OfflineDelayRuntimeState CurrentOfflineDelayRuntimeLocked() noexcept;
 	void NotifyOfflineDelayPolicyChangedLocked(OfflineDelayChangedFn& cbOut,
 	                                           OfflineDelayPolicyConfig& offlineOut,

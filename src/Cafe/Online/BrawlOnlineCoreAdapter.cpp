@@ -1837,6 +1837,13 @@ namespace BrawlOnlineCore
 #endif
 	}
 
+	void PublicCasualOnGameResult(const MatchHandover& handover, const ReportedGameResult& res)
+	{
+		FORGLORY_DELEGATE_VOID(PublicCasualOnGameResult, handover, res);
+		(void)handover;
+		(void)res;
+	}
+
 	void RankedOnPeerGone(bool early)
 	{
 		FORGLORY_DELEGATE_VOID(RankedOnPeerGone, early);

@@ -615,6 +615,14 @@ if (ENABLE_VULKAN)
     HW/Latte/Renderer/Vulkan/VulkanPipelineLibrary.h
     HW/Latte/Renderer/Vulkan/VulkanPipelineLibraryCache.cpp
     HW/Latte/Renderer/Vulkan/VulkanPipelineLibraryCache.h
+    HW/Latte/Renderer/Vulkan/VulkanGplCache.cpp
+    HW/Latte/Renderer/Vulkan/VulkanGplCache.h
+    HW/Latte/SpirvTranslator/SpirvBuilder.cpp
+    HW/Latte/SpirvTranslator/SpirvBuilder.h
+    HW/Latte/SpirvTranslator/ScalarSsaIR.cpp
+    HW/Latte/SpirvTranslator/ScalarSsaIR.h
+    HW/Latte/SpirvTranslator/LatteSpirvTranslator.cpp
+    HW/Latte/SpirvTranslator/LatteSpirvTranslator.h
     HW/Latte/Renderer/Vulkan/VulkanPipelineStableCache.cpp
     HW/Latte/Renderer/Vulkan/VulkanPipelineStableCache.h
     HW/Latte/Renderer/Vulkan/VulkanQuery.cpp

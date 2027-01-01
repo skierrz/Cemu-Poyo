@@ -609,12 +609,42 @@ namespace Smash4Online::Detail
 		    g_hasMenuBtnSeqUpdate && g_hasMenuSeqTransition)
 			return false;
 
-		// Never replace CSS re-entrantly while MeleeLocalSequenceScene / CharacterSelectNormalScene is mid-loading
-		// unless an explicit server room-rejection is aborting a ghost room (#164).
+		// Wait for SceneManager transition quiescence (0x033B91D8 + mgr+0x28/0x159..0x15B) and
+		// BattleResourceManager MultitaskEngine idle (*[0x102F9028]+0x80) BEFORE tearing down
+		// any scene via replaceScene/resetAndReplaceScene (#586).
 		const bool rejectClearFade = g_sceneReplaceFadeState.roomRejectFadeClear.load(std::memory_order_acquire);
-		if (!rejectClearFade &&
-		    (curScene == "MeleeLocalSequenceScene" ||
-		     (curScene == "CharacterSelectNormalScene" && onCssLive && cssF < 25u))) // INVARIANT-TIMING(CSS entry settle)
+		bool sceneMgrTransitionInFlight = false;
+		if (mgr >= 0x01000000u &&
+		    memory_isAddressRangeAccessible(mgr, kSceneManagerResetReplacePendingOff + 1u))
+		{
+			sceneMgrTransitionInFlight = IsSceneManagerTransitionInFlight(
+				ReadBE32(mgr + kSceneManagerPendingReqCountOff),
+				ReadBE32(mgr + kSceneManagerEnterDelayOff),
+				ReadBE32(mgr + kSceneManagerExitDelayOff),
+				ReadBE32(mgr + kSceneManagerTransitionOpOff),
+				ReadU8(mgr + kSceneManagerReplacePendingOff),
+				ReadU8(mgr + kSceneManagerPopPendingOff),
+				ReadU8(mgr + kSceneManagerResetReplacePendingOff));
+		}
+		bool battleResMultitaskBusy = false;
+		if (memory_isAddressRangeAccessible(kVaBattleResourceMgrPtr, 4u))
+		{
+			const uint32_t resMgr = ReadBE32(kVaBattleResourceMgrPtr);
+			if (resMgr >= 0x10000000u &&
+			    memory_isAddressRangeAccessible(
+			        resMgr + kBattleResourceMgrMultitaskOff,
+			        kMultitaskCurrentTaskOff + 4u))
+			{
+				const uint32_t meBase = resMgr + kBattleResourceMgrMultitaskOff;
+				battleResMultitaskBusy = IsBattleResourceMultitaskBusy(
+					ReadBE32(meBase + kMultitaskQueuedCountOff),
+					ReadBE32(meBase + kMultitaskRunningCountOff),
+					ReadBE32(meBase + kMultitaskCurrentTaskOff));
+			}
+		}
+		if (ShouldDeferSceneReplaceForQuiescence(
+		        curScene, onCssLive, cssF, rejectClearFade,
+		        sceneMgrTransitionInFlight, battleResMultitaskBusy))
 			return false;
 
 		// Inspect SceneManager parent stack (mgr+0x38..0x3C) and active scene exiting flag

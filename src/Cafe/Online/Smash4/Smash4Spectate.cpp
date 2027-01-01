@@ -424,10 +424,22 @@ namespace Smash4Spectate
 			uint64_t lastSpecListFileHash = 0u;
 			uint64_t nextOutboxSeq = 1u;
 			std::vector<ChatOutboxEntry> chatOutbox;
+
+			// Multiview 2x2 caster cell placement (<comm>.window.json) & overlay requests.
+			bool multiviewEnabled = false;
+			std::filesystem::path windowPlacementPath;
+			uint64_t lastWindowFileHash = 0u;
+			bool hasWindowPlacement = false;
+			MultiviewWindowPlacement lastWindowPlacement{};
+			uint64_t lastAppliedRaise = 0u;
+			uint64_t multiviewRequestSeq = 0u;
+			std::string multiviewRequestAction;
 		};
 
 		SpectateState g_sp;
 		std::atomic<bool> g_enabledAtomic{ false };
+		std::atomic<bool> g_multiviewAtomic{ false };
+		std::atomic<bool> g_multiviewZoomedAtomic{ false };
 		std::atomic<uint8_t> g_modeAtomic{ static_cast<uint8_t>(SpectateMode::kNone) };
 		std::atomic<bool> g_activeMatchPlaybackAtomic{ false };
 		std::atomic<bool> g_muteAudioCatchupAtomic{ false };
@@ -861,6 +873,14 @@ namespace Smash4Spectate
 				}
 				chatObj["out"] = picojson::value(std::move(outArr));
 				o["chat"] = picojson::value(std::move(chatObj));
+			}
+
+			if (g_sp.multiviewRequestSeq > 0u && !g_sp.multiviewRequestAction.empty())
+			{
+				picojson::object mvObj;
+				mvObj["seq"] = picojson::value(static_cast<double>(g_sp.multiviewRequestSeq));
+				mvObj["action"] = picojson::value(g_sp.multiviewRequestAction);
+				o["multiviewRequest"] = picojson::value(std::move(mvObj));
 			}
 
 			const std::string serialized = picojson::value(std::move(o)).serialize();
@@ -1937,6 +1957,43 @@ namespace Smash4Spectate
 		return !out.queue.empty() || !out.commandId.empty() || out.streamOver;
 	}
 
+	bool ParseMultiviewWindowJson(std::string_view jsonText, MultiviewWindowPlacement& out)
+	{
+		out = {};
+		const std::string text(jsonText);
+		if (text.empty() || !ForGloryOnline::Hygiene::ValidateJsonNestingDepth(text))
+			return false;
+		picojson::value v;
+		if (!picojson::parse(v, text).empty() || !v.is<picojson::object>())
+			return false;
+		const auto& o = v.get<picojson::object>();
+		auto readInt = [&](const char* key, int32_t& dst) -> bool {
+			auto it = o.find(key);
+			if (it == o.end() || !it->second.is<double>())
+				return false;
+			const double d = it->second.get<double>();
+			if (!std::isfinite(d) || d < -32768.0 || d > 32768.0)
+				return false;
+			dst = static_cast<int32_t>(std::llround(d));
+			return true;
+		};
+		if (!readInt("x", out.x) || !readInt("y", out.y) || !readInt("width", out.width) || !readInt("height", out.height))
+			return false;
+		if (out.width < 64 || out.height < 64)
+			return false;
+		if (auto it = o.find("raise"); it != o.end() && it->second.is<double>())
+		{
+			const double d = it->second.get<double>();
+			if (std::isfinite(d) && d >= 0.0)
+				out.raise = static_cast<uint64_t>(d);
+		}
+		if (auto it = o.find("multiview"); it != o.end() && it->second.is<bool>())
+			out.multiview = it->second.get<bool>();
+		if (auto it = o.find("zoomed"); it != o.end() && it->second.is<bool>())
+			out.zoomed = it->second.get<bool>();
+		return true;
+	}
+
 	bool ParseSpectatorChatJson(std::string_view jsonText,
 	                            ChatSnapshot& inOut,
 	                            std::string* doneRunOut,
@@ -2634,6 +2691,24 @@ namespace Smash4Spectate
 		g_sp.hasComm = false;
 		g_sp.lastCommHash = 0u;
 		g_sp.lastCommPollMs = 0u;
+		g_sp.multiviewEnabled = false;
+		g_sp.windowPlacementPath.clear();
+		g_sp.lastWindowFileHash = 0u;
+		g_sp.hasWindowPlacement = false;
+		g_sp.lastWindowPlacement = {};
+		g_sp.lastAppliedRaise = 0u;
+		g_sp.multiviewRequestSeq = 0u;
+		g_sp.multiviewRequestAction.clear();
+		if (const char* mvEnv = std::getenv("FORGLORY_MULTIVIEW_CELL"); mvEnv && mvEnv[0] != '\0')
+		{
+			g_sp.multiviewEnabled = true;
+			if (const char* wpEnv = std::getenv("FORGLORY_WINDOW_PLACEMENT_FILE"); wpEnv && wpEnv[0] != '\0')
+				g_sp.windowPlacementPath = fs::path(wpEnv);
+			else if (!commPath.empty())
+				g_sp.windowPlacementPath = fs::path(commPath.string() + ".window.json");
+		}
+		g_multiviewAtomic.store(g_sp.multiviewEnabled, std::memory_order_release);
+		g_multiviewZoomedAtomic.store(false, std::memory_order_release);
 		g_sp.roomWatchCode.clear();
 		g_sp.roomWatchStreamId.clear();
 		g_sp.rwGames.clear();
@@ -2761,6 +2836,13 @@ namespace Smash4Spectate
 			g_sp.dlcStageStandby = false;
 			g_sp.dlcStageColdBlocked = false;
 			g_sp.dlcStandbyStageId = 0u;
+			g_sp.multiviewEnabled = false;
+			g_sp.windowPlacementPath.clear();
+			g_sp.hasWindowPlacement = false;
+			g_sp.multiviewRequestSeq = 0u;
+			g_sp.multiviewRequestAction.clear();
+			g_multiviewAtomic.store(false, std::memory_order_release);
+			g_multiviewZoomedAtomic.store(false, std::memory_order_release);
 			g_sp.dlcColdBlockError.clear();
 			g_sp.hasActiveStep = false;
 			g_sp.activeFrameIndex = -1;
@@ -2809,6 +2891,73 @@ namespace Smash4Spectate
 		return static_cast<SpectateMode>(g_modeAtomic.load(std::memory_order_acquire)) == SpectateMode::kInProcessRoomWatch;
 	}
 
+	bool IsMultiviewMode() noexcept
+	{
+		return g_enabledAtomic.load(std::memory_order_acquire) &&
+		       g_multiviewAtomic.load(std::memory_order_acquire);
+	}
+
+	bool IsMultiviewZoomed() noexcept
+	{
+		return g_multiviewZoomedAtomic.load(std::memory_order_acquire);
+	}
+
+	bool PollAndConsumeMultiviewWindowPlacement(MultiviewWindowPlacement& out, bool& outShouldRaise)
+	{
+		out = {};
+		outShouldRaise = false;
+		if (!IsMultiviewMode())
+			return false;
+		std::lock_guard lk(g_sp.mtx);
+		if (!g_sp.enabled || !g_sp.multiviewEnabled || g_sp.windowPlacementPath.empty())
+			return false;
+		std::string raw;
+		if (!ReadFileBounded(g_sp.windowPlacementPath, 16u * 1024u, raw))
+			return false;
+		const uint64_t h = Fnv1a64(raw);
+		if (g_sp.hasWindowPlacement && h == g_sp.lastWindowFileHash)
+			return false;
+		MultiviewWindowPlacement parsed{};
+		if (!ParseMultiviewWindowJson(raw, parsed) || !parsed.multiview)
+			return false;
+		g_sp.lastWindowFileHash = h;
+		outShouldRaise = !g_sp.hasWindowPlacement || (parsed.raise != g_sp.lastAppliedRaise);
+		g_sp.lastAppliedRaise = parsed.raise;
+		g_sp.hasWindowPlacement = true;
+		g_sp.lastWindowPlacement = parsed;
+		g_sp.overlay.multiview = true;
+		g_sp.overlay.multiviewZoomed = parsed.zoomed;
+		g_multiviewZoomedAtomic.store(parsed.zoomed, std::memory_order_release);
+		out = parsed;
+		return true;
+	}
+
+	void RequestMultiviewAction(const char* action)
+	{
+		if (!action || action[0] == '\0')
+			return;
+		std::lock_guard lk(g_sp.mtx);
+		if (!g_sp.enabled)
+			return;
+		const std::string_view act(action);
+		if (act != "zoom" && act != "unzoom" && act != "close")
+			return;
+		g_sp.multiviewRequestSeq += 1u;
+		g_sp.multiviewRequestAction = std::string(act);
+		if (act == "zoom")
+		{
+			g_sp.overlay.multiviewZoomed = true;
+			g_multiviewZoomedAtomic.store(true, std::memory_order_release);
+		}
+		else if (act == "unzoom")
+		{
+			g_sp.overlay.multiviewZoomed = false;
+			g_multiviewZoomedAtomic.store(false, std::memory_order_release);
+		}
+		g_sp.statusDirty = true;
+		WriteStatusJsonLocked(true);
+	}
+
 	bool IsActiveMatchPlayback() noexcept
 	{
 		return g_activeMatchPlaybackAtomic.load(std::memory_order_acquire);
@@ -2853,6 +3002,13 @@ namespace Smash4Spectate
 			g_sp.dlcStageStandby = false;
 			g_sp.dlcStageColdBlocked = false;
 			g_sp.dlcStandbyStageId = 0u;
+			g_sp.multiviewEnabled = false;
+			g_sp.windowPlacementPath.clear();
+			g_sp.hasWindowPlacement = false;
+			g_sp.multiviewRequestSeq = 0u;
+			g_sp.multiviewRequestAction.clear();
+			g_multiviewAtomic.store(false, std::memory_order_release);
+			g_multiviewZoomedAtomic.store(false, std::memory_order_release);
 			g_sp.dlcColdBlockError.clear();
 			g_sp.bootCssDispatched = true;
 			g_sp.forceCatchUp = false;
@@ -2985,6 +3141,13 @@ namespace Smash4Spectate
 			g_sp.dlcStageStandby = false;
 			g_sp.dlcStageColdBlocked = false;
 			g_sp.dlcStandbyStageId = 0u;
+			g_sp.multiviewEnabled = false;
+			g_sp.windowPlacementPath.clear();
+			g_sp.hasWindowPlacement = false;
+			g_sp.multiviewRequestSeq = 0u;
+			g_sp.multiviewRequestAction.clear();
+			g_multiviewAtomic.store(false, std::memory_order_release);
+			g_multiviewZoomedAtomic.store(false, std::memory_order_release);
 			g_sp.dlcColdBlockError.clear();
 			g_sp.hasActiveStep = false;
 			g_sp.activeFrameIndex = -1;
@@ -3699,7 +3862,10 @@ namespace Smash4Spectate
 	OverlaySnapshot GetOverlaySnapshot()
 	{
 		std::lock_guard lk(g_sp.mtx);
-		return g_sp.overlay;
+		auto snap = g_sp.overlay;
+		snap.multiview = g_sp.multiviewEnabled;
+		snap.multiviewZoomed = g_sp.overlay.multiviewZoomed || g_multiviewZoomedAtomic.load(std::memory_order_acquire);
+		return snap;
 	}
 
 	ChatSnapshot GetChatSnapshot()

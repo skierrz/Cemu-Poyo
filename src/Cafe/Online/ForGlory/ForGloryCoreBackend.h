@@ -13,6 +13,7 @@
 
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
+#include "smash4_online/clip_hotkey_watcher.h"
 #include "smash4_online/ruleset_json.h"
 #include "smash4_online/spectate_stream.h"
 #include "smash4_online/wave1_policy.h"
@@ -63,6 +64,10 @@ namespace ForGloryOnline::CoreBackend
 	void SetOfflineDelayChangedCallback(OfflineDelayChangedFn cb) noexcept;
 	using MuteMusicChangedFn = void (*)(bool muted) noexcept;
 	void SetMuteMusicChangedCallback(MuteMusicChangedFn cb) noexcept;
+	using ClipSavedToastFn = void (*)() noexcept;
+	void SetClipSavedToastCallback(ClipSavedToastFn cb) noexcept;
+	smash4_online::ClipHotkeyConfig GetClipHotkeyConfig() noexcept;
+	void SetClipHotkeyConfigForTest(const smash4_online::ClipHotkeyConfig& cfg) noexcept;
 
 	// Returns the active Rollback::ITransportAdapter backed by Rollback::WiiuNetAdapter
 	// (nullptr when compiled in standalone test mode without RollbackNet).
@@ -299,6 +304,20 @@ namespace ForGloryOnline::CoreBackend
 	void RankedOnStageSelect();
 	void RankedOnLiveSimFrame(uint64_t simFrame);
 	void RankedOnGameResult(const BrawlOnlineCore::ReportedGameResult& res);
+	inline constexpr uint32_t kMaxCasualReportGameIndex = 256u;
+	std::string BuildPublicCasualReportGameJson(
+		const BrawlOnlineCore::MatchHandover& handover,
+		const BrawlOnlineCore::ReportedGameResult& res,
+		std::string_view canonicalMatchId,
+		std::string_view localUid,
+		std::string_view playKey);
+	void PublicCasualOnGameResult(const BrawlOnlineCore::MatchHandover& handover,
+	                              const BrawlOnlineCore::ReportedGameResult& res);
+	using PublicCasualReportTestSinkFn = std::function<void(
+		const std::string& url,
+		const std::string& bodyJson,
+		const std::vector<std::pair<std::string, std::string>>& headers)>;
+	void SetPublicCasualReportSinkForTest(PublicCasualReportTestSinkFn sink);
 	void RankedOnPeerGone(bool early);
 	void RankedOnMatchAbort(bool isDesyncAbort, bool isPeerDiscAbort, bool isLocalLrasAbort,
 	                        bool replayStage, uint32_t gameNumber, uint16_t stageId,
@@ -361,6 +380,10 @@ namespace ForGloryOnline::CoreBackend
 	void SetReplayRecordingEnabledOverride(std::optional<bool> enabled);
 	bool ReplayBeginGame(const BrawlOnlineCore::ReplaySessionMeta& meta);
 	void ReplayRecordFrame(const BrawlOnlineCore::ReplayFrameRecord& rec);
+	void ReplayRecordFighterTelemetry(const smash4_online::ReplayFighterTelemetryFrame& physTelemetry);
+	void ReplayRecordAfterEndLocalButtons(uint32_t finalMatchFrame,
+	                                      uint16_t canonicalButtons,
+	                                      bool keyboardEdge = false);
 	void ReplayEndGame(const std::string& endgJson, uint32_t lastFrame);
 	bool ReplayLoadForPlayback(const std::string& path, BrawlOnlineCore::LoadedReplay& out, std::string& errOut);
 	bool ReplayLoadParsed(const std::string& path, smash4_online::ParsedSm4Rep& out, std::string& errOut);
@@ -433,6 +456,8 @@ namespace ForGloryOnline::CoreBackend
 		std::optional<std::string> cpuModel;
 		std::optional<uint32_t> cpuCores;
 		std::optional<std::string> gpuName;
+		std::optional<std::string> gpuDriver;
+		std::optional<std::string> shaderPipelineMode;
 		std::optional<uint32_t> ramGb;
 		std::optional<std::string> perfMode;
 		std::optional<bool> core2Enabled;
@@ -449,6 +474,8 @@ namespace ForGloryOnline::CoreBackend
 	std::wstring BuildHttpUserAgentWide(const char* envOverride = nullptr);
 	std::string BuildMatchTelemetryMatchId(std::string_view baseMatchId, uint32_t gameNumber, uint64_t matchSeed);
 	std::string SanitizeMatchTelemetryHardwareLabel(std::string_view raw, size_t maxLen = 96u);
+	std::string SanitizeMatchTelemetryGpuDriver(std::string_view raw, size_t maxLen = 48u);
+	std::string NormalizeMatchTelemetryShaderPipelineMode(std::string_view raw);
 	std::string SanitizeMatchTelemetryPerfMode(std::string_view raw, size_t maxLen = 24u);
 	std::string ResolveMatchTelemetryPerfMode(
 		const char* envOverride,

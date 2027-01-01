@@ -6586,6 +6586,68 @@ namespace
 			Smash4Spectate::RegisterRoomWatchPumpCallback(nullptr);
 		}
 	}
+
+	void TestWaveGMultiviewWindowPlacementAndRequests()
+	{
+		// 1. ParseMultiviewWindowJson accepts valid physical-pixel placement (including negative secondary-monitor X).
+		Smash4Spectate::MultiviewWindowPlacement p{};
+		CHECK(Smash4Spectate::ParseMultiviewWindowJson(
+			R"({"x":-1274,"y":56,"width":631,"height":351,"raise":3,"multiview":true,"zoomed":true})",
+			p));
+		CHECK(p.x == -1274);
+		CHECK(p.y == 56);
+		CHECK(p.width == 631);
+		CHECK(p.height == 351);
+		CHECK(p.raise == 3u);
+		CHECK(p.multiview);
+		CHECK(p.zoomed);
+
+		// 2. Rejects tiny/malformed placements fail-closed.
+		Smash4Spectate::MultiviewWindowPlacement bad{};
+		CHECK(!Smash4Spectate::ParseMultiviewWindowJson(R"({"x":0,"y":0,"width":10,"height":10,"multiview":true})", bad));
+		CHECK(!Smash4Spectate::ParseMultiviewWindowJson("not json", bad));
+
+		// 3. RequestMultiviewAction writes monotonically increasing multiviewRequest seq to <comm>.status.json.
+		const fs::path tmpDir = fs::temp_directory_path() / "cemu_multiview_wave_g_test";
+		std::error_code ec;
+		fs::remove_all(tmpDir, ec);
+		fs::create_directories(tmpDir, ec);
+		const fs::path commPath = tmpDir / "comm.json";
+		const fs::path statusPath = tmpDir / "comm.json.status.json";
+		{
+			std::ofstream f(commPath);
+			f << R"({"mode":"mirror","commandId":"mv-1","queue":[]})";
+		}
+
+		Smash4Spectate::InitWithCommPathForTest(commPath);
+		(void)Smash4Spectate::PollOnceForTest(false, false);
+		Smash4Spectate::RequestMultiviewAction("zoom");
+		CHECK(Smash4Spectate::IsMultiviewZoomed());
+		{
+			std::ifstream sf(statusPath);
+			std::string body((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
+			CHECK(body.find("\"multiviewRequest\"") != std::string::npos);
+			CHECK(body.find("\"action\":\"zoom\"") != std::string::npos);
+			CHECK(body.find("\"seq\":1") != std::string::npos);
+		}
+		Smash4Spectate::RequestMultiviewAction("unzoom");
+		CHECK(!Smash4Spectate::IsMultiviewZoomed());
+		{
+			std::ifstream sf(statusPath);
+			std::string body((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
+			CHECK(body.find("\"action\":\"unzoom\"") != std::string::npos);
+			CHECK(body.find("\"seq\":2") != std::string::npos);
+		}
+		Smash4Spectate::RequestMultiviewAction("close");
+		{
+			std::ifstream sf(statusPath);
+			std::string body((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
+			CHECK(body.find("\"action\":\"close\"") != std::string::npos);
+			CHECK(body.find("\"seq\":3") != std::string::npos);
+		}
+		Smash4Spectate::Shutdown();
+		fs::remove_all(tmpDir, ec);
+	}
 } // namespace
 
 int main()
@@ -6615,6 +6677,7 @@ int main()
 	TestBug416SaveReplaysOffPreservesLiveSpectateAndWritesZeroFiles();
 	TestSpectate4xMHandicapRulesMetaAndCrcParity();
 	TestPhaseA2InProcessRoomWatchEndToEnd();
+	TestWaveGMultiviewWindowPlacementAndRequests();
 
 #if defined(_WIN32)
 	::WSACleanup();

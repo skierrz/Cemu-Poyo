@@ -1204,6 +1204,34 @@ const std::string* GraphicPack2::FindCustomShaderSource(uint64 shaderBaseHash, u
 	return nullptr;
 }
 
+bool GraphicPack2::HasActiveCustomShaders()
+{
+	for (const auto& gp : GraphicPack2::GetActiveGraphicPacks())
+	{
+		if (!gp->m_custom_shaders.empty())
+			return true;
+	}
+	return false;
+}
+
+bool GraphicPack2::HasCustomShaderForBaseHash(uint64 shaderBaseHash, GP_SHADER_TYPE type, bool isVulkanRenderer, bool isMetalRenderer)
+{
+	for (const auto& gp : GraphicPack2::GetActiveGraphicPacks())
+	{
+		for (const auto& s : gp->m_custom_shaders)
+		{
+			if (s.shader_base_hash != shaderBaseHash || s.type != type)
+				continue;
+			if (isVulkanRenderer && s.isPreVulkanShader)
+				continue;
+			if (isMetalRenderer != s.isMetalShader)
+				continue;
+			return true;
+		}
+	}
+	return false;
+}
+
 std::unordered_map<std::string, std::vector<GraphicPack2::PresetPtr>> GraphicPack2::GetCategorizedPresets(std::vector<std::string>& order) const
 {
 	order.clear();

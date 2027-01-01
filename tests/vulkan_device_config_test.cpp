@@ -82,6 +82,7 @@ namespace
 		EXPECT_FALSE(HasExtension(exts, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME));
 		EXPECT_FALSE(HasExtension(exts, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME));
 		EXPECT_FALSE(HasExtension(exts, VK_EXT_TOOLING_INFO_EXTENSION_NAME));
+		EXPECT_FALSE(HasExtension(exts, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME));
 
 		// Every pNext feature struct has its required extension or core Vulkan version.
 		if (HasSType(sTypes, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT))
@@ -134,6 +135,27 @@ namespace
 			EXPECT_TRUE(HasExtension(exts, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME));
 			EXPECT_TRUE(HasExtension(exts, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME));
 			EXPECT_EQ(chain.gplDeviceFeature.graphicsPipelineLibrary, VK_TRUE);
+		}
+		if (HasSType(sTypes, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR) ||
+			HasExtension(exts, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME))
+		{
+			EXPECT_TRUE(HasSType(sTypes, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR));
+			EXPECT_TRUE(HasExtension(exts, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME));
+			EXPECT_EQ(chain.dynamicRenderingFeature.dynamicRendering, VK_TRUE);
+		}
+		if (HasSType(sTypes, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT) ||
+			HasExtension(exts, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME))
+		{
+			EXPECT_TRUE(HasSType(sTypes, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT));
+			EXPECT_TRUE(HasExtension(exts, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME));
+			EXPECT_EQ(chain.eds1Feature.extendedDynamicState, VK_TRUE);
+		}
+		if (HasSType(sTypes, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT) ||
+			HasExtension(exts, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME))
+		{
+			EXPECT_TRUE(HasSType(sTypes, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT));
+			EXPECT_TRUE(HasExtension(exts, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME));
+			EXPECT_EQ(chain.eds2Feature.extendedDynamicState2, VK_TRUE);
 		}
 	}
 
@@ -543,6 +565,396 @@ namespace
 		EXPECT_FALSE(fallback.gplCap.ltoEnabled);
 		EXPECT_EQ(fallback.gplCap.ltoEnvToggle, VulkanGpl::EnvToggle::Auto);
 	}
+
+	void TestStatelessGplDynamicRenderingAndAllowlistReconciliation()
+	{
+		VulkanDeviceConfig::ExtensionAvailability ext{};
+		ext.dynamic_rendering = true;
+		ext.pipeline_library = true;
+		ext.graphics_pipeline_library = true;
+		ext.extended_dynamic_state = true;
+		ext.extended_dynamic_state2 = true;
+
+		VulkanDeviceConfig::QueriedFeatureSupport baseQ{};
+		baseQ.instanceApiVersion = VK_API_VERSION_1_4;
+		baseQ.deviceApiVersion = VK_API_VERSION_1_4;
+		baseQ.requestStatelessGpl = true;
+		baseQ.dynamicRenderingFeature = true;
+		baseQ.extendedDynamicStateFeature = true;
+		baseQ.extendedDynamicState2Feature = true;
+		baseQ.maxVertexOutputComponents = 128;
+		baseQ.maxFragmentInputComponents = 128;
+		baseQ.graphicsPipelineLibraryFeature = true;
+		baseQ.graphicsPipelineLibraryFastLinkingProp = true;
+		baseQ.graphicsPipelineLibraryIndependentInterpProp = true;
+
+		// NVIDIA Turing+ proprietary native -> stateless GPL + dynamic rendering + EDS1/2 enabled, legacy GPL off.
+		{
+			auto q = baseQ;
+			q.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+			q.vendorId = 0x10DEu;
+			q.deviceId = 0x2B85u;
+			q.shaderFloat16Feature = true;
+			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_TRUE(cfg.stateless_gpl);
+			EXPECT_FALSE(cfg.legacy_gpl);
+			EXPECT_FALSE(cfg.pre_turing_nvidia);
+			EXPECT_FALSE(cfg.UseLto());
+			EXPECT_TRUE(cfg.dynamic_rendering);
+			EXPECT_TRUE(cfg.extended_dynamic_state);
+			EXPECT_TRUE(cfg.extended_dynamic_state2);
+			EXPECT_TRUE(cfg.graphics_pipeline_library);
+			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
+		}
+
+		// Mesa RADV 26.0.5+ native -> stateless GPL enabled.
+		{
+			auto q = baseQ;
+			q.driverId = VK_DRIVER_ID_MESA_RADV;
+			q.driverVersion = VK_MAKE_API_VERSION(0, 26, 0, 5);
+			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_TRUE(cfg.stateless_gpl);
+			EXPECT_TRUE(cfg.dynamic_rendering);
+			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
+		}
+
+		// Mesa RADV broken window 25.3.0..26.0.4 -> stateless GPL + legacy GPL blocked, dynamic rendering stripped.
+		{
+			auto q = baseQ;
+			q.driverId = VK_DRIVER_ID_MESA_RADV;
+			q.driverVersion = VK_MAKE_API_VERSION(0, 26, 0, 4);
+			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_FALSE(cfg.stateless_gpl);
+			EXPECT_FALSE(cfg.legacy_gpl);
+			EXPECT_FALSE(cfg.dynamic_rendering);
+			EXPECT_FALSE(cfg.extended_dynamic_state);
+			EXPECT_FALSE(cfg.extended_dynamic_state2);
+			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
+		}
+
+		// Windows-under-Wine (even with RADV/NVIDIA) -> blocked under auto, allowed with explicit CEMU_VK_PIPELINE_LIBRARIES=1.
+		{
+			auto q = baseQ;
+			q.driverId = VK_DRIVER_ID_MESA_RADV;
+			q.driverVersion = VK_MAKE_API_VERSION(0, 26, 0, 5);
+			q.runningUnderWine = true;
+			const auto cfgAuto = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_FALSE(cfgAuto.stateless_gpl);
+			EXPECT_FALSE(cfgAuto.legacy_gpl);
+			EXPECT_FALSE(cfgAuto.dynamic_rendering);
+			VerifyVuidConsistency(cfgAuto, q.instanceApiVersion, q.deviceApiVersion);
+
+			q.forceStatelessGplEnv = true;
+			const auto cfgForced = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_TRUE(cfgForced.stateless_gpl);
+			EXPECT_TRUE(cfgForced.dynamic_rendering);
+			VerifyVuidConsistency(cfgForced, q.instanceApiVersion, q.deviceApiVersion);
+		}
+
+		// CEMU_VK_GPL=0 disables both stateless and legacy GPL even if requestStatelessGpl=true.
+		{
+			auto q = baseQ;
+			q.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+			q.gplEnvValue = "0";
+			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_FALSE(cfg.stateless_gpl);
+			EXPECT_FALSE(cfg.legacy_gpl);
+			EXPECT_FALSE(cfg.graphics_pipeline_library);
+			EXPECT_FALSE(cfg.dynamic_rendering);
+			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
+		}
+
+		// Insufficient varying budget (<128) disables stateless GPL cleanly.
+		{
+			auto q = baseQ;
+			q.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+			q.shaderFloat16Feature = true;
+			q.maxVertexOutputComponents = 64;
+			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_FALSE(cfg.stateless_gpl);
+			EXPECT_FALSE(cfg.dynamic_rendering);
+			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
+		}
+	}
+
+	void TestPreTuringNvidiaPascalGateAndMatrix()
+	{
+		VulkanDeviceConfig::ExtensionAvailability ext{};
+		ext.dynamic_rendering = true;
+		ext.pipeline_library = true;
+		ext.graphics_pipeline_library = true;
+		ext.extended_dynamic_state = true;
+		ext.extended_dynamic_state2 = true;
+		ext.shader_float16_int8 = true;
+
+		VulkanDeviceConfig::QueriedFeatureSupport baseQ{};
+		baseQ.instanceApiVersion = VK_API_VERSION_1_4;
+		baseQ.deviceApiVersion = VK_API_VERSION_1_4;
+		baseQ.requestStatelessGpl = true;
+		baseQ.dynamicRenderingFeature = true;
+		baseQ.extendedDynamicStateFeature = true;
+		baseQ.extendedDynamicState2Feature = true;
+		baseQ.maxVertexOutputComponents = 128;
+		baseQ.maxFragmentInputComponents = 128;
+		baseQ.graphicsPipelineLibraryFeature = true;
+		baseQ.graphicsPipelineLibraryFastLinkingProp = true;
+		baseQ.graphicsPipelineLibraryIndependentInterpProp = true;
+
+		// 1. NVIDIA Pascal (GTX 1070 Ti: driverId=4, shaderFloat16=false, auto) ->
+		//    stateless_gpl=false, legacy_gpl=true, dynamic_rendering=false, eds1=false, eds2=false, UseLto()=true.
+		{
+			auto q = baseQ;
+			q.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+			q.vendorId = 0x10DEu;
+			q.deviceId = 0x1B82u;
+			q.shaderFloat16Feature = false;
+			q.gplEnvValue = "auto";
+			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_TRUE(cfg.pre_turing_nvidia);
+			EXPECT_FALSE(cfg.stateless_gpl);
+			EXPECT_TRUE(cfg.legacy_gpl);
+			EXPECT_TRUE(cfg.graphics_pipeline_library);
+			EXPECT_TRUE(cfg.pipeline_library);
+			EXPECT_FALSE(cfg.dynamic_rendering);
+			EXPECT_FALSE(cfg.extended_dynamic_state);
+			EXPECT_FALSE(cfg.extended_dynamic_state2);
+			EXPECT_TRUE(cfg.UseLto());
+			const auto exts = VulkanDeviceConfig::BuildDeviceExtensionNames(cfg);
+			EXPECT_FALSE(HasExtension(exts, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME));
+			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
+		}
+
+		// 2. NVIDIA Pascal fallback when shaderFloat16 query is unavailable (Vulkan 1.1, no ext, deviceId < 0x1E00).
+		{
+			auto extNoFp16 = ext;
+			extNoFp16.shader_float16_int8 = false;
+			auto q = baseQ;
+			q.instanceApiVersion = VK_API_VERSION_1_1;
+			q.deviceApiVersion = VK_API_VERSION_1_1;
+			q.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+			q.vendorId = 0x10DEu;
+			q.deviceId = 0x1B82u; // GTX 1070 Ti (< 0x1E00)
+			q.shaderFloat16Feature = false;
+			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(extNoFp16, q);
+			EXPECT_TRUE(cfg.pre_turing_nvidia);
+			EXPECT_FALSE(cfg.stateless_gpl);
+			EXPECT_TRUE(cfg.legacy_gpl);
+			EXPECT_FALSE(cfg.dynamic_rendering);
+			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
+		}
+
+		// 3. NVIDIA Pascal with CEMU_VK_GPL=1 -> stateless_gpl=true (explicit override works).
+		{
+			auto q = baseQ;
+			q.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+			q.vendorId = 0x10DEu;
+			q.deviceId = 0x1B82u;
+			q.shaderFloat16Feature = false;
+			q.gplEnvValue = "1";
+			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_TRUE(cfg.pre_turing_nvidia);
+			EXPECT_TRUE(cfg.stateless_gpl);
+			EXPECT_FALSE(cfg.legacy_gpl);
+			EXPECT_TRUE(cfg.dynamic_rendering);
+			EXPECT_TRUE(cfg.extended_dynamic_state);
+			EXPECT_TRUE(cfg.extended_dynamic_state2);
+			EXPECT_FALSE(cfg.UseLto());
+			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
+		}
+
+		// 4. NVIDIA Pascal with CEMU_VK_STATELESS_GPL=1 / CEMU_VK_PIPELINE_LIBRARIES=1 -> stateless_gpl=true.
+		{
+			auto q = baseQ;
+			q.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+			q.vendorId = 0x10DEu;
+			q.deviceId = 0x1B82u;
+			q.shaderFloat16Feature = false;
+			q.forceStatelessGplEnv = true;
+			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_TRUE(cfg.pre_turing_nvidia);
+			EXPECT_TRUE(cfg.stateless_gpl);
+			EXPECT_FALSE(cfg.legacy_gpl);
+			EXPECT_FALSE(cfg.UseLto());
+			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
+		}
+
+		// 5. NVIDIA Pascal with CEMU_VK_GPL=0 -> stateless_gpl=false, legacy_gpl=false (monolithic).
+		{
+			auto q = baseQ;
+			q.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+			q.vendorId = 0x10DEu;
+			q.deviceId = 0x1B82u;
+			q.shaderFloat16Feature = false;
+			q.gplEnvValue = "0";
+			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_FALSE(cfg.stateless_gpl);
+			EXPECT_FALSE(cfg.legacy_gpl);
+			EXPECT_FALSE(cfg.graphics_pipeline_library);
+			EXPECT_FALSE(cfg.dynamic_rendering);
+			EXPECT_FALSE(cfg.UseLto());
+			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
+		}
+
+		// 6. NVIDIA Turing+ (GTX 1650/1660, RTX 20xx-50xx: shaderFloat16=true, auto) -> stateless_gpl=true, legacy_gpl=false.
+		for (uint32_t devId : { 0x1F82u, 0x21C4u, 0x1F08u, 0x2B85u })
+		{
+			auto q = baseQ;
+			q.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+			q.vendorId = 0x10DEu;
+			q.deviceId = devId;
+			q.shaderFloat16Feature = true;
+			q.gplEnvValue = "auto";
+			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_FALSE(cfg.pre_turing_nvidia);
+			EXPECT_TRUE(cfg.stateless_gpl);
+			EXPECT_FALSE(cfg.legacy_gpl);
+			EXPECT_TRUE(cfg.dynamic_rendering);
+			EXPECT_TRUE(cfg.extended_dynamic_state);
+			EXPECT_TRUE(cfg.extended_dynamic_state2);
+			EXPECT_FALSE(cfg.UseLto());
+			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
+		}
+
+		// 7. AMD RADV Linux (auto) -> stateless_gpl=true, legacy_gpl=false.
+		{
+			auto q = baseQ;
+			q.driverId = VK_DRIVER_ID_MESA_RADV;
+			q.driverVersion = VK_MAKE_API_VERSION(0, 26, 0, 5);
+			q.vendorId = 0x1002u;
+			q.shaderFloat16Feature = false; // non-NVIDIA unaffected by float16 gate
+			q.gplEnvValue = "auto";
+			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_FALSE(cfg.pre_turing_nvidia);
+			EXPECT_TRUE(cfg.stateless_gpl);
+			EXPECT_FALSE(cfg.legacy_gpl);
+			EXPECT_FALSE(cfg.UseLto());
+			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
+		}
+
+		// 8. AMD Windows proprietary (auto) -> stateless_gpl=false, legacy_gpl=false (monolithic).
+		{
+			auto q = baseQ;
+			q.driverId = VK_DRIVER_ID_AMD_PROPRIETARY;
+			q.vendorId = 0x1002u;
+			q.shaderFloat16Feature = true;
+			q.gplEnvValue = "auto";
+			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_FALSE(cfg.pre_turing_nvidia);
+			EXPECT_FALSE(cfg.stateless_gpl);
+			EXPECT_FALSE(cfg.legacy_gpl);
+			EXPECT_FALSE(cfg.graphics_pipeline_library);
+			EXPECT_FALSE(cfg.dynamic_rendering);
+			EXPECT_FALSE(cfg.UseLto());
+			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
+		}
+	}
+
+	void TestLiveValidationErrorGuards00904_06894_12384()
+	{
+		// 1. VUID-VkRenderPassBeginInfo-renderPass-00904: decoupled offscreen present and
+		//    ImGui render passes share identical 2-element subpass dependencies, and depIn
+		//    includes COLOR_ATTACHMENT_READ_BIT for ImGui LOAD_OP_LOAD visibility.
+		const auto offscreenDeps = VulkanDeviceConfig::BuildDecoupledOffscreenSubpassDependencies();
+		const auto imguiDeps = VulkanDeviceConfig::BuildDecoupledOffscreenSubpassDependencies();
+		EXPECT_TRUE(VulkanDeviceConfig::AreSubpassDependenciesCompatible(
+			offscreenDeps.data(), static_cast<uint32_t>(offscreenDeps.size()),
+			imguiDeps.data(), static_cast<uint32_t>(imguiDeps.size())));
+		EXPECT_FALSE(VulkanDeviceConfig::AreSubpassDependenciesCompatible(
+			offscreenDeps.data(), static_cast<uint32_t>(offscreenDeps.size()),
+			nullptr, 0u));
+		EXPECT_TRUE((offscreenDeps[0].dstAccessMask & VK_ACCESS_COLOR_ATTACHMENT_READ_BIT) != 0);
+		EXPECT_TRUE((offscreenDeps[0].dstAccessMask & VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) != 0);
+		EXPECT_EQ(offscreenDeps[0].srcSubpass, VK_SUBPASS_EXTERNAL);
+		EXPECT_EQ(offscreenDeps[0].dstSubpass, 0u);
+		EXPECT_EQ(offscreenDeps[1].srcSubpass, 0u);
+		EXPECT_EQ(offscreenDeps[1].dstSubpass, VK_SUBPASS_EXTERNAL);
+
+		// 2. VUID-VkGraphicsPipelineCreateInfo-pStages-06894 & VUID-RuntimeSpirv-OpEntryPoint-08743:
+		//    fragment stage is included iff pixel shader is present and static rasterizerDiscardEnable is false.
+		EXPECT_TRUE(VulkanDeviceConfig::ShouldIncludeFragmentStage(/*hasPixelShader=*/true, /*staticRasterizerDiscardEnable=*/false));
+		EXPECT_FALSE(VulkanDeviceConfig::ShouldIncludeFragmentStage(/*hasPixelShader=*/true, /*staticRasterizerDiscardEnable=*/true));
+		EXPECT_FALSE(VulkanDeviceConfig::ShouldIncludeFragmentStage(/*hasPixelShader=*/false, /*staticRasterizerDiscardEnable=*/false));
+		EXPECT_FALSE(VulkanDeviceConfig::ShouldIncludeFragmentStage(/*hasPixelShader=*/false, /*staticRasterizerDiscardEnable=*/true));
+
+		// 3. VUID-VkDeviceCreateInfo-enabledLayerCount-12384: device create info must always
+		//    leave deprecated enabledLayerCount == 0 and ppEnabledLayerNames == nullptr.
+		VkDeviceQueueCreateInfo queueInfo{};
+		queueInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+		VkPhysicalDeviceFeatures feats{};
+		const char* exts[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+		const VkDeviceCreateInfo devInfo = VulkanDeviceConfig::BuildDeviceCreateInfoHeader(
+			&queueInfo, 1u, &feats, exts, 1u, nullptr);
+		EXPECT_EQ(devInfo.sType, VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
+		EXPECT_EQ(devInfo.enabledLayerCount, 0u);
+		EXPECT_TRUE(devInfo.ppEnabledLayerNames == nullptr);
+		EXPECT_EQ(devInfo.enabledExtensionCount, 1u);
+		EXPECT_EQ(devInfo.queueCreateInfoCount, 1u);
+	}
+
+	void TestFormatVulkanDriverVersionAndShaderPipelineMode()
+	{
+		// NVIDIA proprietary bit packing: (v >> 22) & 0x3FF, (v >> 14) & 0xFF
+		EXPECT_EQ(
+			VulkanDeviceConfig::FormatVulkanDriverVersion(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x91938000u),
+			std::string("582.78"));
+		// NVIDIA minor < 10 zero-pads to 2 digits (e.g. 560.05)
+		const uint32_t nv560_05 = (560u << 22) | (5u << 14);
+		EXPECT_EQ(
+			VulkanDeviceConfig::FormatVulkanDriverVersion(VK_DRIVER_ID_NVIDIA_PROPRIETARY, nv560_05),
+			std::string("560.05"));
+		// NVIDIA fallback when VK_KHR_driver_properties is absent (driverId=0, vendorId=0x10DE)
+		EXPECT_EQ(
+			VulkanDeviceConfig::FormatVulkanDriverVersion(static_cast<VkDriverId>(0), 0x91938000u, 0x10DEu),
+			std::string("582.78"));
+
+		// Intel proprietary Windows bit packing: (v >> 14) & 0x3FFFF, v & 0x3FFF
+		const uint32_t intelWin = (101u << 14) | 6078u;
+		EXPECT_EQ(
+			VulkanDeviceConfig::FormatVulkanDriverVersion(VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS, intelWin),
+			std::string("101.6078"));
+
+		// AMD proprietary & Mesa RADV / Intel Mesa use standard VK_API_VERSION_MAJOR/MINOR/PATCH
+		EXPECT_EQ(
+			VulkanDeviceConfig::FormatVulkanDriverVersion(VK_DRIVER_ID_AMD_PROPRIETARY, VK_MAKE_API_VERSION(0, 2, 0, 353)),
+			std::string("2.0.353"));
+		EXPECT_EQ(
+			VulkanDeviceConfig::FormatVulkanDriverVersion(VK_DRIVER_ID_MESA_RADV, VK_MAKE_API_VERSION(0, 26, 0, 5)),
+			std::string("26.0.5"));
+		EXPECT_EQ(
+			VulkanDeviceConfig::FormatVulkanDriverVersion(VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA, VK_MAKE_API_VERSION(0, 24, 3, 1)),
+			std::string("24.3.1"));
+		EXPECT_EQ(
+			VulkanDeviceConfig::FormatVulkanDriverVersion(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0u),
+			std::string("0.0.0"));
+
+		// ShaderPipelineMode classification (log + telemetry names)
+		{
+			const auto m = VulkanDeviceConfig::ClassifyShaderPipelineMode(true, true, false);
+			EXPECT_EQ(m, VulkanDeviceConfig::ShaderPipelineMode::StatelessGplSpirv);
+			EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeLogName(m)), std::string("stateless_gpl+spirv"));
+			EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeTelemetryName(m)), std::string("stateless_gpl_spirv"));
+		}
+		{
+			const auto m = VulkanDeviceConfig::ClassifyShaderPipelineMode(true, false, false);
+			EXPECT_EQ(m, VulkanDeviceConfig::ShaderPipelineMode::StatelessGplGlsl);
+			EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeLogName(m)), std::string("stateless_gpl+glsl"));
+			EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeTelemetryName(m)), std::string("stateless_gpl_glsl"));
+		}
+		{
+			const auto m = VulkanDeviceConfig::ClassifyShaderPipelineMode(false, true, true);
+			EXPECT_EQ(m, VulkanDeviceConfig::ShaderPipelineMode::LegacyGpl);
+			EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeLogName(m)), std::string("legacy_gpl"));
+			EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeTelemetryName(m)), std::string("legacy_gpl"));
+		}
+		{
+			const auto m = VulkanDeviceConfig::ClassifyShaderPipelineMode(false, false, false);
+			EXPECT_EQ(m, VulkanDeviceConfig::ShaderPipelineMode::Monolithic);
+			EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeLogName(m)), std::string("monolithic"));
+			EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeTelemetryName(m)), std::string("monolithic"));
+		}
+		EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeLogName(VulkanDeviceConfig::ShaderPipelineMode::Unknown)), std::string("unknown"));
+		EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeTelemetryName(VulkanDeviceConfig::ShaderPipelineMode::Unknown)), std::string("unknown"));
+	}
 }
 
 int main()
@@ -555,6 +967,10 @@ int main()
 	TestStagedRecoveryStateMachineAndLayerDisableEnv();
 	TestExhaustiveFeatureMatrixVuidInvariants();
 	TestGplLtoEnvOverrideAndSafeFallback();
+	TestStatelessGplDynamicRenderingAndAllowlistReconciliation();
+	TestPreTuringNvidiaPascalGateAndMatrix();
+	TestLiveValidationErrorGuards00904_06894_12384();
+	TestFormatVulkanDriverVersionAndShaderPipelineMode();
 
 	if (g_failures != 0)
 	{

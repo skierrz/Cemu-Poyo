@@ -5,6 +5,15 @@
 void LatteSHRC_Init();
 void LatteSHRC_UnloadAll();
 
+bool LatteShader_IsStatelessModeEnabled();
+bool LatteShader_IsDirectSpirvConfigEnabled();
+bool LatteShader_IsDirectSpirvEnabled();
+void LatteShader_GetDirectSpirvCounts(uint64& outDirect, uint64& outFallback);
+LatteDecompilerSemanticLocationMap& LatteShader_GetSemanticLocationMap();
+void LatteShader_PrecompileVertexShader(const struct GX2VertexShader* vertexShader, const uint8* programData, uint32 programSize, bool inDisplayList);
+void LatteShader_PrecompilePixelShader(const struct _GX2PixelShader* pixelShader, const uint8* programData, uint32 programSize, bool inDisplayList);
+void LatteShader_StopPrecompileThread();
+
 void LatteSHRC_ResetCachedShaderHash();
 LatteFetchShader* LatteSHRC_GetOrCreateFetchShader();
 
@@ -30,6 +39,7 @@ struct LatteShaderPSInputTable
 		uint32 semanticId;
 		bool isFlat;
 		bool isNoPerspective;
+		uint8 defaultValue; // 0=(0,0,0,0), 1=(0,0,0,1), 2=(1,1,1,0), 3=(1,1,1,1)
 	};
 	psImport_t import[GPU7_PS_MAX_INPUTS]{}; // GPR is index
 	sint32 count;

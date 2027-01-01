@@ -56,7 +56,13 @@ public:
 	static bool RollbackNetplayEnabled();
 	static bool BootToCssEnabled() { return s_boot_to_css; }
 	static bool CompetitiveRulesEnabled() { return s_competitive_rules; }
-	static bool MuteAudioEnabled() { return s_mute_audio; }
+	static bool MuteAudioEnabled() { return s_mute_audio && !s_render_mode; }
+	static bool RenderModeEnabled() { return s_render_mode; }
+	static std::optional<uint32> GetRenderStartFrame() { return s_render_start_frame; }
+	static std::optional<uint32> GetRenderEndFrame() { return s_render_end_frame; }
+	static std::optional<fs::path> GetRenderOutputPath() { return s_render_output_path; }
+	static std::optional<std::string> GetRenderPreset() { return s_render_preset; }
+	static std::optional<fs::path> GetReplayCommFile();
 	static std::optional<fs::path> GetLogFile() { return s_log_file; }
 	static bool HasBrawlOnlineRollbackMode();
 	static bool IsTrainingModpackLaunch();
@@ -109,6 +115,12 @@ private:
 	inline static std::optional<uint32> s_replay_start_frame{};
 	inline static std::optional<uint32> s_replay_end_frame{};
 	inline static bool s_replay_exit_on_end = false;
+	inline static bool s_render_mode = false;
+	inline static std::optional<uint32> s_render_start_frame{};
+	inline static std::optional<uint32> s_render_end_frame{};
+	inline static std::optional<fs::path> s_render_output_path{};
+	inline static std::optional<std::string> s_render_preset{};
+	inline static std::optional<fs::path> s_replay_comm_file{};
 	inline static std::optional<fs::path> s_spectate_file{};
 	inline static bool s_convert_wua = false;
 	inline static std::vector<fs::path> s_wua_inputs{};

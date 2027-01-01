@@ -1,5 +1,6 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineLibraryCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
 
 #include <chrono>
 #include <shared_mutex>
@@ -193,6 +194,8 @@ VkResult VulkanPipelineLibraryCache::CreateGraphicsPipelineWithRetry(
 		if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY)
 			break;
 	}
+	if (result != VK_SUCCESS && result != VK_ERROR_PIPELINE_COMPILE_REQUIRED_EXT)
+		VulkanShaderObs::RecordPipelineCreateFailure();
 	return result;
 }
 

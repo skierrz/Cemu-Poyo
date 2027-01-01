@@ -5535,9 +5535,9 @@ namespace
 #if defined(CEMU_REPO_ROOT_DIR)
 			         std::filesystem::path(CEMU_REPO_ROOT_DIR),
 #endif
-			         std::filesystem::path(__FILE__).parent_path().parent_path(),
 			         std::filesystem::current_path(ec),
-			         std::filesystem::current_path(ec).parent_path() })
+			         std::filesystem::current_path(ec).parent_path(),
+			         std::filesystem::path(__FILE__).parent_path().parent_path() })
 			{
 				if (!cand.empty() &&
 				    std::filesystem::exists(cand / "src" / "Cafe" / "Online" / "Smash4" / "Smash4LumenBridge.cpp", ec))
@@ -5557,6 +5557,238 @@ namespace
 			std::string cssSrc((std::istreambuf_iterator<char>(cssIn)), std::istreambuf_iterator<char>());
 			CHECK(cssSrc.find("oldLocalSlot)") != std::string::npos,
 				"#393: Smash4Css host promotion forwards oldLocalSlot as customSourceSlot");
+		}
+	}
+
+	void TestSuite38_Bug586RoomRejectGhostCssAndAsyncResourceDrain()
+	{
+		using namespace Smash4Online;
+		// Regression #586: live v0.3.38 auto-crash (0xc0000005 READ 0x00000004 in 0x0289A004
+		// std::_Tree::_Lbound on MultitaskEngine 0x030C0828 -> 0x030BEEE0 -> 0x0289A050)
+		// triggered when a stale already-rejected launcher create_room/join_room IPC fired
+		// SceneReplace(MeleeLocalSequenceScene) during mid-transition EnterState2_StageSelect
+		// while BattleResourceManager (+0x80 MultitaskEngine) was still loading fighter scripts.
+		//
+		// 1. Fail-closed USA v304 sig4 hooks registered for BattleResourceManager::DestroyAllSlots
+		//    (0x030C2958) and OSSleepMsWrapper (0x033FCBBC).
+		{
+			using namespace Smash4Online::Addresses;
+			bool foundDestroyAll = false;
+			bool foundSleepMs = false;
+			for (const auto& h : kV304Hooks)
+			{
+				if (h.va == 0x030C2958u &&
+				    h.sig4 == std::array<uint32_t, 4>{ 0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x93A1000Cu } &&
+				    !h.required)
+				{
+					foundDestroyAll = true;
+				}
+				if (h.va == 0x033FCBBCu &&
+				    h.sig4 == std::array<uint32_t, 4>{ 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u } &&
+				    !h.required)
+				{
+					foundSleepMs = true;
+				}
+			}
+			CHECK(foundDestroyAll,
+				"#586: kV304Hooks registers BattleResourceManager::DestroyAllSlots (0x030C2958) sig4");
+			CHECK(foundSleepMs,
+				"#586: kV304Hooks registers OSSleepMsWrapper (0x033FCBBC) sig4");
+		}
+
+		// 2. Structural source audit proving all 4 root-cause fixes are wired in runtime code.
+		{
+			std::error_code ec;
+			std::filesystem::path repoRoot;
+			for (const auto& cand : {
+			         std::filesystem::current_path(ec),
+			         std::filesystem::current_path(ec).parent_path(),
+			         std::filesystem::path(__FILE__).parent_path().parent_path() })
+			{
+				if (!cand.empty() &&
+				    std::filesystem::exists(cand / "src" / "Cafe" / "Online" / "Smash4" / "Smash4BootAndMenu.cpp", ec))
+				{
+					repoRoot = cand;
+					break;
+				}
+			}
+			CHECK(!repoRoot.empty(), "#586: located repo root for structural audit");
+
+			auto readFile = [&](const char* rel) -> std::string {
+				std::ifstream in(repoRoot / rel);
+				return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+			};
+
+			const std::string bootSrc = readFile("src/Cafe/Online/Smash4/Smash4BootAndMenu.cpp");
+			CHECK(bootSrc.find("ShouldDeferSceneReplaceForQuiescence(") != std::string::npos,
+				"#586: TryConsumePendingSceneReplace gates on ShouldDeferSceneReplaceForQuiescence");
+			CHECK(bootSrc.find("IsSceneManagerTransitionInFlight(") != std::string::npos,
+				"#586: TryConsumePendingSceneReplace inspects SceneManager transition-in-flight state");
+			CHECK(bootSrc.find("IsBattleResourceMultitaskBusy(") != std::string::npos,
+				"#586: TryConsumePendingSceneReplace inspects BattleResourceManager MultitaskEngine busy state");
+
+			const std::string hooksSrc = readFile("src/Cafe/Online/Smash4/Smash4MatchHooks.cpp");
+			CHECK(hooksSrc.find("HookBattleResourceManagerDestroyAllSlots") != std::string::npos,
+				"#586: Smash4MatchHooks installs HookBattleResourceManagerDestroyAllSlots at 0x030C2958");
+
+			const std::string sessSrc = readFile("src/Cafe/Online/Smash4/Smash4Session.cpp");
+			CHECK(sessSrc.find("EvaluatePendingLauncherRoomIpc(") != std::string::npos,
+				"#586: Smash4Session filters already-rejected launcher room IPC via EvaluatePendingLauncherRoomIpc");
+			CHECK(sessSrc.find("ResolveGhostRoomRejectAction(") != std::string::npos,
+				"#586: Smash4Session routes ghost-room rejection cleanly via ResolveGhostRoomRejectAction");
+			CHECK(sessSrc.find("SssSceneLifecycle::Live") != std::string::npos,
+				"#586: Smash4Session passes SssSceneLifecycle::Live into IsSceneReadyForLauncherTransition");
+		}
+
+		// 3. SceneManager transition-in-flight detector (0x033B91D8 + mgr+0x28/0x159..0x15B).
+		CHECK(!IsSceneManagerTransitionInFlight(0u, 0u, 0u, 0u, 0u, 0u, 0u),
+			"#586: idle SceneManager reports transitionInFlight=false");
+		CHECK(IsSceneManagerTransitionInFlight(1u, 0u, 0u, 0u, 0u, 0u, 0u),
+			"#586: queued pushScene/replaceScene request (mgr+0x28=1) reports transitionInFlight=true");
+		CHECK(IsSceneManagerTransitionInFlight(0u, 1u, 0u, 0u, 0u, 0u, 0u),
+			"#586: active enterDelayFrames (mgr+0x124) reports transitionInFlight=true");
+		CHECK(IsSceneManagerTransitionInFlight(0u, 0u, 1u, 0u, 0u, 0u, 0u),
+			"#586: active exitDelayFrames (mgr+0x128) reports transitionInFlight=true");
+		CHECK(IsSceneManagerTransitionInFlight(0u, 0u, 0u, 2u, 0u, 0u, 0u),
+			"#586: active pushScene transitionOp (mgr+0x12C=2, exact #586 EnterState2) reports transitionInFlight=true");
+		CHECK(IsSceneManagerTransitionInFlight(0u, 0u, 0u, 0u, 1u, 0u, 0u),
+			"#586: pending replace flag (mgr+0x159) reports transitionInFlight=true");
+		CHECK(IsSceneManagerTransitionInFlight(0u, 0u, 0u, 0u, 0u, 1u, 0u),
+			"#586: pending pop flag (mgr+0x15A) reports transitionInFlight=true");
+		CHECK(IsSceneManagerTransitionInFlight(0u, 0u, 0u, 0u, 0u, 0u, 1u),
+			"#586: pending resetAndReplace flag (mgr+0x15B) reports transitionInFlight=true");
+
+		// 4. BattleResourceManager embedded MultitaskEngine (+0x80) busy detector.
+		CHECK(!IsBattleResourceMultitaskBusy(0u, 0u, 0u),
+			"#586: idle BattleResourceManager MultitaskEngine reports busy=false");
+		CHECK(IsBattleResourceMultitaskBusy(1u, 0u, 0u),
+			"#586: queued MultitaskEngine task (+0x00) reports busy=true");
+		CHECK(IsBattleResourceMultitaskBusy(0u, 1u, 0u),
+			"#586: running MultitaskEngine task (+0x4C) reports busy=true");
+		CHECK(IsBattleResourceMultitaskBusy(0u, 0u, 0x115E5980u),
+			"#586: active currentTask pointer (+0x50) reports busy=true");
+
+		// 5. ShouldDeferSceneReplaceForQuiescence: NEVER bypass MeleeLocalSequenceScene,
+		//    in-flight SceneManager transitions, or active BattleResourceManager MultitaskEngine
+		//    (even during room rejection!), while avoiding cssF<25 deadlock on roomRejectAbort.
+		CHECK(ShouldDeferSceneReplaceForQuiescence(
+			"MeleeLocalSequenceScene", false, 0u, /*roomRejectAbort=*/true, false, false),
+			"#586: roomRejectAbort NEVER bypasses MeleeLocalSequenceScene mid-load guard");
+		CHECK(ShouldDeferSceneReplaceForQuiescence(
+			"StageSelectScene", false, 0u, /*roomRejectAbort=*/false, /*sceneMgrBusy=*/true, false),
+			"#586: StageSelectScene with in-flight pushScene defers SceneReplace");
+		CHECK(ShouldDeferSceneReplaceForQuiescence(
+			"StageSelectScene", false, 0u, /*roomRejectAbort=*/false, false, /*battleResBusy=*/true),
+			"#586: StageSelectScene with active MultitaskEngine fighter preload defers SceneReplace");
+		CHECK(ShouldDeferSceneReplaceForQuiescence(
+			"CharacterSelectNormalScene", true, 30u, /*roomRejectAbort=*/true, false, /*battleResBusy=*/true),
+			"#586: settled Room CSS with active MultitaskEngine preload defers room-reject SceneReplace");
+		CHECK(ShouldDeferSceneReplaceForQuiescence(
+			"CharacterSelectNormalScene", true, 5u, /*roomRejectAbort=*/false, false, false),
+			"#586: non-reject SceneReplace still waits for 25f Online CSS settle");
+		CHECK(!ShouldDeferSceneReplaceForQuiescence(
+			"CharacterSelectNormalScene", true, 5u, /*roomRejectAbort=*/true, false, false),
+			"#586: roomRejectAbort on live CSS proceeds once SceneManager & MultitaskEngine are idle (no cssF deadlock)");
+		CHECK(!ShouldDeferSceneReplaceForQuiescence(
+			"CharacterSelectNormalScene", true, 25u, /*roomRejectAbort=*/false, false, false),
+			"#586: settled CSS with idle SceneManager & MultitaskEngine executes SceneReplace cleanly");
+
+		// 6. IsSceneReadyForLauncherTransition StageSelectScene requires SssSceneLifecycle::Live.
+		CHECK(!IsSceneReadyForLauncherTransition(
+			"StageSelectScene", /*hasSceneMgr=*/true, /*isForGloryMode=*/true,
+			false, false, false, 0u, false, false, false, false,
+			false, false, /*inOnlineStageStrike=*/false, false, /*sssSceneLive=*/false),
+			"#586: mid-EnterState2 StageSelectScene (sssSceneLive=false) is NOT ready for launcher IPC");
+		CHECK(IsSceneReadyForLauncherTransition(
+			"StageSelectScene", /*hasSceneMgr=*/true, /*isForGloryMode=*/true,
+			false, false, false, 0u, false, false, false, false,
+			false, false, /*inOnlineStageStrike=*/false, false, /*sssSceneLive=*/true),
+			"#586: live offline StageSelectScene (sssSceneLive=true) remains ready for launcher IPC");
+		CHECK(!IsSceneReadyForLauncherTransition(
+			"StageSelectScene", /*hasSceneMgr=*/true, /*isForGloryMode=*/true,
+			false, false, false, 0u, false, false, false, false,
+			false, false, /*inOnlineStageStrike=*/true, false, /*sssSceneLive=*/true),
+			"#586: online StageSelectScene striking stays gated even when sssSceneLive=true");
+
+		// 7. EvaluatePendingLauncherRoomIpc rejects already-failed deferred room IPC cleanly.
+		CHECK(EvaluatePendingLauncherRoomIpc(false, false, true, false, false) ==
+			LauncherRoomIpcAction::None,
+			"#586: no pending room IPC returns None");
+		CHECK(EvaluatePendingLauncherRoomIpc(true, false, /*roomError=*/true, /*inRoom=*/false, /*joining=*/false) ==
+			LauncherRoomIpcAction::RejectAlreadyFailed,
+			"#586: deferred room IPC that already got room_not_found skips ghost Room CSS");
+		CHECK(EvaluatePendingLauncherRoomIpc(true, false, /*roomError=*/false, /*inRoom=*/false, /*joining=*/true) ==
+			LauncherRoomIpcAction::EnterRoomCss,
+			"#586: active joining room IPC enters Room CSS");
+		CHECK(EvaluatePendingLauncherRoomIpc(true, false, /*roomError=*/false, /*inRoom=*/true, /*joining=*/false) ==
+			LauncherRoomIpcAction::EnterRoomCss,
+			"#586: already-confirmed room IPC enters Room CSS");
+		CHECK(EvaluatePendingLauncherRoomIpc(true, /*mockRoomActive=*/true, true, false, false) ==
+			LauncherRoomIpcAction::EnterRoomCss,
+			"#586: mockRoomActive overrides backend roomError");
+
+		// 8. ResolveGhostRoomRejectAction + end-to-end room rejection transition trace.
+		CHECK(ResolveGhostRoomRejectAction(
+			"MenuButtonSequenceScene", false, true, kVaMeleeLocalSeqSceneNameConst, false) ==
+			GhostRoomRejectAction::CancelPendingCssEntry,
+			"#586: rejection on MenuButtonSequenceScene with unconsumed CSS replace cancels in place");
+		CHECK(ResolveGhostRoomRejectAction(
+			"MenuButtonSequenceScene", false, true, 0u, /*pendingMenuSeqToCss=*/true) ==
+			GhostRoomRejectAction::CancelPendingCssEntry,
+			"#586: rejection on MenuButtonSequenceScene with pendingMenuSeqToCss cancels in place");
+		CHECK(ResolveGhostRoomRejectAction(
+			"StageSelectScene", false, true, kVaMeleeLocalSeqSceneNameConst, false) ==
+			GhostRoomRejectAction::CancelPendingCssEntry,
+			"#586: rejection on offline StageSelectScene with unconsumed CSS replace cancels in place");
+		CHECK(ResolveGhostRoomRejectAction(
+			"MeleeLocalSequenceScene", false, true, 0u, false) ==
+			GhostRoomRejectAction::ExitToOnlineMenu,
+			"#586: rejection mid-MeleeLocalSequenceScene arms clean exit to MenuSequenceScene (never strands ghost CSS)");
+		CHECK(ResolveGhostRoomRejectAction(
+			"CharacterSelectNormalScene", /*onCss=*/false, /*onlineCssSession=*/true, 0u, false) ==
+			GhostRoomRejectAction::ExitToOnlineMenu,
+			"#586: cold-boot rejection on Online CSS (State::Booting, onCss=false) exits cleanly to Online Menu");
+		CHECK(ResolveGhostRoomRejectAction(
+			"CharacterSelectNormalScene", /*onCss=*/true, /*onlineCssSession=*/true, 0u, false) ==
+			GhostRoomRejectAction::ExitToOnlineMenu,
+			"#586: live Room CSS rejection exits cleanly to Online Menu");
+		CHECK(ResolveGhostRoomRejectAction(
+			"MenuButtonSequenceScene", false, false, 0u, false) ==
+			GhostRoomRejectAction::ClearOnly,
+			"#586: rejection already settled on Online Menu only clears room flags");
+
+		// Simulated end-to-end #586 timeline:
+		// (a) Offline match -> create_room IPC -> room_not_found -> EnterState2_StageSelect (pushScene + MultitaskEngine busy)
+		{
+			// Mid-EnterState2: StageSelectScene is NOT live yet -> launcher IPC deferred.
+			CHECK(!IsSceneReadyForLauncherTransition(
+				"StageSelectScene", true, true, false, false, false, 0u, false, false, false, false,
+				false, false, false, false, /*sssSceneLive=*/false),
+				"#586 sim-a: EnterState2 mid-push blocks launcher transition");
+			// Once StageSelectScene becomes live, pending room IPC is ALREADY rejected -> RejectAlreadyFailed (zero SceneReplace!).
+			CHECK(EvaluatePendingLauncherRoomIpc(true, false, true, false, false) ==
+				LauncherRoomIpcAction::RejectAlreadyFailed,
+				"#586 sim-a: settled StageSelectScene drops already-rejected room IPC without SceneReplace");
+		}
+		// (b) Live Room join from Menu -> MeleeLocalSequenceScene -> room_not_found arrives mid-transition ->
+		//     defers while MeleeLocalSequenceScene / SceneManager / MultitaskEngine busy -> executes ResetAndReplace cleanly!
+		{
+			CHECK(ResolveGhostRoomRejectAction("MeleeLocalSequenceScene", false, true, 0u, false) ==
+				GhostRoomRejectAction::ExitToOnlineMenu,
+				"#586 sim-b: room_not_found in MeleeLocalSequenceScene arms MenuSequenceScene exit");
+			CHECK(ShouldDeferSceneReplaceForQuiescence("MeleeLocalSequenceScene", false, 0u, true, false, false),
+				"#586 sim-b: defers while MeleeLocalSequenceScene is still loading");
+			CHECK(ShouldDeferSceneReplaceForQuiescence("CharacterSelectNormalScene", false, 0u, true, true, false),
+				"#586 sim-b: defers while pushScene(CharacterSelectNormalScene) is still in flight");
+			CHECK(ShouldDeferSceneReplaceForQuiescence("CharacterSelectNormalScene", false, 0u, true, false, true),
+				"#586 sim-b: defers while BattleResourceManager MultitaskEngine is loading fighter scripts");
+			CHECK(!ShouldDeferSceneReplaceForQuiescence("CharacterSelectNormalScene", false, 0u, true, false, false),
+				"#586 sim-b: once CSS is pushed and SceneManager + MultitaskEngine are idle, quiescence gate clears");
+			CHECK(ResolvePendingSceneReplaceAction(
+				"CharacterSelectNormalScene", kVaMenuSequenceSceneNameConst,
+				/*hasReset=*/true, /*hasStacked=*/true, /*curObjValid=*/true, /*exiting=*/false) ==
+				PendingSceneReplaceAction::ResetAndReplace,
+				"#586 sim-b: unwinds stacked CharacterSelectNormalScene + MeleeLocalSequenceScene via resetAndReplaceScene");
 		}
 	}
 } // namespace
@@ -5600,12 +5832,13 @@ int main()
 	TestSuite35_SingleStarterSssAutoDecideAndRoomBarNativeRulesFocus();
 	TestSuite36_MiiversePostFirewallAndBaseSnapshotBackoff();
 	TestSuite37_V0333NonMiiCustomMovesPreservation();
+	TestSuite38_Bug586RoomRejectGhostCssAndAsyncResourceDrain();
 
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "zerobleed_and_4xm_regression_test FAILED (%d failures)\n", g_failures);
 		return 1;
 	}
-	std::printf("zerobleed_and_4xm_regression_test PASSED (37/37 suites)\n");
+	std::printf("zerobleed_and_4xm_regression_test PASSED (38/38 suites)\n");
 	return 0;
 }

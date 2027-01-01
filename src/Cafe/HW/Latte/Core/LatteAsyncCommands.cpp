@@ -69,6 +69,8 @@ std::atomic<uint64_t> s_overlayRepaintRequestedGen{ 0u };
 std::atomic<uint64_t> s_overlayRepaintCompletedGen{ 0u };
 std::atomic<uint64_t> s_resetLastTvRequestedGen{ 0u };
 std::atomic<uint64_t> s_resetLastTvCompletedGen{ 0u };
+std::atomic<uint64_t> s_flushClipReadbackRequestedGen{ 0u };
+std::atomic<uint64_t> s_flushClipReadbackCompletedGen{ 0u };
 
 void LatteAsyncCommands_queueForceTextureReadback(MPTR physAddr, MPTR mipAddr, uint32 swizzle, sint32 format, sint32 width, sint32 height, sint32 depth, uint32 pitch, uint32 slice, sint32 dim, Latte::E_HWTILEMODE tilemode, sint32 aa, sint32 level)
 {
@@ -213,6 +215,34 @@ void LatteAsyncCommands_requestResetLastTvFrame() noexcept
 	s_resetLastTvRequestedGen.fetch_add(1u, std::memory_order_release);
 }
 
+bool LatteAsyncCommands_flushClipReadbackSync(uint32_t timeoutMs)
+{
+	if (!Latte_IsGpuThreadActive())
+		return false;
+
+	const uint64_t targetGen = s_flushClipReadbackRequestedGen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+	const auto t0 = std::chrono::steady_clock::now();
+	uint32_t spins = 0u;
+	while (true)
+	{
+		const uint64_t completedGen = s_flushClipReadbackCompletedGen.load(std::memory_order_acquire);
+		const uint64_t elapsedMs = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now() - t0).count());
+		if (!LatteAsyncCommands_shouldContinueGpuCacheInvalidateWait(
+		        completedGen, targetGen, Latte_IsGpuThreadActive(), elapsedMs, timeoutMs))
+		{
+			return completedGen >= targetGen;
+		}
+		if (++spins < 4000u)
+			_mm_pause();
+		else if (spins < 6000u)
+			std::this_thread::yield();
+		else
+			std::this_thread::sleep_for(std::chrono::microseconds(50));
+	}
+}
+
 /*
  * Called by the GPU command processor frequently
  */
@@ -227,6 +257,14 @@ void LatteAsyncCommands_checkAndExecute()
 	{
 		s_resetLastTvCompletedGen.store(reqResetTv, std::memory_order_release);
 		LatteRenderTarget_ResetLastTvFrame();
+	}
+	const uint64_t reqClipFlush = s_flushClipReadbackRequestedGen.load(std::memory_order_acquire);
+	const uint64_t doneClipFlush = s_flushClipReadbackCompletedGen.load(std::memory_order_acquire);
+	if (reqClipFlush != doneClipFlush)
+	{
+		if (g_renderer)
+			g_renderer->FlushClipReadback();
+		s_flushClipReadbackCompletedGen.store(reqClipFlush, std::memory_order_release);
 	}
 	const uint64_t reqRepaint = s_overlayRepaintRequestedGen.load(std::memory_order_acquire);
 	const uint64_t doneRepaint = s_overlayRepaintCompletedGen.load(std::memory_order_acquire);

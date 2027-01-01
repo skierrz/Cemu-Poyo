@@ -14,6 +14,7 @@
 #include "Cafe/Online/Smash4/Smash4AudioRollbackCore.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
+#include "smash4_online/clip_recorder.h"
 #include "smash4_online/replay_format.h"
 #endif
 #include "Cafe/GraphicPack/GraphicPack2.h"
@@ -38,6 +39,7 @@ void LatteRenderTarget_ResetLastTvFrame();
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
 #include "Cafe/OS/libs/snd_core/ax_internal.h"
 #include "Common/CafeStaticVar.h"
+#include "audio/ClipRenderAudioAPI.h"
 #include "audio/IAudioAPI.h"
 #include "audio/RollbackAudioClockPacer.h"
 #include "Cemu/Logging/CemuLogging.h"
@@ -501,6 +503,7 @@ namespace Rollback
 		BaseRamSnapshot g_baseRam;
 		FrameSnapshot g_baseHle;
 		bool g_gameplayLocalMatch = false;
+		std::atomic<bool> g_gameplayLocalMatchAtomic{ false };
 		std::deque<FrameSnapshot> g_history;
 		std::vector<FrameSnapshot> g_freeSnapshots;
 		std::vector<FrameSnapshot> g_deferredRecycle;
@@ -619,6 +622,8 @@ namespace Rollback
 			SetSpeed,
 			SeekToFrame,
 			SeekRelative,
+			SetPlaybackStop,
+			StartRenderSegment,
 			RequestExit,
 		};
 
@@ -627,6 +632,7 @@ namespace Rollback
 			ReplayCtrlCmdKind kind = ReplayCtrlCmdKind::TogglePause;
 			bool boolArg = false;
 			int32_t intArg = 0;
+			int32_t intArg2 = -1;
 			float floatArg = 1.0f;
 		};
 
@@ -659,6 +665,15 @@ namespace Rollback
 		bool g_replayReachedEnd = false;
 		bool g_replayExitRequested = false;
 		int32_t g_replaySeekTargetFrame = 0;
+		int32_t g_replaySeekFromFrame = -1;
+		int32_t g_replayPlaybackStopFrame = -1;
+		bool g_replayRenderSegmentOpen = false;
+		std::atomic<bool> g_replayRenderSegmentDoneAtomic{ false };
+		std::atomic<bool> g_replayPendingMatchSwitchAtomic{ false };
+		std::atomic<uint64_t> g_replayRenderAudioTickAtomic{ 0 };
+		std::atomic<void (*)()> g_replayHostTickCb{ nullptr };
+		std::mutex g_replayRenderTickMtx;
+		std::deque<uint64_t> g_replayRenderVideoTickQueue;
 		int32_t g_replayPendingSteps = 0;
 		float g_replaySpeed = 1.0f;
 		uint64_t g_replayLastPacedNs = 0;
@@ -2183,7 +2198,9 @@ namespace Rollback
 		nsyshid::GameCubeAdapterDevice::StopAllHostRumble();
 		g_prevRenderedHostMarker = 0;
 		g_gameplayLocalMatch = false;
+		g_gameplayLocalMatchAtomic.store(false, std::memory_order_release);
 		g_gameplayLocalJustEngaged = false;
+		g_replayPendingMatchSwitchAtomic.store(false, std::memory_order_release);
 		g_sessionRunning.store(false, std::memory_order_release);
 		g_replayPlaybackActiveAtomic.store(false, std::memory_order_release);
 		g_replayPlaybackPortsMaskAtomic.store(0u, std::memory_order_release);
@@ -2436,6 +2453,7 @@ namespace Rollback
 		const uint64_t t0 = NowNs();
 		// Stop any active per-match CoW tracker before restoring the base RAM image.
 		g_gameplayLocalMatch = false;
+		g_gameplayLocalMatchAtomic.store(false, std::memory_order_release);
 		g_sessionRunning.store(false, std::memory_order_release);
 		g_resimulating.store(false, std::memory_order_release);
 		g_spectateLastPacedNs.store(0, std::memory_order_release);
@@ -2630,6 +2648,7 @@ namespace Rollback
 
 		g_simFrame = 0;
 		g_simFrameAtomic.store(0, std::memory_order_release);
+		g_replayPendingMatchSwitchAtomic.store(false, std::memory_order_release);
 		g_resimulating.store(false, std::memory_order_release);
 		g_spectateLastPacedNs.store(0, std::memory_order_release);
 		g_spectateResetPacerAtomic.store(true, std::memory_order_release);
@@ -2666,6 +2685,7 @@ namespace Rollback
 				return false;
 			}
 			g_gameplayLocalMatch = false;
+			g_gameplayLocalMatchAtomic.store(false, std::memory_order_release);
 			g_sessionRunning.store(true, std::memory_order_release);
 			SetParallelCore2AudioActive(
 				coreinit::__CemuIsParallelCore2() &&
@@ -2699,6 +2719,15 @@ namespace Rollback
 					g_replayPaused = false;
 					g_replayPausedBeforeSeek = false;
 					g_replaySeeking = false;
+					g_replaySeekFromFrame = -1;
+					g_replayPlaybackStopFrame = g_replayPlaybackOpts.playbackStopFrame;
+					g_replayRenderSegmentOpen = false;
+					g_replayRenderSegmentDoneAtomic.store(false, std::memory_order_release);
+					g_replayRenderAudioTickAtomic.store(0u, std::memory_order_release);
+					{
+						std::lock_guard tlk(g_replayRenderTickMtx);
+						g_replayRenderVideoTickQueue.clear();
+					}
 					g_replayReachedEnd = false;
 					g_replayExitRequested = false;
 					g_replayPendingSteps = 0;
@@ -2761,6 +2790,7 @@ namespace Rollback
 			if (!isReplay && !isSpectate && g_test.phase == TestPhase::WaitingStart)
 			{
 				g_gameplayLocalMatch = false;
+				g_gameplayLocalMatchAtomic.store(false, std::memory_order_release);
 				g_gameplayLocalJustEngaged = false;
 				g_test.baseSimFrame = 0;
 				g_test.phase = g_fuzz.enabled ? TestPhase::FuzzLoop : TestPhase::RunA;
@@ -2779,6 +2809,7 @@ namespace Rollback
 			else
 			{
 				g_gameplayLocalMatch = true;
+				g_gameplayLocalMatchAtomic.store(true, std::memory_order_release);
 				g_gameplayLocalJustEngaged = isReplay || isSpectate;
 				g_sessionRunning.store(true, std::memory_order_release);
 				SetParallelCore2AudioActive(
@@ -2873,6 +2904,7 @@ namespace Rollback
 		coreinit::IPC_QuiesceForSnapshot(std::chrono::milliseconds(500), /*advanceEpoch=*/false);
 		g_prevRenderedHostMarker = 0;
 		g_gameplayLocalMatch = false;
+		g_gameplayLocalMatchAtomic.store(false, std::memory_order_release);
 		g_gameplayLocalJustEngaged = false;
 		g_sessionRunning.store(false, std::memory_order_release);
 		SetSpectatePlayback(false, 0u, 0u, {});
@@ -3014,6 +3046,42 @@ namespace Rollback
 			g_replayPaused = false;
 			g_replayPausedBeforeSeek = false;
 			g_replaySeeking = false;
+			g_replaySeekFromFrame = -1;
+			g_replayPlaybackStopFrame = g_replayPlaybackOpts.playbackStopFrame;
+			g_replayRenderSegmentOpen = false;
+			g_replayRenderSegmentDoneAtomic.store(false, std::memory_order_release);
+			if (active && g_gameplayLocalMatchAtomic.load(std::memory_order_acquire))
+				g_replayPendingMatchSwitchAtomic.store(true, std::memory_order_release);
+			else if (!active)
+				g_replayPendingMatchSwitchAtomic.store(false, std::memory_order_release);
+			g_replayRenderAudioTickAtomic.store(0u, std::memory_order_release);
+			{
+				std::lock_guard tlk(g_replayRenderTickMtx);
+				g_replayRenderVideoTickQueue.clear();
+			}
+#if defined(ENABLE_4GLORY_PLUGIN)
+			if (active && g_replayPlaybackOpts.renderMode)
+			{
+				ClipRenderAudioAPI::RegisterCallbacks(
+					[](const sint16* samples, uint32 frames, uint32 channels) {
+						auto& rec = smash4_online::global_clip_recorder();
+						if (!rec.wants_frames())
+							return;
+						rec.add_audio_samples_s16(
+							samples,
+							static_cast<size_t>(frames),
+							static_cast<int>(channels),
+							g_replayRenderAudioTickAtomic.load(std::memory_order_acquire));
+					},
+					[]() -> bool {
+						return smash4_online::global_clip_recorder().has_queue_room();
+					});
+			}
+			else if (!active)
+			{
+				ClipRenderAudioAPI::RegisterCallbacks(nullptr, nullptr);
+			}
+#endif
 			g_replayReachedEnd = false;
 			g_replayExitRequested = false;
 			g_replayPendingSteps = 0;
@@ -3239,6 +3307,8 @@ namespace Rollback
 			std::lock_guard lk(g_replayPlayMtx);
 			st.active = g_replayPlaybackActive;
 			st.isCliReplay = g_replayPlaybackOpts.isCliReplay;
+			st.renderMode = g_replayPlaybackOpts.renderMode;
+			st.renderSegmentDone = g_replayRenderSegmentDoneAtomic.load(std::memory_order_acquire);
 			st.paused = g_replayPaused;
 			st.seeking = g_replaySeeking;
 			st.reachedEnd = g_replayReachedEnd;
@@ -3250,6 +3320,8 @@ namespace Rollback
 			st.totalFrames = static_cast<uint32_t>(g_replayPlaybackFrames.size());
 			st.startFrame = g_replayPlaybackOpts.startFrame;
 			st.endFrame = g_replayPlaybackOpts.endFrame;
+			st.seekFromFrame = g_replaySeekFromFrame;
+			st.playbackStopFrame = g_replayPlaybackStopFrame;
 			st.speed = g_replaySpeed;
 			st.driftCount = g_replayPlaybackMismatches;
 			st.replayPath = g_replayPlaybackOpts.replayPath;
@@ -3367,6 +3439,36 @@ namespace Rollback
 		g_replayCtrlCv.notify_all();
 	}
 
+	void ReplayControlSetPlaybackStop(int32_t stopFrame)
+	{
+		{
+			std::lock_guard lk(g_replayPlayMtx);
+			if (!g_replayPlaybackActive)
+				return;
+			ReplayCtrlCmd cmd{};
+			cmd.kind = ReplayCtrlCmdKind::SetPlaybackStop;
+			cmd.intArg = stopFrame;
+			g_replayCtrlQueue.push_back(cmd);
+		}
+		g_replayCtrlCv.notify_all();
+	}
+
+	void ReplayControlStartRenderSegment(int32_t startFrame, int32_t endFrame)
+	{
+		{
+			std::lock_guard lk(g_replayPlayMtx);
+			if (!g_replayPlaybackActive)
+				return;
+			g_replayRenderSegmentDoneAtomic.store(false, std::memory_order_release);
+			ReplayCtrlCmd cmd{};
+			cmd.kind = ReplayCtrlCmdKind::StartRenderSegment;
+			cmd.intArg = std::max<int32_t>(0, startFrame);
+			cmd.intArg2 = endFrame;
+			g_replayCtrlQueue.push_back(cmd);
+		}
+		g_replayCtrlCv.notify_all();
+	}
+
 	void ReplayControlRequestExit()
 	{
 		{
@@ -3377,6 +3479,44 @@ namespace Rollback
 			g_replayCtrlQueue.push_back(cmd);
 		}
 		g_replayCtrlCv.notify_all();
+	}
+
+	void RequestReplayMatchSwitch() noexcept
+	{
+		g_replayPendingMatchSwitchAtomic.store(true, std::memory_order_release);
+		g_replayCtrlCv.notify_all();
+	}
+
+	bool IsReplayMatchSwitchPending() noexcept
+	{
+		return g_replayPendingMatchSwitchAtomic.load(std::memory_order_acquire);
+	}
+
+	void RegisterReplayHostTickCallback(void (*fn)()) noexcept
+	{
+		g_replayHostTickCb.store(fn, std::memory_order_release);
+	}
+
+	uint64_t ConsumeReplayRenderVideoTick() noexcept
+	{
+		std::lock_guard lk(g_replayRenderTickMtx);
+		if (!g_replayRenderVideoTickQueue.empty())
+		{
+			const uint64_t t = g_replayRenderVideoTickQueue.front();
+			g_replayRenderVideoTickQueue.pop_front();
+			return t;
+		}
+		return g_replayRenderAudioTickAtomic.load(std::memory_order_acquire);
+	}
+
+	uint64_t GetCurrentReplayRenderAudioTick() noexcept
+	{
+		return g_replayRenderAudioTickAtomic.load(std::memory_order_acquire);
+	}
+
+	bool IsReplayRenderSegmentDone() noexcept
+	{
+		return g_replayRenderSegmentDoneAtomic.load(std::memory_order_acquire);
 	}
 
 	void ClearReplayRecording()
@@ -3972,6 +4112,15 @@ namespace Rollback
 				}
 			};
 
+			// If a cross-file replay switch or sequential RenderQueue job armed g_pendingLaunch
+			// while still inside the prior MeleeScene, break out immediately so Smash4Session::OnFrame
+			// restores BaseSnapshot and enters the next replay cleanly at g_simFrame = 0.
+			if (g_replayPendingMatchSwitchAtomic.load(std::memory_order_acquire))
+			{
+				g_resimulating.store(false, std::memory_order_release);
+				return;
+			}
+
 			// First boundary right after EngageGameplayMatchRollback: frame 0 has NOT simulated yet.
 			const bool justEngaged = g_gameplayLocalJustEngaged;
 			g_gameplayLocalJustEngaged = false;
@@ -4064,6 +4213,7 @@ namespace Rollback
 			// 3. Process seek arrival, end-of-replay, control commands, and pause/speed pacing loop.
 			while (true)
 			{
+				bool breakForMatchSwitch = false;
 				bool doReturnToCss = false;
 				bool doCleanExit = false;
 				bool needRestore = false;
@@ -4071,6 +4221,12 @@ namespace Rollback
 				bool shouldWaitPaused = false;
 				bool shouldMuteAudio = false;
 				bool nextResim = false;
+				bool doRenderBeginSegment = false;
+				uint64_t renderBeginTick = 0;
+				bool doRenderEndSegment = false;
+				uint64_t renderEndTick = 0;
+				bool doPushRenderVideoTick = false;
+				uint64_t renderVideoTick = 0;
 				uint64_t paceSleepUntilNs = 0;
 				uint32_t playTotalLog = 0;
 				uint32_t playMismatchesLog = 0;
@@ -4161,6 +4317,42 @@ namespace Rollback
 #endif
 							g_replayLastPacedNs = NowNs();
 							break;
+						case ReplayCtrlCmdKind::SetPlaybackStop:
+							g_replayPlaybackStopFrame = cmd.intArg;
+							break;
+						case ReplayCtrlCmdKind::StartRenderSegment:
+						{
+							const int32_t targetStart = std::clamp<int32_t>(cmd.intArg, 0, maxValidFrame);
+							g_replayPlaybackOpts.startFrame = targetStart;
+							g_replayPlaybackOpts.endFrame = cmd.intArg2;
+							g_replayRenderSegmentOpen = false;
+							g_replayRenderSegmentDoneAtomic.store(false, std::memory_order_release);
+							g_replayReachedEnd = false;
+							g_replayPaused = false;
+							g_replayPausedBeforeSeek = false;
+							const int32_t curF = static_cast<int32_t>(g_simFrame);
+							g_replaySeekFromFrame = curF;
+							const int32_t bestKf = g_replayKeyframes.NearestAtOrBefore(targetStart);
+							if (targetStart < curF || (bestKf > curF && bestKf <= targetStart))
+							{
+								needRestore = true;
+								restoreTargetKf = bestKf;
+								g_replaySeekTargetFrame = targetStart;
+								g_replaySeeking = true;
+							}
+							else if (targetStart > curF)
+							{
+								needRestore = false;
+								g_replaySeekTargetFrame = targetStart;
+								g_replaySeeking = true;
+							}
+							else
+							{
+								needRestore = false;
+								g_replaySeeking = false;
+							}
+							break;
+						}
 						case ReplayCtrlCmdKind::SeekToFrame:
 						case ReplayCtrlCmdKind::SeekRelative:
 						{
@@ -4172,6 +4364,7 @@ namespace Rollback
 							const int32_t target = std::clamp<int32_t>(rawTarget, 0, maxValidFrame);
 							if (!g_replaySeeking)
 								g_replayPausedBeforeSeek = g_replayPaused;
+							g_replaySeekFromFrame = curF;
 							g_replayPendingSteps = 0;
 							g_replayReachedEnd = false;
 							const int32_t bestKf = g_replayKeyframes.NearestAtOrBefore(target);
@@ -4198,11 +4391,71 @@ namespace Rollback
 						}
 					}
 
-					if (g_replayExitRequested)
+					if (g_replayPendingMatchSwitchAtomic.load(std::memory_order_acquire))
+					{
+						breakForMatchSwitch = true;
+					}
+					else if (g_replayExitRequested)
 					{
 						g_replayPlaybackActive = false;
 						doCleanExit = g_replayPlaybackOpts.isCliReplay;
 						doReturnToCss = !g_replayPlaybackOpts.isCliReplay;
+					}
+					else if (!needRestore && g_replayPlaybackOpts.renderMode)
+					{
+						const int32_t curF = static_cast<int32_t>(g_simFrame);
+						const int32_t clipStart = std::clamp<int32_t>(g_replayPlaybackOpts.startFrame, 0, maxValidFrame);
+						const uint32_t clipEnd = (g_replayPlaybackOpts.endFrame > 0 &&
+						                          static_cast<uint32_t>(g_replayPlaybackOpts.endFrame) <= totalFrames)
+							? static_cast<uint32_t>(g_replayPlaybackOpts.endFrame)
+							: totalFrames;
+						const auto renderDec = DecideReplayRenderBoundaryStep(
+							/*pendingMatchSwitch=*/false,
+							g_replayRenderSegmentDoneAtomic.load(std::memory_order_acquire),
+							curF, clipStart, clipEnd);
+						switch (renderDec.action)
+						{
+						case ReplayRenderBoundaryAction::BreakForMatchSwitch:
+							breakForMatchSwitch = true;
+							break;
+						case ReplayRenderBoundaryAction::WaitPausedDone:
+							shouldWaitPaused = true;
+							shouldMuteAudio = false;
+							break;
+						case ReplayRenderBoundaryAction::SeekBeforeStart:
+							g_replaySeeking = true;
+							g_replaySeekTargetFrame = clipStart;
+							nextResim = renderDec.nextResimulating;
+							shouldMuteAudio = false;
+							break;
+						case ReplayRenderBoundaryAction::EndSegmentNow:
+							g_replaySeeking = false;
+							if (g_replayRenderSegmentOpen)
+							{
+								doRenderEndSegment = true;
+								renderEndTick = static_cast<uint64_t>(clipEnd) * kClipRenderFrameTicks;
+								g_replayRenderSegmentOpen = false;
+							}
+							g_replayRenderSegmentDoneAtomic.store(true, std::memory_order_release);
+							g_replayReachedEnd = true;
+							g_replayPaused = true;
+							shouldWaitPaused = true;
+							shouldMuteAudio = false;
+							break;
+						case ReplayRenderBoundaryAction::RecordFrameNow:
+							g_replaySeeking = false;
+							if (!g_replayRenderSegmentOpen)
+							{
+								g_replayRenderSegmentOpen = true;
+								doRenderBeginSegment = true;
+								renderBeginTick = static_cast<uint64_t>(clipStart) * kClipRenderFrameTicks;
+							}
+							nextResim = false;
+							shouldMuteAudio = false;
+							doPushRenderVideoTick = true;
+							renderVideoTick = static_cast<uint64_t>(curF) * kClipRenderFrameTicks;
+							break;
+						}
 					}
 					else if (!needRestore)
 					{
@@ -4221,6 +4474,15 @@ namespace Rollback
 								g_replayPaused = stepDec.nextPaused;
 								g_replayLastPacedNs = NowNs();
 							}
+						}
+
+						// Interactive Clip Mode end stop boundary: pause cleanly on clip end.
+						if (!g_replaySeeking && !g_replayPaused &&
+						    g_replayPlaybackStopFrame > 0 &&
+						    static_cast<int32_t>(g_simFrame) >= g_replayPlaybackStopFrame)
+						{
+							g_replayPaused = true;
+							g_replayPendingSteps = 0;
 						}
 
 						// Check end-of-replay boundary.
@@ -4304,6 +4566,12 @@ namespace Rollback
 					}
 				} // unlock g_replayPlayMtx
 
+				if (breakForMatchSwitch)
+				{
+					g_resimulating.store(false, std::memory_order_release);
+					return;
+				}
+
 				if (logCompleteNow)
 				{
 					cemuLog_log(LogType::Force,
@@ -4311,11 +4579,70 @@ namespace Rollback
 						playTotalLog, playMismatchesLog);
 				}
 
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (doRenderBeginSegment)
+				{
+					// Drain warmup GPU frames WITHOUT aborting draws, then flush any stale readback
+					// slots before opening the clip segment so frame 0 is crisp and pre-segment frames are excluded.
+					TCL::Rollback_WaitGpuIdle(false);
+					(void)LatteAsyncCommands_flushClipReadbackSync(2000u);
+					{
+						std::lock_guard tlk(g_replayRenderTickMtx);
+						g_replayRenderVideoTickQueue.clear();
+					}
+					g_replayRenderAudioTickAtomic.store(renderBeginTick, std::memory_order_release);
+					smash4_online::global_clip_recorder().begin_segment(renderBeginTick, kClipRenderTicksPerSecond);
+				}
+				if (doRenderEndSegment)
+				{
+					auto& rec = smash4_online::global_clip_recorder();
+					rec.mark_segment_end(renderEndTick);
+					// Drain submitted Latte draws WITHOUT aborting pending frames, then synchronously
+					// flush VulkanClipReadbackRing on LatteThread so the final 1-3 in-flight frames
+					// reach ClipRecorder before end_segment() closes the segment.
+					TCL::Rollback_WaitGpuIdle(false);
+					(void)LatteAsyncCommands_flushClipReadbackSync(2000u);
+					(void)rec.end_segment();
+				}
+				if (doPushRenderVideoTick)
+				{
+					// Prevent CPU simulation from outrunning Vulkan readback by >4 frames during uncapped render.
+					for (int waitIter = 0; waitIter < 400; ++waitIter)
+					{
+						size_t qSize = 0;
+						{
+							std::lock_guard tlk(g_replayRenderTickMtx);
+							qSize = g_replayRenderVideoTickQueue.size();
+						}
+						if (qSize < 4u || g_boundaryShuttingDown.load(std::memory_order_acquire))
+							break;
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					}
+					g_replayRenderAudioTickAtomic.store(renderVideoTick, std::memory_order_release);
+					std::lock_guard tlk(g_replayRenderTickMtx);
+					g_replayRenderVideoTickQueue.push_back(renderVideoTick);
+				}
+#endif
+
 				if (needRestore)
 				{
-					SetReplayHostAudioMuted(true);
+					bool isRenderRestore = false;
+					{
+						std::lock_guard lk(g_replayPlayMtx);
+						isRenderRestore = g_replayPlaybackOpts.renderMode;
+					}
+					if (!isRenderRestore)
+						SetReplayHostAudioMuted(true);
 					if (restoreReplayKeyframe(restoreTargetKf))
 					{
+						if (isRenderRestore)
+						{
+							std::lock_guard lk(g_replayPlayMtx);
+#if defined(ENABLE_4GLORY_PLUGIN)
+							g_replayCursor.sync_current_frame(static_cast<int32_t>(g_simFrame));
+#endif
+							continue;
+						}
 						ReplaySeekPresentDecision postRestore{};
 						{
 							std::lock_guard lk(g_replayPlayMtx);
@@ -4384,10 +4711,17 @@ namespace Rollback
 				if (shouldWaitPaused)
 				{
 					g_resimulating.store(false, std::memory_order_release);
+					if (const auto hostTick = g_replayHostTickCb.load(std::memory_order_acquire))
+						hostTick();
+					if (g_replayPendingMatchSwitchAtomic.load(std::memory_order_acquire))
+						return;
 					LatteAsyncCommands_requestOverlayRepaint();
 					std::unique_lock lk(g_replayPlayMtx);
 					g_replayCtrlCv.wait_for(lk, std::chrono::milliseconds(16), [&] {
-						return g_boundaryShuttingDown.load(std::memory_order_acquire) || !g_replayPlaybackActive || !g_replayCtrlQueue.empty();
+						return g_boundaryShuttingDown.load(std::memory_order_acquire) ||
+						       !g_replayPlaybackActive ||
+						       g_replayPendingMatchSwitchAtomic.load(std::memory_order_acquire) ||
+						       !g_replayCtrlQueue.empty();
 					});
 					continue;
 				}
@@ -4409,7 +4743,10 @@ namespace Rollback
 								lk,
 								std::chrono::nanoseconds(chunkNs),
 								[&] {
-									return g_boundaryShuttingDown.load(std::memory_order_acquire) || !g_replayPlaybackActive || !g_replayCtrlQueue.empty();
+									return g_boundaryShuttingDown.load(std::memory_order_acquire) ||
+									       !g_replayPlaybackActive ||
+									       g_replayPendingMatchSwitchAtomic.load(std::memory_order_acquire) ||
+									       !g_replayCtrlQueue.empty();
 								});
 						}
 						if (!interrupted && remNs > 16000000ULL)

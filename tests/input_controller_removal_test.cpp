@@ -342,6 +342,47 @@ namespace
 		CHECK(InputSettingsControllerOps::ResolveActivePanel(panels, std::make_shared<VPADController>(0)) == &p0);
 		CHECK(InputSettingsControllerOps::ResolveActivePanel(panels, std::make_shared<ProController>(1)) == &p1);
 	}
+
+	// Regression for #584: when a user previously opened a Wiimote panel (so panels[Wiimote] is
+	// cached non-null) and later refreshes InputSettings2 while Pro/VPAD is active, ONLY the
+	// matching shown panel may receive load_controller (never hidden panels of other types).
+	void TestRefreshShownPanelSkipsMismatchedHiddenPanels()
+	{
+		MockPanel vpadPanel{};
+		MockPanel proPanel{};
+		MockPanel wiimotePanel{};
+		std::array<MockPanel*, EmulatedController::Type::MAX> panels{};
+		panels[EmulatedController::Type::VPAD] = &vpadPanel;
+		panels[EmulatedController::Type::Pro] = &proPanel;
+		panels[EmulatedController::Type::Wiimote] = &wiimotePanel;
+
+		auto pro = std::make_shared<ProController>(0);
+		const bool refreshed = InputSettingsControllerOps::RefreshShownPanelForController(
+			panels,
+			pro,
+			EmulatedController::Type::Pro,
+			[](MockPanel* p, const EmulatedControllerPtr& ec) {
+				++p->loadCount;
+				p->lastLoaded = ec;
+			});
+
+		CHECK(refreshed);
+		CHECK(proPanel.loadCount == 1);
+		CHECK(proPanel.lastLoaded == pro);
+		CHECK(wiimotePanel.loadCount == 0);
+		CHECK(vpadPanel.loadCount == 0);
+
+		// Mismatched activeApi or null controller must be a clean no-op across all panels.
+		CHECK(!InputSettingsControllerOps::RefreshShownPanelForController(
+			panels, pro, EmulatedController::Type::Wiimote,
+			[](MockPanel* p, const EmulatedControllerPtr&) { ++p->loadCount; }));
+		CHECK(!InputSettingsControllerOps::RefreshShownPanelForController(
+			panels, EmulatedControllerPtr{}, EmulatedController::Type::Pro,
+			[](MockPanel* p, const EmulatedControllerPtr&) { ++p->loadCount; }));
+		CHECK(proPanel.loadCount == 1);
+		CHECK(wiimotePanel.loadCount == 0);
+		CHECK(vpadPanel.loadCount == 0);
+	}
 }
 
 int main()
@@ -352,12 +393,13 @@ int main()
 	TestEmulatedControllerNullAndMappingCleanup();
 	TestConcurrentRemoveAndPollStress();
 	TestResolveActivePanelBounds();
+	TestRefreshShownPanelSkipsMismatchedHiddenPanels();
 
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "CemuInputControllerRemovalTest FAILED (%d failure(s))\n", g_failures);
 		return 1;
 	}
-	std::printf("CemuInputControllerRemovalTest PASSED (all 6 suites)\n");
+	std::printf("CemuInputControllerRemovalTest PASSED (all 7 suites)\n");
 	return 0;
 }
