@@ -29,6 +29,7 @@ if(ENABLE_CUBEB)
 		CubebAPI.h
 		CubebInputAPI.cpp
 		CubebInputAPI.h
+		CubebStreamLifecycle.h
 	)
 	#add_compile_definitions(HAS_CUBEB)
 endif()
