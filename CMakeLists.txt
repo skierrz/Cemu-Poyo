@@ -451,7 +451,7 @@ if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 		wiiunet::rollback_core
 		wiiunet::transport
 		wiiunet::smash4_compat
-		$<$<PLATFORM_ID:Windows>:ws2_32>
+		CemuForGloryPlatformDeps
 	)
 	if(MSVC)
 		set_property(TARGET CemuForGloryPluginTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -578,7 +578,7 @@ if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 		wiiunet::rollback_core
 		wiiunet::transport
 		wiiunet::smash4_compat
-		$<$<PLATFORM_ID:Windows>:ws2_32>
+		CemuForGloryPlatformDeps
 	)
 	if(MSVC)
 		set_property(TARGET CemuRollbackHighRttRegressionTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

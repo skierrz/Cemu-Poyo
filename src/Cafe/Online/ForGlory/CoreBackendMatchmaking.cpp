@@ -3,6 +3,7 @@
 #include "Cafe/Online/ForGlory/CoreBackendNatTraversal.h"
 #include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
 #include "Cafe/Online/ForGlory/ForGloryChatClient.h"
+#include "smash4_online/platform_util.h"
 #include "smash4_online/plugins/mod_ruleset_plugin.h"
 
 #include <picojson.h>
@@ -4661,18 +4662,8 @@ namespace ForGloryOnline::CoreBackend
 	std::string GetActiveModName() noexcept
 	{
 		auto readEnv = [](const char* name) -> std::string {
-#if defined(_WIN32)
-			char* buf = nullptr;
-			size_t len = 0u;
-			if (_dupenv_s(&buf, &len, name) != 0 || !buf)
-				return {};
-			std::string val(buf);
-			std::free(buf);
-			return val;
-#else
-			const char* v = std::getenv(name);
-			return v ? std::string(v) : std::string{};
-#endif
+			auto val = smash4_online::platform::get_env(name);
+			return val ? std::move(*val) : std::string{};
 		};
 		auto sanitizeSlug = [](const std::string& raw) -> std::string {
 			if (raw.empty())
@@ -4838,20 +4829,8 @@ namespace ForGloryOnline::CoreBackend
 			autoProfileEnv = Detail::LookupEnv4Glory("DELAY_PROFILE");
 		const char* fgDelayEnv = Detail::LookupEnv4Glory("INPUT_DELAY");
 		std::string cemuDelayStr;
-#if defined(_WIN32)
-		{
-			char* raw = nullptr;
-			size_t len = 0u;
-			if (_dupenv_s(&raw, &len, "CEMU_NET_DELAY") == 0 && raw)
-			{
-				cemuDelayStr.assign(raw);
-				std::free(raw);
-			}
-		}
-#else
-		if (const char* v = std::getenv("CEMU_NET_DELAY"); v && v[0])
-			cemuDelayStr.assign(v);
-#endif
+		if (auto v = smash4_online::platform::get_env("CEMU_NET_DELAY"); v && !v->empty())
+			cemuDelayStr = std::move(*v);
 		const DelayPolicyConfig delayPol = ResolveDelayPolicy(
 			delayModeEnv ? std::string_view(delayModeEnv) : std::string_view{},
 			autoProfileEnv ? std::string_view(autoProfileEnv) : std::string_view{},

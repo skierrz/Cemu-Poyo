@@ -6,6 +6,7 @@
 //   4. ImGui vector draw-list layout bounds & vertex containment at 720p, 1080p, 1440p, and ultrawide
 //   5. Multi-player (2P/4P) replay/spectate box placement & non-overlap verification
 
+#include "TestEnv.h"
 #include "Cafe/Online/ForGlory/ForGloryInputDisplayUi.h"
 #include "Cafe/Rollback/Rollback.h"
 #include "smash4_online/input_display.h"
@@ -38,14 +39,7 @@ namespace
 
 	void SetEnvVar(const char* name, const char* value)
 	{
-#if defined(_WIN32)
-		_putenv_s(name, value ? value : "");
-#else
-		if (value && value[0])
-			setenv(name, value, 1);
-		else
-			unsetenv(name);
-#endif
+		TestEnv::Set(name, value);
 	}
 
 	void VerifyDrawListVerticesInRect(const ImDrawList* dl,

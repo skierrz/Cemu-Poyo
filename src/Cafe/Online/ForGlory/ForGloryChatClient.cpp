@@ -169,39 +169,7 @@ namespace
 
 	bool WriteFileAtomically(const std::filesystem::path& path, std::string_view contents)
 	{
-		std::error_code ec;
-		if (path.has_parent_path())
-			std::filesystem::create_directories(path.parent_path(), ec);
-		std::filesystem::path tmp = path;
-		tmp += ".cemu.tmp";
-		{
-			std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-			if (!f)
-				return false;
-			f.write(contents.data(), static_cast<std::streamsize>(contents.size()));
-			f.flush();
-			if (!f)
-				return false;
-		}
-#ifdef _WIN32
-		const std::wstring wTmp = tmp.wstring();
-		const std::wstring wDst = path.wstring();
-		for (int attempt = 0; attempt < 8; ++attempt)
-		{
-			if (::MoveFileExW(wTmp.c_str(), wDst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0)
-				return true;
-			std::this_thread::yield();
-		}
-		std::filesystem::remove(tmp, ec);
-		return false;
-#else
-		chmod(tmp.c_str(), 0600);
-		std::filesystem::rename(tmp, path, ec);
-		if (!ec)
-			return true;
-		std::filesystem::remove(tmp, ec);
-		return false;
-#endif
+		return smash4_online::platform::atomic_write_file(path, contents, /*restrict_perms_0600=*/true);
 	}
 
 	void WipeString(std::string& s) noexcept
