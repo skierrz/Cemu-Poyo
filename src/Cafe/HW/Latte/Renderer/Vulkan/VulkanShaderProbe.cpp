@@ -2407,7 +2407,7 @@ namespace VulkanShaderProbe
 			res.finalTier = ProbeTier::Monolithic;
 			res.probeResult = ProbeResult::SkippedDeviceFallback;
 			res.fallbackReason = FallbackReason::None;
-			res.fallbackActive = !in.userOverride && (in.hwCanStatelessGpl || in.hwCanLegacyGpl);
+			res.fallbackActive = !in.userOverride && (in.maxAllowedTier != ProbeTier::Monolithic);
 			res.probeTimeUs = 0u;
 			res.activeModeTelemetry = "monolithic";
 			res.detail = "minimal_device_fallback";
@@ -2434,7 +2434,7 @@ namespace VulkanShaderProbe
 		}
 
 		// Live empirical probing loop (strictly monotonic DAG, max 2 iterations: Rung 0 -> Rung 1).
-		ProbeTier currentTier = in.preDecision.targetTier;
+		ProbeTier currentTier = ClampTierToCeiling(in.preDecision.targetTier, in.maxAllowedTier);
 		FallbackReason priorFailureReason = in.preDecision.priorCrashRecovered
 			? FallbackReason::CrashedInProbe
 			: FallbackReason::None;
@@ -2486,6 +2486,7 @@ namespace VulkanShaderProbe
 
 			PostProbeStepInput stepIn{};
 			stepIn.probedTier = currentTier;
+			stepIn.maxAllowedTier = in.maxAllowedTier;
 			stepIn.passed = stepOut.passed;
 			stepIn.stepFailureReason = stepOut.failureReason;
 			stepIn.hwCanStatelessGpl = in.hwCanStatelessGpl;
@@ -2548,5 +2549,39 @@ namespace VulkanShaderProbe
 		commitCacheComplete(res);
 		emitSidecar(res);
 		return res;
+	}
+
+	RuntimeDeviceLostDemotionDecision PersistRuntimeDeviceLostDemotion(
+		const RuntimeDeviceLostPersistInput& in)
+	{
+		RuntimeDeviceLostDemotionInput policyIn{};
+		policyIn.userOverride = in.userOverride;
+		policyIn.activeTier = in.activeTier;
+		policyIn.hwCanLegacyGpl = in.hwCanLegacyGpl;
+		policyIn.maxAllowedTier = in.maxAllowedTier;
+
+		const RuntimeDeviceLostDemotionDecision dec = EvaluateRuntimeDeviceLostDemotion(policyIn);
+		if (!dec.shouldDemote)
+			return dec;
+
+		const int64_t nowMs = CurrentEpochMs();
+		if (!in.cacheFilePath.empty() && !in.fingerprintKey.empty())
+		{
+			ProbeCache cache = LoadProbeCacheFromDisk(in.cacheFilePath);
+			UpsertCacheEntry(
+				cache,
+				BuildRuntimeDeviceLostCacheEntry(in.fingerprintKey, in.activeTier, dec, nowMs));
+			(void)WriteFileAtomicFlushed(in.cacheFilePath, SerializeProbeCacheJson(cache));
+		}
+
+		const GpuShaderFallbackSidecar sc = BuildRuntimeDeviceLostSidecar(
+			in.fingerprintKey,
+			in.gpuName,
+			in.driverVersion,
+			in.requestedMode,
+			dec,
+			nowMs);
+		WriteGpuShaderFallbackSidecars(in.userDataSidecarPath, in.onlineDirSidecarPath, sc);
+		return dec;
 	}
 }

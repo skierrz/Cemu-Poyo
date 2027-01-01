@@ -774,7 +774,9 @@ void VulkanRenderer::GetDeviceFeatures()
 
 	m_featureControl.shaderProbe.hwCanStatelessGpl = resolved.hw_can_stateless_gpl;
 	m_featureControl.shaderProbe.hwCanLegacyGpl = resolved.hw_can_legacy_gpl;
+	m_featureControl.shaderProbe.preTuringNvidia = resolved.pre_turing_nvidia;
 	m_featureControl.shaderProbe.brokenMesaRadv = resolved.broken_mesa_radv;
+	m_featureControl.shaderProbe.gplLtoCapEnabled = resolved.gplCap.ltoEnabled;
 	m_featureControl.shaderProbe.explicitDynamicRendering = explicitDynamicRendering;
 	if (resolved.gplCap.envToggle == VulkanGpl::EnvToggle::ForceOff)
 	{
@@ -1073,7 +1075,7 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		cfg.gplCap.enabled = cfg.graphics_pipeline_library;
 		cfg.gplCap.fastLinking = fc.graphicsPipelineLibrary.fastLinking;
 		cfg.gplCap.independentInterpolationDecoration = fc.graphicsPipelineLibrary.independentInterpolationDecoration;
-		cfg.gplCap.ltoEnabled = fc.graphicsPipelineLibrary.ltoEnabled;
+		cfg.gplCap.ltoEnabled = fc.shaderProbe.gplLtoCapEnabled;
 		return cfg;
 	};
 
@@ -1105,7 +1107,7 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		fc.deviceExtensions.device_fault = cfg.device_fault;
 		fc.graphicsPipelineLibrary.fastLinking = cfg.gplCap.fastLinking;
 		fc.graphicsPipelineLibrary.independentInterpolationDecoration = cfg.gplCap.independentInterpolationDecoration;
-		fc.graphicsPipelineLibrary.ltoEnabled = cfg.gplCap.ltoEnabled;
+		fc.graphicsPipelineLibrary.ltoEnabled = cfg.UseLto();
 	};
 
 	VkSurfaceKHR surface = VK_NULL_HANDLE;
@@ -1331,6 +1333,19 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		probeFingerprintKey = VulkanShaderProbe::BuildFingerprintKey(probeFingerprint);
 		m_featureControl.shaderProbe.fingerprintKey = probeFingerprintKey;
 
+		VulkanShaderProbe::ProbeSafetyCeilingInput ceilingIn{};
+		ceilingIn.driverId = m_featureControl.driverId;
+		ceilingIn.driverVersion = m_featureControl.driverVersion;
+		ceilingIn.vendorId = m_featureControl.vendorId;
+		ceilingIn.deviceId = m_featureControl.deviceId;
+		ceilingIn.runningUnderWine = m_featureControl.runningUnderWine;
+		ceilingIn.preTuringNvidia = m_featureControl.shaderProbe.preTuringNvidia;
+		ceilingIn.hwCanStatelessGpl = m_featureControl.shaderProbe.hwCanStatelessGpl;
+		ceilingIn.hwCanLegacyGpl = m_featureControl.shaderProbe.hwCanLegacyGpl;
+		const VulkanShaderProbe::ProbeTier maxAllowedTier =
+			VulkanShaderProbe::ComputeMaxAllowedProbeTier(ceilingIn);
+		m_featureControl.shaderProbe.maxAllowedTier = static_cast<uint8_t>(maxAllowedTier);
+
 		probeCache = VulkanShaderProbe::LoadProbeCacheFromDisk(probeCachePath);
 		VulkanShaderProbe::PreDevicePolicyInput preIn{};
 		preIn.resolvedConfig = cfg;
@@ -1339,6 +1354,7 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		preIn.isBrokenMesaRadv = m_featureControl.shaderProbe.brokenMesaRadv;
 		preIn.userOverride = m_featureControl.shaderProbe.userOverride;
 		preIn.forceReprobe = forceShaderReprobe;
+		preIn.maxAllowedTier = maxAllowedTier;
 		if (const auto* cached = probeCache.Find(probeFingerprintKey); cached != nullptr)
 			preIn.cachedEntry = *cached;
 
@@ -1540,6 +1556,7 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		phaseBIn.userOverride = m_featureControl.shaderProbe.userOverride;
 		phaseBIn.hwCanStatelessGpl = m_featureControl.shaderProbe.hwCanStatelessGpl;
 		phaseBIn.hwCanLegacyGpl = m_featureControl.shaderProbe.hwCanLegacyGpl;
+		phaseBIn.maxAllowedTier = static_cast<VulkanShaderProbe::ProbeTier>(m_featureControl.shaderProbe.maxAllowedTier);
 		phaseBIn.explicitDynamicRendering = m_featureControl.shaderProbe.explicitDynamicRendering;
 		phaseBIn.minimalDeviceFallback = VulkanDeviceConfig::IsMinimalStage(stage);
 		phaseBIn.directSpirvConfigEnabled = LatteShader_IsDirectSpirvConfigEnabled();
@@ -1619,11 +1636,17 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		m_featureControl.shaderProbe.fallbackReason = VulkanShaderProbe::FallbackReasonToString(probeRes.fallbackReason);
 		m_featureControl.shaderProbe.schemaVersion = VulkanShaderProbe::kShaderProbeSchemaVersion;
 		m_featureControl.shaderProbe.fallbackActive = probeRes.fallbackActive;
+		m_featureControl.shaderProbe.activeTier = static_cast<uint8_t>(probeRes.finalTier);
+		m_featureControl.shaderProbe.cacheFilePath = probeCachePath;
+		m_featureControl.shaderProbe.userDataSidecarPath = phaseBIn.userDataSidecarPath;
+		m_featureControl.shaderProbe.onlineDirSidecarPath = phaseBIn.onlineDirSidecarPath;
+		m_shaderProbePhaseBComplete.store(true, std::memory_order_release);
 
 		cemuLog_log(LogType::Force,
-			"Vulkan: Shader compatibility probe: result={} mode={} reason={} timeUs={} fallbackActive={} schemaVer={} fingerprint={} detail={}",
+			"Vulkan: Shader compatibility probe: result={} mode={} ceiling={} reason={} timeUs={} fallbackActive={} schemaVer={} fingerprint={} detail={}",
 			m_featureControl.shaderProbe.result,
 			probeRes.activeModeTelemetry,
+			VulkanShaderProbe::ProbeTierToString(static_cast<VulkanShaderProbe::ProbeTier>(m_featureControl.shaderProbe.maxAllowedTier)),
 			m_featureControl.shaderProbe.fallbackReason.empty() ? "none" : m_featureControl.shaderProbe.fallbackReason,
 			probeRes.probeTimeUs,
 			probeRes.fallbackActive ? 1 : 0,
@@ -3863,6 +3886,10 @@ void VulkanRenderer::PublishOffscreenSlot()
 					slotFrameDueNs = poppedTiming.frameDueNs;
 					slotCpuSlackNs = poppedTiming.cpuThrottleSlackNs;
 				}
+				else if (sigRes == VK_ERROR_DEVICE_LOST)
+				{
+					NotifyDeviceLost("DecoupledPresent::vkQueueSubmitRenderDone");
+				}
 			}
 		}
 	}
@@ -5026,7 +5053,43 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 void VulkanRenderer::NotifyDeviceLost(const char* context)
 {
 	m_deviceLost.store(true, std::memory_order_release);
+	PersistRuntimeDeviceLostSelfDemotionOnce(context);
 	LogDeviceFaultInfoOnce(context);
+}
+
+void VulkanRenderer::PersistRuntimeDeviceLostSelfDemotionOnce(const char* context)
+{
+	if (!m_shaderProbePhaseBComplete.load(std::memory_order_acquire))
+		return;
+	if (m_runtimeDeviceLostDemoted.exchange(true, std::memory_order_acq_rel))
+		return;
+
+	VulkanShaderProbe::RuntimeDeviceLostPersistInput persistIn{};
+	persistIn.userOverride = m_featureControl.shaderProbe.userOverride;
+	persistIn.activeTier = static_cast<VulkanShaderProbe::ProbeTier>(m_featureControl.shaderProbe.activeTier);
+	persistIn.maxAllowedTier = static_cast<VulkanShaderProbe::ProbeTier>(m_featureControl.shaderProbe.maxAllowedTier);
+	persistIn.hwCanLegacyGpl = m_featureControl.shaderProbe.hwCanLegacyGpl;
+	persistIn.fingerprintKey = m_featureControl.shaderProbe.fingerprintKey;
+	persistIn.gpuName = m_selectedDeviceName;
+	persistIn.driverVersion = m_featureControl.formattedDriverVersion;
+	persistIn.requestedMode = m_featureControl.shaderProbe.requestedMode;
+	persistIn.cacheFilePath = m_featureControl.shaderProbe.cacheFilePath;
+	persistIn.userDataSidecarPath = m_featureControl.shaderProbe.userDataSidecarPath;
+	persistIn.onlineDirSidecarPath = m_featureControl.shaderProbe.onlineDirSidecarPath;
+
+	const auto dec = VulkanShaderProbe::PersistRuntimeDeviceLostDemotion(persistIn);
+	if (dec.shouldDemote)
+	{
+		const char* ctx = (context && context[0] != '\0') ? context : "unknown";
+		cemuLog_log(LogType::Force,
+			"[Vulkan] Runtime VK_ERROR_DEVICE_LOST ({}): persisted shader probe self-demotion {} -> {} (result={}, reason={}, schemaVer={})",
+			ctx,
+			VulkanShaderProbe::ProbeTierToString(persistIn.activeTier),
+			VulkanShaderProbe::ProbeTierToString(dec.nextTier),
+			VulkanShaderProbe::ProbeResultToString(dec.probeResult),
+			VulkanShaderProbe::FallbackReasonToString(dec.fallbackReason),
+			VulkanShaderProbe::kShaderProbeSchemaVersion);
+	}
 }
 
 void VulkanRenderer::LogDeviceFaultInfoOnce(const char* context)
@@ -6382,6 +6445,8 @@ void VulkanRenderer::SwapBuffer(bool mainWindow)
 	}
 	if (result < 0 && result != VK_ERROR_OUT_OF_DATE_KHR)
 	{
+		if (result == VK_ERROR_DEVICE_LOST)
+			NotifyDeviceLost("SwapBuffers::vkQueuePresentKHR");
 		throw std::runtime_error(fmt::format("Failed to present image: {}", result));
 	}
 	if(result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR)

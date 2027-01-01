@@ -17,6 +17,7 @@
 #include "util/containers/robin_hood.h"
 
 #include <atomic>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 
@@ -205,6 +206,7 @@ public:
 	static VulkanRenderer* GetInstance();
 
 	void UnrecoverableError(const char* errMsg) const;
+	void NotifyDeviceLost(const char* context);
 
 	void GetDeviceFeatures();
 	void DetermineVendor();
@@ -572,9 +574,13 @@ private:
 		{
 			bool hwCanStatelessGpl{ false };
 			bool hwCanLegacyGpl{ false };
+			bool preTuringNvidia{ false };
 			bool brokenMesaRadv{ false };
+			bool gplLtoCapEnabled{ false };
 			bool userOverride{ false };
 			bool explicitDynamicRendering{ false };
+			uint8_t maxAllowedTier{ 2u }; // ProbeTier::Monolithic (fail-closed)
+			uint8_t activeTier{ 2u };     // ProbeTier::Monolithic
 			std::string requestedMode{ "auto" };
 			std::string fingerprintKey;
 			std::string result;
@@ -582,6 +588,9 @@ private:
 			std::string fallbackReason;
 			std::optional<uint32_t> schemaVersion;
 			bool fallbackActive{ false };
+			std::filesystem::path cacheFilePath;
+			std::filesystem::path userDataSidecarPath;
+			std::filesystem::path onlineDirSidecarPath;
 		}shaderProbe;
 
 		VkDriverId driverId{ static_cast<VkDriverId>(0) };
@@ -827,8 +836,10 @@ private:
 	bool m_cmdBufferRecording{ false };
 	std::atomic<bool> m_deviceLost{ false };
 	std::atomic<bool> m_deviceFaultLogged{ false };
+	std::atomic<bool> m_shaderProbePhaseBComplete{ false };
+	std::atomic<bool> m_runtimeDeviceLostDemoted{ false };
 
-	void NotifyDeviceLost(const char* context);
+	void PersistRuntimeDeviceLostSelfDemotionOnce(const char* context);
 	void LogDeviceFaultInfoOnce(const char* context);
 
 	uint32 m_recordedDrawcalls{}; // number of drawcalls recorded into current command buffer

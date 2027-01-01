@@ -216,10 +216,9 @@ namespace
 		const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
 		// Bug 1 regression check: present_wait MUST be disabled when feature bit is false.
 		EXPECT_FALSE(cfg.present_wait);
-		// Under default empiricalProbeActive=true, Intel Windows enters empirical GPL probing
-		// instead of being statically blocked by vendor allowlist.
-		EXPECT_TRUE(cfg.graphics_pipeline_library);
-		EXPECT_TRUE(cfg.gplCap.driverAllowed);
+		// Safety ceiling strictly preserved on Intel driverId=5 under auto (even when empiricalProbeActive=true).
+		EXPECT_FALSE(cfg.graphics_pipeline_library);
+		EXPECT_FALSE(cfg.gplCap.driverAllowed);
 		// Core 1.3+ pipeline_creation_cache_control enabled without redundant ext string.
 		EXPECT_TRUE(cfg.pipeline_creation_cache_control);
 		EXPECT_FALSE(cfg.enable_pipeline_creation_cache_control_ext);
@@ -233,10 +232,10 @@ namespace
 		const auto exts = VulkanDeviceConfig::BuildDeviceExtensionNames(cfg);
 		EXPECT_FALSE(HasExtension(exts, VK_KHR_PRESENT_ID_EXTENSION_NAME));
 		EXPECT_FALSE(HasExtension(exts, VK_KHR_PRESENT_WAIT_EXTENSION_NAME));
-		EXPECT_TRUE(HasExtension(exts, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME));
-		EXPECT_TRUE(HasExtension(exts, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME));
+		EXPECT_FALSE(HasExtension(exts, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME));
+		EXPECT_FALSE(HasExtension(exts, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME));
 
-		// Legacy static allowlist mode (empiricalProbeActive=false) still gates Intel driverId=5.
+		// Legacy static allowlist mode (empiricalProbeActive=false) also gates Intel driverId=5.
 		auto qStatic = q;
 		qStatic.empiricalProbeActive = false;
 		const auto cfgStatic = VulkanDeviceConfig::ResolveDeviceConfig(ext, qStatic);
@@ -652,40 +651,29 @@ namespace
 			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
 		}
 
-		// Windows-under-Wine (RADV 26.0.5+): empirical probe validates fast-link with background LTO disabled.
+		// Windows-under-Wine (even with RADV/NVIDIA) -> ceiling is strictly Monolithic under auto;
+		// explicit forceStatelessGplEnv still allows opt-in testing.
 		{
 			auto q = baseQ;
 			q.driverId = VK_DRIVER_ID_MESA_RADV;
 			q.driverVersion = VK_MAKE_API_VERSION(0, 26, 0, 5);
 			q.runningUnderWine = true;
 			const auto cfgAuto = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
-			EXPECT_TRUE(cfgAuto.stateless_gpl);
-			EXPECT_TRUE(cfgAuto.dynamic_rendering);
+			EXPECT_FALSE(cfgAuto.stateless_gpl);
+			EXPECT_FALSE(cfgAuto.legacy_gpl);
+			EXPECT_FALSE(cfgAuto.graphics_pipeline_library);
+			EXPECT_FALSE(cfgAuto.dynamic_rendering);
+			EXPECT_FALSE(cfgAuto.gplCap.driverAllowed);
 			EXPECT_FALSE(cfgAuto.gplCap.ltoEnabled);
 			VerifyVuidConsistency(cfgAuto, q.instanceApiVersion, q.deviceApiVersion);
 
-			// Demoting Wine to legacy_gpl preserves ltoEnabled=false.
-			auto cfgDemoted = cfgAuto;
-			VulkanDeviceConfig::DemoteConfigToLegacyGpl(cfgDemoted, false);
-			EXPECT_FALSE(cfgDemoted.stateless_gpl);
-			EXPECT_TRUE(cfgDemoted.legacy_gpl);
-			EXPECT_FALSE(cfgDemoted.UseLto());
-			VerifyVuidConsistency(cfgDemoted, q.instanceApiVersion, q.deviceApiVersion);
-
-			// Static mode without empirical probing still blocks Wine under auto.
-			auto qStatic = q;
-			qStatic.empiricalProbeActive = false;
-			const auto cfgStaticAuto = VulkanDeviceConfig::ResolveDeviceConfig(ext, qStatic);
-			EXPECT_FALSE(cfgStaticAuto.stateless_gpl);
-			EXPECT_FALSE(cfgStaticAuto.legacy_gpl);
-			EXPECT_FALSE(cfgStaticAuto.dynamic_rendering);
-			VerifyVuidConsistency(cfgStaticAuto, qStatic.instanceApiVersion, qStatic.deviceApiVersion);
-
-			qStatic.forceStatelessGplEnv = true;
-			const auto cfgForced = VulkanDeviceConfig::ResolveDeviceConfig(ext, qStatic);
+			auto qForced = q;
+			qForced.forceStatelessGplEnv = true;
+			const auto cfgForced = VulkanDeviceConfig::ResolveDeviceConfig(ext, qForced);
 			EXPECT_TRUE(cfgForced.stateless_gpl);
 			EXPECT_TRUE(cfgForced.dynamic_rendering);
-			VerifyVuidConsistency(cfgForced, qStatic.instanceApiVersion, qStatic.deviceApiVersion);
+			EXPECT_FALSE(cfgForced.gplCap.ltoEnabled);
+			VerifyVuidConsistency(cfgForced, qForced.instanceApiVersion, qForced.deviceApiVersion);
 		}
 
 		// CEMU_VK_GPL=0 disables both stateless and legacy GPL even if requestStatelessGpl=true.
@@ -738,8 +726,8 @@ namespace
 		baseQ.graphicsPipelineLibraryIndependentInterpProp = true;
 
 		// 1. NVIDIA Pascal (GTX 1070 Ti):
-		//    - Under empiricalProbeActive=true (default): enters stateless_gpl probing (pre_turing_nvidia diagnostic preserved).
-		//    - Under empiricalProbeActive=false (legacy static gate): routes to legacy_gpl.
+		//    Strictly capped at legacy_gpl under auto (even with empiricalProbeActive=true) -
+		//    never promoted to stateless_gpl!
 		{
 			auto q = baseQ;
 			q.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
@@ -749,37 +737,27 @@ namespace
 			q.gplEnvValue = "auto";
 			const auto cfgProbe = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
 			EXPECT_TRUE(cfgProbe.pre_turing_nvidia);
-			EXPECT_TRUE(cfgProbe.stateless_gpl);
-			EXPECT_TRUE(cfgProbe.hw_can_stateless_gpl);
+			EXPECT_FALSE(cfgProbe.stateless_gpl);
+			EXPECT_TRUE(cfgProbe.legacy_gpl);
+			EXPECT_TRUE(cfgProbe.graphics_pipeline_library);
+			EXPECT_TRUE(cfgProbe.pipeline_library);
+			EXPECT_FALSE(cfgProbe.dynamic_rendering);
+			EXPECT_FALSE(cfgProbe.extended_dynamic_state);
+			EXPECT_FALSE(cfgProbe.extended_dynamic_state2);
+			EXPECT_TRUE(cfgProbe.UseLto());
 			EXPECT_TRUE(cfgProbe.hw_can_legacy_gpl);
+			const auto exts = VulkanDeviceConfig::BuildDeviceExtensionNames(cfgProbe);
+			EXPECT_FALSE(HasExtension(exts, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME));
 			VerifyVuidConsistency(cfgProbe, q.instanceApiVersion, q.deviceApiVersion);
 
-			// Demotion after empirical probe failure matches exact legacy_gpl state.
-			auto cfgDemoted = cfgProbe;
-			VulkanDeviceConfig::DemoteConfigToLegacyGpl(cfgDemoted, false);
-			EXPECT_FALSE(cfgDemoted.stateless_gpl);
-			EXPECT_TRUE(cfgDemoted.legacy_gpl);
-			EXPECT_FALSE(cfgDemoted.dynamic_rendering);
-			EXPECT_FALSE(cfgDemoted.extended_dynamic_state);
-			EXPECT_FALSE(cfgDemoted.extended_dynamic_state2);
-			EXPECT_TRUE(cfgDemoted.UseLto());
-			VerifyVuidConsistency(cfgDemoted, q.instanceApiVersion, q.deviceApiVersion);
-
-			auto qStatic = q;
-			qStatic.empiricalProbeActive = false;
-			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, qStatic);
-			EXPECT_TRUE(cfg.pre_turing_nvidia);
-			EXPECT_FALSE(cfg.stateless_gpl);
-			EXPECT_TRUE(cfg.legacy_gpl);
-			EXPECT_TRUE(cfg.graphics_pipeline_library);
-			EXPECT_TRUE(cfg.pipeline_library);
-			EXPECT_FALSE(cfg.dynamic_rendering);
-			EXPECT_FALSE(cfg.extended_dynamic_state);
-			EXPECT_FALSE(cfg.extended_dynamic_state2);
-			EXPECT_TRUE(cfg.UseLto());
-			const auto exts = VulkanDeviceConfig::BuildDeviceExtensionNames(cfg);
-			EXPECT_FALSE(HasExtension(exts, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME));
-			VerifyVuidConsistency(cfg, qStatic.instanceApiVersion, qStatic.deviceApiVersion);
+			// Demotion from legacy_gpl to monolithic strips GPL cleanly.
+			auto cfgMono = cfgProbe;
+			VulkanDeviceConfig::DemoteConfigToMonolithic(cfgMono, false);
+			EXPECT_FALSE(cfgMono.stateless_gpl);
+			EXPECT_FALSE(cfgMono.legacy_gpl);
+			EXPECT_FALSE(cfgMono.graphics_pipeline_library);
+			EXPECT_FALSE(cfgMono.UseLto());
+			VerifyVuidConsistency(cfgMono, q.instanceApiVersion, q.deviceApiVersion);
 		}
 
 		// 2. NVIDIA Pascal fallback when shaderFloat16 query is unavailable (Vulkan 1.1, no ext, deviceId < 0x1E00).
@@ -892,50 +870,48 @@ namespace
 			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
 		}
 
-		// 8. AMD Windows proprietary (auto):
-		//    - Under empiricalProbeActive=true: enters empirical probing directly (monolithic if probe fails/demotes).
-		//    - Under empiricalProbeActive=false: static allowlist blocks GPL.
+		// 8. AMD Windows proprietary & open-source (auto):
+		//    Strictly capped at monolithic (even with empiricalProbeActive=true) -
+		//    NEVER promoted to stateless_gpl or legacy_gpl!
+		for (VkDriverId amdDrv : { VK_DRIVER_ID_AMD_PROPRIETARY, VK_DRIVER_ID_AMD_OPEN_SOURCE })
 		{
-			auto q = baseQ;
-			q.driverId = VK_DRIVER_ID_AMD_PROPRIETARY;
-			q.vendorId = 0x1002u;
-			q.shaderFloat16Feature = true;
-			q.gplEnvValue = "auto";
-			const auto cfgProbe = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
-			EXPECT_FALSE(cfgProbe.pre_turing_nvidia);
-			EXPECT_FALSE(cfgProbe.nvidia_r570_r589_driver);
-			EXPECT_TRUE(cfgProbe.stateless_gpl);
-			EXPECT_TRUE(cfgProbe.hw_can_stateless_gpl);
-			EXPECT_TRUE(cfgProbe.hw_can_legacy_gpl);
-			VerifyVuidConsistency(cfgProbe, q.instanceApiVersion, q.deviceApiVersion);
-
-			auto cfgMono = cfgProbe;
-			VulkanDeviceConfig::DemoteConfigToMonolithic(cfgMono, false);
-			EXPECT_FALSE(cfgMono.stateless_gpl);
-			EXPECT_FALSE(cfgMono.legacy_gpl);
-			EXPECT_FALSE(cfgMono.graphics_pipeline_library);
-			EXPECT_FALSE(cfgMono.dynamic_rendering);
-			VerifyVuidConsistency(cfgMono, q.instanceApiVersion, q.deviceApiVersion);
-
-			auto qStatic = q;
-			qStatic.empiricalProbeActive = false;
-			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, qStatic);
-			EXPECT_FALSE(cfg.stateless_gpl);
-			EXPECT_FALSE(cfg.legacy_gpl);
-			EXPECT_FALSE(cfg.graphics_pipeline_library);
-			EXPECT_FALSE(cfg.dynamic_rendering);
-			EXPECT_FALSE(cfg.UseLto());
-			VerifyVuidConsistency(cfg, qStatic.instanceApiVersion, qStatic.deviceApiVersion);
+			for (uint32_t amdVer : {
+				VK_MAKE_API_VERSION(0, 26, 11, 2),
+				VK_MAKE_API_VERSION(0, 26, 2, 2),
+				VK_MAKE_API_VERSION(0, 2, 0, 353),
+				VK_MAKE_API_VERSION(0, 26, 12, 1),
+				VK_MAKE_API_VERSION(0, 24, 30, 66) })
+			{
+				auto q = baseQ;
+				q.driverId = amdDrv;
+				q.driverVersion = amdVer;
+				q.vendorId = 0x1002u;
+				q.shaderFloat16Feature = true;
+				q.gplEnvValue = "auto";
+				q.empiricalProbeActive = true;
+				const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+				EXPECT_FALSE(cfg.pre_turing_nvidia);
+				EXPECT_FALSE(cfg.nvidia_r570_r589_driver);
+				EXPECT_FALSE(cfg.gplCap.driverAllowed);
+				EXPECT_FALSE(cfg.stateless_gpl);
+				EXPECT_FALSE(cfg.legacy_gpl);
+				EXPECT_FALSE(cfg.graphics_pipeline_library);
+				EXPECT_FALSE(cfg.pipeline_library);
+				EXPECT_FALSE(cfg.dynamic_rendering);
+				EXPECT_FALSE(cfg.extended_dynamic_state);
+				EXPECT_FALSE(cfg.extended_dynamic_state2);
+				EXPECT_FALSE(cfg.UseLto());
+				VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
+			}
 		}
 
-		// 9. NVIDIA Turing+ on R570..R589-branch drivers:
-		//    - Under empiricalProbeActive=true (default): enters empirical probing directly so fixed drivers pass
-		//      and broken drivers demote empirically.
-		//    - Under empiricalProbeActive=false (legacy static gate): routes off stateless_gpl to legacy_gpl.
+		// 9. NVIDIA Turing+ on R570..R589-branch drivers (e.g. 581.80 RTX 4080 #651, 572.70, 576.76):
+		//    Strictly capped at legacy_gpl under auto (even with empiricalProbeActive=true) -
+		//    NEVER promoted to stateless_gpl!
 		auto makeNvVer = [](uint32_t major, uint32_t minor) -> uint32_t {
 			return (major << 22) | (minor << 14);
 		};
-		for (uint32_t brokenVer : { makeNvVer(570, 0), 0x90130000u /* 576.76 #614 */, makeNvVer(579, 99), makeNvVer(580, 0), 0x914E4000u /* 581.57 #609 */, makeNvVer(581, 80), makeNvVer(582, 66), 0x91938000u /* 582.78 */, makeNvVer(589, 99) })
+		for (uint32_t brokenVer : { makeNvVer(570, 0), makeNvVer(572, 70), 0x90130000u /* 576.76 #614 */, makeNvVer(579, 99), makeNvVer(580, 0), 0x914E4000u /* 581.57 #609 */, makeNvVer(581, 80) /* #651 */, makeNvVer(582, 66), 0x91938000u /* 582.78 */, makeNvVer(589, 99) })
 		{
 			auto q = baseQ;
 			q.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
@@ -944,18 +920,12 @@ namespace
 			q.deviceId = (brokenVer == 0x90130000u) ? 0x2D18u : 0x24A0u;
 			q.shaderFloat16Feature = true;
 			q.gplEnvValue = "auto";
+			q.empiricalProbeActive = true;
 
-			const auto cfgProbe = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
-			EXPECT_TRUE(cfgProbe.nvidia_r570_r589_driver);
-			EXPECT_TRUE(cfgProbe.stateless_gpl);
-			EXPECT_TRUE(cfgProbe.hw_can_stateless_gpl);
-			VerifyVuidConsistency(cfgProbe, q.instanceApiVersion, q.deviceApiVersion);
-
-			auto qStatic = q;
-			qStatic.empiricalProbeActive = false;
-			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, qStatic);
+			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
 			EXPECT_FALSE(cfg.pre_turing_nvidia);
 			EXPECT_TRUE(cfg.nvidia_r570_r589_driver);
+			EXPECT_TRUE(cfg.gplCap.driverAllowed);
 			EXPECT_FALSE(cfg.stateless_gpl);
 			EXPECT_TRUE(cfg.legacy_gpl);
 			EXPECT_TRUE(cfg.graphics_pipeline_library);
@@ -963,10 +933,10 @@ namespace
 			EXPECT_FALSE(cfg.extended_dynamic_state);
 			EXPECT_FALSE(cfg.extended_dynamic_state2);
 			EXPECT_TRUE(cfg.UseLto());
-			VerifyVuidConsistency(cfg, qStatic.instanceApiVersion, qStatic.deviceApiVersion);
+			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
 
-			// Explicit CEMU_VK_STATELESS_GPL=1 override still allows stateless_gpl testing on R570..R589.
-			auto qForce = qStatic;
+			// Explicit CEMU_VK_STATELESS_GPL=1 override still allows opt-in stateless_gpl testing on R570..R589.
+			auto qForce = q;
 			qForce.forceStatelessGplEnv = true;
 			const auto cfgForce = VulkanDeviceConfig::ResolveDeviceConfig(ext, qForce);
 			EXPECT_TRUE(cfgForce.stateless_gpl);

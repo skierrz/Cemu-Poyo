@@ -567,25 +567,11 @@ namespace VulkanDeviceConfig
 			VulkanGpl::IsBrokenMesaRadvVersion(q.driverVersion);
 		out.broken_mesa_radv = isBrokenMesaRadv;
 
-		if (q.empiricalProbeActive)
-		{
-			// When empirical shader probing is active, drop brittle static vendor /
-			// pre-Turing NVIDIA / R570-R589 blocklists and keep only narrow non-rendering
-			// guards: Mesa RADV 25.3.0..26.0.4 mid-match ACO crash window, and disable
-			// background LTO under Wine unless explicitly forced on.
-			out.gplCap.driverAllowed = !isBrokenMesaRadv;
-			if (out.gplCap.envToggle == VulkanGpl::EnvToggle::Auto)
-			{
-				out.gplCap.enabled =
-					gplExtSupported &&
-					q.graphicsPipelineLibraryFeature &&
-					q.graphicsPipelineLibraryFastLinkingProp &&
-					!isBrokenMesaRadv;
-			}
-			out.gplCap.ltoEnabled = VulkanGpl::EvaluateLtoEnabled(out.gplCap.enabled, q.gplLtoEnvValue);
-			if (q.runningUnderWine && out.gplCap.ltoEnvToggle != VulkanGpl::EnvToggle::ForceOn)
-				out.gplCap.ltoEnabled = false;
-		}
+		// Enforce the proven hardware/driver safety ceiling monotonically even when
+		// empirical shader probing is active: the empirical probe may ONLY demote
+		// below this ceiling (never promote unverified/blocked drivers above it).
+		if (q.runningUnderWine && out.gplCap.ltoEnvToggle != VulkanGpl::EnvToggle::ForceOn)
+			out.gplCap.ltoEnabled = false;
 
 		const bool hasVaryingBudget =
 			q.maxVertexOutputComponents >= 128u &&
@@ -610,9 +596,8 @@ namespace VulkanDeviceConfig
 			!isBrokenMesaRadv &&
 			(out.gplCap.envToggle != VulkanGpl::EnvToggle::ForceOff);
 
-		const bool statelessGplAutoAllowed = q.empiricalProbeActive
-			? !isBrokenMesaRadv
-			: (out.gplCap.driverAllowed && !preTuringNvidia && !nvidiaR570ToR589Driver);
+		const bool statelessGplAutoAllowed =
+			out.gplCap.driverAllowed && !preTuringNvidia && !nvidiaR570ToR589Driver;
 		const bool statelessGplAllowed =
 			(out.gplCap.envToggle != VulkanGpl::EnvToggle::ForceOff) &&
 			(q.forceStatelessGplEnv || out.gplCap.envToggle == VulkanGpl::EnvToggle::ForceOn || statelessGplAutoAllowed);

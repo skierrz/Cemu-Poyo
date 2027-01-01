@@ -93,8 +93,10 @@ namespace
 		q.instanceApiVersion = VK_API_VERSION_1_4;
 		q.deviceApiVersion = VK_API_VERSION_1_4;
 		q.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+		q.driverVersion = (591u << 22) | (86u << 14);
 		q.vendorId = 0x10DEu;
 		q.deviceId = 0x2B85u;
+		q.shaderFloat16Feature = true;
 		q.requestStatelessGpl = true;
 		q.empiricalProbeActive = true;
 		q.dynamicRenderingFeature = true;
@@ -122,7 +124,9 @@ namespace
 		base.probeSchemaVersion = kShaderProbeSchemaVersion;
 
 		const std::string baseKey = BuildFingerprintKey(base);
-		EXPECT_EQ(baseKey, std::string("10de:2b85:4:91938000:404138:0:1"));
+		EXPECT_EQ(kShaderProbeSchemaVersion, 2u);
+		EXPECT_EQ(kVulkanShaderProbeCacheSchemaVersion, 2u);
+		EXPECT_EQ(baseKey, std::string("10de:2b85:4:91938000:404138:0:2"));
 
 		// Mutating EVERY single one of the 7 fields MUST produce a distinct key.
 		std::set<std::string> keys;
@@ -153,6 +157,7 @@ namespace
 			in.resolvedConfig = fullCfg;
 			in.hwCanStatelessGpl = true;
 			in.hwCanLegacyGpl = true;
+			in.maxAllowedTier = ProbeTier::StatelessGplSpirv;
 			const auto pre = EvaluatePreDevicePolicy(in);
 			EXPECT_TRUE(pre.runLiveProbe);
 			EXPECT_EQ(pre.targetTier, ProbeTier::StatelessGplSpirv);
@@ -160,6 +165,7 @@ namespace
 
 			PostProbeStepInput s{};
 			s.probedTier = ProbeTier::StatelessGplSpirv;
+			s.maxAllowedTier = ProbeTier::StatelessGplSpirv;
 			s.passed = true;
 			s.hwCanStatelessGpl = true;
 			s.hwCanLegacyGpl = true;
@@ -175,6 +181,7 @@ namespace
 		{
 			PostProbeStepInput s0{};
 			s0.probedTier = ProbeTier::StatelessGplSpirv;
+			s0.maxAllowedTier = ProbeTier::StatelessGplSpirv;
 			s0.passed = false;
 			s0.stepFailureReason = FallbackReason::Q0TexUvVaryings;
 			s0.hwCanStatelessGpl = true;
@@ -186,6 +193,7 @@ namespace
 
 			PostProbeStepInput s1{};
 			s1.probedTier = ProbeTier::LegacyGpl;
+			s1.maxAllowedTier = ProbeTier::StatelessGplSpirv;
 			s1.passed = true;
 			s1.hwCanStatelessGpl = true;
 			s1.hwCanLegacyGpl = true;
@@ -202,6 +210,7 @@ namespace
 		{
 			PostProbeStepInput s1{};
 			s1.probedTier = ProbeTier::LegacyGpl;
+			s1.maxAllowedTier = ProbeTier::StatelessGplSpirv;
 			s1.passed = false;
 			s1.stepFailureReason = FallbackReason::LegacyQ0FastLink;
 			s1.hwCanStatelessGpl = true;
@@ -221,12 +230,14 @@ namespace
 			in.resolvedConfig = fullCfg;
 			in.hwCanStatelessGpl = false;
 			in.hwCanLegacyGpl = true;
+			in.maxAllowedTier = ProbeTier::LegacyGpl;
 			const auto pre = EvaluatePreDevicePolicy(in);
 			EXPECT_TRUE(pre.runLiveProbe);
 			EXPECT_EQ(pre.targetTier, ProbeTier::LegacyGpl);
 
 			PostProbeStepInput s1{};
 			s1.probedTier = ProbeTier::LegacyGpl;
+			s1.maxAllowedTier = ProbeTier::LegacyGpl;
 			s1.passed = true;
 			s1.hwCanStatelessGpl = false;
 			s1.hwCanLegacyGpl = true;
@@ -242,7 +253,7 @@ namespace
 		{
 			// Launch 1 crashed during Rung 0 (stateless_gpl_spirv).
 			ProbeCacheEntry crashRung0{};
-			crashRung0.fingerprintKey = "1002:73df:3:800001:403000:0:1";
+			crashRung0.fingerprintKey = "1002:73df:3:800001:403000:0:2";
 			crashRung0.status = CacheStatus::InProgress;
 			crashRung0.probingMode = ProbeTier::StatelessGplSpirv;
 
@@ -250,6 +261,7 @@ namespace
 			launch2In.resolvedConfig = fullCfg;
 			launch2In.hwCanStatelessGpl = true;
 			launch2In.hwCanLegacyGpl = true;
+			launch2In.maxAllowedTier = ProbeTier::StatelessGplSpirv;
 			launch2In.cachedEntry = crashRung0;
 			const auto launch2Pre = EvaluatePreDevicePolicy(launch2In);
 			EXPECT_TRUE(launch2Pre.priorCrashRecovered);
@@ -271,6 +283,7 @@ namespace
 			// If Launch 2 Rung 1 succeeds -> crashed_recovered_legacy_gpl.
 			PostProbeStepInput l2Pass{};
 			l2Pass.probedTier = ProbeTier::LegacyGpl;
+			l2Pass.maxAllowedTier = ProbeTier::StatelessGplSpirv;
 			l2Pass.passed = true;
 			l2Pass.hwCanStatelessGpl = true;
 			l2Pass.hwCanLegacyGpl = true;
@@ -325,7 +338,7 @@ namespace
 			EXPECT_EQ(launch4Pre.fallbackReason, FallbackReason::CrashedInProbe);
 			EXPECT_TRUE(launch4Pre.fallbackActive);
 
-			// Explicit CEMU_VK_PROBE=force bypasses warm cache and re-probes Rung 0.
+			// Explicit CEMU_VK_PROBE=force bypasses warm cache and re-probes at maxAllowedTier (Rung 0).
 			PreDevicePolicyInput forceIn = launch4In;
 			forceIn.forceReprobe = true;
 			const auto forcePre = EvaluatePreDevicePolicy(forceIn);
@@ -333,12 +346,13 @@ namespace
 			EXPECT_EQ(forcePre.targetTier, ProbeTier::StatelessGplSpirv);
 		}
 
-		// 6. User override, broken Mesa RADV guard, unsupported HW
+		// 6. User override, broken Mesa RADV guard (ceiling=Monolithic, fallbackActive=false), unsupported HW
 		{
 			PreDevicePolicyInput uo{};
 			uo.resolvedConfig = fullCfg;
 			uo.hwCanStatelessGpl = true;
 			uo.hwCanLegacyGpl = true;
+			uo.maxAllowedTier = ProbeTier::StatelessGplSpirv;
 			uo.userOverride = true;
 			const auto uoDec = EvaluatePreDevicePolicy(uo);
 			EXPECT_FALSE(uoDec.runLiveProbe);
@@ -348,9 +362,12 @@ namespace
 			PreDevicePolicyInput radv{};
 			radv.resolvedConfig = fullCfg;
 			radv.isBrokenMesaRadv = true;
+			radv.maxAllowedTier = ProbeTier::Monolithic;
 			const auto radvDec = EvaluatePreDevicePolicy(radv);
 			EXPECT_FALSE(radvDec.runLiveProbe);
-			EXPECT_TRUE(radvDec.fallbackActive);
+			EXPECT_FALSE(radvDec.fallbackActive);
+			EXPECT_TRUE(radvDec.commitCacheImmediately);
+			EXPECT_TRUE(radvDec.writeSidecarImmediately);
 			EXPECT_EQ(radvDec.targetTier, ProbeTier::Monolithic);
 			EXPECT_EQ(radvDec.finalResult, ProbeResult::SkippedBrokenRadv);
 			EXPECT_EQ(radvDec.fallbackReason, FallbackReason::BrokenMesaRadv);
@@ -358,6 +375,7 @@ namespace
 			PreDevicePolicyInput noHw{};
 			noHw.hwCanStatelessGpl = false;
 			noHw.hwCanLegacyGpl = false;
+			noHw.maxAllowedTier = ProbeTier::Monolithic;
 			const auto noHwDec = EvaluatePreDevicePolicy(noHw);
 			EXPECT_FALSE(noHwDec.runLiveProbe);
 			EXPECT_FALSE(noHwDec.fallbackActive);
@@ -426,27 +444,38 @@ namespace
 			EXPECT_EQ(c2.entries[0].fingerprintKey, std::string("10de:2b85:4:1004:404000:0:1"));
 		}
 
-		// 3. Corrupt / truncated / oversized / wrong-schema / hostile-number JSON recovery.
+		// 3. Corrupt / truncated / oversized / wrong-schema / v1-from-0.3.43 / hostile-number JSON recovery.
 		EXPECT_TRUE(ParseProbeCacheJson("").entries.empty());
 		EXPECT_TRUE(ParseProbeCacheJson("{not valid json").entries.empty());
 		EXPECT_TRUE(ParseProbeCacheJson("[]").entries.empty());
 		EXPECT_TRUE(ParseProbeCacheJson(R"({"schemaVersion":99,"entries":[]})").entries.empty());
-		EXPECT_TRUE(ParseProbeCacheJson(R"({"schemaVersion":1,"entries":"bad"})").entries.empty());
-		EXPECT_TRUE(ParseProbeCacheJson(R"({"schemaVersion":1,"entries":[{"fingerprintKey":"a","status":"complete","updatedAtEpochMs":1e309}]})").entries.empty());
+		// Schema v1 cache from v0.3.43 (which cached pass_stateless_gpl_spirv on AMD Windows & NVIDIA R580)
+		// MUST be rejected completely by the v2 reader!
+		{
+			const std::string legacyV1Poisoned =
+				R"({"schemaVersion":1,"entries":[)"
+				R"({"fingerprintKey":"1002:744c:1:682c002:404000:0:1","status":"complete","updatedAtEpochMs":1767290000000,"probingMode":"stateless_gpl_spirv","activeMode":"stateless_gpl_spirv","fallbackActive":false,"probeResult":"pass_stateless_gpl_spirv","fallbackReason":"","probeTimeUs":2100},)"
+				R"({"fingerprintKey":"10de:2704:4:91540000:404138:0:1","status":"complete","updatedAtEpochMs":1767290001000,"probingMode":"stateless_gpl_spirv","activeMode":"stateless_gpl_spirv","fallbackActive":false,"probeResult":"pass_stateless_gpl_spirv","fallbackReason":"","probeTimeUs":1900})"
+				R"(]})";
+			EXPECT_TRUE(ParseProbeCacheJson(legacyV1Poisoned).entries.empty());
+		}
+		EXPECT_TRUE(ParseProbeCacheJson(R"({"schemaVersion":2,"entries":"bad"})").entries.empty());
+		EXPECT_TRUE(ParseProbeCacheJson(R"({"schemaVersion":2,"entries":[{"fingerprintKey":"a","status":"complete","updatedAtEpochMs":1e309}]})").entries.empty());
 		{
 			std::string oversized(kMaxCacheFileBytes + 128u, ' ');
 			EXPECT_TRUE(ParseProbeCacheJson(oversized).entries.empty());
 		}
-		// Partial corruption: malformed sibling entry skipped while valid entry survives.
+		// Partial corruption: malformed sibling entry skipped while valid v2 entry survives.
 		{
 			const std::string mixed =
-				R"({"schemaVersion":1,"entries":[)"
+				R"({"schemaVersion":2,"entries":[)"
 				R"({"fingerprintKey":"","status":"complete"},)"
 				R"({"fingerprintKey":"bad-status","status":"bogus"},)"
-				R"({"fingerprintKey":"10de:2b85:4:1:404000:0:1","status":"in_progress","updatedAtEpochMs":1744000001234,"probingMode":"stateless_gpl_spirv","activeMode":"monolithic","fallbackActive":true,"probeResult":"crashed_recovered_legacy_gpl","fallbackReason":"crashed_in_probe","probeTimeUs":0})"
+				R"({"fingerprintKey":"10de:2b85:4:1:404000:0:2","status":"in_progress","updatedAtEpochMs":1744000001234,"probingMode":"stateless_gpl_spirv","activeMode":"monolithic","fallbackActive":true,"probeResult":"crashed_recovered_legacy_gpl","fallbackReason":"crashed_in_probe","probeTimeUs":0})"
 				R"(]})";
 			const ProbeCache recovered = ParseProbeCacheJson(mixed);
 			EXPECT_EQ(recovered.entries.size(), size_t{ 1 });
+			EXPECT_EQ(recovered.schemaVersion, 2u);
 			EXPECT_EQ(recovered.entries[0].status, CacheStatus::InProgress);
 			EXPECT_EQ(recovered.entries[0].probingMode, ProbeTier::StatelessGplSpirv);
 			EXPECT_EQ(recovered.entries[0].updatedAtEpochMs, 1744000001234LL);
@@ -572,7 +601,7 @@ namespace
 		const auto& o = root.get<picojson::object>();
 		EXPECT_EQ(o.size(), size_t{ 13 });
 		EXPECT_EQ(o.at("schemaVersion").get<double>(), 1.0);
-		EXPECT_EQ(o.at("probeSchemaVersion").get<double>(), 1.0);
+		EXPECT_EQ(o.at("probeSchemaVersion").get<double>(), 2.0);
 		EXPECT_EQ(o.at("updatedAtEpochMs").get<double>(), 1744000012345.0);
 		EXPECT_EQ(o.at("fallbackActive").get<bool>(), true);
 		EXPECT_EQ(o.at("userOverride").get<bool>(), false);
@@ -621,6 +650,291 @@ namespace
 		EXPECT_FALSE(IsForceProbeEnvEnabled("auto"));
 		EXPECT_FALSE(IsForceProbeEnvEnabled(nullptr));
 	}
+
+	void TestStrictMonotonicSafetyCeilingsAndRuntimeDeviceLostSelfDemotion()
+	{
+		using namespace VulkanShaderProbe;
+
+		auto makeNvVer = [](uint32_t major, uint32_t minor) -> uint32_t {
+			return (major << 22) | (minor << 14);
+		};
+		const auto fullCfg = BuildFullStatelessConfig();
+
+		// 1. AMD Windows (0x1002, driverId=1 AMD_PROPRIETARY & driverId=2 AMD_OPEN_SOURCE)
+		//    across 26.11.2, 26.2.2, 2.0.353, 26.12.1, 24.30.66 -> strictly Monolithic ceiling,
+		//    probe NEVER runs Rung 0/1 (even with forceReprobe=true or poisoned cache), fallbackActive == false.
+		for (VkDriverId amdDrv : { VK_DRIVER_ID_AMD_PROPRIETARY, VK_DRIVER_ID_AMD_OPEN_SOURCE })
+		{
+			for (uint32_t amdVer : {
+				VK_MAKE_API_VERSION(0, 26, 11, 2),
+				VK_MAKE_API_VERSION(0, 26, 2, 2),
+				VK_MAKE_API_VERSION(0, 2, 0, 353),
+				VK_MAKE_API_VERSION(0, 26, 12, 1),
+				VK_MAKE_API_VERSION(0, 24, 30, 66) })
+			{
+				ProbeSafetyCeilingInput cin{};
+				cin.driverId = amdDrv;
+				cin.driverVersion = amdVer;
+				cin.vendorId = 0x1002u;
+				cin.deviceId = 0x744Cu;
+				cin.hwCanStatelessGpl = true;
+				cin.hwCanLegacyGpl = true;
+				const ProbeTier ceiling = ComputeMaxAllowedProbeTier(cin);
+				EXPECT_EQ(ceiling, ProbeTier::Monolithic);
+
+				ProbeCacheEntry poisoned{};
+				poisoned.fingerprintKey = "1002:744c:1:682c002:404000:0:2";
+				poisoned.status = CacheStatus::Complete;
+				poisoned.activeMode = ProbeTier::StatelessGplSpirv;
+				poisoned.probeResult = ProbeResult::PassStatelessGplSpirv;
+
+				PreDevicePolicyInput preIn{};
+				preIn.resolvedConfig = fullCfg;
+				preIn.hwCanStatelessGpl = true;
+				preIn.hwCanLegacyGpl = true;
+				preIn.maxAllowedTier = ceiling;
+				preIn.cachedEntry = poisoned;
+				preIn.forceReprobe = true;
+				const auto dec = EvaluatePreDevicePolicy(preIn);
+				EXPECT_FALSE(dec.runLiveProbe);
+				EXPECT_EQ(dec.targetTier, ProbeTier::Monolithic);
+				EXPECT_EQ(dec.maxAllowedTier, ProbeTier::Monolithic);
+				EXPECT_FALSE(dec.fallbackActive);
+				EXPECT_EQ(dec.fallbackReason, FallbackReason::None);
+				EXPECT_EQ(dec.finalResult, ProbeResult::SkippedUnsupportedHw);
+				EXPECT_TRUE(dec.commitCacheImmediately);
+				EXPECT_TRUE(dec.writeSidecarImmediately);
+			}
+		}
+
+		// 2. Intel Windows, Apple/MoltenVK, Wine (even on NVIDIA/RADV), broken Mesa RADV, unknown driverId=0
+		//    -> strictly Monolithic ceiling, probe skipped, fallbackActive == false.
+		{
+			struct MonoCase { VkDriverId drv; uint32_t ver; bool wine; bool brokenRadv; };
+			const std::array<MonoCase, 6> cases = {{
+				{ VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS, (101u << 14) | 6078u, false, false },
+				{ VK_DRIVER_ID_MOLTENVK, VK_MAKE_API_VERSION(0, 1, 2, 11), false, false },
+				{ VK_DRIVER_ID_NVIDIA_PROPRIETARY, makeNvVer(591, 86), true, false },
+				{ VK_DRIVER_ID_MESA_RADV, VK_MAKE_API_VERSION(0, 26, 0, 5), true, false },
+				{ VK_DRIVER_ID_MESA_RADV, VK_MAKE_API_VERSION(0, 26, 0, 4), false, true },
+				{ static_cast<VkDriverId>(0), 0u, false, false },
+			}};
+			for (const auto& c : cases)
+			{
+				ProbeSafetyCeilingInput cin{};
+				cin.driverId = c.drv;
+				cin.driverVersion = c.ver;
+				cin.runningUnderWine = c.wine;
+				cin.hwCanStatelessGpl = true;
+				cin.hwCanLegacyGpl = true;
+				const ProbeTier ceiling = ComputeMaxAllowedProbeTier(cin);
+				EXPECT_EQ(ceiling, ProbeTier::Monolithic);
+
+				PreDevicePolicyInput preIn{};
+				preIn.resolvedConfig = fullCfg;
+				preIn.hwCanStatelessGpl = true;
+				preIn.hwCanLegacyGpl = true;
+				preIn.isBrokenMesaRadv = c.brokenRadv;
+				preIn.maxAllowedTier = ceiling;
+				const auto dec = EvaluatePreDevicePolicy(preIn);
+				EXPECT_FALSE(dec.runLiveProbe);
+				EXPECT_EQ(dec.targetTier, ProbeTier::Monolithic);
+				EXPECT_FALSE(dec.fallbackActive);
+			}
+		}
+
+		// 3. NVIDIA R580 (581.80, RTX 4080 #651) & R570 (572.70) -> strictly LegacyGpl ceiling,
+		//    starts at Rung 1 ONLY, NEVER promotes to stateless_gpl_spirv, clean Rung 1 pass has
+		//    fallbackActive == false, Rung 1 failure demotes to Monolithic with fallbackActive == true.
+		for (uint32_t nvVer : { makeNvVer(581, 80), makeNvVer(572, 70), makeNvVer(570, 0), makeNvVer(589, 99) })
+		{
+			ProbeSafetyCeilingInput cin{};
+			cin.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+			cin.driverVersion = nvVer;
+			cin.vendorId = 0x10DEu;
+			cin.deviceId = 0x2704u; // RTX 4080
+			cin.preTuringNvidia = false;
+			cin.hwCanStatelessGpl = true;
+			cin.hwCanLegacyGpl = true;
+			const ProbeTier ceiling = ComputeMaxAllowedProbeTier(cin);
+			EXPECT_EQ(ceiling, ProbeTier::LegacyGpl);
+
+			// Cold boot starts at LegacyGpl (Rung 1), NEVER Rung 0!
+			PreDevicePolicyInput coldIn{};
+			coldIn.resolvedConfig = fullCfg;
+			coldIn.hwCanStatelessGpl = true;
+			coldIn.hwCanLegacyGpl = true;
+			coldIn.maxAllowedTier = ceiling;
+			const auto coldDec = EvaluatePreDevicePolicy(coldIn);
+			EXPECT_TRUE(coldDec.runLiveProbe);
+			EXPECT_EQ(coldDec.targetTier, ProbeTier::LegacyGpl);
+
+			// Even forceReprobe starts at LegacyGpl, never Rung 0.
+			auto forceIn = coldIn;
+			forceIn.forceReprobe = true;
+			const auto forceDec = EvaluatePreDevicePolicy(forceIn);
+			EXPECT_TRUE(forceDec.runLiveProbe);
+			EXPECT_EQ(forceDec.targetTier, ProbeTier::LegacyGpl);
+
+			// Even a poisoned cache claiming stateless_gpl_spirv is clamped down to LegacyGpl.
+			ProbeCacheEntry poisoned{};
+			poisoned.fingerprintKey = "10de:2704:4:91540000:404138:0:2";
+			poisoned.status = CacheStatus::Complete;
+			poisoned.activeMode = ProbeTier::StatelessGplSpirv;
+			poisoned.probeResult = ProbeResult::PassStatelessGplSpirv;
+			auto warmIn = coldIn;
+			warmIn.cachedEntry = poisoned;
+			const auto warmDec = EvaluatePreDevicePolicy(warmIn);
+			EXPECT_FALSE(warmDec.runLiveProbe);
+			EXPECT_EQ(warmDec.targetTier, ProbeTier::LegacyGpl);
+
+			// Clean Rung 1 pass on ceiling-capped R580 -> PassLegacyGpl + fallbackActive == false (no warning spam!).
+			PostProbeStepInput passIn{};
+			passIn.probedTier = ProbeTier::LegacyGpl;
+			passIn.maxAllowedTier = ceiling;
+			passIn.passed = true;
+			passIn.hwCanStatelessGpl = true;
+			passIn.hwCanLegacyGpl = true;
+			const auto passDec = EvaluatePostProbeStep(passIn);
+			EXPECT_TRUE(passDec.finished);
+			EXPECT_EQ(passDec.nextTier, ProbeTier::LegacyGpl);
+			EXPECT_EQ(passDec.finalResult, ProbeResult::PassLegacyGpl);
+			EXPECT_FALSE(passDec.fallbackActive);
+			EXPECT_EQ(passDec.finalFallbackReason, FallbackReason::None);
+
+			// Rung 1 failure on R580 -> demotes to Monolithic + fallbackActive == true!
+			PostProbeStepInput failIn = passIn;
+			failIn.passed = false;
+			failIn.stepFailureReason = FallbackReason::LegacyQ0FastLink;
+			const auto failDec = EvaluatePostProbeStep(failIn);
+			EXPECT_TRUE(failDec.finished);
+			EXPECT_EQ(failDec.nextTier, ProbeTier::Monolithic);
+			EXPECT_EQ(failDec.finalResult, ProbeResult::DemotedMonolithic);
+			EXPECT_TRUE(failDec.fallbackActive);
+			EXPECT_EQ(failDec.finalFallbackReason, FallbackReason::LegacyQ0FastLink);
+		}
+
+		// 4. Pre-Turing NVIDIA (!shaderFloat16, GTX 1070 on >= 590 driver) -> strictly LegacyGpl ceiling,
+		//    NEVER promotes to stateless_gpl_spirv, clean Rung 1 pass keeps fallbackActive == false.
+		{
+			ProbeSafetyCeilingInput cin{};
+			cin.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+			cin.driverVersion = makeNvVer(591, 86);
+			cin.vendorId = 0x10DEu;
+			cin.deviceId = 0x1B81u; // GTX 1070
+			cin.preTuringNvidia = true;
+			cin.hwCanStatelessGpl = true;
+			cin.hwCanLegacyGpl = true;
+			const ProbeTier ceiling = ComputeMaxAllowedProbeTier(cin);
+			EXPECT_EQ(ceiling, ProbeTier::LegacyGpl);
+
+			PreDevicePolicyInput preIn{};
+			preIn.resolvedConfig = fullCfg;
+			preIn.hwCanStatelessGpl = true;
+			preIn.hwCanLegacyGpl = true;
+			preIn.maxAllowedTier = ceiling;
+			const auto preDec = EvaluatePreDevicePolicy(preIn);
+			EXPECT_TRUE(preDec.runLiveProbe);
+			EXPECT_EQ(preDec.targetTier, ProbeTier::LegacyGpl);
+
+			// Crash breadcrumb during Rung 1 on GTX 1070 recovers straight to Monolithic + fallbackActive == true.
+			ProbeCacheEntry crashR1{};
+			crashR1.fingerprintKey = "10de:1b81:4:93ee0000:404138:0:2";
+			crashR1.status = CacheStatus::InProgress;
+			crashR1.probingMode = ProbeTier::LegacyGpl;
+			preIn.cachedEntry = crashR1;
+			const auto crashDec = EvaluatePreDevicePolicy(preIn);
+			EXPECT_FALSE(crashDec.runLiveProbe);
+			EXPECT_EQ(crashDec.targetTier, ProbeTier::Monolithic);
+			EXPECT_EQ(crashDec.finalResult, ProbeResult::CrashedRecoveredMonolithic);
+			EXPECT_TRUE(crashDec.fallbackActive);
+		}
+
+		// 5. Verified Turing+ NVIDIA (>= 590) & non-broken Linux Mesa RADV -> StatelessGplSpirv ceiling,
+		//    runs Rung 0, passes stateless_gpl_spirv, demotes on fault OR runtime VK_ERROR_DEVICE_LOST!
+		for (bool isRadv : { false, true })
+		{
+			ProbeSafetyCeilingInput cin{};
+			cin.driverId = isRadv ? VK_DRIVER_ID_MESA_RADV : VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+			cin.driverVersion = isRadv ? VK_MAKE_API_VERSION(0, 26, 0, 5) : makeNvVer(591, 86);
+			cin.vendorId = isRadv ? 0x1002u : 0x10DEu;
+			cin.deviceId = isRadv ? 0x744Cu : 0x2B85u;
+			cin.preTuringNvidia = false;
+			cin.hwCanStatelessGpl = true;
+			cin.hwCanLegacyGpl = true;
+			const ProbeTier ceiling = ComputeMaxAllowedProbeTier(cin);
+			EXPECT_EQ(ceiling, ProbeTier::StatelessGplSpirv);
+
+			PreDevicePolicyInput preIn{};
+			preIn.resolvedConfig = fullCfg;
+			preIn.hwCanStatelessGpl = true;
+			preIn.hwCanLegacyGpl = true;
+			preIn.maxAllowedTier = ceiling;
+			const auto preDec = EvaluatePreDevicePolicy(preIn);
+			EXPECT_TRUE(preDec.runLiveProbe);
+			EXPECT_EQ(preDec.targetTier, ProbeTier::StatelessGplSpirv);
+
+			// Runtime VK_ERROR_DEVICE_LOST while on StatelessGplSpirv -> self-demotes to LegacyGpl (v2 cache + sidecar).
+			RuntimeDeviceLostDemotionInput dl0{};
+			dl0.userOverride = false;
+			dl0.activeTier = ProbeTier::StatelessGplSpirv;
+			dl0.hwCanLegacyGpl = true;
+			dl0.maxAllowedTier = ceiling;
+			const auto dl0Dec = EvaluateRuntimeDeviceLostDemotion(dl0);
+			EXPECT_TRUE(dl0Dec.shouldDemote);
+			EXPECT_EQ(dl0Dec.nextTier, ProbeTier::LegacyGpl);
+			EXPECT_EQ(dl0Dec.probeResult, ProbeResult::CrashedRecoveredLegacyGpl);
+			EXPECT_EQ(dl0Dec.fallbackReason, FallbackReason::DeviceLost);
+			EXPECT_TRUE(dl0Dec.fallbackActive);
+
+			// Verify serialized v2 cache + sidecar round-trip heals next boot cleanly onto LegacyGpl!
+			ProbeCache c{};
+			UpsertCacheEntry(c, BuildRuntimeDeviceLostCacheEntry("10de:2b85:4:93ee0000:404138:0:2", ProbeTier::StatelessGplSpirv, dl0Dec, 1767291000000LL));
+			const std::string cJson = SerializeProbeCacheJson(c);
+			const ProbeCache reloaded = ParseProbeCacheJson(cJson);
+			EXPECT_EQ(reloaded.schemaVersion, 2u);
+			const auto* entry = reloaded.Find("10de:2b85:4:93ee0000:404138:0:2");
+			EXPECT_TRUE(entry != nullptr);
+			if (entry)
+			{
+				PreDevicePolicyInput nextBoot = preIn;
+				nextBoot.cachedEntry = *entry;
+				const auto nextDec = EvaluatePreDevicePolicy(nextBoot);
+				EXPECT_FALSE(nextDec.runLiveProbe);
+				EXPECT_EQ(nextDec.targetTier, ProbeTier::LegacyGpl);
+				EXPECT_EQ(nextDec.finalResult, ProbeResult::CachedLegacyGpl);
+				EXPECT_EQ(nextDec.fallbackReason, FallbackReason::DeviceLost);
+				EXPECT_TRUE(nextDec.fallbackActive);
+			}
+
+			const auto sc = BuildRuntimeDeviceLostSidecar(
+				"10de:2b85:4:93ee0000:404138:0:2", "NVIDIA RTX 5080", "591.86", "auto", dl0Dec, 1767291000000LL);
+			EXPECT_EQ(sc.probeSchemaVersion, 2u);
+			EXPECT_EQ(sc.activeMode, std::string("legacy_gpl"));
+			EXPECT_EQ(sc.probeResult, ProbeResult::CrashedRecoveredLegacyGpl);
+			EXPECT_EQ(sc.fallbackReason, FallbackReason::DeviceLost);
+			EXPECT_TRUE(sc.fallbackActive);
+
+			// Runtime VK_ERROR_DEVICE_LOST while on LegacyGpl -> self-demotes to Monolithic!
+			RuntimeDeviceLostDemotionInput dl1 = dl0;
+			dl1.activeTier = ProbeTier::LegacyGpl;
+			const auto dl1Dec = EvaluateRuntimeDeviceLostDemotion(dl1);
+			EXPECT_TRUE(dl1Dec.shouldDemote);
+			EXPECT_EQ(dl1Dec.nextTier, ProbeTier::Monolithic);
+			EXPECT_EQ(dl1Dec.probeResult, ProbeResult::CrashedRecoveredMonolithic);
+			EXPECT_EQ(dl1Dec.fallbackReason, FallbackReason::DeviceLost);
+			EXPECT_TRUE(dl1Dec.fallbackActive);
+
+			// Runtime VK_ERROR_DEVICE_LOST while on Monolithic or userOverride -> no-op.
+			RuntimeDeviceLostDemotionInput dlMono = dl0;
+			dlMono.activeTier = ProbeTier::Monolithic;
+			EXPECT_FALSE(EvaluateRuntimeDeviceLostDemotion(dlMono).shouldDemote);
+
+			RuntimeDeviceLostDemotionInput dlOverride = dl0;
+			dlOverride.userOverride = true;
+			EXPECT_FALSE(EvaluateRuntimeDeviceLostDemotion(dlOverride).shouldDemote);
+		}
+	}
 }
 
 int main()
@@ -630,6 +944,7 @@ int main()
 	TestLruCacheCapAndCorruptJsonRecovery();
 	TestPixelOracleAllFailureModesAndTolerance();
 	TestSidecarJsonContractAndFaultInjectionParser();
+	TestStrictMonotonicSafetyCeilingsAndRuntimeDeviceLostSelfDemotion();
 
 	if (g_failures != 0)
 	{

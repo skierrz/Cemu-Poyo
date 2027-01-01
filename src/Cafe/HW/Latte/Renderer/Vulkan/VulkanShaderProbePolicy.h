@@ -28,7 +28,8 @@
 
 namespace VulkanShaderProbe
 {
-	inline constexpr uint32_t kShaderProbeSchemaVersion = 1u;
+	inline constexpr uint32_t kShaderProbeSchemaVersion = 2u;
+	inline constexpr uint32_t kVulkanShaderProbeCacheSchemaVersion = kShaderProbeSchemaVersion;
 	inline constexpr uint32_t kSidecarSchemaVersion = 1u;
 	inline constexpr size_t kMaxCacheEntries = 8u;
 	inline constexpr size_t kMaxCacheFileBytes = 32768u; // 32 KiB hard cap
@@ -622,6 +623,56 @@ namespace VulkanShaderProbe
 		}
 	}
 
+	// ---- Strict Monotonic Hardware/Driver Safety Ceiling ----
+
+	struct ProbeSafetyCeilingInput
+	{
+		VkDriverId driverId = static_cast<VkDriverId>(0);
+		uint32_t driverVersion = 0u;
+		uint32_t vendorId = 0u;
+		uint32_t deviceId = 0u;
+		bool runningUnderWine = false;
+		bool preTuringNvidia = false;
+		bool hwCanStatelessGpl = false;
+		bool hwCanLegacyGpl = false;
+	};
+
+	// Computes the strict monotonic safety ceiling (maximum allowed rung) from the
+	// proven 0.3.42 hardware/driver allowlist policy.
+	// Ordering: StatelessGplSpirv (0) < LegacyGpl (1) < Monolithic (2).
+	// The empirical probe may ONLY demote to a safer (numerically higher) tier
+	// and may NEVER promote above this ceiling.
+	inline ProbeTier ComputeMaxAllowedProbeTier(const ProbeSafetyCeilingInput& in) noexcept
+	{
+		// 1. Driver allowlist gate (AMD Windows proprietary & open-source, Intel Windows/Mesa,
+		//    Apple/MoltenVK, Wine, broken Mesa RADV 25.3.0..26.0.4, and all unverified drivers)
+		//    -> strictly Monolithic (Rung 2).
+		if (!VulkanGpl::IsDriverAllowedForAutoGpl(in.driverId, in.driverVersion, in.runningUnderWine))
+			return ProbeTier::Monolithic;
+
+		// 2. Pre-Turing NVIDIA (!shaderFloat16, GTX 700/900/1000) and NVIDIA R570..R589
+		//    (570.00..589.99) -> ceiling is LegacyGpl (Rung 1); never test or promote to Rung 0.
+		const bool nvidiaR570ToR589 =
+			VulkanDeviceConfig::IsBrokenNvidiaR570ToR589Driver(in.driverId, in.driverVersion, in.vendorId);
+		if (in.preTuringNvidia || nvidiaR570ToR589)
+			return in.hwCanLegacyGpl ? ProbeTier::LegacyGpl : ProbeTier::Monolithic;
+
+		// 3. Verified Turing+ NVIDIA (outside R570..R589, shaderFloat16) and non-broken
+		//    Linux Mesa RADV -> ceiling is StatelessGplSpirv (Rung 0) when HW supports it.
+		if (in.hwCanStatelessGpl)
+			return ProbeTier::StatelessGplSpirv;
+		if (in.hwCanLegacyGpl)
+			return ProbeTier::LegacyGpl;
+		return ProbeTier::Monolithic;
+	}
+
+	inline constexpr ProbeTier ClampTierToCeiling(ProbeTier tier, ProbeTier maxAllowedTier) noexcept
+	{
+		return (static_cast<uint8_t>(tier) < static_cast<uint8_t>(maxAllowedTier))
+			? maxAllowedTier
+			: tier;
+	}
+
 	// ---- Phase A (Pre-Device) Strictly Monotonic State Machine ----
 
 	struct PreDevicePolicyInput
@@ -632,6 +683,7 @@ namespace VulkanShaderProbe
 		bool isBrokenMesaRadv = false;
 		bool userOverride = false;
 		bool forceReprobe = false;
+		ProbeTier maxAllowedTier = ProbeTier::Monolithic;
 		std::optional<ProbeCacheEntry> cachedEntry;
 	};
 
@@ -639,6 +691,7 @@ namespace VulkanShaderProbe
 	{
 		bool runLiveProbe = false;
 		ProbeTier targetTier = ProbeTier::Monolithic;
+		ProbeTier maxAllowedTier = ProbeTier::Monolithic;
 		bool priorCrashRecovered = false;
 		bool commitCacheImmediately = false;
 		bool writeSidecarImmediately = false;
@@ -664,23 +717,38 @@ namespace VulkanShaderProbe
 				d.targetTier = ProbeTier::LegacyGpl;
 			else
 				d.targetTier = ProbeTier::Monolithic;
+			d.maxAllowedTier = d.targetTier;
 			return d;
 		}
 
 		if (in.isBrokenMesaRadv)
 		{
 			d.runLiveProbe = false;
+			d.commitCacheImmediately = true;
 			d.writeSidecarImmediately = true;
 			d.targetTier = ProbeTier::Monolithic;
+			d.maxAllowedTier = ProbeTier::Monolithic;
 			d.finalResult = ProbeResult::SkippedBrokenRadv;
 			d.fallbackReason = FallbackReason::BrokenMesaRadv;
-			d.fallbackActive = true;
+			d.fallbackActive = false;
 			return d;
 		}
 
-		if (!in.hwCanStatelessGpl && !in.hwCanLegacyGpl)
+		ProbeTier ceiling = in.maxAllowedTier;
+		if (ceiling == ProbeTier::StatelessGplSpirv && !in.hwCanStatelessGpl)
+			ceiling = in.hwCanLegacyGpl ? ProbeTier::LegacyGpl : ProbeTier::Monolithic;
+		if (ceiling == ProbeTier::LegacyGpl && !in.hwCanLegacyGpl)
+			ceiling = ProbeTier::Monolithic;
+		d.maxAllowedTier = ceiling;
+
+		// Safety ceiling is Monolithic (AMD Windows, Intel Windows, Apple/MoltenVK,
+		// Wine, unverified drivers, or HW without GPL): skip the 16x16 probe completely
+		// (0 us), run monolithic cleanly, never set fallbackActive=true, and flush clean
+		// v2 cache + sidecar to clear any stale v1 state from 0.3.43.
+		if (ceiling == ProbeTier::Monolithic)
 		{
 			d.runLiveProbe = false;
+			d.commitCacheImmediately = true;
 			d.writeSidecarImmediately = true;
 			d.targetTier = ProbeTier::Monolithic;
 			d.finalResult = ProbeResult::SkippedUnsupportedHw;
@@ -694,7 +762,7 @@ namespace VulkanShaderProbe
 			const ProbeCacheEntry& entry = *in.cachedEntry;
 			if (entry.status == CacheStatus::Complete)
 			{
-				ProbeTier clamped = entry.activeMode;
+				ProbeTier clamped = ClampTierToCeiling(entry.activeMode, ceiling);
 				if (clamped == ProbeTier::StatelessGplSpirv && !in.hwCanStatelessGpl)
 					clamped = in.hwCanLegacyGpl ? ProbeTier::LegacyGpl : ProbeTier::Monolithic;
 				if (clamped == ProbeTier::LegacyGpl && !in.hwCanLegacyGpl)
@@ -714,7 +782,9 @@ namespace VulkanShaderProbe
 			d.priorCrashRecovered = true;
 			d.fallbackReason = FallbackReason::CrashedInProbe;
 			d.fallbackActive = true;
-			if (entry.probingMode == ProbeTier::StatelessGplSpirv && in.hwCanLegacyGpl)
+			if (entry.probingMode == ProbeTier::StatelessGplSpirv &&
+				ceiling == ProbeTier::StatelessGplSpirv &&
+				in.hwCanLegacyGpl)
 			{
 				d.targetTier = ProbeTier::LegacyGpl;
 				d.runLiveProbe = true;
@@ -723,7 +793,7 @@ namespace VulkanShaderProbe
 				return d;
 			}
 
-			// Crashed in legacy_gpl (or stateless_gpl with no legacy_gpl hw support, or unknown rung)
+			// Crashed in legacy_gpl (or ceiling is legacy_gpl, or no legacy_gpl hw support)
 			// -> demote all the way to monolithic and commit immediately.
 			d.targetTier = ProbeTier::Monolithic;
 			d.runLiveProbe = false;
@@ -733,9 +803,10 @@ namespace VulkanShaderProbe
 			return d;
 		}
 
-		// Cold boot or explicit CEMU_VK_PROBE=force -> start at highest supported rung.
+		// Cold boot or explicit CEMU_VK_PROBE=force -> start at safety ceiling
+		// (NEVER promote above maxAllowedTier).
 		d.runLiveProbe = true;
-		d.targetTier = in.hwCanStatelessGpl ? ProbeTier::StatelessGplSpirv : ProbeTier::LegacyGpl;
+		d.targetTier = ceiling;
 		return d;
 	}
 
@@ -763,6 +834,7 @@ namespace VulkanShaderProbe
 	struct PostProbeStepInput
 	{
 		ProbeTier probedTier = ProbeTier::StatelessGplSpirv;
+		ProbeTier maxAllowedTier = ProbeTier::Monolithic;
 		bool passed = false;
 		FallbackReason stepFailureReason = FallbackReason::None;
 		bool hwCanStatelessGpl = false;
@@ -785,6 +857,25 @@ namespace VulkanShaderProbe
 		PostProbeStepDecision out{};
 		if (in.probedTier == ProbeTier::StatelessGplSpirv)
 		{
+			// Defensive ceiling guard: never allow promoting above maxAllowedTier.
+			if (static_cast<uint8_t>(in.maxAllowedTier) > static_cast<uint8_t>(ProbeTier::StatelessGplSpirv))
+			{
+				if (in.maxAllowedTier == ProbeTier::LegacyGpl && in.hwCanLegacyGpl)
+				{
+					out.finished = false;
+					out.nextTier = ProbeTier::LegacyGpl;
+					out.fallbackActive = false;
+					out.finalFallbackReason = FallbackReason::None;
+					return out;
+				}
+				out.finished = true;
+				out.nextTier = ProbeTier::Monolithic;
+				out.fallbackActive = false;
+				out.finalResult = ProbeResult::SkippedUnsupportedHw;
+				out.finalFallbackReason = FallbackReason::None;
+				return out;
+			}
+
 			if (in.passed)
 			{
 				out.finished = true;
@@ -815,6 +906,17 @@ namespace VulkanShaderProbe
 
 		if (in.probedTier == ProbeTier::LegacyGpl)
 		{
+			// Defensive ceiling guard: never allow LegacyGpl when ceiling is Monolithic.
+			if (in.maxAllowedTier == ProbeTier::Monolithic)
+			{
+				out.finished = true;
+				out.nextTier = ProbeTier::Monolithic;
+				out.fallbackActive = false;
+				out.finalResult = ProbeResult::SkippedUnsupportedHw;
+				out.finalFallbackReason = FallbackReason::None;
+				return out;
+			}
+
 			if (in.passed)
 			{
 				out.finished = true;
@@ -825,14 +927,17 @@ namespace VulkanShaderProbe
 					out.finalResult = ProbeResult::CrashedRecoveredLegacyGpl;
 					out.finalFallbackReason = FallbackReason::CrashedInProbe;
 				}
-				else if (in.hwCanStatelessGpl || in.priorFailureReason != FallbackReason::None)
+				else if (in.priorFailureReason != FallbackReason::None)
 				{
+					// Demoted from Rung 0 after a real Rung 0 probe failure.
 					out.fallbackActive = true;
 					out.finalResult = ProbeResult::DemotedLegacyGpl;
 					out.finalFallbackReason = in.priorFailureReason;
 				}
 				else
 				{
+					// Clean ceiling-capped LegacyGpl pass (e.g. Pre-Turing NVIDIA, NVIDIA R570..R589,
+					// or HW without stateless GPL): never spam warning toast.
 					out.fallbackActive = false;
 					out.finalResult = ProbeResult::PassLegacyGpl;
 					out.finalFallbackReason = FallbackReason::None;
@@ -858,6 +963,69 @@ namespace VulkanShaderProbe
 			? ProbeResult::CrashedRecoveredMonolithic
 			: ProbeResult::DemotedMonolithic;
 		out.finalFallbackReason = in.priorFailureReason;
+		return out;
+	}
+
+	// ---- Runtime VK_ERROR_DEVICE_LOST Self-Demotion Policy ----
+
+	struct RuntimeDeviceLostDemotionInput
+	{
+		bool userOverride = false;
+		ProbeTier activeTier = ProbeTier::Monolithic;
+		bool hwCanLegacyGpl = false;
+		ProbeTier maxAllowedTier = ProbeTier::Monolithic;
+	};
+
+	struct RuntimeDeviceLostDemotionDecision
+	{
+		bool shouldDemote = false;
+		ProbeTier nextTier = ProbeTier::Monolithic;
+		ProbeResult probeResult = ProbeResult::CrashedRecoveredMonolithic;
+		FallbackReason fallbackReason = FallbackReason::DeviceLost;
+		bool fallbackActive = true;
+	};
+
+	// Pure policy for runtime VK_ERROR_DEVICE_LOST self-demotion:
+	// - Triggers only in Auto mode (!userOverride) when activeTier is StatelessGplSpirv or LegacyGpl.
+	// - Demotes strictly monotonically by one rung so the next launch self-heals automatically.
+	inline RuntimeDeviceLostDemotionDecision EvaluateRuntimeDeviceLostDemotion(
+		const RuntimeDeviceLostDemotionInput& in) noexcept
+	{
+		RuntimeDeviceLostDemotionDecision out{};
+		if (in.userOverride)
+			return out;
+
+		if (in.activeTier == ProbeTier::StatelessGplSpirv)
+		{
+			out.shouldDemote = true;
+			out.fallbackReason = FallbackReason::DeviceLost;
+			out.fallbackActive = true;
+			const bool canStepToLegacy =
+				in.hwCanLegacyGpl &&
+				static_cast<uint8_t>(in.maxAllowedTier) <= static_cast<uint8_t>(ProbeTier::LegacyGpl);
+			if (canStepToLegacy)
+			{
+				out.nextTier = ProbeTier::LegacyGpl;
+				out.probeResult = ProbeResult::CrashedRecoveredLegacyGpl;
+			}
+			else
+			{
+				out.nextTier = ProbeTier::Monolithic;
+				out.probeResult = ProbeResult::CrashedRecoveredMonolithic;
+			}
+			return out;
+		}
+
+		if (in.activeTier == ProbeTier::LegacyGpl)
+		{
+			out.shouldDemote = true;
+			out.nextTier = ProbeTier::Monolithic;
+			out.probeResult = ProbeResult::CrashedRecoveredMonolithic;
+			out.fallbackReason = FallbackReason::DeviceLost;
+			out.fallbackActive = true;
+			return out;
+		}
+
 		return out;
 	}
 
@@ -1054,5 +1222,49 @@ namespace VulkanShaderProbe
 		o["fallbackReason"] = picojson::value(std::string(FallbackReasonToString(s.fallbackReason)));
 		o["probeTimeUs"] = picojson::value(static_cast<double>(std::min<uint64_t>(s.probeTimeUs, kMaxTelemetryProbeTimeUs)));
 		return picojson::value(std::move(o)).serialize();
+	}
+
+	inline ProbeCacheEntry BuildRuntimeDeviceLostCacheEntry(
+		std::string_view fingerprintKey,
+		ProbeTier failedTier,
+		const RuntimeDeviceLostDemotionDecision& dec,
+		int64_t epochMs)
+	{
+		ProbeCacheEntry entry{};
+		entry.fingerprintKey = std::string(fingerprintKey);
+		entry.status = CacheStatus::Complete;
+		entry.updatedAtEpochMs = std::max<int64_t>(0, epochMs);
+		entry.probingMode = failedTier;
+		entry.activeMode = dec.nextTier;
+		entry.fallbackActive = dec.fallbackActive;
+		entry.probeResult = dec.probeResult;
+		entry.fallbackReason = dec.fallbackReason;
+		entry.probeTimeUs = 0u;
+		return entry;
+	}
+
+	inline GpuShaderFallbackSidecar BuildRuntimeDeviceLostSidecar(
+		std::string_view fingerprintKey,
+		std::string_view gpuName,
+		std::string_view driverVersion,
+		std::string_view requestedMode,
+		const RuntimeDeviceLostDemotionDecision& dec,
+		int64_t epochMs)
+	{
+		GpuShaderFallbackSidecar sc{};
+		sc.schemaVersion = kSidecarSchemaVersion;
+		sc.probeSchemaVersion = kShaderProbeSchemaVersion;
+		sc.updatedAtEpochMs = std::max<int64_t>(0, epochMs);
+		sc.fallbackActive = dec.fallbackActive;
+		sc.userOverride = false;
+		sc.fingerprintKey = std::string(fingerprintKey);
+		sc.gpuName = std::string(gpuName);
+		sc.driverVersion = std::string(driverVersion);
+		sc.requestedMode = requestedMode.empty() ? std::string("auto") : std::string(requestedMode);
+		sc.activeMode = std::string(ProbeTierToString(dec.nextTier));
+		sc.probeResult = dec.probeResult;
+		sc.fallbackReason = dec.fallbackReason;
+		sc.probeTimeUs = 0u;
+		return sc;
 	}
 }

@@ -1043,6 +1043,8 @@ VkPipeline VulkanGplCache::GetOrCreateViLibrary(const LatteContextRegister& lcr,
 	VkResult res = vkCreateGraphicsPipelines(m_renderer->GetLogicalDevice(), VK_NULL_HANDLE, 1, &pipeInfo, nullptr, &pipe);
 	if (res != VK_SUCCESS)
 	{
+		if (res == VK_ERROR_DEVICE_LOST)
+			m_renderer->NotifyDeviceLost("VulkanGplCache::GetOrCreateViLibrary");
 		m_pipelineCreateFailures.fetch_add(1, std::memory_order_relaxed);
 		VulkanShaderObs::RecordPipelineCreateFailure();
 		m_renderer->UnrecoverableError(fmt::format("VulkanGplCache: Failed to create VI library: {}", (sint32)res).c_str());
@@ -1180,6 +1182,8 @@ VkPipeline VulkanGplCache::GetOrCreateFoLibrary(const LatteContextRegister& lcr,
 	VkResult res = vkCreateGraphicsPipelines(m_renderer->GetLogicalDevice(), VK_NULL_HANDLE, 1, &pipeInfo, nullptr, &pipe);
 	if (res != VK_SUCCESS)
 	{
+		if (res == VK_ERROR_DEVICE_LOST)
+			m_renderer->NotifyDeviceLost("VulkanGplCache::GetOrCreateFoLibrary");
 		m_pipelineCreateFailures.fetch_add(1, std::memory_order_relaxed);
 		VulkanShaderObs::RecordPipelineCreateFailure();
 		m_renderer->UnrecoverableError(fmt::format("VulkanGplCache: Failed to create FO library: {}", (sint32)res).c_str());

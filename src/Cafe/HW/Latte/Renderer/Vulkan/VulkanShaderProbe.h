@@ -45,6 +45,7 @@ namespace VulkanShaderProbe
 		bool userOverride = false;
 		bool hwCanStatelessGpl = false;
 		bool hwCanLegacyGpl = false;
+		ProbeTier maxAllowedTier = ProbeTier::Monolithic;
 		bool explicitDynamicRendering = false;
 		bool minimalDeviceFallback = false;
 		bool directSpirvConfigEnabled = true;
@@ -107,4 +108,26 @@ namespace VulkanShaderProbe
 	PhaseBExecutionResult ExecutePhaseB(
 		PhaseBExecutionInput& in,
 		const DemoteAndRecreateDeviceFn& onDemote);
+
+	struct RuntimeDeviceLostPersistInput
+	{
+		bool userOverride = false;
+		ProbeTier activeTier = ProbeTier::Monolithic;
+		ProbeTier maxAllowedTier = ProbeTier::Monolithic;
+		bool hwCanLegacyGpl = false;
+		std::string fingerprintKey;
+		std::string gpuName;
+		std::string driverVersion;
+		std::string requestedMode = "auto";
+		std::filesystem::path cacheFilePath;
+		std::filesystem::path userDataSidecarPath;
+		std::filesystem::path onlineDirSidecarPath;
+	};
+
+	// Atomically persists a monotonic demotion to vk_shader_probe_cache.json
+	// (schemaVersion: 2) and gpu-shader-fallback.json BEFORE aborting on runtime
+	// VK_ERROR_DEVICE_LOST, so Auto mode self-heals on next boot.
+	// Returns the demotion decision (shouldDemote == true iff demotion was persisted).
+	RuntimeDeviceLostDemotionDecision PersistRuntimeDeviceLostDemotion(
+		const RuntimeDeviceLostPersistInput& in);
 }
