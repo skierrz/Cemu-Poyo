@@ -9019,6 +9019,167 @@ namespace Smash4Online
 		return out;
 	}
 
+	// Pure single-source-of-truth vertical band for the Waiting Room / Practice Queue top banner
+	// (`RenderPracticeQueuePill`), matching ViewportCtx (`smallSz = clamp(gh * 0.0210, 12, 46)`,
+	// `sz = smallSz * 0.90`, `bSz = sz * 0.94`, `badgeH = ceil(bSz * 1.32)`,
+	// `pillH = round(badgeH + 22 * sc)`, `py0 = round(gy + 0.032 * gh)`).
+	struct WaitingRoomBannerVerticalBand
+	{
+		bool active = false;
+		float topY = 0.0f;
+		float height = 0.0f;
+		float bottomY = 0.0f;
+	};
+
+	inline WaitingRoomBannerVerticalBand ComputeWaitingRoomBannerVerticalBand(
+		bool inPracticeQueue,
+		float gy,
+		float gh,
+		float sc,
+		float smallSz = 0.0f) noexcept
+	{
+		WaitingRoomBannerVerticalBand out{};
+		if (!inPracticeQueue || gh <= 0.0f)
+			return out;
+		const float effSc = (sc > 0.0f) ? sc : std::clamp(gh / 720.0f, 0.55f, 3.0f);
+		const float effSmallSz = (smallSz > 0.0f) ? smallSz : std::clamp(gh * 0.0210f, 12.0f, 46.0f);
+		const float sz = effSmallSz * 0.90f;
+		const float bSz = sz * 0.94f;
+		const float badgeH = std::ceil(bSz * 1.32f);
+		const float pillH = std::round(badgeH + 22.0f * effSc);
+		const float py0 = std::round(gy + 0.032f * gh);
+		out.active = true;
+		out.topY = py0;
+		out.height = pillH;
+		out.bottomY = py0 + pillH;
+		return out;
+	}
+
+	// Pure vertical placement and compact sizing for top-center / CSS transient toasts
+	// (`RenderRoomRulesToast`). Whenever the Waiting Room / Practice Queue top banner is active,
+	// stacks compactly (~0.85x tighter pill) strictly below the banner (`bannerBottom + 8 * sc`)
+	// so no transient toast ever collides with or renders behind the top banner.
+	struct TransientToastLayout
+	{
+		bool compactBelowWaitingBanner = false;
+		float fontSize = 0.0f;
+		float padX = 0.0f;
+		float dotRadius = 0.0f;
+		float topY = 0.0f;
+		float height = 0.0f;
+		float bottomY = 0.0f;
+		float maxWidth = 0.0f;
+		float bannerBottomY = 0.0f;
+		float minBannerGap = 0.0f;
+	};
+
+	inline TransientToastLayout ComputeTransientToastLayout(
+		bool onOnlineCss,
+		bool inPracticeQueue,
+		float gy,
+		float gw,
+		float gh,
+		float sc,
+		float smallSz = 0.0f) noexcept
+	{
+		TransientToastLayout out{};
+		const float effSc = (sc > 0.0f) ? sc : std::clamp(gh / 720.0f, 0.55f, 3.0f);
+		const float effSmallSz = (smallSz > 0.0f) ? smallSz : std::clamp(gh * 0.0210f, 12.0f, 46.0f);
+		const float baseFontSz = effSmallSz * 0.92f;
+
+		if (inPracticeQueue)
+		{
+			const auto banner = ComputeWaitingRoomBannerVerticalBand(true, gy, gh, effSc, effSmallSz);
+			const float gap = std::round(8.0f * effSc);
+			out.compactBelowWaitingBanner = true;
+			out.fontSize = std::max(11.0f, baseFontSz * 0.85f);
+			out.padX = std::round(13.0f * effSc);
+			out.dotRadius = std::max(2.0f, 2.5f * effSc);
+			out.height = std::round(out.fontSize + 10.0f * effSc);
+			out.maxWidth = gw * 0.48f;
+			out.bannerBottomY = banner.bottomY;
+			out.minBannerGap = gap;
+			out.topY = std::round(banner.bottomY + gap);
+			out.bottomY = out.topY + out.height;
+			return out;
+		}
+
+		out.compactBelowWaitingBanner = false;
+		out.fontSize = baseFontSz;
+		out.padX = 16.0f * effSc;
+		out.dotRadius = 3.0f * effSc;
+		out.height = std::round(out.fontSize + 14.0f * effSc);
+		out.maxWidth = gw * 0.56f;
+		out.topY = onOnlineCss ? std::round(gy + 0.805f * gh) : std::round(gy + 0.032f * gh);
+		out.bottomY = out.topY + out.height;
+		return out;
+	}
+
+	// Pure copy-feedback plan for Room Code copy triggers across Waiting Room, CSS, Room Rules,
+	// and Ctrl+C. Suppresses the redundant transient toast whenever an inline green "[Copied!]"
+	// button is already visible on screen.
+	struct RoomCodeCopyFeedbackPlan
+	{
+		bool shouldCopyClipboard = false;
+		bool activateInlineCopiedFlash = false;
+		bool emitToast = false;
+		std::string toastText;
+	};
+
+	inline constexpr bool IsInlineRoomCodeCopyButtonVisible(
+		RoomCodeSurface surface,
+		bool dispVisible,
+		bool dispIsInviteOnly,
+		bool dispCanCopy,
+		bool modalOrChatOpen,
+		bool quickChatOpen,
+		CssChromePlacementMode cssChromeMode,
+		bool hasCssHeaderLine1) noexcept
+	{
+		if (!dispVisible || dispIsInviteOnly || !dispCanCopy)
+			return false;
+		switch (surface)
+		{
+		case RoomCodeSurface::WaitingRoom:
+			return true;
+		case RoomCodeSurface::RoomRules:
+			return !quickChatOpen;
+		case RoomCodeSurface::CssHeader:
+			if (cssChromeMode == CssChromePlacementMode::NativeBtn08)
+				return !modalOrChatOpen;
+			if (cssChromeMode == CssChromePlacementMode::TopRightSafeZone)
+				return hasCssHeaderLine1;
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	inline RoomCodeCopyFeedbackPlan ResolveRoomCodeCopyFeedback(
+		const RoomCodeDisplayState& disp,
+		bool inlineCopiedButtonVisible)
+	{
+		RoomCodeCopyFeedbackPlan out{};
+		if (disp.isInviteOnly)
+		{
+			out.emitToast = !disp.copyToastText.empty();
+			out.toastText = disp.copyToastText;
+			return out;
+		}
+		if (!disp.canCopy || disp.sanitizedCode.empty())
+		{
+			return out;
+		}
+		out.shouldCopyClipboard = true;
+		out.activateInlineCopiedFlash = true;
+		if (!inlineCopiedButtonVisible && !disp.copyToastText.empty())
+		{
+			out.emitToast = true;
+			out.toastText = disp.copyToastText;
+		}
+		return out;
+	}
+
 	// Computes the next g_inMeleeScene state across SceneManager::replaceScene,
 	// replaceSceneIfNamed (0x033B9DD4), pushScene (0x033BA034), and resetAndReplaceScene (0x033BA394).
 	// - Entering offline MeleeScene / TrainingScene / MeleeTrainingScene sets true immediately so

@@ -66,22 +66,22 @@ namespace
 		}
 	}
 
-	void TriggerCopyRoomCode(const Smash4Online::RoomCodeDisplayState& disp)
+	void TriggerCopyRoomCode(const Smash4Online::RoomCodeDisplayState& disp,
+	                         bool inlineCopiedButtonVisible)
 	{
-		if (disp.isInviteOnly)
+		const auto plan = Smash4Online::ResolveRoomCodeCopyFeedback(disp, inlineCopiedButtonVisible);
+		if (plan.shouldCopyClipboard)
 		{
-			Smash4Online::SetRoomRulesToast(disp.copyToastText, 2);
-			return;
+			const std::string clean = Smash4Online::SanitizeClipboardForPrompt(
+				Smash4Online::ClipboardPromptKind::JoinRoomCode, disp.sanitizedCode);
+			if (clean.empty())
+				return;
+			ImGui::SetClipboardText(clean.c_str());
+			if (plan.activateInlineCopiedFlash)
+				g_roomCodeCopiedUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(1800);
 		}
-		if (!disp.canCopy)
-			return;
-		const std::string clean = Smash4Online::SanitizeClipboardForPrompt(
-			Smash4Online::ClipboardPromptKind::JoinRoomCode, disp.sanitizedCode);
-		if (clean.empty())
-			return;
-		ImGui::SetClipboardText(clean.c_str());
-		g_roomCodeCopiedUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(1800);
-		Smash4Online::SetRoomRulesToast(disp.copyToastText, 2);
+		if (plan.emitToast && !plan.toastText.empty())
+			Smash4Online::SetRoomRulesToast(plan.toastText, 2);
 	}
 
 	void TriggerToggleHideRoomCode()
@@ -1395,10 +1395,12 @@ namespace
 		const float wTail = std::round(cancelFont->CalcTextSizeA(sz, FLT_MAX, 0.0f, cancelTail).x);
 		const float padX = std::round(18.0f * v.sc);
 		const float pillW = std::round(wMode + wCodeBlock + sepW + wStatus + sepW + wHold + badgeGap + wBtn + badgeGap + wTail + padX * 2.0f);
+		const auto bannerBand = Smash4Online::ComputeWaitingRoomBannerVerticalBand(
+			true, v.gy, v.gh, v.sc, v.smallSz);
 		const float badgeH = std::ceil(bSz * 1.32f);
-		const float pillH = std::round(badgeH + 22.0f * v.sc);
+		const float pillH = bannerBand.height;
 		const float px0 = std::round(v.px(0.50f) - pillW * 0.5f);
-		const float py0 = std::round(v.py(0.032f));
+		const float py0 = bannerBand.topY;
 
 		const ImU32 pillBg = IM_COL32(12, 15, 22, 238);
 		// Keep outer perimeter calm neutral silver during active hold so it never clashes with the
@@ -1462,7 +1464,7 @@ namespace
 				if (allowMouse && (copyRect.Contains(mp.x, mp.y, 1.5f * v.sc) || codeHovered) &&
 				    ImGui::IsMouseClicked(ImGuiMouseButton_Left))
 				{
-					TriggerCopyRoomCode(roomDisp);
+					TriggerCopyRoomCode(roomDisp, /*inlineCopiedButtonVisible=*/true);
 				}
 
 				tx += copyFixedW + actionGap;
@@ -2173,7 +2175,7 @@ namespace
 						if (hideHov)
 							TriggerToggleHideRoomCode();
 						else if (copyTriggerHov)
-							TriggerCopyRoomCode(roomDisp);
+							TriggerCopyRoomCode(roomDisp, /*inlineCopiedButtonVisible=*/true);
 					}
 				}
 				else
@@ -2299,7 +2301,7 @@ namespace
 				if (hideHov)
 					TriggerToggleHideRoomCode();
 				else if (copyHov)
-					TriggerCopyRoomCode(roomDisp);
+					TriggerCopyRoomCode(roomDisp, /*inlineCopiedButtonVisible=*/true);
 			}
 			cursorX = hideR.x1 + 14.0f * v.sc;
 		}
@@ -2486,7 +2488,7 @@ namespace
 			}
 			else if (copyTriggerHov)
 			{
-				TriggerCopyRoomCode(disp);
+				TriggerCopyRoomCode(disp, /*inlineCopiedButtonVisible=*/true);
 			}
 		}
 	}
@@ -3063,26 +3065,27 @@ namespace
 			return;
 
 		const auto& pal = Pal();
-		const float toastSz = v.smallSz * 0.92f;
+		const auto lay = Smash4Online::ComputeTransientToastLayout(
+			s4.onOnlineCss, s4.inPracticeQueue, v.gy, v.gw, v.gh, v.sc, v.smallSz);
+		const float toastSz = lay.fontSize;
 		ImFont* const toastFont = v.pickGothic(toastSz);
 		const ImVec2 tsz = toastFont->CalcTextSizeA(toastSz, FLT_MAX, 0.0f, s4.roomRulesToast.c_str());
-		const float padX = 16.0f * v.sc;
-		const float tw = std::min(v.gw * 0.56f, tsz.x + padX * 2.0f + 4.0f * v.sc);
-		const float th = toastSz + 14.0f * v.sc;
+		const float padX = lay.padX;
+		const float dotGap = lay.compactBelowWaitingBanner ? (3.0f * v.sc) : (4.0f * v.sc);
+		const float tw = std::min(lay.maxWidth, tsz.x + padX * 2.0f + dotGap);
+		const float th = lay.height;
 		const float tx0 = std::round(v.px(0.50f) - tw * 0.5f);
-		// On CSS, anchor cleanly in the open horizontal band below "PRESS START TO READY" (~0.765)
-		// and above player nameplates (~0.875) so wide toasts never collide with the native Stock
-		// header bar, READY TO FIGHT! banner, or Slot 2/3 controller prompt icons.
-		const float ty0 = s4.onOnlineCss ? std::round(v.py(0.805f)) : std::round(v.py(0.032f));
+		const float ty0 = lay.topY;
 		const float rad = th * 0.5f;
 
 		AddTranslucentCard(v.dl, ImVec2(tx0, ty0), ImVec2(tx0 + tw, ty0 + th), rad, v.sc,
 			pal.cardFillSoft, FadeColor(pal.accentGold, 0.55f), 1.0f, 0.70f);
-		v.dl->AddCircleFilled(ImVec2(tx0 + padX * 0.72f, ty0 + th * 0.5f), 3.0f * v.sc, pal.accentGold);
+		v.dl->AddCircleFilled(ImVec2(tx0 + padX * 0.72f, ty0 + th * 0.5f), lay.dotRadius, pal.accentGold);
 
-		v.dl->PushClipRect(ImVec2(tx0 + padX + 2.0f * v.sc, ty0), ImVec2(tx0 + tw - padX * 0.6f, ty0 + th), true);
+		const float textInsetX = padX + (lay.compactBelowWaitingBanner ? (1.5f * v.sc) : (2.0f * v.sc));
+		v.dl->PushClipRect(ImVec2(tx0 + textInsetX, ty0), ImVec2(tx0 + tw - padX * 0.6f, ty0 + th), true);
 		AddShadowText(v.dl, toastFont, toastSz,
-			ImVec2(tx0 + padX + 2.0f * v.sc, ty0 + (th - tsz.y) * 0.5f),
+			ImVec2(tx0 + textInsetX, ty0 + (th - tsz.y) * 0.5f),
 			pal.textPrimary, s4.roomRulesToast.c_str());
 		v.dl->PopClipRect();
 	}
@@ -4925,10 +4928,14 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 		{
 			if (s4.inRoomMode && s4.roomSnapshot.inRoom)
 			{
+				const bool inRulesSurface = s4.inNativeRoomRules ||
+					(s4.codePrompt == Smash4Online::CodePromptKind::RoomRulesModal);
+				const auto surface = s4.inPracticeQueue
+					? Smash4Online::RoomCodeSurface::WaitingRoom
+					: (inRulesSurface ? Smash4Online::RoomCodeSurface::RoomRules
+					                  : Smash4Online::RoomCodeSurface::CssHeader);
 				const auto disp = Smash4Online::ResolveRoomCodeDisplayState(
-					s4.inPracticeQueue ? Smash4Online::RoomCodeSurface::WaitingRoom
-					                   : (s4.inNativeRoomRules ? Smash4Online::RoomCodeSurface::RoomRules
-					                                           : Smash4Online::RoomCodeSurface::CssHeader),
+					surface,
 					true,
 					true,
 					true,
@@ -4939,7 +4946,18 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 					s4.roomSnapshot.inviteOnly,
 					s4.hideRoomCode,
 					false);
-				TriggerCopyRoomCode(disp);
+				const bool modalOrChatOpen = (s4.codePrompt != Smash4Online::CodePromptKind::None) ||
+					s4.quickChatOpen || ForGloryOnline::OnlineChatUi::IsTyping();
+				const bool inlineBtnVisible = Smash4Online::IsInlineRoomCodeCopyButtonVisible(
+					surface,
+					disp.visible,
+					disp.isInviteOnly,
+					disp.canCopy,
+					modalOrChatOpen,
+					s4.quickChatOpen,
+					s4.cssChromePlan.mode,
+					!s4.cssHeaderLine1.empty());
+				TriggerCopyRoomCode(disp, inlineBtnVisible);
 			}
 			else if (!s4.inRoomMode && s4.onOnlineCss && !s4.connectCode.empty())
 			{
@@ -4958,14 +4976,13 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	RenderDirectCssStatusPill(v, s4);
 	RenderCssMiiSpecialsPill(v, s4);
 	RenderRankedCharPickStatusStrip(v, s4);
-	RenderRoomRulesToast(v, s4);
 	RenderRoomKickBar(v, s4);
 	RenderRoomBenchStrip(v, s4);
 	RenderPairedHoldZPrompt(v, s4);
 	RenderCssHoldZDisconnectHint(v, s4);
 	RenderCssMultiModToggle(v, s4);
 
-	// 3. Practice queue pill, BrawlOnline-style in-match HUD player names & bottom-right peer wait OSD
+	// 3. Practice queue pill, transient toasts (strictly after/below the banner), in-match HUD & bottom-right peer wait OSD
 #if defined(ENABLE_4GLORY_PLUGIN)
 	{
 		const bool inputDispReplayOrSpectate =
@@ -4975,6 +4992,7 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	}
 #endif
 	RenderPracticeQueuePill(v, s4);
+	RenderRoomRulesToast(v, s4);
 	RenderMatchHudPlayerNames(v, s4);
 	RenderStageSelectCursors(v, s4);
 	RenderNetworkNotices(v, s4);
