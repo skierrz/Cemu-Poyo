@@ -36,6 +36,7 @@ namespace VulkanDeviceConfig
 		bool synchronization2 = false;
 		bool dynamic_rendering = false;
 		bool shader_float_controls = false;
+		bool shader_float16_int8 = false;
 		bool present_wait = false; // requires both VK_KHR_present_wait and VK_KHR_present_id
 		bool depth_clip_enable = false;
 		bool pipeline_robustness = false;
@@ -54,6 +55,8 @@ namespace VulkanDeviceConfig
 		uint32_t deviceApiVersion = VK_API_VERSION_1_1;
 		VkDriverId driverId = static_cast<VkDriverId>(0);
 		uint32_t driverVersion = 0u;
+		uint32_t vendorId = 0u;
+		uint32_t deviceId = 0u;
 		bool runningUnderWine = false;
 		const char* gplEnvValue = nullptr;
 		const char* gplLtoEnvValue = nullptr;
@@ -61,6 +64,7 @@ namespace VulkanDeviceConfig
 		bool forceStatelessGplEnv = false;
 		bool explicitDynamicRendering = false;
 
+		bool shaderFloat16Feature = false;
 		bool pipelineCreationCacheControlFeature = false;
 		bool customBorderColorsFeature = false;
 		bool customBorderColorWithoutFormatFeature = false;
@@ -111,7 +115,13 @@ namespace VulkanDeviceConfig
 		bool extended_dynamic_state2 = false;
 		bool stateless_gpl = false;
 		bool legacy_gpl = false;
+		bool pre_turing_nvidia = false;
 		VulkanGpl::CapabilityResult gplCap{};
+
+		bool UseLto() const noexcept
+		{
+			return legacy_gpl && gplCap.ltoEnabled;
+		}
 
 		bool UseAttachmentFeedbackLoop() const noexcept
 		{
@@ -155,6 +165,39 @@ namespace VulkanDeviceConfig
 	{
 		return IsPipelineCreationCacheControlCore(instanceApiVersion, deviceApiVersion) ||
 			ext.pipeline_creation_cache_control;
+	}
+
+	inline bool IsShaderFloat16Int8Core(uint32_t instanceApiVersion, uint32_t deviceApiVersion) noexcept
+	{
+		return (instanceApiVersion >= VK_API_VERSION_1_2) && (deviceApiVersion >= VK_API_VERSION_1_2);
+	}
+
+	inline bool CanQueryShaderFloat16Int8(
+		const ExtensionAvailability& ext,
+		uint32_t instanceApiVersion,
+		uint32_t deviceApiVersion) noexcept
+	{
+		return IsShaderFloat16Int8Core(instanceApiVersion, deviceApiVersion) ||
+			ext.shader_float16_int8;
+	}
+
+	// Returns true for pre-Turing NVIDIA GPUs (Kepler / Maxwell / Pascal, GTX 7xx/9xx/10xx)
+	// on the proprietary NVIDIA driver. All consumer pre-Turing NVIDIA GPUs report
+	// VkPhysicalDeviceShaderFloat16Int8Features::shaderFloat16 == VK_FALSE, whereas all
+	// Turing+ GPUs (GTX 1650/1660, RTX 20xx/30xx/40xx/50xx) report VK_TRUE.
+	// Falls back to PCI deviceId < 0x1E00 when shaderFloat16 cannot be queried.
+	inline bool IsPreTuringNvidia(
+		const ExtensionAvailability& ext,
+		const QueriedFeatureSupport& q) noexcept
+	{
+		const bool isNvidiaProprietary =
+			(q.driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY) ||
+			(q.driverId == static_cast<VkDriverId>(0) && q.vendorId == 0x10DEu);
+		if (!isNvidiaProprietary)
+			return false;
+		if (CanQueryShaderFloat16Int8(ext, q.instanceApiVersion, q.deviceApiVersion))
+			return !q.shaderFloat16Feature;
+		return (q.deviceId != 0u) && (q.deviceId < 0x1E00u);
 	}
 
 	// Resolves final logical-device extension and feature enables with strict
@@ -236,12 +279,16 @@ namespace VulkanDeviceConfig
 			q.driverVersion,
 			q.runningUnderWine);
 
+		const bool preTuringNvidia = IsPreTuringNvidia(ext, q);
+		out.pre_turing_nvidia = preTuringNvidia;
+
 		const bool hasVaryingBudget =
 			q.maxVertexOutputComponents >= 128u &&
 			q.maxFragmentInputComponents >= 128u;
+		const bool statelessGplAutoAllowed = out.gplCap.driverAllowed && !preTuringNvidia;
 		const bool statelessGplAllowed =
 			(out.gplCap.envToggle != VulkanGpl::EnvToggle::ForceOff) &&
-			(q.forceStatelessGplEnv || out.gplCap.envToggle == VulkanGpl::EnvToggle::ForceOn || out.gplCap.driverAllowed);
+			(q.forceStatelessGplEnv || out.gplCap.envToggle == VulkanGpl::EnvToggle::ForceOn || statelessGplAutoAllowed);
 		const bool statelessGplOk =
 			q.requestStatelessGpl &&
 			out.dynamic_rendering &&

@@ -463,6 +463,7 @@ void VulkanRenderer::GetDeviceFeatures()
 	extAvail.synchronization2 = m_featureControl.deviceExtensions.synchronization2;
 	extAvail.dynamic_rendering = m_featureControl.deviceExtensions.dynamic_rendering;
 	extAvail.shader_float_controls = m_featureControl.deviceExtensions.shader_float_controls;
+	extAvail.shader_float16_int8 = m_featureControl.deviceExtensions.shader_float16_int8;
 	extAvail.present_wait = m_featureControl.deviceExtensions.present_wait;
 	extAvail.depth_clip_enable = m_featureControl.deviceExtensions.depth_clip_enable;
 	extAvail.pipeline_robustness = m_featureControl.deviceExtensions.pipeline_robustness;
@@ -476,9 +477,19 @@ void VulkanRenderer::GetDeviceFeatures()
 
 	const bool canQueryPcc = VulkanDeviceConfig::CanQueryPipelineCreationCacheControl(
 		extAvail, m_featureControl.instanceApiVersion, m_featureControl.deviceApiVersion);
+	const bool canQueryFloat16Int8 = VulkanDeviceConfig::CanQueryShaderFloat16Int8(
+		extAvail, m_featureControl.instanceApiVersion, m_featureControl.deviceApiVersion);
 
 	/* Get Vulkan features via GetPhysicalDeviceFeatures2 (chain only supported structs) */
 	void* prevStruct = nullptr;
+	VkPhysicalDeviceShaderFloat16Int8Features float16Int8Feature{};
+	if (canQueryFloat16Int8)
+	{
+		float16Int8Feature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+		float16Int8Feature.pNext = prevStruct;
+		prevStruct = &float16Int8Feature;
+	}
+
 	VkPhysicalDeviceCustomBorderColorFeaturesEXT bcf{};
 	if (extAvail.custom_border_color)
 	{
@@ -620,20 +631,46 @@ void VulkanRenderer::GetDeviceFeatures()
 
 	const auto gplEnvOpt = ReadProcessEnvVar("CEMU_VK_GPL");
 	const auto gplLtoEnvOpt = ReadProcessEnvVar("CEMU_VK_GPL_LTO");
-	const auto statelessGplEnvOpt = ReadProcessEnvVar("CEMU_VK_PIPELINE_LIBRARIES");
+	const auto statelessGplEnvOpt = ReadProcessEnvVar("CEMU_VK_STATELESS_GPL");
+	const auto pipeLibEnvOpt = ReadProcessEnvVar("CEMU_VK_PIPELINE_LIBRARIES");
 	const auto dynRendEnvOpt = ReadProcessEnvVar("CEMU_VK_DYNAMIC_RENDERING");
 	bool requestStatelessGpl = GetConfig().vk_pipeline_libraries.GetValue();
 	bool forceStatelessGplEnv = false;
+	bool statelessOnlyDisabledByEnv = false;
 	if (statelessGplEnvOpt && !statelessGplEnvOpt->empty())
 	{
-		requestStatelessGpl = ((*statelessGplEnvOpt)[0] != '0');
-		forceStatelessGplEnv = requestStatelessGpl;
+		const auto toggle = VulkanGpl::ParseEnvToggle(statelessGplEnvOpt->c_str());
+		if (toggle == VulkanGpl::EnvToggle::ForceOff)
+		{
+			requestStatelessGpl = false;
+			forceStatelessGplEnv = false;
+			statelessOnlyDisabledByEnv = true;
+		}
+		else if (toggle == VulkanGpl::EnvToggle::ForceOn)
+		{
+			requestStatelessGpl = true;
+			forceStatelessGplEnv = true;
+		}
+	}
+	else if (pipeLibEnvOpt && !pipeLibEnvOpt->empty())
+	{
+		const auto toggle = VulkanGpl::ParseEnvToggle(pipeLibEnvOpt->c_str());
+		if (toggle == VulkanGpl::EnvToggle::ForceOff)
+		{
+			requestStatelessGpl = false;
+			forceStatelessGplEnv = false;
+		}
+		else if (toggle == VulkanGpl::EnvToggle::ForceOn)
+		{
+			requestStatelessGpl = true;
+			forceStatelessGplEnv = true;
+		}
 	}
 	bool explicitDynamicRendering = GetConfig().vk_dynamic_rendering.GetValue();
 	if (dynRendEnvOpt && !dynRendEnvOpt->empty())
 		explicitDynamicRendering = ((*dynRendEnvOpt)[0] != '0');
 	const char* effectiveGplEnv = gplEnvOpt ? gplEnvOpt->c_str() : nullptr;
-	if (!effectiveGplEnv && !requestStatelessGpl)
+	if (!effectiveGplEnv && !requestStatelessGpl && !statelessOnlyDisabledByEnv)
 		effectiveGplEnv = "0";
 
 	VulkanDeviceConfig::QueriedFeatureSupport queried{};
@@ -641,12 +678,15 @@ void VulkanRenderer::GetDeviceFeatures()
 	queried.deviceApiVersion = m_featureControl.deviceApiVersion;
 	queried.driverId = m_featureControl.driverId;
 	queried.driverVersion = m_featureControl.driverVersion;
+	queried.vendorId = m_featureControl.vendorId;
+	queried.deviceId = m_featureControl.deviceId;
 	queried.runningUnderWine = m_featureControl.runningUnderWine;
 	queried.gplEnvValue = effectiveGplEnv;
 	queried.gplLtoEnvValue = gplLtoEnvOpt ? gplLtoEnvOpt->c_str() : nullptr;
 	queried.requestStatelessGpl = requestStatelessGpl;
 	queried.forceStatelessGplEnv = forceStatelessGplEnv;
 	queried.explicitDynamicRendering = explicitDynamicRendering;
+	queried.shaderFloat16Feature = canQueryFloat16Int8 && (float16Int8Feature.shaderFloat16 == VK_TRUE);
 	queried.pipelineCreationCacheControlFeature = canQueryPcc && (pcc.pipelineCreationCacheControl == VK_TRUE);
 	queried.customBorderColorsFeature = extAvail.custom_border_color && (bcf.customBorderColors == VK_TRUE);
 	queried.customBorderColorWithoutFormatFeature = extAvail.custom_border_color && (bcf.customBorderColorWithoutFormat == VK_TRUE);
@@ -697,7 +737,7 @@ void VulkanRenderer::GetDeviceFeatures()
 	m_featureControl.deviceExtensions.extended_dynamic_state2 = resolved.extended_dynamic_state2;
 	m_featureControl.graphicsPipelineLibrary.fastLinking = resolved.gplCap.fastLinking;
 	m_featureControl.graphicsPipelineLibrary.independentInterpolationDecoration = resolved.gplCap.independentInterpolationDecoration;
-	m_featureControl.graphicsPipelineLibrary.ltoEnabled = resolved.gplCap.ltoEnabled;
+	m_featureControl.graphicsPipelineLibrary.ltoEnabled = resolved.UseLto();
 	m_featureControl.shaderFloatControls.shaderRoundingModeRTEFloat32 = resolved.shader_rounding_mode_rte_float32;
 
 	if (resolved.present_wait)
@@ -747,7 +787,7 @@ void VulkanRenderer::GetDeviceFeatures()
 		cemuLog_log(LogType::Force, "VK_EXT_attachment_feedback_loop_layout(_dynamic_state) not supported");
 
 	cemuLog_log(LogType::Force,
-		"Vulkan: VK_EXT_graphics_pipeline_library: {} (stateless={}, legacy={}, dynRend={}, eds1={}, eds2={}, ext={}, feature={}, fastLinking={}, independentInterp={}, varyings={}/{}, lto={}, driverId={}, driverVersion={}.{}.{} (0x{:08x}), wine={}, driverAllowed={}, CEMU_VK_GPL={}, CEMU_VK_GPL_LTO={})",
+		"Vulkan: VK_EXT_graphics_pipeline_library: {} (stateless={}, legacy={}, dynRend={}, eds1={}, eds2={}, ext={}, feature={}, fastLinking={}, independentInterp={}, varyings={}/{}, lto={}, shaderFloat16={}, preTuringNv={}, driverId={}, driverVersion={}.{}.{} (0x{:08x}), wine={}, driverAllowed={}, CEMU_VK_GPL={}, CEMU_VK_GPL_LTO={})",
 		resolved.graphics_pipeline_library ? "enabled" : "disabled",
 		resolved.stateless_gpl ? 1 : 0,
 		resolved.legacy_gpl ? 1 : 0,
@@ -760,7 +800,9 @@ void VulkanRenderer::GetDeviceFeatures()
 		resolved.gplCap.independentInterpolationDecoration ? 1 : 0,
 		queried.maxVertexOutputComponents,
 		queried.maxFragmentInputComponents,
-		resolved.gplCap.ltoEnabled ? 1 : 0,
+		resolved.UseLto() ? 1 : 0,
+		queried.shaderFloat16Feature ? 1 : 0,
+		resolved.pre_turing_nvidia ? 1 : 0,
 		static_cast<uint32_t>(m_featureControl.driverId),
 		VK_API_VERSION_MAJOR(m_featureControl.driverVersion),
 		VK_API_VERSION_MINOR(m_featureControl.driverVersion),
@@ -2747,6 +2789,7 @@ bool VulkanRenderer::CheckDeviceExtensionSupport(const VkPhysicalDevice device, 
 	info.deviceExtensions.external_memory_host = isExtensionAvailable(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 	info.deviceExtensions.synchronization2 = false; // unused by Cemu renderer
 	info.deviceExtensions.shader_float_controls = isExtensionAvailable(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
+	info.deviceExtensions.shader_float16_int8 = isExtensionAvailable(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
 	info.deviceExtensions.dynamic_rendering = isExtensionAvailable(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
 	info.deviceExtensions.extended_dynamic_state = isExtensionAvailable(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
 	info.deviceExtensions.extended_dynamic_state2 = isExtensionAvailable(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
@@ -4518,6 +4561,11 @@ void VulkanRenderer::ImguiEnd()
 	m_state.prevPolygonFrontOffsetU32 = 0xFFFFFFFF;
 	m_state.prevPolygonFrontScaleU32 = 0xFFFFFFFF;
 	m_state.prevPolygonFrontClampU32 = 0xFFFFFFFF;
+	// ImGui_ImplVulkan_SetupRenderState binds ImGui's vertex buffer (slot 0) and index buffer.
+	m_state.currentVertexBinding[0].offset = 0xFFFFFFFF;
+	m_state.activeIndexType = Renderer::INDEX_TYPE::NONE;
+	m_state.activeIndexBufferIndex = std::numeric_limits<uint32>::max();
+	m_state.activeIndexBufferOffset = std::numeric_limits<uint32>::max();
 	vkCmdEndRenderPass(m_state.currentCommandBuffer);
 
 	// restore viewport and scissor box
@@ -6243,8 +6291,9 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 
 	vkCmdEndRenderPass(m_state.currentCommandBuffer);
 
-	// restore viewport
+	// restore viewport and scissor box
 	vkCmdSetViewport(m_state.currentCommandBuffer, 0, 1, &m_state.currentViewport);
+	vkCmdSetScissor(m_state.currentCommandBuffer, 0, 1, &m_state.currentScissorRect);
 
 	// mark current target image as well defined
 	SetHasDefinedRenderTargetImage(mainWindow, true);

@@ -131,4 +131,38 @@ if(ENABLE_VULKAN)
 	else()
 		message(WARNING "Vulkan loader library not found; skipping CemuShaderDrvBench")
 	endif()
+
+	add_executable(CemuVulkanGplSpirvFixesTest
+		${CMAKE_SOURCE_DIR}/tests/vulkan_gpl_spirv_fixes_test.cpp
+	)
+	target_include_directories(CemuVulkanGplSpirvFixesTest PRIVATE
+		${CMAKE_SOURCE_DIR}/src
+		${CMAKE_SOURCE_DIR}/dependencies/Vulkan-Headers/include
+	)
+	if(MSVC)
+		set_property(TARGET CemuVulkanGplSpirvFixesTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+		target_compile_definitions(CemuVulkanGplSpirvFixesTest PRIVATE WIN32_LEAN_AND_MEAN CURL_STATICLIB _CRT_SECURE_NO_WARNINGS)
+	endif()
+	target_link_libraries(CemuVulkanGplSpirvFixesTest PRIVATE
+		CemuCafe
+		CemuGui
+		CemuAudio
+		CemuInput
+		CemuConfig
+		CemuComponents
+		CemuCommon
+		CemuUtil
+		${_shader_harness_glslang_target}
+		glslang::glslang-default-resource-limits
+	)
+	if(ENABLE_SDL)
+		target_link_libraries(CemuVulkanGplSpirvFixesTest PRIVATE SDL3::SDL3)
+	endif()
+	if(WIN32)
+		target_link_libraries(CemuVulkanGplSpirvFixesTest PRIVATE dbghelp)
+	endif()
+	if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND _shader_harness_clang_rt_res EQUAL 0 AND EXISTS "${_shader_harness_clang_rt_lib}")
+		target_link_libraries(CemuVulkanGplSpirvFixesTest PRIVATE "${_shader_harness_clang_rt_lib}")
+	endif()
+	add_test(NAME CemuVulkanGplSpirvFixes COMMAND CemuVulkanGplSpirvFixesTest)
 endif()
