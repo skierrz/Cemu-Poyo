@@ -4876,6 +4876,7 @@ namespace Smash4Online::Detail
 				g_pendingCssSfx.store(3u, std::memory_order_release);
 				return PoyoBridge::GuestHookAction::Return;
 			}
+			const uint8_t prevMaxPlayers = rm.maxPlayers;
 			RoomCycleTeamsMode();
 			g_pendingCssSfx.store(1u, std::memory_order_release);
 			const auto rmAfter = GetEffectiveRoomSnapshot();
@@ -4888,12 +4889,27 @@ namespace Smash4Online::Detail
 			}
 			const auto activeTeams = (rmAfter.inRoom && !hasOpt) ? rmAfter.teamsMode : (hasOpt ? opt : rmAfter.teamsMode);
 			const bool wantTeams = (activeTeams != BrawlOnlineCore::RoomTeamsMode::Ffa);
+			const bool capChanged = (rmAfter.inRoom && rmAfter.maxPlayers != prevMaxPlayers);
 			SyncNativeTeamMode(ctx, wantTeams);
 			uint32_t cssNow = 0u;
 			{
 				std::lock_guard lk(g_mtx);
 				g_cssLastTeamModeApplied = wantTeams ? 1 : 0;
 				cssNow = g_cssSceneThis;
+				if (capChanged)
+				{
+					g_panelTexts.fill({});
+					g_cssLastPanelHidePromptMask = 0xFFu;
+					g_cssLastPanelClosedMask = 0xFFu;
+					g_cssMsbtRefreshPending = true;
+				}
+			}
+			if (capChanged)
+			{
+				const uint8_t cap = std::clamp<uint8_t>(rmAfter.maxPlayers, 2u, 8u);
+				SetRoomRulesToast(
+					std::string(wantTeams ? "Teams ON (" : "FFA (") + std::to_string(cap) + "P)",
+					2);
 			}
 			RefreshBtn02EmblemNative(ctx, cssNow);
 			UpdateOnlineCssMsbtOverrides();

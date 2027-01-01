@@ -509,6 +509,7 @@ namespace ForGloryOnline::CoreBackend
 		uint64_t g_lastRoomRosterCatchupReqMs = 0u;
 		uint8_t g_hostDesiredRoomMaxPlayers = 0u;
 		uint8_t g_hostDesiredRoomMaxRetries = 0u;
+		uint8_t g_hostPreTeamsRoomMaxPlayers = 0u;
 		struct RoomRotationClientState
 		{
 			bool capProbeSent = false;
@@ -576,6 +577,7 @@ namespace ForGloryOnline::CoreBackend
 			outHostCapPending = false;
 			if (!g_room.isHost)
 			{
+				g_hostPreTeamsRoomMaxPlayers = 0u;
 				g_room.maxPlayers = authoritativeMaxP;
 				return;
 			}
@@ -645,6 +647,7 @@ namespace ForGloryOnline::CoreBackend
 			g_lastRoomRosterCatchupReqMs = 0u;
 			g_hostDesiredRoomMaxPlayers = 0u;
 			g_hostDesiredRoomMaxRetries = 0u;
+			g_hostPreTeamsRoomMaxPlayers = 0u;
 			g_roomRotation.capProbeSent = false;
 			g_lastNotEnoughPlayersLogMs = 0u;
 			g_roomLobbySync.Reset();
@@ -1283,6 +1286,8 @@ namespace ForGloryOnline::CoreBackend
 			if (g_room.localSlot >= 0)
 				g_room.isHost = (g_room.localSlot == g_room.hostSlot);
 			const bool newlyPromotedToHost = (!wasRoomHost && g_room.isHost && g_room.localSlot == 0);
+			if (!g_room.isHost || (!wasRoomHost && g_room.isHost))
+				g_hostPreTeamsRoomMaxPlayers = 0u;
 			if (roster.hasRotationExt)
 			{
 				g_roomRotation.serverConfirmedCapable = true;
@@ -5852,6 +5857,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_room.maxPlayers = desiredCap;
 		Detail::g_hostDesiredRoomMaxPlayers = desiredCap;
 		Detail::g_hostDesiredRoomMaxRetries = 0u;
+		Detail::g_hostPreTeamsRoomMaxPlayers = 0u;
 		Detail::g_lastRoomRosterCatchupReqMs = Detail::MonotonicNowMs();
 		Detail::SendRoomMemberStateLocked(/*wantsRoster=*/true, /*force=*/true);
 		if (Detail::g_initialized)
@@ -5864,13 +5870,14 @@ namespace ForGloryOnline::CoreBackend
 		std::lock_guard lk(Detail::g_mtx);
 		if (!Detail::g_room.inRoom || !Detail::g_room.isHost)
 			return false;
+		const bool wasTeams = Detail::g_room.teams;
 		Detail::g_room.teamsMode = mode;
 		Detail::g_room.teams = (mode != BrawlOnlineCore::RoomTeamsMode::Ffa);
 		Detail::g_room.teamColors = (mode == BrawlOnlineCore::RoomTeamsMode::Teams || mode == BrawlOnlineCore::RoomTeamsMode::RandomTeams);
 		Detail::g_room.randomTeams = (mode == BrawlOnlineCore::RoomTeamsMode::RandomTeams || mode == BrawlOnlineCore::RoomTeamsMode::RainbowRandom);
-		if (Detail::g_room.teams)
+		const uint8_t maxAllowed = static_cast<uint8_t>(wiiunet::kMaxPlayers);
+		if (!wasTeams && Detail::g_room.teams)
 		{
-			const uint8_t maxAllowed = static_cast<uint8_t>(wiiunet::kMaxPlayers);
 			uint8_t desiredCap = Detail::g_room.maxPlayers;
 			if (desiredCap < 4u)
 				desiredCap = std::min<uint8_t>(4u, maxAllowed);
@@ -5878,11 +5885,74 @@ namespace ForGloryOnline::CoreBackend
 				desiredCap = std::min<uint8_t>(static_cast<uint8_t>(desiredCap + 1u), maxAllowed);
 			if (Detail::g_room.maxPlayers != desiredCap)
 			{
+				Detail::g_hostPreTeamsRoomMaxPlayers = std::clamp<uint8_t>(Detail::g_room.maxPlayers, 2u, maxAllowed);
+				const size_t needSlots = std::max<size_t>(4u, static_cast<size_t>(desiredCap));
+				if (Detail::g_room.slots.size() < needSlots)
+				{
+					const size_t oldSz = Detail::g_room.slots.size();
+					Detail::g_room.slots.resize(needSlots);
+					for (size_t i = oldSz; i < needSlots; ++i)
+						Detail::g_room.slots[i].team = static_cast<uint8_t>(i & 1u);
+				}
 				Detail::SyncHostContiguousOpenSlotsLocked(desiredCap);
 				Detail::g_room.maxPlayers = desiredCap;
 			}
+			else
+			{
+				Detail::g_hostPreTeamsRoomMaxPlayers = 0u;
+			}
 			Detail::g_hostDesiredRoomMaxPlayers = desiredCap;
 			Detail::g_hostDesiredRoomMaxRetries = 0u;
+		}
+		else if (Detail::g_room.teams)
+		{
+			uint8_t desiredCap = Detail::g_room.maxPlayers;
+			if (desiredCap < 4u)
+				desiredCap = std::min<uint8_t>(4u, maxAllowed);
+			else if ((desiredCap % 2u) != 0u)
+				desiredCap = std::min<uint8_t>(static_cast<uint8_t>(desiredCap + 1u), maxAllowed);
+			if (Detail::g_room.maxPlayers != desiredCap)
+			{
+				const size_t needSlots = std::max<size_t>(4u, static_cast<size_t>(desiredCap));
+				if (Detail::g_room.slots.size() < needSlots)
+				{
+					const size_t oldSz = Detail::g_room.slots.size();
+					Detail::g_room.slots.resize(needSlots);
+					for (size_t i = oldSz; i < needSlots; ++i)
+						Detail::g_room.slots[i].team = static_cast<uint8_t>(i & 1u);
+				}
+				Detail::SyncHostContiguousOpenSlotsLocked(desiredCap);
+				Detail::g_room.maxPlayers = desiredCap;
+				Detail::g_hostDesiredRoomMaxPlayers = desiredCap;
+				Detail::g_hostDesiredRoomMaxRetries = 0u;
+			}
+		}
+		else if (wasTeams && !Detail::g_room.teams)
+		{
+			if (Detail::g_hostPreTeamsRoomMaxPlayers >= 2u)
+			{
+				uint8_t minOccupiedCap = 2u;
+				uint8_t occupiedCnt = 0u;
+				for (size_t i = 0u; i < Detail::g_room.slots.size(); ++i)
+				{
+					if (Detail::g_room.slots[i].occupied)
+					{
+						++occupiedCnt;
+						if (static_cast<uint8_t>(i + 1u) > minOccupiedCap)
+							minOccupiedCap = static_cast<uint8_t>(i + 1u);
+					}
+				}
+				if (occupiedCnt > minOccupiedCap)
+					minOccupiedCap = occupiedCnt;
+				const uint8_t restoreCap = std::clamp<uint8_t>(
+					std::max<uint8_t>(Detail::g_hostPreTeamsRoomMaxPlayers, minOccupiedCap),
+					2u, maxAllowed);
+				Detail::g_hostPreTeamsRoomMaxPlayers = 0u;
+				Detail::SyncHostContiguousOpenSlotsLocked(restoreCap);
+				Detail::g_room.maxPlayers = restoreCap;
+				Detail::g_hostDesiredRoomMaxPlayers = restoreCap;
+				Detail::g_hostDesiredRoomMaxRetries = 0u;
+			}
 		}
 		Detail::g_lastRoomRosterCatchupReqMs = Detail::MonotonicNowMs();
 		Detail::SendRoomMemberStateLocked(/*wantsRoster=*/true, /*force=*/true);

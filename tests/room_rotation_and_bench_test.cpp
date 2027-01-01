@@ -709,6 +709,192 @@ namespace
 		CHECK(res3pP2.inCharPickMatch && res3pP2.locked && res3pP2.fighterId == 17u && res3pP2.costumeId == 3u);
 		CHECK(res3pP3.inCharPickMatch && !res3pP3.locked && res3pP3.fighterId == 0xFFu && res3pP3.matchSlot == 2);
 	}
+
+	void TestRoomTeamsCapacityRestoreAndRapidToggle()
+	{
+		using namespace ForGloryOnline::CoreBackend::Detail;
+		wiiunet::udp::ensure_wsa();
+
+		const auto tmpDir = std::filesystem::temp_directory_path() / "4glory_room_673_teams_cap_test";
+		std::error_code ec;
+		std::filesystem::remove_all(tmpDir, ec);
+		std::filesystem::create_directories(tmpDir, ec);
+
+		wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		CHECK(mockMm != wiiunet::udp::kBadSock);
+		wiiunet::udp::set_nonblocking(mockMm);
+		sockaddr_in bindAddr{};
+		bindAddr.sin_family = AF_INET;
+		bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		bindAddr.sin_port = 0;
+		CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
+		sockaddr_in bound{};
+		wiiunet::udp::SockLen blen = sizeof(bound);
+		CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&bound), &blen) == 0);
+		const uint16_t mmPort = ntohs(bound.sin_port);
+		CHECK(mmPort != 0u);
+
+		struct CapturedMemberState
+		{
+			uint8_t teamId = 0xFFu;
+			uint8_t requestedCap = 0u;
+		};
+		std::vector<CapturedMemberState> capturedStates;
+
+		auto drainMockMm = [&](int polls, int sleepMs) {
+			std::array<uint8_t, 2048> buf{};
+			for (int i = 0; i < polls; ++i)
+			{
+				for (;;)
+				{
+					sockaddr_in from{};
+					wiiunet::udp::SockLen flen = sizeof(from);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()),
+						static_cast<int>(buf.size()), 0, reinterpret_cast<sockaddr*>(&from), &flen);
+					if (n <= 0)
+						break;
+					RoomMemberStatePacket rms{};
+					if (DecodeRoomMemberState(buf.data(), static_cast<size_t>(n), rms))
+					{
+						CapturedMemberState st{};
+						st.teamId = rms.teamId;
+						st.requestedCap = smash4_online::resolve_room_member_requested_cap(
+							rms.flags, rms.hasExt ? &rms.ext : nullptr);
+						capturedStates.push_back(st);
+					}
+				}
+				if (sleepMs > 0)
+					std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
+			}
+		};
+
+		_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+		std::array<uint8_t, 32> testManifest{};
+		testManifest.fill(0x67u);
+		ForGloryOnline::CoreBackend::SetActive(true);
+		ForGloryOnline::CoreBackend::SetActiveManifestSha256(testManifest);
+		ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", mmPort, "", {});
+		{
+			std::lock_guard lk(g_mtx);
+			g_userIdentity.connect_code = "HOST#673";
+			g_userIdentity.display_name = "Host673";
+			g_room = BrawlOnlineCore::RoomSnapshot{};
+			g_room.inRoom = true;
+			g_room.isHost = true;
+			g_room.code = "T673CL";
+			g_room.localSlot = 0;
+			g_room.hostSlot = 0;
+			g_room.maxPlayers = 2u;
+			g_room.teams = false;
+			g_room.teamsMode = BrawlOnlineCore::RoomTeamsMode::Ffa;
+			g_room.slots.resize(4u);
+			g_room.slots[0].open = true;
+			g_room.slots[0].occupied = true;
+			g_room.slots[0].host = true;
+			g_room.slots[1].open = true;
+			g_room.slots[1].occupied = true;
+			g_room.slots[2].open = false;
+			g_room.slots[3].open = false;
+			g_hostDesiredRoomMaxPlayers = 0u;
+			g_hostDesiredRoomMaxRetries = 0u;
+		}
+
+		// 1. Rapid double-click: 2P FFA -> Teams ON -> Teams OFF BEFORE any RoomReply acks.
+		//    Teams ON expands to 4P; immediate Teams OFF MUST restore 2P and overwrite in-flight desired=4 with 2.
+		capturedStates.clear();
+		CHECK(ForGloryOnline::CoreBackend::RoomSetTeamsMode(BrawlOnlineCore::RoomTeamsMode::Teams));
+		{
+			std::lock_guard lk(g_mtx);
+			CHECK(g_room.teams);
+			CHECK(g_room.maxPlayers == 4u);
+			CHECK(g_hostDesiredRoomMaxPlayers == 4u);
+			CHECK(g_room.slots[2].open && g_room.slots[3].open);
+		}
+		CHECK(ForGloryOnline::CoreBackend::RoomSetTeamsMode(BrawlOnlineCore::RoomTeamsMode::Ffa));
+		{
+			std::lock_guard lk(g_mtx);
+			CHECK(!g_room.teams);
+			CHECK(g_room.maxPlayers == 2u);
+			CHECK(g_hostDesiredRoomMaxPlayers == 2u);
+			CHECK(g_room.slots[0].open && g_room.slots[1].open);
+			CHECK(!g_room.slots[2].open && !g_room.slots[3].open);
+		}
+		drainMockMm(10, 2);
+		CHECK(capturedStates.size() >= 2u);
+		const auto& lastRapid = capturedStates.back();
+		CHECK(lastRapid.teamId == smash4_online::kMatchNoTeam);
+		CHECK(lastRapid.requestedCap == 2u);
+
+		// 2. 2P FFA -> Teams ON (4P) -> 3rd player occupies slot 2 -> Teams OFF -> clamps restore to 3P.
+		CHECK(ForGloryOnline::CoreBackend::RoomSetTeamsMode(BrawlOnlineCore::RoomTeamsMode::Teams));
+		{
+			std::lock_guard lk(g_mtx);
+			CHECK(g_room.maxPlayers == 4u);
+			g_room.slots[2].occupied = true;
+			g_room.slots[2].open = true;
+		}
+		CHECK(ForGloryOnline::CoreBackend::RoomSetTeamsMode(BrawlOnlineCore::RoomTeamsMode::Ffa));
+		{
+			std::lock_guard lk(g_mtx);
+			CHECK(!g_room.teams);
+			CHECK(g_room.maxPlayers == 3u);
+			CHECK(g_hostDesiredRoomMaxPlayers == 3u);
+			CHECK(g_room.slots[2].open && !g_room.slots[3].open);
+		}
+
+		// 3. 2P FFA -> Teams ON (4P) -> host manually edits slot via RoomSetSlot (opens slot 5 -> 6P)
+		//    -> clears saved pre-Teams cap -> Teams OFF MUST keep 6P (not revert to 2P).
+		{
+			std::lock_guard lk(g_mtx);
+			g_room.slots[2].occupied = false;
+			g_room.slots[2].open = false;
+			g_room.maxPlayers = 2u;
+			g_hostDesiredRoomMaxPlayers = 0u;
+		}
+		CHECK(ForGloryOnline::CoreBackend::RoomSetTeamsMode(BrawlOnlineCore::RoomTeamsMode::Teams));
+		CHECK(ForGloryOnline::CoreBackend::GetRoomSnapshot().maxPlayers == 4u);
+		CHECK(ForGloryOnline::CoreBackend::RoomSetSlot(5, true));
+		CHECK(ForGloryOnline::CoreBackend::GetRoomSnapshot().maxPlayers == 6u);
+		CHECK(ForGloryOnline::CoreBackend::RoomSetTeamsMode(BrawlOnlineCore::RoomTeamsMode::Ffa));
+		{
+			std::lock_guard lk(g_mtx);
+			CHECK(!g_room.teams);
+			CHECK(g_room.maxPlayers == 6u);
+		}
+
+		// 4. 5P FFA -> Teams ON expands to 6P (resizing slots to 6) -> Teams OFF restores 5P.
+		{
+			std::lock_guard lk(g_mtx);
+			g_room.slots.resize(5u);
+			for (size_t i = 0u; i < 5u; ++i)
+			{
+				g_room.slots[i].open = true;
+				g_room.slots[i].occupied = (i < 2u);
+			}
+			g_room.maxPlayers = 5u;
+			g_hostDesiredRoomMaxPlayers = 0u;
+		}
+		CHECK(ForGloryOnline::CoreBackend::RoomSetTeamsMode(BrawlOnlineCore::RoomTeamsMode::Teams));
+		{
+			std::lock_guard lk(g_mtx);
+			CHECK(g_room.teams);
+			CHECK(g_room.maxPlayers == 6u);
+			CHECK(g_room.slots.size() >= 6u && g_room.slots[5].open);
+		}
+		CHECK(ForGloryOnline::CoreBackend::RoomSetTeamsMode(BrawlOnlineCore::RoomTeamsMode::Ffa));
+		{
+			std::lock_guard lk(g_mtx);
+			CHECK(!g_room.teams);
+			CHECK(g_room.maxPlayers == 5u);
+			CHECK(g_hostDesiredRoomMaxPlayers == 5u);
+			CHECK(g_room.slots[4].open && !g_room.slots[5].open);
+		}
+
+		ForGloryOnline::CoreBackend::RoomLeave();
+		ForGloryOnline::CoreBackend::Shutdown();
+		wiiunet::udp::close_sock(mockMm);
+		std::filesystem::remove_all(tmpDir, ec);
+	}
 } // namespace
 
 int main()
@@ -720,6 +906,7 @@ int main()
 	TestCoreBackendLoopbackBenchedHostRetryAndLegacyDowngrade();
 	TestRoomRosterLocalSlotCompactionAndOptimisticSitOutReconcile();
 	TestRoomCssCursorGuardAndPerSlotCharPickIsolation();
+	TestRoomTeamsCapacityRestoreAndRapidToggle();
 	std::printf("CemuRoomRotationAndBenchTest: ALL PASSED\n");
 	return 0;
 }

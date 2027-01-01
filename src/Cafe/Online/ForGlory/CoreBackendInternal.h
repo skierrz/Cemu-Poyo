@@ -963,6 +963,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern uint64_t g_lastRoomRosterCatchupReqMs;
 	extern uint8_t g_hostDesiredRoomMaxPlayers;
 	extern uint8_t g_hostDesiredRoomMaxRetries;
+	extern uint8_t g_hostPreTeamsRoomMaxPlayers;
 	extern uint64_t g_lastNotEnoughPlayersLogMs;
 	extern uint64_t g_ipcPollCounter;
 	extern uint64_t g_lastIpcPollMs;
