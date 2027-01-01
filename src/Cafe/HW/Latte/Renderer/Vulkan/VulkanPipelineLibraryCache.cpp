@@ -532,14 +532,16 @@ VulkanPipelineLibraryCache::AcquisitionResult VulkanPipelineLibraryCache::GetOrC
 
 	VkPipelineCreationFeedbackCreateInfoEXT feedbackCreateInfo{};
 	VkPipelineCreationFeedbackEXT creationFeedback{};
+	std::array<VkPipelineCreationFeedbackEXT, 2> stageFeedbacks{};
+	const uint32_t feedbackStageCount = std::min<uint32_t>(stageCount, static_cast<uint32_t>(stageFeedbacks.size()));
 	const bool feedbackAttached = !appliedFailOnCompile &&
 		vkRenderer->m_featureControl.deviceExtensions.pipeline_feedback;
 	if (feedbackAttached)
 	{
 		feedbackCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO_EXT;
 		feedbackCreateInfo.pPipelineCreationFeedback = &creationFeedback;
-		feedbackCreateInfo.pipelineStageCreationFeedbackCount = 0;
-		feedbackCreateInfo.pPipelineStageCreationFeedbacks = nullptr;
+		feedbackCreateInfo.pipelineStageCreationFeedbackCount = feedbackStageCount;
+		feedbackCreateInfo.pPipelineStageCreationFeedbacks = feedbackStageCount > 0 ? stageFeedbacks.data() : nullptr;
 		feedbackCreateInfo.pNext = nextPtr;
 		nextPtr = &feedbackCreateInfo;
 	}
@@ -651,14 +653,15 @@ VulkanPipelineLibraryCache::AcquisitionResult VulkanPipelineLibraryCache::GetOrC
 
 	VkPipelineCreationFeedbackCreateInfoEXT feedbackCreateInfo{};
 	VkPipelineCreationFeedbackEXT creationFeedback{};
+	VkPipelineCreationFeedbackEXT stageFeedback{};
 	const bool feedbackAttached = !appliedFailOnCompile &&
 		vkRenderer->m_featureControl.deviceExtensions.pipeline_feedback;
 	if (feedbackAttached)
 	{
 		feedbackCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO_EXT;
 		feedbackCreateInfo.pPipelineCreationFeedback = &creationFeedback;
-		feedbackCreateInfo.pipelineStageCreationFeedbackCount = 0;
-		feedbackCreateInfo.pPipelineStageCreationFeedbacks = nullptr;
+		feedbackCreateInfo.pipelineStageCreationFeedbackCount = 1;
+		feedbackCreateInfo.pPipelineStageCreationFeedbacks = &stageFeedback;
 		feedbackCreateInfo.pNext = nextPtr;
 		nextPtr = &feedbackCreateInfo;
 	}

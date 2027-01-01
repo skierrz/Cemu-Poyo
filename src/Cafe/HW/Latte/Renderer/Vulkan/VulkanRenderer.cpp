@@ -803,7 +803,7 @@ void VulkanRenderer::GetDeviceFeatures()
 		cemuLog_log(LogType::Force, "VK_EXT_attachment_feedback_loop_layout(_dynamic_state) not supported");
 
 	cemuLog_log(LogType::Force,
-		"Vulkan: VK_EXT_graphics_pipeline_library: {} (stateless={}, legacy={}, dynRend={}, eds1={}, eds2={}, ext={}, feature={}, fastLinking={}, independentInterp={}, varyings={}/{}, lto={}, shaderFloat16={}, preTuringNv={}, driverId={}, driverVersion={} (0x{:08x}), wine={}, driverAllowed={}, CEMU_VK_GPL={}, CEMU_VK_GPL_LTO={})",
+		"Vulkan: VK_EXT_graphics_pipeline_library: {} (stateless={}, legacy={}, dynRend={}, eds1={}, eds2={}, ext={}, feature={}, fastLinking={}, independentInterp={}, varyings={}/{}, lto={}, shaderFloat16={}, preTuringNv={}, nvR580={}, driverId={}, driverVersion={} (0x{:08x}), wine={}, driverAllowed={}, CEMU_VK_GPL={}, CEMU_VK_GPL_LTO={})",
 		resolved.graphics_pipeline_library ? "enabled" : "disabled",
 		resolved.stateless_gpl ? 1 : 0,
 		resolved.legacy_gpl ? 1 : 0,
@@ -819,6 +819,7 @@ void VulkanRenderer::GetDeviceFeatures()
 		resolved.UseLto() ? 1 : 0,
 		queried.shaderFloat16Feature ? 1 : 0,
 		resolved.pre_turing_nvidia ? 1 : 0,
+		resolved.nvidia_r580_driver ? 1 : 0,
 		static_cast<uint32_t>(m_featureControl.driverId),
 		m_featureControl.formattedDriverVersion,
 		m_featureControl.driverVersion,
@@ -1483,7 +1484,10 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		}
 	}
 	cemuLog_log(LogType::Force, "Vulkan: VK_KHR_dynamic_rendering: {}", m_featureControl.deviceExtensions.dynamic_rendering ? "enabled" : "disabled");
-	cemuLog_log(LogType::Force, "Vulkan: VK_EXT_graphics_pipeline_library: {}", m_featureControl.deviceExtensions.graphics_pipeline_library ? "enabled" : "disabled");
+	cemuLog_log(LogType::Force, "Vulkan: VK_EXT_graphics_pipeline_library: {}",
+		VulkanDeviceConfig::FormatGplPostInitStatus(
+			m_featureControl.deviceExtensions.graphics_pipeline_library,
+			m_featureControl.deviceExtensions.legacy_graphics_pipeline_library));
 
 	void* bufferPtr;
 	// init ringbuffer for uniform vars
@@ -4956,7 +4960,17 @@ void VulkanRenderer::NotifyPipelineCacheDirty(bool fromWorkerCache)
 	}
 }
 
-void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
+std::string VulkanRenderer::GetDriverPipelineCacheModeTag() const
+{
+	const bool statelessGplEnabled = m_featureControl.deviceExtensions.graphics_pipeline_library;
+	const auto mode = VulkanDeviceConfig::ClassifyShaderPipelineMode(
+		statelessGplEnabled,
+		statelessGplEnabled && LatteShader_IsDirectSpirvConfigEnabled(),
+		m_featureControl.deviceExtensions.legacy_graphics_pipeline_library);
+	return VulkanDeviceConfig::DriverPipelineCacheModeTag(mode, IsGraphicsPipelineLibraryLtoEnabled());
+}
+
+void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size, std::string cacheModeTag)
 {
 	SetThreadName("vkDriverPlCache");
 	constexpr size_t kMaxVkPipelineCacheBytes = 1024ull * 1024ull * 1024ull;
@@ -4974,8 +4988,9 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 		}
 	}
 
-	const auto filename = dir / fmt::format(L"{:016x}.bin", CafeSystem::GetForegroundTitleId());
-	const auto tmpFilename = dir / fmt::format(L"{:016x}.bin.tmp", CafeSystem::GetForegroundTitleId());
+	const uint64 titleId = CafeSystem::GetForegroundTitleId();
+	const auto filename = dir / VulkanPipelineCachePolicy::BuildDriverPipelineCacheFilename(titleId, cacheModeTag);
+	const auto tmpFilename = dir / VulkanPipelineCachePolicy::BuildDriverPipelineCacheTempFilename(titleId, cacheModeTag);
 
 	auto steadyNowMs = []() noexcept -> uint64_t {
 		return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -5255,12 +5270,34 @@ void VulkanRenderer::CreatePipelineCache()
 	constexpr size_t kMaxVkPipelineCacheBytes = 1024ull * 1024ull * 1024ull;
 	std::vector<uint8_t> cacheData;
 	const auto dir = ActiveSettings::GetCachePath("shaderCache/driver/vk");
+	const uint64 titleId = CafeSystem::GetForegroundTitleId();
+	const std::string modeTag = GetDriverPipelineCacheModeTag();
+	const auto filename = dir / VulkanPipelineCachePolicy::BuildDriverPipelineCacheFilename(titleId, modeTag);
+	const auto tmpFilename = dir / VulkanPipelineCachePolicy::BuildDriverPipelineCacheTempFilename(titleId, modeTag);
 	if (fs::exists(dir))
 	{
-		const auto filename = dir / fmt::format("{:016x}.bin", CafeSystem::GetForegroundTitleId());
-		const auto tmpFilename = dir / fmt::format("{:016x}.bin.tmp", CafeSystem::GetForegroundTitleId());
+		// Purge obsolete unpartitioned {titleId:016x}.bin driver caches written before
+		// per-mode isolation so switching shader modes never feeds incompatible driver
+		// binaries (e.g. stateless_gpl_spirv dynRend/EDS blobs into legacy_gpl) to the ICD.
+		const auto legacyFilename = dir / VulkanPipelineCachePolicy::BuildLegacyUnpartitionedDriverPipelineCacheFilename(titleId);
+		const auto legacyTmpFilename = dir / VulkanPipelineCachePolicy::BuildLegacyUnpartitionedDriverPipelineCacheTempFilename(titleId);
+		std::error_code legacyEc;
+		if (!fs::is_symlink(legacyTmpFilename, legacyEc) && fs::is_regular_file(legacyTmpFilename, legacyEc))
+			fs::remove(legacyTmpFilename, legacyEc);
+		legacyEc.clear();
+		if (!fs::is_symlink(legacyFilename, legacyEc) && fs::is_regular_file(legacyFilename, legacyEc))
+		{
+			std::error_code legacySzEc;
+			const uint64 legacyBytes = fs::file_size(legacyFilename, legacySzEc);
+			std::error_code legacyRmEc;
+			fs::remove(legacyFilename, legacyRmEc);
+			cemuLog_log(LogType::Force,
+				"Vulkan pipeline cache: purged legacy unpartitioned \"{}\" ({} bytes) to prevent cross-mode cache poisoning (active mode={})",
+				_pathToUtf8(legacyFilename), legacySzEc ? 0ull : legacyBytes, modeTag);
+		}
+
 		std::error_code tmpEc;
-		if (fs::is_regular_file(tmpFilename, tmpEc))
+		if (!fs::is_symlink(tmpFilename, tmpEc) && fs::is_regular_file(tmpFilename, tmpEc))
 			fs::remove(tmpFilename, tmpEc);
 
 		std::error_code szEc;
@@ -5294,23 +5331,21 @@ void VulkanRenderer::CreatePipelineCache()
 			if (!cacheData.empty())
 			{
 				bool headerValid = false;
-				if (cacheData.size() >= sizeof(VkPipelineCacheHeaderVersionOne) && m_physicalDevice != VK_NULL_HANDLE)
+				if (m_physicalDevice != VK_NULL_HANDLE)
 				{
-					VkPipelineCacheHeaderVersionOne hdr{};
-					std::memcpy(&hdr, cacheData.data(), sizeof(hdr));
 					VkPhysicalDeviceProperties physProps{};
 					vkGetPhysicalDeviceProperties(m_physicalDevice, &physProps);
-					headerValid = (hdr.headerSize >= sizeof(VkPipelineCacheHeaderVersionOne)) &&
-					              (hdr.headerSize <= cacheData.size()) &&
-					              (hdr.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE) &&
-					              (hdr.vendorID == physProps.vendorID) &&
-					              (hdr.deviceID == physProps.deviceID) &&
-					              (std::memcmp(hdr.pipelineCacheUUID, physProps.pipelineCacheUUID, VK_UUID_SIZE) == 0);
+					headerValid = VulkanPipelineCachePolicy::ValidateDriverPipelineCacheHeader(
+						cacheData.data(),
+						cacheData.size(),
+						physProps.vendorID,
+						physProps.deviceID,
+						physProps.pipelineCacheUUID);
 				}
 				if (!headerValid)
 				{
-					cemuLog_log(LogType::Force, "Vulkan pipeline cache \"{}\" driver/GPU header mismatch; purging stale blob",
-						_pathToUtf8(filename));
+					cemuLog_log(LogType::Force, "Vulkan pipeline cache \"{}\" driver/GPU header mismatch (mode={}); purging stale blob",
+						_pathToUtf8(filename), modeTag);
 					cacheData.clear();
 					std::error_code rmEc;
 					fs::remove(filename, rmEc);
@@ -5318,6 +5353,8 @@ void VulkanRenderer::CreatePipelineCache()
 			}
 		}
 	}
+	cemuLog_log(LogType::Force, "Vulkan pipeline cache: mode={} file=\"{}\" initialBytes={}",
+		modeTag, VulkanPipelineCachePolicy::BuildDriverPipelineCacheFilename(titleId, modeTag), cacheData.size());
 
 	VkPipelineCacheCreateInfo createInfo{};
 	createInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
@@ -5349,7 +5386,7 @@ void VulkanRenderer::CreatePipelineCache()
 	size_t cache_size = 0;
 	vkGetPipelineCacheData(m_logicalDevice, m_pipeline_cache, &cache_size, nullptr);
 
-	m_pipeline_cache_save_thread = std::thread(&VulkanRenderer::PipelineCacheSaveThread, this, cache_size);
+	m_pipeline_cache_save_thread = std::thread(&VulkanRenderer::PipelineCacheSaveThread, this, cache_size, modeTag);
 }
 
 void VulkanRenderer::swapchain_createDescriptorSetLayout()
