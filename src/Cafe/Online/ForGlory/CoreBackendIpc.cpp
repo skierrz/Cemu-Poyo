@@ -1,5 +1,6 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
 #include "Cafe/Online/ForGlory/CoreBackendNatTraversal.h"
+#include "smash4_online/input_display.h"
 #include "smash4_online/platform_util.h"
 #include "smash4_online/plugins/sound_settings_plugin.h"
 
@@ -36,6 +37,7 @@ namespace ForGloryOnline::CoreBackend
 		std::string g_lastMusicOffIpcReqId;
 		std::string g_lastClipHotkeyIpcReqId;
 		smash4_online::ClipHotkeyConfig g_clipHotkeyConfig{};
+		std::string g_lastInputDisplayIpcReqId;
 		bool g_requestUpdateLatched = false;
 		std::string g_requestUpdateVersion;
 		bool g_seenLauncherIpcThisRun = false;
@@ -55,6 +57,7 @@ namespace ForGloryOnline::CoreBackend
 		OfflineDelayChangedFn g_offlineDelayChangedCb = nullptr;
 		MuteMusicChangedFn g_muteMusicChangedCb = nullptr;
 		ClipSavedToastFn g_clipSavedToastCb = nullptr;
+		InputDisplayChangedFn g_inputDisplayChangedCb = nullptr;
 
 		OfflineDelayRuntimeState CurrentOfflineDelayRuntimeLocked() noexcept
 		{
@@ -689,6 +692,38 @@ namespace ForGloryOnline::CoreBackend
 			g_clipHotkeyConfig.chord_mask = mask;
 		}
 
+		void PollInputDisplayIpcLocked(bool force)
+		{
+			(void)force;
+			if (g_onlineDir.empty())
+				return;
+			const std::filesystem::path ipcPath = g_onlineDir / "input-display.json";
+			std::string raw;
+			const IpcClaimStatus claim = ClaimAndReadIpcFileLocked(
+				ipcPath, "input-display.json", smash4_online::input_display::kMaxIpcJsonBytes, raw);
+			if (claim == IpcClaimStatus::NotFound || claim == IpcClaimStatus::RetryLater)
+				return;
+			if (claim != IpcClaimStatus::Ok)
+			{
+				EmitLog(std::string("[ForGlory:IPC] rejected input-display.json (") +
+					(claim == IpcClaimStatus::Empty ? "empty payload" : "payload exceeds 8192 B") + ")");
+				return;
+			}
+			smash4_online::input_display::InputDisplayIpcPayload parsed{};
+			if (!smash4_online::input_display::parse_ipc_json(raw, parsed))
+			{
+				EmitLog("[ForGlory:IPC] rejected input-display.json (malformed payload)");
+				return;
+			}
+			if (!parsed.id.empty() && parsed.id == g_lastInputDisplayIpcReqId)
+				return;
+			if (!parsed.id.empty())
+				g_lastInputDisplayIpcReqId = parsed.id;
+			const InputDisplayChangedFn cb = g_inputDisplayChangedCb;
+			if (cb)
+				cb(parsed.config);
+		}
+
 		void PollJoinRoomIpcLocked(bool force)
 		{
 			if (g_onlineDir.empty())
@@ -700,6 +735,7 @@ namespace ForGloryOnline::CoreBackend
 			PollInputDelayIpcLocked(force);
 			PollMusicOffIpcLocked(force);
 			PollClipHotkeyIpcLocked(force);
+			PollInputDisplayIpcLocked(force);
 			if (g_offlineOnlyLaunch || g_trainingModpackLaunch ||
 			    ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
 			{

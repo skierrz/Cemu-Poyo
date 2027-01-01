@@ -39,6 +39,7 @@
 #include "Cafe/Online/ForGlory/CoreBackendRoomWatch.h"
 #include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#include "Cafe/Online/ForGlory/ForGloryInputDisplayUi.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include <wiiunet/smash4/crossplay_digest.h>
@@ -1387,6 +1388,8 @@ namespace Smash4Online::Detail
 		    g_quickChatOpenCached.load(std::memory_order_acquire)
 #if defined(ENABLE_4GLORY_PLUGIN)
 		    || g_offlineCssMiiHasVisibleBadge.load(std::memory_order_acquire)
+		    || ForGloryOnline::InputDisplayUi::ShouldRender(
+		           Rollback::IsReplayPlaybackActive() || Smash4Spectate::IsEnabled())
 #endif
 		)
 		{
@@ -1394,7 +1397,7 @@ namespace Smash4Online::Detail
 		}
 
 		const State st = g_state.load(std::memory_order_acquire);
-		if (st == State::PlayInSwitching)
+		if (st == State::PlayInSwitching || st == State::ViewingResults)
 			return true;
 		const auto now = std::chrono::steady_clock::now();
 		std::lock_guard lk(g_mtx);
@@ -1405,6 +1408,7 @@ namespace Smash4Online::Detail
 		    g_codePrompt == CodePromptKind::DirectConnectCode ||
 		    g_codePrompt == CodePromptKind::JoinRoomCode ||
 		    g_codePrompt == CodePromptKind::RulesetCode ||
+		    g_codePrompt == CodePromptKind::RoomRulesModal ||
 		    g_codePrompt == CodePromptKind::RankedPingPopup)
 		{
 			return true;
@@ -1512,6 +1516,7 @@ namespace Smash4Online
 		case State::StageStriking:   return "stage_striking";
 		case State::LaunchingMatch:  return "launching_match";
 		case State::InMatchRollback: return "in_match_rollback";
+		case State::ViewingResults:  return "viewing_results";
 		case State::ReturningToCss:  return "returning_to_css";
 		case State::RoomWatching:    return "room_watching";
 		case State::PlayInSwitching: return "play_in_switching";
@@ -2076,6 +2081,32 @@ namespace Smash4Online
 	}
 
 
+	namespace Detail
+	{
+		void FinishPendingViewingResultsRoomReturn() noexcept
+		{
+			bool shouldNotify = false;
+			{
+				std::lock_guard lk(g_mtx);
+				if (g_viewingResultsPendingRoomReturn)
+				{
+					g_viewingResultsPendingRoomReturn = false;
+					shouldNotify = true;
+				}
+			}
+			if (shouldNotify && BrawlOnlineCore::IsAvailable() && g_coreInited)
+			{
+				BrawlOnlineCore::StageSetupEnd();
+				BrawlOnlineCore::NotifyMatchSessionEnded();
+				BrawlOnlineCore::ChatLeaveMatchGroup();
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (IsForGloryMode())
+					ForGloryOnline::Extensions::ClearRankedSssSet();
+#endif
+			}
+		}
+	} // namespace Detail
+
 	OverlayHudState GetOverlayHudState()
 	{
 		OverlayHudState out{};
@@ -2084,6 +2115,14 @@ namespace Smash4Online
 		out.active = true;
 		const MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
 		out.state = MatchLifecyclePhaseToState(curPhase);
+		if (curPhase == MatchLifecyclePhase::ViewingResults)
+		{
+			std::lock_guard lk(g_mtx);
+			out.viewingResultsActive = true;
+			out.viewingResultsCountdownSec =
+				ComputeViewingResultsCountdownSeconds(g_viewingResultsBo3, g_viewingResultsFrames);
+		}
+		out.roomRulesCasualBtnHovered = g_roomRulesCasualBtnHovered.load(std::memory_order_acquire);
 
 		const auto netHud = (out.state == State::InMatchRollback) ? Rollback::GetNetHudMetrics() : Rollback::NetHudMetrics{};
 		const auto now = std::chrono::steady_clock::now();
@@ -3206,7 +3245,72 @@ namespace Smash4Online
 				(out.roomSnapshot.slots[static_cast<size_t>(localPanelSlot)].sittingOut ||
 				 out.roomSnapshot.slots[static_cast<size_t>(localPanelSlot)].watching);
 			const bool subWidgetOpen = out.onOnlineCss && HasActiveLocalCssSubWidget();
-			if (ShouldShowCssMiiSpecialsPill(
+			bool useAllFighterLoadoutUi = false;
+			if (out.inRoomMode && out.onOnlineCss && out.cssSceneVisible && !out.inPracticeQueue &&
+			    !out.inMatchNet && !out.sssSceneLive && out.codePrompt == CodePromptKind::None &&
+			    out.bootJoinCurtainAlpha <= 0.05f && out.localCoinPlaced && !localSittingOut && !subWidgetOpen)
+			{
+				useAllFighterLoadoutUi =
+					smash4_online::CssFighterLoadoutOverride::is_editor_visible(
+						true, out.roomRules.customFighters, out.roomRules.casual, out.localFighterId) &&
+					(!IsMiiUiFighter(out.localFighterId) || out.roomRules.casual.equipment_mode != 0u);
+			}
+			if (useAllFighterLoadoutUi)
+			{
+				const bool readOnly = out.cssLocked || out.charPickMyLocked || out.pairedLocalReady || out.roomLocalReady;
+				smash4_online::CssFighterLoadoutOverride ovSnap{};
+				CssMiiSpecialsPickerState pickerSnap{};
+				bool hasOptTeamsSnap = false;
+				BrawlOnlineCore::RoomTeamsMode optTeamsSnap = BrawlOnlineCore::RoomTeamsMode::Ffa;
+				std::vector<smash4_online::FighterSavedLoadoutPreset> presetsSnap;
+				{
+					std::lock_guard lk(g_mtx);
+					ovSnap = g_cssFighterLoadoutOverride;
+					pickerSnap = g_cssMiiSpecialsPicker;
+					hasOptTeamsSnap = g_roomOptHasTeams;
+					optTeamsSnap = g_roomOptTeamsMode;
+					if (const auto* entry = smash4_online::find_fighter_loadouts_entry(g_fighterLoadoutsStore, out.localFighterId))
+						presetsSnap = entry->presets;
+				}
+				const BrawlOnlineCore::RoomTeamsMode activeTeamsSnap =
+					(out.roomSnapshot.inRoom && !hasOptTeamsSnap) ? out.roomSnapshot.teamsMode
+					: (hasOptTeamsSnap ? optTeamsSnap : out.roomSnapshot.teamsMode);
+				const bool hasTeamFlagTopLeft = CssHasTopLeftTeamFlag(
+					out.inRoomMode, activeTeamsSnap, out.inTwosPartyMode, sm);
+				const bool canSp = smash4_online::CssFighterLoadoutOverride::can_edit_specials(
+					true, out.roomRules.customFighters, out.localFighterId, false);
+				const bool hasEqTab = smash4_online::CssFighterLoadoutOverride::has_equipment_tab(
+					true, out.roomRules.casual);
+				const bool eqReadOnly =
+					(out.roomRules.casual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal));
+				out.cssMiiSpecialsVisible = true;
+				out.cssMiiSpecialsReadOnly = readOnly;
+				out.cssMiiSpecialsPickerOpen = !readOnly && pickerSnap.open;
+				out.cssMiiSpecialsBadgeHovered = !readOnly && !pickerSnap.open && pickerSnap.handHoveredBadge;
+				out.cssMiiSpecialsClass = IsMiiUiFighter(out.localFighterId)
+					? smash4_online::mii_class_from_ui_fighter_id(out.localFighterId)
+					: 0u;
+				out.cssMiiSpecialsPanelSlot = std::clamp(localPanelSlot, 0, 3);
+				out.cssMiiSpecialsHasTeamFlag = hasTeamFlagTopLeft;
+				out.cssMiiSpecials = (ovSnap.fighter_id == out.localFighterId)
+					? ovSnap.specials
+					: std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u };
+				out.cssMiiSpecialsFocusedSlot = static_cast<uint8_t>(ovSnap.focused_row & 3u);
+				out.cssLoadoutIsAllFighter = true;
+				out.cssLoadoutFighterId = out.localFighterId;
+				out.cssLoadoutSpecialsAllowed = canSp;
+				out.cssLoadoutEquipTabVisible = hasEqTab;
+				out.cssLoadoutEquipReadOnly = eqReadOnly;
+				out.cssLoadoutEquipStatCap = out.roomRules.casual.equip_stat_cap;
+				out.cssLoadoutActiveTab = static_cast<uint8_t>(ovSnap.active_tab);
+				out.cssLoadoutFocusedRow = ovSnap.focused_row;
+				out.cssLoadoutEquipment = out.roomRules.casual.resolve_slot_equipment(
+					true, (ovSnap.fighter_id == out.localFighterId) ? ovSnap.equipment : smash4_online::EquipmentLoadout{});
+				out.cssLoadoutBadgeSuffix = smash4_online::format_equipment_badge_summary(
+					out.roomRules.casual, out.cssLoadoutEquipment);
+				out.cssLoadoutPresets = std::move(presetsSnap);
+			}
+			else if (ShouldShowCssMiiSpecialsPill(
 			        out.onOnlineCss,
 			        out.cssSceneVisible,
 			        out.inPracticeQueue,
@@ -4942,6 +5046,80 @@ namespace Smash4Online
 			return;
 
 		UpdateOutputShaderStageFlagsFromGuest();
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (!Rollback::IsResimulating())
+		{
+			const bool isReplay = Rollback::IsReplayPlaybackActive();
+			const bool isSpectate = Smash4Spectate::IsActiveMatchPlayback();
+			const bool isNetMatch = Rollback::IsNetConnected() && Rollback::IsSessionRunning();
+			if (isReplay || isSpectate || isNetMatch)
+			{
+				std::array<Rollback::PadInput, 8> vpPads{};
+				std::array<GameCube::PadStatus, 8> gcPads{};
+				uint8_t activeMask = 0u;
+				uint8_t gcMask = 0u;
+				for (int slot = 0; slot < 8; ++slot)
+				{
+					const uint8_t bit = static_cast<uint8_t>(1u << slot);
+					if (Rollback::TryGetRollbackGCInput(slot, gcPads[static_cast<size_t>(slot)]))
+					{
+						activeMask |= bit;
+						gcMask |= bit;
+					}
+					else if (Rollback::TryGetRollbackInput(slot, vpPads[static_cast<size_t>(slot)]))
+					{
+						activeMask |= bit;
+					}
+				}
+				const auto idCfg = ForGloryOnline::InputDisplayUi::GetConfig();
+				if (isReplay || isSpectate || idCfg.show_everyone)
+				{
+					ForGloryOnline::InputDisplayUi::ObserveSessionFrame(
+						activeMask, gcMask, vpPads.data(), gcPads.data(), isReplay || isSpectate);
+				}
+				else
+				{
+					ForGloryOnline::InputDisplayUi::ClearSessionPads();
+					const int localSlot = Rollback::GetLocalPlayerSlot();
+					if (localSlot >= 0 && localSlot < 8)
+					{
+						const uint8_t bit = static_cast<uint8_t>(1u << localSlot);
+						if ((gcMask & bit) != 0u)
+						{
+							ForGloryOnline::InputDisplayUi::ObserveLocalGcPad(
+								static_cast<uint32_t>(localSlot), gcPads[static_cast<size_t>(localSlot)]);
+						}
+						else if ((activeMask & bit) != 0u)
+						{
+							const auto& vp = vpPads[static_cast<size_t>(localSlot)];
+							if (vp.hasRawGC && vp.rawGC.IsConnected())
+							{
+								ForGloryOnline::InputDisplayUi::ObserveLocalGcPad(
+									static_cast<uint32_t>(localSlot), vp.rawGC);
+							}
+							else if (vp.hasRawKpad)
+							{
+								ForGloryOnline::InputDisplayUi::ObserveLocalKpad(
+									localSlot, vp.kpadDevType, vp.kpadHold,
+									vp.kpadFsStickX, vp.kpadFsStickY, 0.0f, 0.0f);
+							}
+							else
+							{
+								const uint32_t btns =
+									(vp.rawMappedVpadButtons != 0u) ? vp.rawMappedVpadButtons : vp.buttons;
+								ForGloryOnline::InputDisplayUi::ObserveLocalVpad(
+									0, btns, vp.lx, vp.ly, vp.rx, vp.ry);
+							}
+						}
+					}
+				}
+			}
+			else
+			{
+				ForGloryOnline::InputDisplayUi::ClearSessionPads();
+			}
+		}
+#endif
 		const uint64_t bootFrame = Rollback::GetBootSwapCount();
 
 		// 1. Capture BaseSnapshot once after CSS settles and guest scene/portrait/layout managers are quiesced.
@@ -7316,7 +7494,18 @@ namespace Smash4Online
 			Rollback::SetPreFrameZeroRollbackIsolationActive(false);
 			StopMatchDriveKeepAwake();
 			bool armPostSetRankedChat = false;
+			bool enterViewingResults = false;
 			std::string endedRankedMatchId;
+			{
+				std::lock_guard lk(g_mtx);
+				const bool outcomeAllowsResults = DoesMatchEndOutcomeAllowViewingResultsLocked();
+				enterViewingResults = g_inRoomSessionMode &&
+					!g_activeSetup.autoSkipResults &&
+					!detachedOnPeerDisc &&
+					!g_abortingToCss.load(std::memory_order_acquire) &&
+					!g_activeSetup.saltyRunback &&
+					outcomeAllowsResults;
+			}
 			if (!bo3Next && !stayPaired)
 			{
 				std::lock_guard lk(g_mtx);
@@ -7346,8 +7535,10 @@ namespace Smash4Online
 					g_postSetRankedChat.Clear();
 				g_desyncTrack.ResetAll();
 				ForGloryOnline::TerminateDiagnostics::UpdateMatchId("", 0u);
+				if (enterViewingResults)
+					g_viewingResultsPendingRoomReturn = true;
 			}
-			if (BrawlOnlineCore::IsAvailable() && g_coreInited && !bo3Next && !stayPaired)
+			if (BrawlOnlineCore::IsAvailable() && g_coreInited && !bo3Next && !stayPaired && !enterViewingResults)
 			{
 				BrawlOnlineCore::StageSetupEnd();
 				BrawlOnlineCore::NotifyMatchSessionEnded();
@@ -7376,24 +7567,34 @@ namespace Smash4Online
 			const ExitDisposition detDisp = bo3Next
 				? ExitDisposition::ReturnToCssBo3Next
 				: (stayPaired ? ExitDisposition::ReturnToCssStayPaired : ExitDisposition::ReturnToCssClear);
-			TransitionPhase(MatchLifecyclePhase::ReturningToCss, detDisp);
+			const MatchLifecyclePhase nextPhase = enterViewingResults
+				? MatchLifecyclePhase::ViewingResults
+				: MatchLifecyclePhase::ReturningToCss;
+			if (enterViewingResults)
+			{
+				std::lock_guard lk(g_mtx);
+				g_viewingResultsFrames = 0u;
+				g_viewingResultsBo3 = bo3Next;
+			}
+			TransitionPhase(nextPhase, detDisp);
 			BumpFilterSnapEpoch();
-			cemuLog_log(LogType::Force, "[Smash4Online] Results screen active - detached network rollback cleanly (bo3Next={}, stayPaired={})",
-				bo3Next ? 1 : 0, stayPaired ? 1 : 0);
+			cemuLog_log(LogType::Force, "[Smash4Online] Results screen active - detached network rollback cleanly (bo3Next={}, stayPaired={}, viewingResults={})",
+				bo3Next ? 1 : 0, stayPaired ? 1 : 0, enterViewingResults ? 1 : 0);
 			{
 				const std::string fields =
 					std::string("{\"bo3_next\":") + (bo3Next ? "true" : "false") +
-					",\"stay_paired\":" + (stayPaired ? "true" : "false") + "}";
+					",\"stay_paired\":" + (stayPaired ? "true" : "false") +
+					",\"viewing_results\":" + (enterViewingResults ? "true" : "false") + "}";
 				ForGloryOnline::Hygiene::GlobalOnlineEventLogger().Emit(
 					"results_detach",
 					bootFrame,
 					GetCurrentSceneName(),
 					ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode(),
-					StateToString(State::ReturningToCss),
+					StateToString(MatchLifecyclePhaseToState(nextPhase)),
 					fields);
 			}
-			curState = State::ReturningToCss;
-			curPhase = MatchLifecyclePhase::ReturningToCss;
+			curState = MatchLifecyclePhaseToState(nextPhase);
+			curPhase = nextPhase;
 		}
 
 		// 1d. In-Match LRAS (L+R+A+START held 15f) & Peer Disconnect 90f Banner -> clean abort to CSS
@@ -8744,7 +8945,7 @@ namespace Smash4Online
 						s4ms.stage_form = curSetup.stageForm;
 						s4ms.stock_count = curSetup.stockCount;
 						s4ms.time_seconds = static_cast<uint16_t>(curSetup.timeMinutes) * 60u;
-						s4ms.ruleset_bits = smash4_online::kRuleSkipResults;
+						s4ms.ruleset_bits = curSetup.autoSkipResults ? smash4_online::kRuleSkipResults : 0u;
 						if (curSetup.teamBattle)
 							s4ms.ruleset_bits |= smash4_online::kRuleTeamsOn;
 						if (curSetup.teamAttack)
@@ -8753,6 +8954,8 @@ namespace Smash4Online
 							s4ms.ruleset_bits |= smash4_online::kRuleCustomMiiSize;
 						if (curSetup.customSpecialsEnabled)
 							s4ms.ruleset_bits |= smash4_online::kRuleCustomsOn;
+						if (curSetup.casual.sd_penalty_2)
+							s4ms.ruleset_bits |= smash4_online::kRuleSdPenalty2;
 						s4ms.match_index = gnum;
 						s4ms.set_game_number = static_cast<uint8_t>(std::clamp<uint32_t>(gnum, 1u, smash4_online::kMatchSetupMaxSetGameNumber));
 						if (curSetup.matchSeed != 0ull)

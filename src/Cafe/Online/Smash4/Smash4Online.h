@@ -12,6 +12,7 @@
 #include "Cafe/Online/Smash4/Smash4RoomCodeUi.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "input/api/GameCube/GCPadStatus.h"
+#include "smash4_online/casual_rules.h"
 #include "smash4_online/guest_layout.h"
 #include "smash4_online/mii_sync.h"
 #include "smash4_online/random_fighter_pool.h"
@@ -75,7 +76,9 @@ namespace Smash4Online
 		uint8_t miiFavColor = 0;              // 0..11
 		bool miiCustomSize = false;
 		std::array<uint8_t, 96> miiStoreData{};
+		bool hasCustomSpecials = false;
 		std::array<uint8_t, 4> customSpecials{ 0, 0, 0, 0 };
+		smash4_online::EquipmentLoadout equipment{};
 	};
 
 	struct MatchSetup
@@ -96,6 +99,7 @@ namespace Smash4Online
 		bool startNetSession = false;
 		bool allowCustomMiiSize = false;
 		bool customSpecialsEnabled = false;
+		smash4_online::RoomCasualRules casual{};
 		uint64_t matchSeed = 0x534D345355533330ULL;
 		std::array<PlayerSetup, 8> players{};
 	};
@@ -110,6 +114,7 @@ namespace Smash4Online
 		StageStriking,       // Native StageSelectScene stage striking & counterpicking
 		LaunchingMatch,      // Base snapshot restored, MatchSetup injected, loading MeleeScene
 		InMatchRollback,     // Active gameplay-only rollback (since BattleScene::OnSimStart)
+		ViewingResults,      // Post-match native ResultScene (opt-in Casual Rooms, rollback disengaged)
 		ReturningToCss,      // Disengaging rollback -> back to zero-rollback CSS
 		RoomWatching,        // In-process RoomWatch (sit-out member watching live room match)
 		PlayInSwitching,     // Matched on another mod (SM4M PlayIn 0x23) -> awaiting launcher relaunch
@@ -128,6 +133,7 @@ namespace Smash4Online
 		LaunchingMatch,
 		InMatchActive,
 		MatchEndedPendingExit,
+		ViewingResults,
 		ReturningToCss,
 		RoomWatching,
 		PlayInSwitching,
@@ -155,6 +161,7 @@ namespace Smash4Online
 		case MatchLifecyclePhase::LaunchingMatch:        return State::LaunchingMatch;
 		case MatchLifecyclePhase::InMatchActive:         return State::InMatchRollback;
 		case MatchLifecyclePhase::MatchEndedPendingExit: return State::InMatchRollback;
+		case MatchLifecyclePhase::ViewingResults:        return State::ViewingResults;
 		case MatchLifecyclePhase::ReturningToCss:        return State::ReturningToCss;
 		case MatchLifecyclePhase::RoomWatching:          return State::RoomWatching;
 		case MatchLifecyclePhase::PlayInSwitching:       return State::PlayInSwitching;
@@ -175,6 +182,7 @@ namespace Smash4Online
 		case MatchLifecyclePhase::LaunchingMatch:        return "launching_match";
 		case MatchLifecyclePhase::InMatchActive:         return "in_match_active";
 		case MatchLifecyclePhase::MatchEndedPendingExit: return "match_ended_pending_exit";
+		case MatchLifecyclePhase::ViewingResults:        return "viewing_results";
 		case MatchLifecyclePhase::ReturningToCss:        return "returning_to_css";
 		case MatchLifecyclePhase::RoomWatching:          return "room_watching";
 		case MatchLifecyclePhase::PlayInSwitching:       return "play_in_switching";
@@ -966,7 +974,8 @@ namespace Smash4Online
 		constexpr bool should_force_finish_after_banner(bool auto_skip_results,
 		                                                bool peer_disconnected) const noexcept
 		{
-			if (auto_skip_results || peer_disconnected || peer_disconnected_during_result || host_detach_triggered)
+			if (auto_skip_results || peer_disconnected || peer_disconnected_during_result ||
+			    (host_detach_triggered && !match_result_committed))
 				return true;
 			if (end_reason == kEndReasonNoContest)
 				return true;
@@ -1422,9 +1431,30 @@ namespace Smash4Online
 	inline constexpr bool ShouldClearPauseQuitHintOnPhase(MatchLifecyclePhase next) noexcept
 	{
 		return next == MatchLifecyclePhase::ReturningToCss ||
+		       next == MatchLifecyclePhase::ViewingResults ||
 		       next == MatchLifecyclePhase::CssInteractive ||
 		       next == MatchLifecyclePhase::MatchEndedPendingExit ||
 		       next == MatchLifecyclePhase::Disabled;
+	}
+
+	// Bounded ViewingResults exit ceilings so neither Bo3 sets nor AFK Free-Play rooms can stall forever.
+	inline constexpr bool ShouldAutoExitViewingResults(bool isBo3Next, uint32_t viewingFrames) noexcept
+	{
+		const uint32_t maxFrames = isBo3Next ? smash4_online::kViewingResultsBo3MaxFrames
+		                                     : smash4_online::kViewingResultsFreePlayMaxFrames;
+		return viewingFrames >= maxFrames;
+	}
+
+	// Returns remaining seconds (>0) for the whisper-quiet Bo3 next-game cue on ResultScene
+	// once <= 10s remain, or 0 when hidden (Free-Play or early in Bo3).
+	inline constexpr int ComputeViewingResultsCountdownSeconds(bool isBo3Next, uint32_t viewingFrames) noexcept
+	{
+		if (!isBo3Next || viewingFrames >= smash4_online::kViewingResultsBo3MaxFrames)
+			return 0;
+		const uint32_t remFrames = smash4_online::kViewingResultsBo3MaxFrames - viewingFrames;
+		if (remFrames > smash4_online::kViewingResultsBo3CountdownShowFrames)
+			return 0;
+		return static_cast<int>((remFrames + 59u) / 60u);
 	}
 
 	// Scope post-SceneReplace PopupManager battle cleanup strictly to transitions leaving MeleeScene
@@ -2262,6 +2292,7 @@ namespace Smash4Online
 		uint8_t rotationPolicy = 0; // 0=Manual, 1=WinnerStays, 2=LoserStays, 3=RoundRobin
 		uint8_t activeSeatCap = 0;  // 0=Auto (2 for rotation, 4 for Manual/Teams), or 2..4
 		uint8_t maxWinStreak = 0;   // 0=Unlimited, 1..9 (WinnerStays only)
+		smash4_online::RoomCasualRules casual{};
 	};
 
 	struct RoomBenchStripEntry
@@ -2577,6 +2608,22 @@ namespace Smash4Online
 		std::array<uint8_t, 4> cssMiiSpecials{ 0u, 0u, 0u, 0u };
 		uint8_t cssMiiSpecialsFocusedSlot = 0u;  // 0..3 active row inside card-bound picker
 
+		// Opt-in Room ViewingResults status (Bo3 countdown cue) & All-Fighter CSS Loadout Editor state
+		bool viewingResultsActive = false;
+		int viewingResultsCountdownSec = 0;
+		bool cssLoadoutIsAllFighter = false;     // True when card-bound editor is active for any fighter / equipment
+		uint8_t cssLoadoutFighterId = 0xFFu;     // Active CSS fighter ID (1..58)
+		bool cssLoadoutSpecialsAllowed = false;  // True when Specials tab is editable
+		bool cssLoadoutEquipTabVisible = false;  // True when Equipment tab is shown (PlayerCustom or HostGlobal)
+		bool cssLoadoutEquipReadOnly = false;    // True when HostGlobal overrides local equipment
+		uint8_t cssLoadoutEquipStatCap = 200u;   // Room stat cap (0..200)
+		uint8_t cssLoadoutActiveTab = 0u;        // 0=Specials, 1=Equipment, 2=Presets
+		uint8_t cssLoadoutFocusedRow = 0u;       // Focused row in active tab
+		smash4_online::EquipmentLoadout cssLoadoutEquipment{};
+		std::string cssLoadoutBadgeSuffix;       // Compact badge suffix e.g. "SLAJ", "+40/0/-10", "2B"
+		std::vector<smash4_online::FighterSavedLoadoutPreset> cssLoadoutPresets;
+		bool roomRulesCasualBtnHovered = false;  // Hover highlight for screen-matched Casual & Special button in RuleViewRuleScene
+
 		// Offline Local Smash (Normal 1P-4P, Melee8 1P-4P) & Training Mode (1P) CSS Mii Specials state
 		// (strictly separate from online CSS state; zero online chrome or hooks bleed into offline play)
 		enum class OfflineCssSceneKind : uint8_t
@@ -2618,10 +2665,20 @@ namespace Smash4Online
 		SelectRow = 2,  // Focus row 0..3 inside open picker
 		CycleRow = 3,   // Cycle move 1 <-> 2 <-> 3 on row 0..3 (delta -1 / +1)
 		HoverTick = 4,  // Play subtle native hover tick SFX on mouse hover-enter
+		SelectTab = 5,  // Switch all-fighter loadout editor tab (0=Specials, 1=Equipment, 2=Presets)
+		AdjustStat = 6, // Adjust Atk/Def/Spd (rowIdx 0..2, delta +/-10)
+		CycleBonus = 7, // Cycle equipment bonus slot (rowIdx 0..2, delta -1/+1)
+		LoadPreset = 8, // Apply saved fighter preset at rowIdx
+		SavePreset = 9, // Save current fighter loadout as a named preset
+		DeletePreset = 10, // Delete saved fighter preset at rowIdx
+		ResetDefault = 11, // Reset current fighter specials/equipment to neutral 1111 / 0/0/0
 	};
 
 	bool EnqueueCssMiiSpecialsUiEvent(CssMiiSpecialsUiEventKind kind, uint8_t rowIdx = 0u, int delta = 0) noexcept;
 	bool EnqueueOfflineCssMiiSpecialsUiEvent(int slotIdx, CssMiiSpecialsUiEventKind kind, uint8_t rowIdx = 0u, int delta = 0) noexcept;
+	void RequestOpenRoomCasualRulesModal() noexcept;
+	void SetRoomRulesCasualButtonHovered(bool hovered) noexcept;
+	void SetRoomRulesModalCursor(int row) noexcept;
 
 	// Handles direct slot cycling click on row (0..3) of the live CSS Mii Specials UI.
 	// Strictly no-op when locked/READY, unplaced, non-Mii, non-CSS, or while rollback is active.
@@ -2896,9 +2953,102 @@ namespace Smash4Online
 	inline constexpr uint32_t kCssMiiPickerBtnRight = 0x0400u;
 	inline constexpr uint32_t kCssMiiPickerBtnUp    = 0x0200u;
 	inline constexpr uint32_t kCssMiiPickerBtnDown  = 0x0100u;
+	inline constexpr uint32_t kCssMiiPickerBtnZR    = 0x0040u;
 	inline constexpr uint32_t kCssMiiPickerBtnPlus  = 0x0008u;
 	inline constexpr uint32_t kCssMiiPickerDpadMask =
 		kCssMiiPickerBtnLeft | kCssMiiPickerBtnRight | kCssMiiPickerBtnUp | kCssMiiPickerBtnDown;
+
+	// Returns true when FilterCanonicalMenuInput must advance past the CSS entry gate into
+	// edge tracking and modal/native-rule routing (including RuleViewRuleScene where onCss=false).
+	inline constexpr bool ShouldRouteCanonicalInputPastCssGate(
+		bool onCss,
+		bool inNativeRuleFlow,
+		CodePromptKind prompt) noexcept
+	{
+		return onCss || inNativeRuleFlow || (prompt != CodePromptKind::None);
+	}
+
+	// Tracks host edits made inside the in-room Casual & Special Rules modal while native
+	// RuleViewRuleScene is open so retail RuleViewRuleScene::exit_scene cannot silently revert
+	// Custom Fighters, SD Penalty, Score Display, or Damage Gauge back to stale widget state.
+	struct NativeRuleModalEditTracker
+	{
+		bool customFightersEdited = false;
+		uint8_t customFightersGuestAtEdit = 0u;
+		bool sdPenaltyEdited = false;
+		uint8_t sdPenaltyGuestAtEdit = 0xFFu;
+		bool scoreDisplayEdited = false;
+		uint8_t scoreDisplayGuestAtEdit = 0u;
+		bool damageGaugeEdited = false;
+		uint8_t damageGaugeGuestAtEdit = 1u;
+
+		constexpr void Reset() noexcept
+		{
+			customFightersEdited = false;
+			customFightersGuestAtEdit = 0u;
+			sdPenaltyEdited = false;
+			sdPenaltyGuestAtEdit = 0xFFu;
+			scoreDisplayEdited = false;
+			scoreDisplayGuestAtEdit = 0u;
+			damageGaugeEdited = false;
+			damageGaugeGuestAtEdit = 1u;
+		}
+
+		constexpr void RecordCustomFightersEdit(uint8_t guestByteBeforeEdit) noexcept
+		{
+			if (!customFightersEdited)
+			{
+				customFightersEdited = true;
+				customFightersGuestAtEdit = guestByteBeforeEdit;
+			}
+		}
+
+		constexpr void RecordSdPenaltyEdit(uint8_t guestByteBeforeEdit) noexcept
+		{
+			if (!sdPenaltyEdited)
+			{
+				sdPenaltyEdited = true;
+				sdPenaltyGuestAtEdit = guestByteBeforeEdit;
+			}
+		}
+
+		constexpr void RecordScoreDisplayEdit(uint8_t guestByteBeforeEdit) noexcept
+		{
+			if (!scoreDisplayEdited)
+			{
+				scoreDisplayEdited = true;
+				scoreDisplayGuestAtEdit = guestByteBeforeEdit;
+			}
+		}
+
+		constexpr void RecordDamageGaugeEdit(uint8_t guestByteBeforeEdit) noexcept
+		{
+			if (!damageGaugeEdited)
+			{
+				damageGaugeEdited = true;
+				damageGaugeGuestAtEdit = guestByteBeforeEdit;
+			}
+		}
+
+		constexpr void ResolveExitValues(uint8_t liveCustomByte,
+		                                 uint8_t liveSdByte,
+		                                 uint8_t liveScoreByte,
+		                                 uint8_t liveDamageGaugeByte,
+		                                 bool& ioCustomFighters,
+		                                 bool& ioSdPenalty2,
+		                                 bool& ioScoreDisplay,
+		                                 bool& ioDamageGauge) const noexcept
+		{
+			if (!customFightersEdited || liveCustomByte != customFightersGuestAtEdit)
+				ioCustomFighters = (liveCustomByte != 0u);
+			if (!sdPenaltyEdited || liveSdByte != sdPenaltyGuestAtEdit)
+				ioSdPenalty2 = (liveSdByte == 0xFEu);
+			if (!scoreDisplayEdited || liveScoreByte != scoreDisplayGuestAtEdit)
+				ioScoreDisplay = (liveScoreByte != 0u);
+			if (!damageGaugeEdited || liveDamageGaugeByte != damageGaugeGuestAtEdit)
+				ioDamageGauge = (liveDamageGaugeByte != 0u);
+		}
+	};
 
 	// Retail Smash 4 Wii U Lumen CSS canvas dimensions (matching PanelMgr & Cursor stateObj+0x78/+0x7C).
 	inline constexpr float kCssLumenCanvasWidth = 1920.0f;
@@ -3317,6 +3467,19 @@ namespace Smash4Online
 	inline constexpr uint32_t ComputeCssMiiSpecialsClosedStripMask(bool cursorOverBadge) noexcept
 	{
 		return kCssMiiPickerDpadMask | (cursorOverBadge ? kCssMiiPickerBtnA : 0u);
+	}
+
+	// Non-colliding open/strip mask for Room All-Fighter Loadout Editor vs Mii-only CSS picker:
+	// - In Room All-Fighter Loadout mode, Z/ZR (kCssMiiPickerBtnZR) opens the card-bound drawer
+	//   alongside badge-hover + A, leaving D-Pad 100% free for Quick Chat with zero collision.
+	// - In Mii-only 1v1/Offline mode, preserves existing D-Pad + badge-hover A trigger.
+	inline constexpr uint32_t ResolveCssLoadoutClosedOpenTriggerMask(
+		bool useAllFighterEditor,
+		bool cursorOverBadge) noexcept
+	{
+		if (useAllFighterEditor)
+			return kCssMiiPickerBtnZR | (cursorOverBadge ? kCssMiiPickerBtnA : 0u);
+		return ComputeCssMiiSpecialsClosedStripMask(cursorOverBadge);
 	}
 
 	// Drains held modal-close frames AND the final falling-edge release bit on the exact frame the
@@ -7814,8 +7977,161 @@ namespace Smash4Online
 				for (uint8_t sp : p.customSpecials)
 					mixU8(sp <= 2u ? sp : 0u);
 			}
+			// Strictly NO-OP when !setup.casual.has_non_default() or equipment_mode == Off
+			if (setup.casual.equipment_mode != 0u)
+			{
+				const auto resolvedEq = setup.casual.resolve_slot_equipment(true, p.equipment);
+				smash4_online::mix_slot_equipment_into_s4sk(h, setup.casual, static_cast<uint8_t>(s), resolvedEq);
+			}
 		}
+		// Strictly NO-OP when !setup.casual.has_non_default() (default competitive S4SK stays bit-identical)
+		smash4_online::mix_casual_rules_into_s4sk(h, setup.casual);
 		return h;
+	}
+
+	// Copy all authoritative RoomCasualRules fields into a CoreBackend RoomRulesSnapshot.
+	template <typename RoomSnapshotRulesT>
+	inline void ApplyRoomCasualRulesToSnapshot(
+		const smash4_online::RoomCasualRules& casual,
+		RoomSnapshotRulesT& wr) noexcept
+	{
+		wr.showResults = casual.show_results;
+		wr.sdPenalty2 = casual.sd_penalty_2;
+		wr.suddenDeathMode = casual.sudden_death_mode;
+		wr.equipmentMode = casual.equipment_mode;
+		wr.equipStatCap = casual.equip_stat_cap;
+		wr.globalEquipAttack = casual.global_equipment.attack;
+		wr.globalEquipDefense = casual.global_equipment.defense;
+		wr.globalEquipSpeed = casual.global_equipment.speed;
+		wr.globalEquipBonuses = casual.global_equipment.bonus_ids;
+		wr.specialSmashEnabled = casual.special_smash.enabled;
+		wr.specialVital = casual.special_smash.vital;
+		wr.specialSize = casual.special_smash.size;
+		wr.specialHead = casual.special_smash.head;
+		wr.specialBody = casual.special_smash.body;
+		wr.specialStatus = casual.special_smash.status;
+		wr.specialWeight = casual.special_smash.weight;
+		wr.specialSpeed = casual.special_smash.speed;
+		wr.specialCamera = casual.special_smash.camera;
+		wr.specialStaminaHp = casual.special_smash.stamina_hp;
+	}
+
+	// Merge legacy S4RM room rules into an existing CoreBackend RoomRulesSnapshot while
+	// preserving authoritative RoomCasualRules so S4RM arriving after S4RC (or on Burst 2+)
+	// never wipes Guest's showResults / equipment / Special Smash settings.
+	template <typename RoomSnapshotRulesT, typename RoomRulesConfigT>
+	inline RoomSnapshotRulesT MergeS4rmLegacyRulesIntoSnapshot(
+		const RoomSnapshotRulesT& currentSnapshot,
+		const RoomRulesConfigT& syncedGuestRules) noexcept
+	{
+		RoomSnapshotRulesT wr = currentSnapshot;
+		wr.valid = true;
+		wr.style = syncedGuestRules.style;
+		wr.stocks = syncedGuestRules.stocks;
+		wr.timeMinutes = syncedGuestRules.timeMinutes;
+		wr.damageRatio = syncedGuestRules.damageRatio;
+		wr.teamAttack = syncedGuestRules.teamAttack;
+		wr.pauseNormal = syncedGuestRules.pauseNormal;
+		wr.itemFrequency = syncedGuestRules.itemFrequency;
+		wr.hazards = syncedGuestRules.hazards;
+		wr.scoreDisplay = syncedGuestRules.scoreDisplay;
+		wr.damageGauge = syncedGuestRules.damageGauge;
+		wr.stockControl = syncedGuestRules.stockControl;
+		wr.customFighters = syncedGuestRules.customFighters;
+		wr.handicap = syncedGuestRules.handicap;
+		wr.handicapMaxPercent = syncedGuestRules.handicapMaxPercent;
+		wr.hasExplicitHandicap = syncedGuestRules.hasHandicapPolicyOverride ||
+		                         syncedGuestRules.hasRulesetHandicapPolicy;
+		wr.hasCustomMiiSizeOverride = syncedGuestRules.hasCustomMiiSizeOverride;
+		wr.customMiiSize = syncedGuestRules.customMiiSize;
+		wr.itemSwitchMask = syncedGuestRules.itemSwitchMask;
+		ApplyRoomCasualRulesToSnapshot(syncedGuestRules.casual, wr);
+		return wr;
+	}
+
+	// Apply a decoded peer S4EQ packet into MatchSetup under the currently active setup.casual policy.
+	inline void ApplyRawS4eqPacketToSlot(
+		MatchSetup& setup,
+		const smash4_online::S4eqLoadoutPacket& eq) noexcept
+	{
+		if (eq.slot >= 8u)
+			return;
+		auto& dst = setup.players[eq.slot];
+		dst.equipment = setup.casual.resolve_slot_equipment(true, eq.equipment);
+		if (setup.customSpecialsEnabled)
+		{
+			for (size_t i = 0u; i < 4u; ++i)
+				dst.customSpecials[i] = (eq.specials[i] <= 2u) ? eq.specials[i] : 0u;
+			dst.hasCustomSpecials = true;
+		}
+	}
+
+	// Apply authoritative Host S4RC casual rules and re-resolve BOTH cached out-of-order peer S4EQ
+	// packets and Guest's own local CSS loadout so S4EQ -> S4RC arrival order never zeroes equipment
+	// or causes S4SK divergence.
+	inline void ApplyS4rcCasualRulesAndReResolveEquipment(
+		MatchSetup& setup,
+		uint8_t localSlot,
+		smash4_online::RoomCasualRules rxCasual,
+		const std::array<smash4_online::S4eqLoadoutPacket, 8>& rawEquipPkts,
+		const std::array<bool, 8>& hasRawEquipPkt,
+		bool hasLocalCssLoadout,
+		const smash4_online::EquipmentLoadout& localCssEquip) noexcept
+	{
+		rxCasual.enforce_competitive_firewall(true);
+		setup.casual = rxCasual;
+		setup.autoSkipResults = !rxCasual.show_results;
+		if (rxCasual.sudden_death_mode != 0u)
+			setup.competitiveTimeoutTiebreak = false;
+
+		for (size_t s = 0u; s < 8u; ++s)
+		{
+			auto& ps = setup.players[s];
+			if (s == localSlot)
+			{
+				const smash4_online::EquipmentLoadout srcEq = hasLocalCssLoadout ? localCssEquip : ps.equipment;
+				ps.equipment = rxCasual.resolve_slot_equipment(true, srcEq);
+			}
+			else if (hasRawEquipPkt[s])
+			{
+				ApplyRawS4eqPacketToSlot(setup, rawEquipPkts[s]);
+			}
+			else if (rxCasual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal))
+			{
+				if (ps.active)
+					ps.equipment = rxCasual.resolve_slot_equipment(true, ps.equipment);
+			}
+			else if (rxCasual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kOff))
+			{
+				ps.equipment = {};
+			}
+			else
+			{
+				ps.equipment.canonicalize(rxCasual.equip_stat_cap);
+			}
+		}
+	}
+
+	// Pick the lowest unused "Set N" preset name so deleting Set 1 and saving never overwrites Set 2.
+	inline std::string PickNextUnusedLoadoutPresetName(
+		const std::vector<smash4_online::FighterSavedLoadoutPreset>& presets)
+	{
+		for (size_t idx = 1u; idx <= smash4_online::kMaxFighterLoadoutPresetsPerFighter; ++idx)
+		{
+			const std::string candidate = "Set " + std::to_string(idx);
+			bool exists = false;
+			for (const auto& existing : presets)
+			{
+				if (existing.name == candidate)
+				{
+					exists = true;
+					break;
+				}
+			}
+			if (!exists)
+				return candidate;
+		}
+		return "Set " + std::to_string(smash4_online::kMaxFighterLoadoutPresetsPerFighter);
 	}
 
 	// 4xM match-wide 3-frame Input Buffer handicap table (verified against retail 0x100B0258,
@@ -11508,14 +11824,15 @@ namespace Smash4Online
 		int64_t nowUs,
 		bool cursorOverBadge,
 		uint32_t edgePress,
-		uint32_t dirStep) noexcept
+		uint32_t dirStep,
+		bool useAllFighterEditor = false) noexcept
 	{
 		const uint32_t openTriggerMask =
-			kCssMiiPickerDpadMask | (cursorOverBadge ? kCssMiiPickerBtnA : 0u);
+			ResolveCssLoadoutClosedOpenTriggerMask(useAllFighterEditor, cursorOverBadge);
 		uint32_t filteredPress = edgePress & openTriggerMask;
 		if (filteredPress == 0u)
 			return 0u;
-		uint32_t filteredDir = ((filteredPress & kCssMiiPickerDpadMask) != 0u)
+		uint32_t filteredDir = (!useAllFighterEditor && (filteredPress & kCssMiiPickerDpadMask) != 0u)
 			? (dirStep & kCssMiiPickerDpadMask)
 			: 0u;
 		deduper.Filter(srcIdx, bootFrame, nowUs, filteredDir, filteredPress);
@@ -14013,23 +14330,29 @@ namespace Smash4Online
 	inline constexpr bool ShouldUseCompetitiveTimeoutTiebreak(
 		bool /*isOnlineMatch*/,
 		bool /*isRanked*/,
-		bool /*inRoom*/,
+		bool inRoom,
 		bool /*isCompetitiveQueueOrDirect*/,
 		uint8_t /*roomBestOf*/,
 		bool /*teamBattle*/,
-		uint8_t /*activePlayerCount*/) noexcept
+		uint8_t /*activePlayerCount*/,
+		uint8_t suddenDeathMode = 0u) noexcept
 	{
+		if (inRoom && suddenDeathMode != 0u)
+			return false;
 		return true;
 	}
 
 	// Replay playback gates Stock TIME! tiebreak ONLY on legacy sim_version < 4 so saved
 	// 0.3.25..0.3.29 replays stay bit-exact; all live matches (online & offline local Smash)
-	// and sim_version >= 4 replays apply the tiebreak unconditionally.
+	// and sim_version >= 4 replays apply the tiebreak unless casual Room Sudden Death overrides it.
 	inline constexpr bool ShouldApplyCompetitiveTimeoutTiebreakNow(
 		bool /*setupCompetitiveTimeout*/,
 		bool isReplayPlayback,
-		uint32_t replaySimVersion) noexcept
+		uint32_t replaySimVersion,
+		uint8_t suddenDeathMode = 0u) noexcept
 	{
+		if (suddenDeathMode != 0u)
+			return false;
 		if (isReplayPlayback)
 			return replaySimVersion >= kMinReplaySimVersionForV0330PreFrame0Prng;
 		return true;

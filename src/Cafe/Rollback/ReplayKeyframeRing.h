@@ -178,6 +178,18 @@ namespace Rollback
 
 		bool Capture(int32_t frame, uint8_t* memBase, THleSnapshot&& hle) noexcept
 		{
+			return CaptureWithRamGuard(frame, memBase, std::move(hle),
+				[](THleSnapshot&, const std::function<void()>& scanRam) { scanRam(); });
+		}
+
+		// Captures a keyframe while running `ramGuard(key->hle, scanRam)` strictly around the
+		// guest-RAM scan (AFTER any backpressure wait on m_doneCv and BEFORE TrimLocked / worker
+		// drain / synchronous ZSTD compression). Callers can capture FSA state outside any IPC
+		// barrier, then arm IPC_ScopedRamSnapshotBarrier around non-FSA HLE + guest RAM scan
+		// without risking AB-BA deadlock against IOSU-FSA or holding the barrier during ZSTD.
+		template <typename RamGuardFn>
+		bool CaptureWithRamGuard(int32_t frame, uint8_t* memBase, THleSnapshot&& hle, RamGuardFn&& ramGuard) noexcept
+		{
 			if (!memBase)
 				return false;
 			try
@@ -209,30 +221,33 @@ namespace Rollback
 
 				if (!baseCopy)
 				{
-					if (m_testOomPhase.load(std::memory_order_acquire) == ReplayKeyframeTestOomPhase::CaptureBase)
-						throw std::bad_alloc();
-					key->isBase = true;
-					key->pageToSlot.assign(kTotalPages, -1);
-					for (const auto& sp : spansCopy)
-					{
-						const uint32_t firstPg = sp.base >> 12;
-						const uint32_t count = sp.size >> 12;
-						for (uint32_t k = 0; k < count; ++k)
+					auto scanBaseRam = [&]() {
+						if (m_testOomPhase.load(std::memory_order_acquire) == ReplayKeyframeTestOomPhase::CaptureBase)
+							throw std::bad_alloc();
+						key->isBase = true;
+						key->pageToSlot.assign(kTotalPages, -1);
+						for (const auto& sp : spansCopy)
 						{
-							const uint32_t pg = firstPg + k;
-							if (pg >= kTotalPages)
-								continue;
-							const uint8_t* p = memBase + (static_cast<size_t>(pg) << 12);
-							if (IsPageZero(p))
-								continue;
-							const int32_t slot = static_cast<int32_t>(key->basePageIndices.size());
-							key->pageToSlot[pg] = slot;
-							key->basePageIndices.push_back(pg);
-							const size_t prevSz = key->baseData.size();
-							key->baseData.resize(prevSz + kPageSize);
-							std::memcpy(key->baseData.data() + prevSz, p, kPageSize);
+							const uint32_t firstPg = sp.base >> 12;
+							const uint32_t count = sp.size >> 12;
+							for (uint32_t k = 0; k < count; ++k)
+							{
+								const uint32_t pg = firstPg + k;
+								if (pg >= kTotalPages)
+									continue;
+								const uint8_t* p = memBase + (static_cast<size_t>(pg) << 12);
+								if (IsPageZero(p))
+									continue;
+								const int32_t slot = static_cast<int32_t>(key->basePageIndices.size());
+								key->pageToSlot[pg] = slot;
+								key->basePageIndices.push_back(pg);
+								const size_t prevSz = key->baseData.size();
+								key->baseData.resize(prevSz + kPageSize);
+								std::memcpy(key->baseData.data() + prevSz, p, kPageSize);
+							}
 						}
-					}
+					};
+					ramGuard(key->hle, scanBaseRam);
 					key->ready = true;
 					std::lock_guard lk(m_mtx);
 					if (m_quit)
@@ -242,43 +257,45 @@ namespace Rollback
 					return true;
 				}
 
-				if (m_testOomPhase.load(std::memory_order_acquire) == ReplayKeyframeTestOomPhase::CaptureDelta)
-					throw std::bad_alloc();
-
 				// Delta keyframe against Frame 0 base image.
-				key->isBase = false;
-				std::array<uint8_t, kPageSize> xorBuf{};
-				for (const auto& sp : spansCopy)
-				{
-					const uint32_t firstPg = sp.base >> 12;
-					const uint32_t count = sp.size >> 12;
-					for (uint32_t k = 0; k < count; ++k)
+				auto scanDeltaRam = [&]() {
+					if (m_testOomPhase.load(std::memory_order_acquire) == ReplayKeyframeTestOomPhase::CaptureDelta)
+						throw std::bad_alloc();
+					key->isBase = false;
+					std::array<uint8_t, kPageSize> xorBuf{};
+					for (const auto& sp : spansCopy)
 					{
-						const uint32_t pg = firstPg + k;
-						if (pg >= kTotalPages)
-							continue;
-						const uint8_t* live = memBase + (static_cast<size_t>(pg) << 12);
-						const int32_t baseSlot = baseCopy->pageToSlot[pg];
-						if (baseSlot >= 0)
+						const uint32_t firstPg = sp.base >> 12;
+						const uint32_t count = sp.size >> 12;
+						for (uint32_t k = 0; k < count; ++k)
 						{
-							const uint8_t* bp = baseCopy->baseData.data() + static_cast<size_t>(baseSlot) * kPageSize;
-							if (std::memcmp(live, bp, kPageSize) == 0)
+							const uint32_t pg = firstPg + k;
+							if (pg >= kTotalPages)
 								continue;
-							XorPage64(xorBuf.data(), live, bp);
+							const uint8_t* live = memBase + (static_cast<size_t>(pg) << 12);
+							const int32_t baseSlot = baseCopy->pageToSlot[pg];
+							if (baseSlot >= 0)
+							{
+								const uint8_t* bp = baseCopy->baseData.data() + static_cast<size_t>(baseSlot) * kPageSize;
+								if (std::memcmp(live, bp, kPageSize) == 0)
+									continue;
+								XorPage64(xorBuf.data(), live, bp);
+							}
+							else
+							{
+								if (IsPageZero(live))
+									continue;
+								std::memcpy(xorBuf.data(), live, kPageSize);
+							}
+							const size_t off = key->rawDelta.size();
+							key->rawDelta.resize(off + kDeltaEntryBytes);
+							std::memcpy(key->rawDelta.data() + off, &pg, sizeof(uint32_t));
+							std::memcpy(key->rawDelta.data() + off + sizeof(uint32_t), xorBuf.data(), kPageSize);
+							++key->deltaPageCount;
 						}
-						else
-						{
-							if (IsPageZero(live))
-								continue;
-							std::memcpy(xorBuf.data(), live, kPageSize);
-						}
-						const size_t off = key->rawDelta.size();
-						key->rawDelta.resize(off + kDeltaEntryBytes);
-						std::memcpy(key->rawDelta.data() + off, &pg, sizeof(uint32_t));
-						std::memcpy(key->rawDelta.data() + off + sizeof(uint32_t), xorBuf.data(), kPageSize);
-						++key->deltaPageCount;
 					}
-				}
+				};
+				ramGuard(key->hle, scanDeltaRam);
 				key->rawDeltaBytes = static_cast<uint32_t>(key->rawDelta.size());
 
 				// If adding uncompressed rawDelta would exceed the hard 512 MiB budget,

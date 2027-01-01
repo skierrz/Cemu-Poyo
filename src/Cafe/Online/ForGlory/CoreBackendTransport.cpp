@@ -3139,6 +3139,12 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_clipHotkeyConfig.chord_mask = smash4_online::sanitize_clip_chord_mask(cfg.chord_mask);
 	}
 
+	void SetInputDisplayChangedCallback(InputDisplayChangedFn cb) noexcept
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_inputDisplayChangedCb = cb;
+	}
+
 	Rollback::ITransportAdapter* GetTransportAdapter() noexcept
 	{
 		return &Detail::g_transport;

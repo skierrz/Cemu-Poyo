@@ -639,6 +639,21 @@ namespace Smash4Online
 			out.teamAttack = bl("teamAttack", true);
 			out.allowCustomMiiSize = bl("allowCustomMiiSize", false);
 			out.customSpecialsEnabled = bl("customSpecialsEnabled", false);
+			if (auto cit = o.find("casualS4rcHex"); cit != o.end() && cit->second.is<std::string>())
+			{
+				const std::string& hex = cit->second.get<std::string>();
+				if (hex.size() == smash4_online::kS4rcWireBytes * 2u)
+				{
+					std::array<uint8_t, smash4_online::kS4rcWireBytes> s4rc{};
+					HexToBytes(hex, s4rc.data(), s4rc.size());
+					smash4_online::RoomCasualRules decoded{};
+					if (smash4_online::decode_s4rc_trailer(s4rc.data(), s4rc.size(), decoded))
+					{
+						out.casual = decoded;
+						out.casual.show_results = false; // Replays always skip Results screen cleanly
+					}
+				}
+			}
 			out.pauseEnabled = false;
 			out.autoSkipResults = true;
 			out.saltyRunback = false;
@@ -724,6 +739,40 @@ namespace Smash4Online
 #else
 						p.connectCode = pit->second.get<std::string>().substr(0, 16u);
 #endif
+					}
+					if (auto sit = po.find("customSpecials"); sit != po.end() && sit->second.is<picojson::array>())
+					{
+						const auto& sarr = sit->second.get<picojson::array>();
+						for (size_t si = 0u; si < 4u && si < sarr.size(); ++si)
+						{
+							if (sarr[si].is<double>())
+								p.customSpecials[si] = static_cast<uint8_t>(safeInt(sarr[si].get<double>(), 0, 2, 0));
+						}
+						p.hasCustomSpecials = true;
+					}
+					if (auto eit = po.find("equipment"); eit != po.end() && eit->second.is<picojson::object>())
+					{
+						const auto& eo = eit->second.get<picojson::object>();
+						auto ein = [&](const char* k, int lo, int hi, int d) {
+							auto it2 = eo.find(k);
+							return (it2 != eo.end() && it2->second.is<double>())
+								? safeInt(it2->second.get<double>(), lo, hi, d)
+								: d;
+						};
+						p.equipment.attack = static_cast<int16_t>(ein("attack", -200, 200, 0));
+						p.equipment.defense = static_cast<int16_t>(ein("defense", -200, 200, 0));
+						p.equipment.speed = static_cast<int16_t>(ein("speed", -200, 200, 0));
+						p.equipment.bonus_ids = { smash4_online::kEquipBonusNone, smash4_online::kEquipBonusNone, smash4_online::kEquipBonusNone };
+						if (auto bit = eo.find("bonuses"); bit != eo.end() && bit->second.is<picojson::array>())
+						{
+							const auto& barr = bit->second.get<picojson::array>();
+							for (size_t bi = 0u; bi < 3u && bi < barr.size(); ++bi)
+							{
+								if (barr[bi].is<double>())
+									p.equipment.bonus_ids[bi] = static_cast<uint8_t>(safeInt(barr[bi].get<double>(), 0, 255, 255));
+							}
+						}
+						p.equipment.canonicalize(out.casual.equip_stat_cap);
 					}
 					p.hasKeyConfig = pbl("hasKeyConfig", false);
 					if (p.hasKeyConfig)
@@ -827,6 +876,12 @@ namespace Smash4Online
 			o["competitiveTimeoutTiebreak"] = picojson::value(s.competitiveTimeoutTiebreak);
 			o["allowCustomMiiSize"] = picojson::value(s.allowCustomMiiSize);
 			o["customSpecialsEnabled"] = picojson::value(s.customSpecialsEnabled);
+			if (s.casual.has_non_default())
+			{
+				std::array<uint8_t, smash4_online::kS4rcWireBytes> s4rc{};
+				if (smash4_online::encode_s4rc_trailer(s.casual, s4rc))
+					o["casualS4rcHex"] = picojson::value(BytesToHex(s4rc.data(), s4rc.size()));
+			}
 			o["gcSlotMask"] = picojson::value(static_cast<double>(gcMask));
 			o["matchSeed"] = picojson::value(std::to_string(s.matchSeed));
 			uint16_t maxHandicapPct = 0u;
@@ -878,6 +933,29 @@ namespace Smash4Online
 				po["hasKeyConfig"] = picojson::value(p.hasKeyConfig);
 				if (p.hasKeyConfig)
 					po["keyConfig"] = picojson::value(BytesToHex(p.keyConfig.data(), p.keyConfig.size()));
+				if (s.customSpecialsEnabled || p.hasCustomSpecials)
+				{
+					picojson::array spArr;
+					for (uint8_t sp : p.customSpecials)
+						spArr.emplace_back(static_cast<double>(sp <= 2u ? sp : 0u));
+					po["customSpecials"] = picojson::value(std::move(spArr));
+				}
+				if (s.casual.equipment_mode != 0u)
+				{
+					const auto resolvedEq = s.casual.resolve_slot_equipment(true, p.equipment);
+					if (!resolvedEq.is_neutral())
+					{
+						picojson::object eo;
+						eo["attack"] = picojson::value(static_cast<double>(resolvedEq.attack));
+						eo["defense"] = picojson::value(static_cast<double>(resolvedEq.defense));
+						eo["speed"] = picojson::value(static_cast<double>(resolvedEq.speed));
+						picojson::array barr;
+						for (uint8_t b : resolvedEq.bonus_ids)
+							barr.emplace_back(static_cast<double>(b));
+						eo["bonuses"] = picojson::value(std::move(barr));
+						po["equipment"] = picojson::value(std::move(eo));
+					}
+				}
 				if (p.active && p.fighterId >= 1u && p.fighterId <= 3u)
 				{
 #if defined(ENABLE_4GLORY_PLUGIN)

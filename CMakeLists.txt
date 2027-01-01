@@ -629,6 +629,24 @@ if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 	endif()
 	add_test(NAME CemuForGloryChatUi COMMAND CemuForGloryChatUiTest)
 
+	add_executable(CemuForGloryInputDisplayTest
+		tests/forglory_input_display_test.cpp
+		src/Cafe/Online/ForGlory/ForGloryInputDisplayUi.cpp
+		$<TARGET_OBJECTS:CemuTestImguiObj>
+	)
+	target_compile_definitions(CemuForGloryInputDisplayTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_include_directories(CemuForGloryInputDisplayTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/dependencies/imgui
+	)
+	target_link_libraries(CemuForGloryInputDisplayTest PRIVATE
+		smash4_online::core
+	)
+	if(MSVC)
+		set_property(TARGET CemuForGloryInputDisplayTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuForGloryInputDisplay COMMAND CemuForGloryInputDisplayTest)
+
 	add_executable(CemuForGloryChatCryptoTest
 		tests/forglory_chat_crypto_test.cpp
 		src/Cafe/Online/ForGlory/CurlHttp.cpp
@@ -956,6 +974,22 @@ if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 	add_test(NAME CemuRoomRotationAndBench COMMAND CemuRoomRotationAndBenchTest)
 	set_tests_properties(CemuRoomRotationAndBench PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
 
+	add_executable(CemuRoomCasualAndResultsTest
+		tests/room_casual_and_results_test.cpp
+	)
+	target_compile_definitions(CemuRoomCasualAndResultsTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_include_directories(CemuRoomCasualAndResultsTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuRoomCasualAndResultsTest PRIVATE
+		smash4_online::core
+		wiiunet::smash4_compat
+	)
+	if(MSVC)
+		set_property(TARGET CemuRoomCasualAndResultsTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuRoomCasualAndResults COMMAND CemuRoomCasualAndResultsTest)
+
 	add_executable(CemuVctrlAndControlsRegressionTest
 		tests/vctrl_and_controls_regression_test.cpp
 	)
@@ -1074,6 +1108,20 @@ if(CEMU_BUILD_TESTS)
 		set_property(TARGET CemuAudioLatencyTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuAudioLatency COMMAND CemuAudioLatencyTest)
+
+	add_executable(CemuCubebStreamLifecycleTest
+		tests/cubeb_stream_lifecycle_test.cpp
+	)
+	target_compile_definitions(CemuCubebStreamLifecycleTest PRIVATE
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
+	target_include_directories(CemuCubebStreamLifecycleTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	if(MSVC)
+		set_property(TARGET CemuCubebStreamLifecycleTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuCubebStreamLifecycle COMMAND CemuCubebStreamLifecycleTest)
 
 	if(TARGET CemuTestCoreBackendObj)
 		add_executable(CemuBackgroundAudioTest
@@ -1462,6 +1510,23 @@ if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 		zstd::zstd
 	)
 	add_test(NAME CemuReplayKeyframeOom COMMAND CemuReplayKeyframeOomTest)
+
+	add_executable(CemuReplaySeekFreezeRegressionTest
+		tests/replay_seek_freeze_regression_test.cpp
+	)
+	if(MSVC)
+		set_property(TARGET CemuReplaySeekFreezeRegressionTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	target_compile_definitions(CemuReplaySeekFreezeRegressionTest PRIVATE
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
+	target_include_directories(CemuReplaySeekFreezeRegressionTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuReplaySeekFreezeRegressionTest PRIVATE
+		zstd::zstd
+	)
+	add_test(NAME CemuReplaySeekFreezeRegression COMMAND CemuReplaySeekFreezeRegressionTest)
 
 	if(TARGET CemuTestCoreBackendObj)
 		add_executable(CemuInputPacingUxTest

@@ -12,6 +12,7 @@
 //   - Stage striking / counterpicking, QuickChat, Chat notices, and Wave 1 queue policy
 
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
+#include "smash4_online/input_display.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #include "smash4_online/clip_hotkey_watcher.h"
 #include "smash4_online/ruleset_json.h"
@@ -68,6 +69,8 @@ namespace ForGloryOnline::CoreBackend
 	void SetClipSavedToastCallback(ClipSavedToastFn cb) noexcept;
 	smash4_online::ClipHotkeyConfig GetClipHotkeyConfig() noexcept;
 	void SetClipHotkeyConfigForTest(const smash4_online::ClipHotkeyConfig& cfg) noexcept;
+	using InputDisplayChangedFn = void (*)(const smash4_online::input_display::InputDisplayConfig& cfg) noexcept;
+	void SetInputDisplayChangedCallback(InputDisplayChangedFn cb) noexcept;
 
 	// Returns the active Rollback::ITransportAdapter backed by Rollback::WiiuNetAdapter
 	// (nullptr when compiled in standalone test mode without RollbackNet).

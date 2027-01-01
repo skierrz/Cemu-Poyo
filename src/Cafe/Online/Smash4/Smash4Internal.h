@@ -91,6 +91,7 @@ namespace Smash4Online::Detail
 	inline uint32_t VaNusPlayTempHandleScratch() noexcept { return ResolveScratchVa(kOffNusPlayTempHandleScratch); }
 	inline uint32_t VaNusStopTempHandleScratch() noexcept { return ResolveScratchVa(kOffNusStopTempHandleScratch); }
 	inline uint32_t VaCoinPosScratch() noexcept { return ResolveScratchVa(kOffCoinPosScratch); }
+	inline uint32_t VaEquipSlotScratch() noexcept { return ResolveScratchVa(kOffEquipSlotScratch); }
 	inline uint32_t VaPopupParamScratch() noexcept { return ResolveScratchVa(kOffPopupParamScratch); }
 
 	inline bool IsForGloryMode() noexcept
@@ -441,6 +442,13 @@ namespace Smash4Online::Detail
 	extern bool g_hasHomeButtonSetLock;
 	extern bool g_hasPopupManagerForceClose;
 	extern bool g_hasBattleHudClosePause;
+	extern bool g_hasApplyCustomSlotEquipment;
+	extern bool g_hasResultIsPerPlayerReadyHook;
+	extern bool g_hasResultCanSaveReplayHook;
+	extern uint32_t g_viewingResultsFrames;
+	extern bool g_viewingResultsBo3;
+	extern bool g_viewingResultsPendingRoomReturn;
+	void FinishPendingViewingResultsRoomReturn() noexcept;
 	extern bool g_hasOsSleepMsWrapper;
 	extern std::atomic<bool> g_bootToOnlinePending;
 	extern std::atomic<bool> g_bootToOnlineWantWifiView;
@@ -490,6 +498,12 @@ namespace Smash4Online::Detail
 	extern smash4_online::CssMiiSpecialsOverride g_cssMiiSpecialsOverride;
 	extern smash4_online::MiiSpecialsPrefs g_miiSpecialsPrefs;
 	extern bool g_miiSpecialsPrefsLoaded;
+	extern smash4_online::FighterLoadoutsStore g_fighterLoadoutsStore;
+	extern bool g_fighterLoadoutsLoaded;
+	extern smash4_online::CssFighterLoadoutOverride g_cssFighterLoadoutOverride;
+	extern bool g_cssLoadoutGuestWritePending;
+	extern std::atomic<bool> g_roomRulesCasualBtnHovered;
+	extern NativeRuleModalEditTracker g_nativeRuleModalEdits;
 	extern bool g_cssMiiSpecialsBaselineLoaded;
 	extern std::string g_cssMiiSpecialsActiveCreateIdHex;
 	extern CssMiiSpecialsPickerState g_cssMiiSpecialsPicker;
@@ -1171,12 +1185,15 @@ namespace Smash4Online::Detail
 	void WriteCssRuleBlock(bool writeTeamBattle, bool teamBattle, uint8_t stockCount, uint8_t timeMinutes,
 	                       bool teamAttack, bool pauseEnabled, uint8_t style = 1u, uint8_t damageRatio = 10u,
 	                       bool scoreDisplay = false, bool damageGauge = true, uint8_t handicapMode = 0u,
-	                       bool customFighters = false) noexcept;
+	                       bool customFighters = false, bool sdPenalty2 = false) noexcept;
 	bool GetRoomRuleOverridesForMatch(uint8_t& styleOut, uint8_t& damageRatioOut, uint8_t& itemFreqOut,
 	                                  bool& scoreDispOut, bool& damageGaugeOut, bool& pauseNormOut,
 	                                  bool* customFightersOut = nullptr) noexcept;
 	void InjectPreBuildMatchSetup(const MatchSetup& setup) noexcept;
-	void ApplyPostBuildMatchSetup(const MatchSetup& setup) noexcept;
+	void ApplyPostBuildMatchSetup(const MatchSetup& setup, PoyoBridge::GuestHookContext* ctx = nullptr) noexcept;
+	bool EnsureFighterLoadoutsLoadedLocked() noexcept;
+	void SaveFighterLoadoutsLocked() noexcept;
+	bool ReadLocalCssFighterLoadout(uint8_t fighterId, std::array<uint8_t, 4>& specialsOut, smash4_online::EquipmentLoadout& equipOut) noexcept;
 	void CanonicalizeGuestKpadStateForMatch(const MatchSetup& setup) noexcept;
 	uint8_t DetectActiveLocalNativeKpadPadType(uint8_t* outNormalizedWpadDevType = nullptr) noexcept;
 	bool ReadLocalCssKeyConfig(std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out) noexcept;
@@ -1450,6 +1467,7 @@ namespace Smash4Online::Detail
 	bool IsMatchEndResultEnteredLocked() noexcept;
 	bool IsMatchEndInSuddenDeathLocked() noexcept;
 	bool IsMatchEndPostKoDesyncSuppressedLocked(int32_t desyncFrame) noexcept;
+	bool DoesMatchEndOutcomeAllowViewingResultsLocked() noexcept;
 	void NotifyMatchEndResultOutcomeLocked(uint8_t endReason, uint8_t numWinners, bool isTeamBattle) noexcept;
 	void CommitConfirmedMatchResultIfReadyLocked(bool forceOnExit = false) noexcept;
 	bool EvaluateHostPostMatchDetachLocked(bool rollbackActive,

@@ -677,6 +677,7 @@ namespace Rollback
 		int32_t g_replayPendingSteps = 0;
 		float g_replaySpeed = 1.0f;
 		uint64_t g_replayLastPacedNs = 0;
+		uint64_t g_replayLastSeekRepaintNs = 0;
 		std::deque<ReplayCtrlCmd> g_replayCtrlQueue;
 		ReplayKeyframeRing g_replayKeyframes{ &LogReplayKeyframeError };
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -1269,7 +1270,26 @@ namespace Rollback
 			return out;
 		}
 
-		void CaptureHleBlobs(FrameSnapshot& snap)
+		void FillSnapshotTiming(FrameSnapshot& snap, int32_t coreIndex) noexcept
+		{
+			snap.simFrame = g_simFrame;
+			snap.coreIndex = coreIndex;
+			snap.virtualCycles = g_virtualCycles.load(std::memory_order_relaxed);
+			snap.nextVsyncCycle = g_nextVsyncCycle;
+			snap.nextAxCycle = g_nextAxCycle;
+			snap.decStart = ppcMainThreadDECCycleStart;
+			snap.decValue = ppcMainThreadDECCycleValue;
+			snap.cyclesSince2000Timer = ppcCyclesSince2000TimerClock;
+		}
+
+		// Captures /dev/fsa rollback state strictly OUTSIDE any IPC_ScopedRamSnapshotBarrier
+		// (prevents AB-BA deadlock with IOSU-FSA holding s_fsaRollbackMutex across IOS_ResourceReply).
+		void CaptureFsaHleBlob(FrameSnapshot& snap)
+		{
+			snap.fsaSnap = iosu::fsa::Rollback_CaptureState();
+		}
+
+		void CaptureNonFsaHleBlobs(FrameSnapshot& snap)
 		{
 			snap.threadEpoch = coreinit::Rollback_CaptureThreads(snap.threadsSnap);
 			snap.alarmEpoch = coreinit::Rollback_CaptureAlarms(snap.alarmsBlob);
@@ -1282,7 +1302,6 @@ namespace Rollback
 			nn::hpad::Rollback_CaptureState(snap.hpadBlob);
 			LatteTiming_CaptureRollbackState(snap.latteTimingBlob);
 			snap.h264Snap = H264::Rollback_CaptureState();
-			snap.fsaSnap = iosu::fsa::Rollback_CaptureState();
 		}
 
 		void RestoreHleBlobsHostState(const FrameSnapshot& snap,
@@ -1324,64 +1343,66 @@ namespace Rollback
 		void CaptureSnapshot(FrameSnapshot& snap, int32_t coreIndex, bool captureMemoryDelta)
 		{
 			const uint64_t t0 = NowNs();
-			snap.simFrame = g_simFrame;
-			snap.coreIndex = coreIndex;
-			snap.virtualCycles = g_virtualCycles.load(std::memory_order_relaxed);
-			snap.nextVsyncCycle = g_nextVsyncCycle;
-			snap.nextAxCycle = g_nextAxCycle;
-			snap.decStart = ppcMainThreadDECCycleStart;
-			snap.decValue = ppcMainThreadDECCycleValue;
-			snap.cyclesSince2000Timer = ppcCyclesSince2000TimerClock;
+			FillSnapshotTiming(snap, coreIndex);
 
 			const bool logProf = (g_test.phase == TestPhase::RunA || g_test.phase == TestPhase::RunBVerify) && g_simFrame <= 3;
 			CowSnapshotProfile cowProf{};
 			double hleMs = 0.0;
 
-			// Hold host IOSU reply delivery off guest RAM while capturing live CoW/HLE snapshots.
-			coreinit::IPC_ScopedRamSnapshotBarrier ipcRamBarrier(std::chrono::milliseconds(50));
-
-			if (captureMemoryDelta)
-			{
-				const bool isResim = g_resimulating.load(std::memory_order_relaxed);
-				// Compute incremental full-RAM XOR hash only when a consumer needs it (determinism verify /
-				// fuzz verify / non-plugin generic netplay). StressLoop and gameplay-checksum plugins skip it.
-				const bool needRamHash =
-					g_test.phase == TestPhase::RunA ||
-					g_test.phase == TestPhase::RunBVerify ||
-					g_test.phase == TestPhase::RunCDiverge ||
-					(g_test.phase == TestPhase::FuzzLoop && g_fuzz.verify) ||
-					(g_net.IsConnected() && !OnlinePlugin::IsGameplayRollbackEnabled());
-				if (OverlapHleEnabled())
-				{
-					snap.cowSnapId = g_cow.Snapshot(&cowProf, [&]() {
+			// Enforce global lock order: capture /dev/fsa state BEFORE arming IPC_ScopedRamSnapshotBarrier
+			// so an in-flight FSAIoThread holding s_fsaRollbackMutex across IOS_ResourceReply can never
+			// AB-BA deadlock against Rollback_CaptureState (#601).
+			ExecuteDeadlockFreeSnapshotCapture(
+				[&]() {
+					const uint64_t tf0 = NowNs();
+					CaptureFsaHleBlob(snap);
+					hleMs += static_cast<double>(NowNs() - tf0) / 1e6;
+				},
+				[&]() {
+					coreinit::IPC_ScopedRamSnapshotBarrier ipcRamBarrier(std::chrono::milliseconds(50));
+					if (captureMemoryDelta)
+					{
+						const bool isResim = g_resimulating.load(std::memory_order_relaxed);
+						// Compute incremental full-RAM XOR hash only when a consumer needs it (determinism verify /
+						// fuzz verify / non-plugin generic netplay). StressLoop and gameplay-checksum plugins skip it.
+						const bool needRamHash =
+							g_test.phase == TestPhase::RunA ||
+							g_test.phase == TestPhase::RunBVerify ||
+							g_test.phase == TestPhase::RunCDiverge ||
+							(g_test.phase == TestPhase::FuzzLoop && g_fuzz.verify) ||
+							(g_net.IsConnected() && !OnlinePlugin::IsGameplayRollbackEnabled());
+						if (OverlapHleEnabled())
+						{
+							snap.cowSnapId = g_cow.Snapshot(&cowProf, [&]() {
+								const uint64_t th0 = NowNs();
+								CaptureNonFsaHleBlobs(snap);
+								hleMs += static_cast<double>(NowNs() - th0) / 1e6;
+							}, isResim, needRamHash);
+						}
+						else
+						{
+							snap.cowSnapId = g_cow.Snapshot(&cowProf, {}, isResim, needRamHash);
+							const uint64_t th0 = NowNs();
+							CaptureNonFsaHleBlobs(snap);
+							hleMs += static_cast<double>(NowNs() - th0) / 1e6;
+						}
+						if (logProf)
+						{
+							cemuLog_log(LogType::Force,
+								"[RollbackProf] hot={} unsh={} faults={} dirtyPg={} gran={} ({:.1f} KiB) cow={:.3f}ms (fin={:.3f} unshH={:.3f} set={:.3f} prom={:.3f}) hle={:.3f}ms",
+								cowProf.hotPages, cowProf.openUnshadowed, cowProf.faultsSincePrev,
+								cowProf.dirtyPages, cowProf.dirtyGranules, static_cast<double>(cowProf.bytesLogged) / 1024.0,
+								cowProf.totalMs, cowProf.finalizeMs, cowProf.unshadowedHashMs, cowProf.settleMs, cowProf.promoteMs, hleMs);
+						}
+					}
+					else
+					{
+						snap.cowSnapId = g_cow.CurrentSnapId();
 						const uint64_t th0 = NowNs();
-						CaptureHleBlobs(snap);
-						hleMs = static_cast<double>(NowNs() - th0) / 1e6;
-					}, isResim, needRamHash);
-				}
-				else
-				{
-					snap.cowSnapId = g_cow.Snapshot(&cowProf, {}, isResim, needRamHash);
-					const uint64_t th0 = NowNs();
-					CaptureHleBlobs(snap);
-					hleMs = static_cast<double>(NowNs() - th0) / 1e6;
-				}
-				if (logProf)
-				{
-					cemuLog_log(LogType::Force,
-						"[RollbackProf] hot={} unsh={} faults={} dirtyPg={} gran={} ({:.1f} KiB) cow={:.3f}ms (fin={:.3f} unshH={:.3f} set={:.3f} prom={:.3f}) hle={:.3f}ms",
-						cowProf.hotPages, cowProf.openUnshadowed, cowProf.faultsSincePrev,
-						cowProf.dirtyPages, cowProf.dirtyGranules, static_cast<double>(cowProf.bytesLogged) / 1024.0,
-						cowProf.totalMs, cowProf.finalizeMs, cowProf.unshadowedHashMs, cowProf.settleMs, cowProf.promoteMs, hleMs);
-				}
-			}
-			else
-			{
-				snap.cowSnapId = g_cow.CurrentSnapId();
-				const uint64_t th0 = NowNs();
-				CaptureHleBlobs(snap);
-				hleMs = static_cast<double>(NowNs() - th0) / 1e6;
-			}
+						CaptureNonFsaHleBlobs(snap);
+						hleMs += static_cast<double>(NowNs() - th0) / 1e6;
+					}
+				});
 
 			const bool recordLiveNet = g_net.IsConnected() && g_test.saveMs.size() < 4096;
 			if (captureMemoryDelta && (g_test.phase == TestPhase::StressLoop || g_test.phase == TestPhase::FuzzLoop || recordLiveNet) && !g_resimulating.load(std::memory_order_relaxed))
@@ -2200,6 +2221,7 @@ namespace Rollback
 		g_gameplayLocalMatch = false;
 		g_gameplayLocalMatchAtomic.store(false, std::memory_order_release);
 		g_gameplayLocalJustEngaged = false;
+		g_replayLastSeekRepaintNs = 0;
 		g_replayPendingMatchSwitchAtomic.store(false, std::memory_order_release);
 		g_sessionRunning.store(false, std::memory_order_release);
 		g_replayPlaybackActiveAtomic.store(false, std::memory_order_release);
@@ -2339,23 +2361,16 @@ namespace Rollback
 		bool ok = false;
 		try
 		{
-			if (ipcQuiesce.quiesced)
-			{
-				// FSAIoThread has zero pending requests, so guarding both HLE and RAM capture
-				// cannot invert lock order with s_fsaRollbackMutex and keeps live listeners
-				// (e.g. /dev/fpd) from mutating IPC descriptors or run queues mid-capture.
-				coreinit::IPC_ScopedRamSnapshotBarrier ipcRamBarrier;
-				CaptureHleBlobs(g_baseHle);
-				ok = g_baseRam.Capture(memory_base, CollectWritableSpans());
-			}
-			else
-			{
-				// On quiesce timeout, capture HLE before arming the RAM barrier so an in-flight
-				// FSAIoThread holding s_fsaRollbackMutex cannot deadlock against Rollback_CaptureState.
-				CaptureHleBlobs(g_baseHle);
-				coreinit::IPC_ScopedRamSnapshotBarrier ipcRamBarrier;
-				ok = g_baseRam.Capture(memory_base, CollectWritableSpans());
-			}
+			// Always capture /dev/fsa state before arming IPC_ScopedRamSnapshotBarrier so an
+			// in-flight FSAIoThread holding s_fsaRollbackMutex can never invert lock order,
+			// while keeping live listeners off guest RAM during non-FSA HLE and BaseRAM copy.
+			ExecuteDeadlockFreeSnapshotCapture(
+				[&]() { CaptureFsaHleBlob(g_baseHle); },
+				[&]() {
+					coreinit::IPC_ScopedRamSnapshotBarrier ipcRamBarrier;
+					CaptureNonFsaHleBlobs(g_baseHle);
+					ok = g_baseRam.Capture(memory_base, CollectWritableSpans());
+				});
 		}
 		catch (const std::bad_alloc& e)
 		{
@@ -2648,6 +2663,7 @@ namespace Rollback
 
 		g_simFrame = 0;
 		g_simFrameAtomic.store(0, std::memory_order_release);
+		g_replayLastSeekRepaintNs = 0;
 		g_replayPendingMatchSwitchAtomic.store(false, std::memory_order_release);
 		g_resimulating.store(false, std::memory_order_release);
 		g_spectateLastPacedNs.store(0, std::memory_order_release);
@@ -2733,6 +2749,7 @@ namespace Rollback
 					g_replayPendingSteps = 0;
 					g_replaySpeed = 1.0f;
 					g_replayLastPacedNs = NowNs();
+					g_replayLastSeekRepaintNs = 0;
 					g_replayCtrlQueue.clear();
 				}
 			}
@@ -2744,7 +2761,7 @@ namespace Rollback
 				try
 				{
 					FrameSnapshot s0 = TakeSnapshotSlot();
-					CaptureSnapshot(s0, coreIndex, false);
+					FillSnapshotTiming(s0, coreIndex);
 					g_replayKeyframes.Reset(CollectWritableSpans(), [](int32_t droppedFrame) {
 #if defined(ENABLE_4GLORY_PLUGIN)
 						std::lock_guard lk(g_replayPlayMtx);
@@ -2753,7 +2770,16 @@ namespace Rollback
 						(void)droppedFrame;
 #endif
 					});
-					if (g_replayKeyframes.Capture(0, memory_base, std::move(s0)))
+					if (g_replayKeyframes.CaptureWithRamGuard(0, memory_base, std::move(s0),
+					    [&](FrameSnapshot& hle, const std::function<void()>& scanRam) {
+						    ExecuteDeadlockFreeSnapshotCapture(
+							    [&]() { CaptureFsaHleBlob(hle); },
+							    [&]() {
+								    coreinit::IPC_ScopedRamSnapshotBarrier ipcRamBarrier(std::chrono::milliseconds(50));
+								    CaptureNonFsaHleBlobs(hle);
+								    scanRam();
+							    });
+					    }))
 					{
 #if defined(ENABLE_4GLORY_PLUGIN)
 						std::lock_guard lk(g_replayPlayMtx);
@@ -2874,6 +2900,7 @@ namespace Rollback
 			g_replayPlaybackGcMaskAtomic.store(0u, std::memory_order_release);
 			g_replayPaused = false;
 			g_replaySeeking = false;
+			g_replayLastSeekRepaintNs = 0;
 			g_replayCtrlQueue.clear();
 		}
 		ClearActiveRollbackSlotPadTypes();
@@ -3047,13 +3074,15 @@ namespace Rollback
 			g_replayPausedBeforeSeek = false;
 			g_replaySeeking = false;
 			g_replaySeekFromFrame = -1;
+			g_replayLastSeekRepaintNs = 0;
 			g_replayPlaybackStopFrame = g_replayPlaybackOpts.playbackStopFrame;
 			g_replayRenderSegmentOpen = false;
 			g_replayRenderSegmentDoneAtomic.store(false, std::memory_order_release);
 			if (active && g_gameplayLocalMatchAtomic.load(std::memory_order_acquire))
 				g_replayPendingMatchSwitchAtomic.store(true, std::memory_order_release);
 			else if (!active)
-				g_replayPendingMatchSwitchAtomic.store(false, std::memory_order_release);
+				g_replayLastSeekRepaintNs = 0;
+		g_replayPendingMatchSwitchAtomic.store(false, std::memory_order_release);
 			g_replayRenderAudioTickAtomic.store(0u, std::memory_order_release);
 			{
 				std::lock_guard tlk(g_replayRenderTickMtx);
@@ -4079,8 +4108,17 @@ namespace Rollback
 				try
 				{
 					TCL::Rollback_WaitGpuIdle(true);
+					(void)LatteAsyncCommands_waitCommandProcessorIdleSync(500u);
 					g_prevRenderedHostMarker = 0;
-					(void)coreinit::IPC_QuiesceForSnapshot(std::chrono::milliseconds(50), /*advanceEpoch=*/true);
+					ResetLiveFrameGpuSwapTracking();
+					const auto ipcQuiesce = coreinit::IPC_QuiesceForSnapshot(std::chrono::milliseconds(500), /*advanceEpoch=*/true);
+					if (!ipcQuiesce.quiesced)
+					{
+						cemuLog_log(LogType::Force,
+							"[Smash4Replay] Keyframe restore {} IPC quiesce timed out after {:.2f} ms (inFlight={}, deliveries={}, epoch={})",
+							restoreFrame, ipcQuiesce.waitedMs, ipcQuiesce.remainingInFlight,
+							ipcQuiesce.remainingDeliveries, ipcQuiesce.newEpoch);
+					}
 					OnlinePlugin::OnBeforeRollbackRestore(restoreFrame);
 					FrameSnapshot restoredHle{};
 					if (!g_replayKeyframes.Restore(restoreFrame, memory_base, restoredHle))
@@ -4190,8 +4228,17 @@ namespace Rollback
 					try
 					{
 						FrameSnapshot kfHle = TakeSnapshotSlot();
-						CaptureSnapshot(kfHle, coreIndex, false);
-						if (g_replayKeyframes.Capture(curFrameNow, memory_base, std::move(kfHle)))
+						FillSnapshotTiming(kfHle, coreIndex);
+						if (g_replayKeyframes.CaptureWithRamGuard(curFrameNow, memory_base, std::move(kfHle),
+						    [&](FrameSnapshot& hle, const std::function<void()>& scanRam) {
+							    ExecuteDeadlockFreeSnapshotCapture(
+								    [&]() { CaptureFsaHleBlob(hle); },
+								    [&]() {
+									    coreinit::IPC_ScopedRamSnapshotBarrier ipcRamBarrier(std::chrono::milliseconds(50));
+									    CaptureNonFsaHleBlobs(hle);
+									    scanRam();
+								    });
+						    }))
 						{
 #if defined(ENABLE_4GLORY_PLUGIN)
 							std::lock_guard lk(g_replayPlayMtx);
@@ -4221,6 +4268,8 @@ namespace Rollback
 				bool shouldWaitPaused = false;
 				bool shouldMuteAudio = false;
 				bool nextResim = false;
+				bool isRenderModeNow = false;
+				bool seekingNow = false;
 				bool doRenderBeginSegment = false;
 				uint64_t renderBeginTick = 0;
 				bool doRenderEndSegment = false;
@@ -4245,71 +4294,65 @@ namespace Rollback
 					const int32_t maxValidFrame = (effectiveEnd > 0u) ? static_cast<int32_t>(effectiveEnd - 1u) : 0;
 
 					// Drain all queued playback control commands (Play/Pause, +1f, -1f, Speed, Seek, Exit).
+					ReplaySeekState seekState{};
+					seekState.paused = g_replayPaused;
+					seekState.pausedBeforeSeek = g_replayPausedBeforeSeek;
+					seekState.seeking = g_replaySeeking;
+					seekState.reachedEnd = g_replayReachedEnd;
+					seekState.seekTargetFrame = g_replaySeekTargetFrame;
+					seekState.seekFromFrame = g_replaySeekFromFrame;
+					seekState.pendingSteps = g_replayPendingSteps;
+					ReplaySeekCtrlEffects seekFx{};
+					auto nearestKfLookup = [&](int32_t probeFrame) -> int32_t {
+						return g_replayKeyframes.NearestAtOrBefore(probeFrame);
+					};
+
 					while (!g_replayCtrlQueue.empty())
 					{
 						const ReplayCtrlCmd cmd = g_replayCtrlQueue.front();
 						g_replayCtrlQueue.pop_front();
+						const int32_t curF = static_cast<int32_t>(g_simFrame);
 						switch (cmd.kind)
 						{
 						case ReplayCtrlCmdKind::RequestExit:
 							g_replayExitRequested = true;
-							needRestore = false;
+							seekFx.needRestore = false;
 							break;
 						case ReplayCtrlCmdKind::TogglePause:
-							if (g_replayReachedEnd && g_replayPaused)
+							seekFx.restartFromStartFrame = false;
+							seekFx.resetPacerNow = false;
+							ApplyReplaySeekControl(seekState, seekFx, ReplaySeekCtrlAction::TogglePause,
+								0, false, curF, maxValidFrame, nearestKfLookup);
+							if (seekFx.restartFromStartFrame)
 							{
-								// Playing from end restarts at startFrame (or 0).
 								ReplayCtrlCmd restart{};
 								restart.kind = ReplayCtrlCmdKind::SeekToFrame;
 								restart.intArg = std::clamp<int32_t>(g_replayPlaybackOpts.startFrame, 0, maxValidFrame);
 								g_replayCtrlQueue.push_front(restart);
-								g_replayPaused = false;
-								g_replayPausedBeforeSeek = false;
-								g_replayReachedEnd = false;
 							}
-							else
-							{
-								g_replayPaused = !g_replayPaused;
-								g_replayPendingSteps = 0;
+							if (seekFx.resetPacerNow)
 								g_replayLastPacedNs = NowNs();
-							}
 							break;
 						case ReplayCtrlCmdKind::SetPaused:
-							g_replayPaused = cmd.boolArg;
-							g_replayPendingSteps = 0;
-							if (!g_replayPaused)
+							seekFx.resetPacerNow = false;
+							ApplyReplaySeekControl(seekState, seekFx, ReplaySeekCtrlAction::SetPaused,
+								0, cmd.boolArg, curF, maxValidFrame, nearestKfLookup);
+							if (seekFx.resetPacerNow)
 								g_replayLastPacedNs = NowNs();
 							break;
 						case ReplayCtrlCmdKind::StepForward:
-							if (!g_replayReachedEnd)
-							{
-								g_replayPaused = true;
-								g_replaySeeking = false;
-								needRestore = false;
-								g_replayPendingSteps = std::min<int32_t>(600, g_replayPendingSteps + cmd.intArg);
-							}
+							ApplyReplaySeekControl(seekState, seekFx, ReplaySeekCtrlAction::StepForward,
+								cmd.intArg, false, curF, maxValidFrame, nearestKfLookup);
 							break;
 						case ReplayCtrlCmdKind::StepBackward:
-						{
-							const int32_t curF = static_cast<int32_t>(g_simFrame);
-							const int32_t displayedF = (curF > 0) ? (curF - 1) : 0;
-							const int32_t target = std::clamp<int32_t>(displayedF - cmd.intArg, 0, maxValidFrame);
-							g_replayPaused = true;
-							g_replayPausedBeforeSeek = true;
-							g_replayPendingSteps = 0;
-							g_replayReachedEnd = false;
-							// Query live surviving keyframes directly so evicted entries never degrade to frame 0.
-							const int32_t bestKf = g_replayKeyframes.NearestAtOrBefore(target);
+							seekFx.syncCursorToBestKf = false;
+							ApplyReplaySeekControl(seekState, seekFx, ReplaySeekCtrlAction::StepBackward,
+								cmd.intArg, false, curF, maxValidFrame, nearestKfLookup);
 #if defined(ENABLE_4GLORY_PLUGIN)
-							g_replayCursor.sync_current_frame(bestKf);
+							if (seekFx.syncCursorToBestKf)
+								g_replayCursor.sync_current_frame(seekFx.syncedKf);
 #endif
-							needRestore = true;
-							restoreTargetKf = bestKf;
-							g_replaySeekTargetFrame = target;
-							// Keep seeking armed even when target == bestKf so target executes 1 non-resim present frame!
-							g_replaySeeking = true;
 							break;
-						}
 						case ReplayCtrlCmdKind::SetSpeed:
 							g_replaySpeed = std::clamp(cmd.floatArg, 0.25f, 4.0f);
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -4327,69 +4370,31 @@ namespace Rollback
 							g_replayPlaybackOpts.endFrame = cmd.intArg2;
 							g_replayRenderSegmentOpen = false;
 							g_replayRenderSegmentDoneAtomic.store(false, std::memory_order_release);
-							g_replayReachedEnd = false;
-							g_replayPaused = false;
-							g_replayPausedBeforeSeek = false;
-							const int32_t curF = static_cast<int32_t>(g_simFrame);
-							g_replaySeekFromFrame = curF;
-							const int32_t bestKf = g_replayKeyframes.NearestAtOrBefore(targetStart);
-							if (targetStart < curF || (bestKf > curF && bestKf <= targetStart))
-							{
-								needRestore = true;
-								restoreTargetKf = bestKf;
-								g_replaySeekTargetFrame = targetStart;
-								g_replaySeeking = true;
-							}
-							else if (targetStart > curF)
-							{
-								needRestore = false;
-								g_replaySeekTargetFrame = targetStart;
-								g_replaySeeking = true;
-							}
-							else
-							{
-								needRestore = false;
-								g_replaySeeking = false;
-							}
+							ApplyReplaySeekControl(seekState, seekFx, ReplaySeekCtrlAction::StartRenderSegment,
+								targetStart, false, curF, maxValidFrame, nearestKfLookup);
 							break;
 						}
 						case ReplayCtrlCmdKind::SeekToFrame:
+							ApplyReplaySeekControl(seekState, seekFx, ReplaySeekCtrlAction::SeekToFrame,
+								cmd.intArg, false, curF, maxValidFrame, nearestKfLookup);
+							break;
 						case ReplayCtrlCmdKind::SeekRelative:
-						{
-							const int32_t curF = static_cast<int32_t>(g_simFrame);
-							const int32_t displayedF = (curF > 0) ? (curF - 1) : 0;
-							const int32_t rawTarget = (cmd.kind == ReplayCtrlCmdKind::SeekRelative)
-								? (displayedF + cmd.intArg)
-								: cmd.intArg;
-							const int32_t target = std::clamp<int32_t>(rawTarget, 0, maxValidFrame);
-							if (!g_replaySeeking)
-								g_replayPausedBeforeSeek = g_replayPaused;
-							g_replaySeekFromFrame = curF;
-							g_replayPendingSteps = 0;
-							g_replayReachedEnd = false;
-							const int32_t bestKf = g_replayKeyframes.NearestAtOrBefore(target);
-							if (target < curF || (bestKf > curF && bestKf <= target))
-							{
-								needRestore = true;
-								restoreTargetKf = bestKf;
-								g_replaySeekTargetFrame = target;
-								g_replaySeeking = true;
-							}
-							else if (target > displayedF || curF == 0)
-							{
-								needRestore = false;
-								g_replaySeekTargetFrame = target;
-								g_replaySeeking = true;
-							}
-							else
-							{
-								needRestore = false;
-								g_replaySeeking = false;
-							}
+							ApplyReplaySeekControl(seekState, seekFx, ReplaySeekCtrlAction::SeekRelative,
+								cmd.intArg, false, curF, maxValidFrame, nearestKfLookup);
 							break;
 						}
-						}
 					}
+
+					g_replayPaused = seekState.paused;
+					g_replayPausedBeforeSeek = seekState.pausedBeforeSeek;
+					g_replaySeeking = seekState.seeking;
+					g_replayReachedEnd = seekState.reachedEnd;
+					g_replaySeekTargetFrame = seekState.seekTargetFrame;
+					g_replaySeekFromFrame = seekState.seekFromFrame;
+					g_replayPendingSteps = seekState.pendingSteps;
+					needRestore = seekFx.needRestore;
+					restoreTargetKf = seekFx.restoreTargetKf;
+					isRenderModeNow = g_replayPlaybackOpts.renderMode;
 
 					if (g_replayPendingMatchSwitchAtomic.load(std::memory_order_acquire))
 					{
@@ -4473,6 +4478,7 @@ namespace Rollback
 								g_replaySeeking = false;
 								g_replayPaused = stepDec.nextPaused;
 								g_replayLastPacedNs = NowNs();
+								g_replayLastSeekRepaintNs = 0;
 							}
 						}
 
@@ -4525,6 +4531,7 @@ namespace Rollback
 									g_replayPausedBeforeSeek);
 								nextResim = stepDec.nextResimulating;
 								shouldMuteAudio = true;
+								seekingNow = true;
 							}
 							else if (g_replayPaused)
 							{
@@ -4633,7 +4640,22 @@ namespace Rollback
 					}
 					if (!isRenderRestore)
 						SetReplayHostAudioMuted(true);
-					if (restoreReplayKeyframe(restoreTargetKf))
+					bool restoredOk = false;
+					int32_t tryKf = restoreTargetKf;
+					while (tryKf >= 0)
+					{
+						if (restoreReplayKeyframe(tryKf))
+						{
+							restoredOk = true;
+							break;
+						}
+						tryKf = ResolveReplayKeyframeRestoreFallback(tryKf, [&](int32_t probeFrame) -> int32_t {
+							return g_replayKeyframes.Count() > 0u
+								? g_replayKeyframes.NearestAtOrBefore(probeFrame)
+								: -1;
+						});
+					}
+					if (restoredOk)
 					{
 						if (isRenderRestore)
 						{
@@ -4659,13 +4681,24 @@ namespace Rollback
 								g_replaySeeking = false;
 								g_replayPaused = postRestore.nextPaused;
 								g_replayLastPacedNs = NowNs();
+								g_replayLastSeekRepaintNs = 0;
 							}
 						}
 						// When stillSeeking (including exact-keyframe restore where simFrame == targetFrame),
 						// immediately return into the guest to simulate/present (nextResimulating=false on targetFrame!).
 						g_resimulating.store(postRestore.nextResimulating, std::memory_order_release);
 						if (postRestore.stillSeeking)
+						{
+							const uint64_t nowNs = NowNs();
+							if (ShouldRequestReplaySeekOverlayRepaint(
+							        isRenderRestore, true, postRestore.nextResimulating,
+							        nowNs, g_replayLastSeekRepaintNs))
+							{
+								g_replayLastSeekRepaintNs = nowNs;
+								LatteAsyncCommands_requestOverlayRepaint();
+							}
 							return;
+						}
 						LatteAsyncCommands_requestOverlayRepaint();
 						continue;
 					}
@@ -4673,6 +4706,7 @@ namespace Rollback
 					{
 						std::lock_guard lk(g_replayPlayMtx);
 						g_replaySeeking = false;
+						g_replayLastSeekRepaintNs = 0;
 					}
 				}
 
@@ -4760,6 +4794,13 @@ namespace Rollback
 				{
 					TCL::Rollback_WaitGpuIdle(false);
 					g_prevRenderedHostMarker = 0;
+				}
+				const uint64_t seekRepaintNowNs = NowNs();
+				if (ShouldRequestReplaySeekOverlayRepaint(
+				        isRenderModeNow, seekingNow, nextResim, seekRepaintNowNs, g_replayLastSeekRepaintNs))
+				{
+					g_replayLastSeekRepaintNs = seekRepaintNowNs;
+					LatteAsyncCommands_requestOverlayRepaint();
 				}
 				g_resimulating.store(nextResim, std::memory_order_release);
 				return;

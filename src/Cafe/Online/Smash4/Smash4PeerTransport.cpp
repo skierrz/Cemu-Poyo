@@ -339,6 +339,10 @@ namespace Smash4Online::Detail
 		PreMatchItemMaskPacket itemMaskPkt{};
 		bool hasCustomSpecials = false;
 		PreMatchCustomSpecialsPacket customSpecialsPkt{};
+		bool hasCasualRules = false;
+		std::array<uint8_t, smash4_online::kS4rcWireBytes> casualRulesPkt{};
+		bool hasEquip = false;
+		std::array<uint8_t, smash4_online::kS4eqWireBytes> equipPkt{};
 	};
 	std::mutex g_s4skEchoMtx;
 	CachedConfirmedS4skEcho g_cachedConfirmedS4skEcho{};
@@ -394,6 +398,10 @@ namespace Smash4Online::Detail
 				sock.SendTo(&snap.itemMaskPkt, sizeof(snap.itemMaskPkt), from);
 			if (snap.hasCustomSpecials)
 				sock.SendTo(&snap.customSpecialsPkt, sizeof(snap.customSpecialsPkt), from);
+			if (snap.hasCasualRules)
+				sock.SendTo(snap.casualRulesPkt.data(), snap.casualRulesPkt.size(), from);
+			if (snap.hasEquip)
+				sock.SendTo(snap.equipPkt.data(), snap.equipPkt.size(), from);
 			sock.SendTo(&snap.skPkt, sizeof(snap.skPkt), from);
 		}
 		return true;
@@ -3499,6 +3507,27 @@ namespace Smash4Online::Detail
 		};
 		if (inRoomMode && setup.customSpecialsEnabled)
 			rebuildLocalCustomSpecPkt(true);
+		bool hasLocalCasualRulesPkt = false;
+		std::array<uint8_t, smash4_online::kS4rcWireBytes> localCasualRulesPkt{};
+		bool hasLocalEquipPkt = false;
+		std::array<uint8_t, smash4_online::kS4eqWireBytes> localEquipPkt{};
+		auto rebuildLocalEquipPkt = [&]() {
+			hasLocalEquipPkt = false;
+			if (!inRoomMode)
+				return;
+			if (!setup.customSpecialsEnabled && setup.casual.equipment_mode == 0u)
+				return;
+			const auto& lp = setup.players[localPkt.slot];
+			smash4_online::S4eqLoadoutPacket epkt{};
+			epkt.slot = localPkt.slot;
+			for (size_t i = 0u; i < 4u; ++i)
+				epkt.specials[i] = (lp.customSpecials[i] <= 2u) ? lp.customSpecials[i] : 0u;
+			epkt.equipment = setup.casual.resolve_slot_equipment(true, lp.equipment);
+			epkt.host_enforced_global =
+				(setup.casual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal));
+			if (smash4_online::encode_s4eq_packet(epkt, localEquipPkt))
+				hasLocalEquipPkt = true;
+		};
 		auto refreshLocalRoomRulesPkt = [&]() {
 			bool inRoomNow = false;
 			RoomRulesConfig rrCopy{};
@@ -3650,8 +3679,16 @@ namespace Smash4Online::Detail
 				localItemMaskPkt = ipkt;
 				hasLocalItemMaskPkt = true;
 			}
+			hasLocalCasualRulesPkt = false;
+			{
+				smash4_online::RoomCasualRules cRules = rrCopy.casual;
+				cRules.enforce_competitive_firewall(true);
+				if (smash4_online::encode_s4rc_trailer(cRules, localCasualRulesPkt))
+					hasLocalCasualRulesPkt = true;
+			}
 		};
 		refreshLocalRoomRulesPkt();
+		rebuildLocalEquipPkt();
 
 		bool hasLocalMiiPkt = false;
 		PreMatchMiiPacket localMiiPkt{};
@@ -3800,6 +3837,13 @@ namespace Smash4Online::Detail
 		bool expectRoomRules = (inRoomMode && localPkt.slot != 0u);
 		bool receivedRoomRules = (localPkt.slot == 0u);
 		bool receivedItemMask = (localPkt.slot == 0u);
+		bool receivedCasualRules = (!inRoomMode || localPkt.slot == 0u);
+		auto casualRulesGraceDeadline = std::chrono::steady_clock::time_point::max();
+		std::array<bool, 8> receivedEquip{};
+		receivedEquip[localPkt.slot] = true;
+		std::array<smash4_online::S4eqLoadoutPacket, 8> rawEquipPkts{};
+		std::array<bool, 8> hasRawEquipPkt{};
+		auto equipGraceDeadline = std::chrono::steady_clock::time_point::max();
 		uint8_t receivedRoomItemFreq = 0u;
 		auto itemMaskGraceDeadline = std::chrono::steady_clock::time_point::max();
 		received[localPkt.slot] = true;
@@ -3869,6 +3913,10 @@ namespace Smash4Online::Detail
 						sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), ra);
 					if (hasLocalCustomSpecPkt)
 						sock.SendTo(&localCustomSpecPkt, sizeof(localCustomSpecPkt), ra);
+					if (hasLocalCasualRulesPkt)
+						sock.SendTo(localCasualRulesPkt.data(), localCasualRulesPkt.size(), ra);
+					if (hasLocalEquipPkt)
+						sock.SendTo(localEquipPkt.data(), localEquipPkt.size(), ra);
 					if (hasLocalDlcCapsPkt)
 						sock.SendTo(&localDlcCapsPkt, sizeof(localDlcCapsPkt), ra);
 				}
@@ -3940,10 +3988,41 @@ namespace Smash4Online::Detail
 				receivedItemMask, now >= itemMaskGraceDeadline, advertisedMiiMissing,
 				anyExpectCustomSpec, allGotCustomSpec, now >= customSpecGraceDeadline,
 				anyExpectDlcCaps, allGotDlcCaps, now >= dlcCapsGraceDeadline);
+			bool casualAndEquipReady = true;
+			if (inRoomMode && localPkt.slot != 0u && receivedRoomRules && !receivedCasualRules)
+			{
+				if (casualRulesGraceDeadline == std::chrono::steady_clock::time_point::max())
+				{
+					casualRulesGraceDeadline = now + std::chrono::milliseconds(
+						setup.casual.has_non_default() ? 1500 : 300);
+				}
+				if (now < casualRulesGraceDeadline)
+					casualAndEquipReady = false;
+			}
+			if (inRoomMode && allGotBase &&
+			    setup.casual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kPlayerCustom))
+			{
+				bool allGotEq = true;
+				for (const auto& [rslot, ra] : remotes)
+				{
+					if (rslot >= 0 && rslot < 8 && !receivedEquip[rslot])
+					{
+						allGotEq = false;
+						break;
+					}
+				}
+				if (!allGotEq)
+				{
+					if (equipGraceDeadline == std::chrono::steady_clock::time_point::max())
+						equipGraceDeadline = now + std::chrono::milliseconds(1500);
+					if (now < equipGraceDeadline)
+						casualAndEquipReady = false;
+				}
+			}
 			const auto waitExit = EvaluateS4msWaitLoopExit(
 				shutdownNow,
 				peerAborted,
-				barrier.shouldComplete,
+				barrier.shouldComplete && casualAndEquipReady,
 				anyHeardPeerSilent(now),
 				elapsedMs,
 				static_cast<uint64_t>(s4msTimeoutMs));
@@ -3976,6 +4055,7 @@ namespace Smash4Online::Detail
 				}
 				allPicksComplete = true;
 				refreshLocalRoomRulesPkt();
+				rebuildLocalEquipPkt();
 				// Send 3 final courtesy packets so the peer never times out waiting on ours.
 				for (int k = 0; k < 3; ++k)
 					for (const auto& [rslot, ra] : remotes)
@@ -3989,6 +4069,10 @@ namespace Smash4Online::Detail
 							sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), ra);
 						if (hasLocalCustomSpecPkt)
 							sock.SendTo(&localCustomSpecPkt, sizeof(localCustomSpecPkt), ra);
+						if (hasLocalCasualRulesPkt)
+							sock.SendTo(localCasualRulesPkt.data(), localCasualRulesPkt.size(), ra);
+						if (hasLocalEquipPkt)
+							sock.SendTo(localEquipPkt.data(), localEquipPkt.size(), ra);
 						if (hasLocalDlcCapsPkt)
 							sock.SendTo(&localDlcCapsPkt, sizeof(localDlcCapsPkt), ra);
 					}
@@ -4254,27 +4338,9 @@ namespace Smash4Online::Detail
 					// Room CSS after Game 1+ never reverts rules or fires a false "Host changed the rules" toast.
 					if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 					{
-						BrawlOnlineCore::RoomRulesSnapshot wr{};
-						wr.valid = true;
-						wr.style = syncedGuestRules.style;
-						wr.stocks = syncedGuestRules.stocks;
-						wr.timeMinutes = syncedGuestRules.timeMinutes;
-						wr.damageRatio = syncedGuestRules.damageRatio;
-						wr.teamAttack = syncedGuestRules.teamAttack;
-						wr.pauseNormal = syncedGuestRules.pauseNormal;
-						wr.itemFrequency = syncedGuestRules.itemFrequency;
-						wr.hazards = syncedGuestRules.hazards;
-						wr.scoreDisplay = syncedGuestRules.scoreDisplay;
-						wr.damageGauge = syncedGuestRules.damageGauge;
-						wr.stockControl = syncedGuestRules.stockControl;
-						wr.customFighters = syncedGuestRules.customFighters;
-						wr.handicap = syncedGuestRules.handicap;
-						wr.handicapMaxPercent = syncedGuestRules.handicapMaxPercent;
-						wr.hasExplicitHandicap = syncedGuestRules.hasHandicapPolicyOverride ||
-						                         syncedGuestRules.hasRulesetHandicapPolicy;
-						wr.hasCustomMiiSizeOverride = syncedGuestRules.hasCustomMiiSizeOverride;
-						wr.customMiiSize = syncedGuestRules.customMiiSize;
-						wr.itemSwitchMask = syncedGuestRules.itemSwitchMask;
+						const auto curRm = GetEffectiveRoomSnapshot();
+						const BrawlOnlineCore::RoomRulesSnapshot wr =
+							MergeS4rmLegacyRulesIntoSnapshot(curRm.rules, syncedGuestRules);
 						BrawlOnlineCore::RoomSetRules(wr);
 						BrawlOnlineCore::RoomSetStages(syncedGuestRules.starters, syncedGuestRules.counterpicks,
 							StageChoiceToWire(syncedGuestRules.stageChoice));
@@ -4453,6 +4519,58 @@ namespace Smash4Online::Detail
 						setup.players[csSlot].fighterId, true, csSp, setup.players[csSlot].customSpecials);
 				}
 			}
+			else if (n == static_cast<int>(smash4_online::kS4rcWireBytes) &&
+			         std::memcmp(rxRaw, "S4RC", 4) == 0 && inRoomMode && localPkt.slot != 0u)
+			{
+				smash4_online::RoomCasualRules rxCasual{};
+				if (smash4_online::decode_s4rc_trailer(rxRaw, static_cast<size_t>(n), rxCasual))
+				{
+					notePeerHeard(0u, now);
+					receivedCasualRules = true;
+					std::array<uint8_t, 4> localCssSp{};
+					smash4_online::EquipmentLoadout localCssEq{};
+					const bool hasLocalCssLoadout = ReadLocalCssFighterLoadout(
+						setup.players[localPkt.slot].fighterId, localCssSp, localCssEq);
+					ApplyS4rcCasualRulesAndReResolveEquipment(
+						setup, localPkt.slot, rxCasual, rawEquipPkts, hasRawEquipPkt,
+						hasLocalCssLoadout, localCssEq);
+					{
+						std::lock_guard lk(g_mtx);
+						g_roomRules.casual = setup.casual;
+					}
+					if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+					{
+						const auto curRm = GetEffectiveRoomSnapshot();
+						BrawlOnlineCore::RoomRulesSnapshot wr = curRm.rules;
+						wr.valid = true;
+						ApplyRoomCasualRulesToSnapshot(setup.casual, wr);
+						BrawlOnlineCore::RoomSetRules(wr);
+						RefreshSyncedRoomRulesSignatureSilently();
+					}
+					rebuildLocalEquipPkt();
+					nextSend = std::chrono::steady_clock::now();
+					cemuLog_log(LogType::Force,
+						"[Smash4S4RC] Synced Host casual rules (showRes={}, sd2={}, sdMode={}, eqMode={}, spOn={})",
+						setup.casual.show_results ? 1 : 0, setup.casual.sd_penalty_2 ? 1 : 0,
+						static_cast<unsigned>(setup.casual.sudden_death_mode),
+						static_cast<unsigned>(setup.casual.equipment_mode),
+						setup.casual.special_smash.is_active() ? 1 : 0);
+				}
+			}
+			else if (n == static_cast<int>(smash4_online::kS4eqWireBytes) &&
+			         std::memcmp(rxRaw, "S4EQ", 4) == 0 && inRoomMode)
+			{
+				smash4_online::S4eqLoadoutPacket eq{};
+				if (smash4_online::decode_s4eq_packet(rxRaw, static_cast<size_t>(n), eq) &&
+				    eq.slot < 8u && eq.slot != localPkt.slot)
+				{
+					notePeerHeard(eq.slot, now);
+					rawEquipPkts[eq.slot] = eq;
+					hasRawEquipPkt[eq.slot] = true;
+					receivedEquip[eq.slot] = true;
+					ApplyRawS4eqPacketToSlot(setup, eq);
+				}
+			}
 			else if (n == static_cast<int>(sizeof(PreMatchDlcCapsPacket)) &&
 			         std::memcmp(rxRaw, "S4DL", 4) == 0 && !inRoomMode)
 			{
@@ -4483,6 +4601,10 @@ namespace Smash4Online::Detail
 					sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), fromEp);
 				if (hasLocalCustomSpecPkt)
 					sock.SendTo(&localCustomSpecPkt, sizeof(localCustomSpecPkt), fromEp);
+				if (hasLocalCasualRulesPkt)
+					sock.SendTo(localCasualRulesPkt.data(), localCasualRulesPkt.size(), fromEp);
+				if (hasLocalEquipPkt)
+					sock.SendTo(localEquipPkt.data(), localEquipPkt.size(), fromEp);
 				if (hasLocalDlcCapsPkt)
 					sock.SendTo(&localDlcCapsPkt, sizeof(localDlcCapsPkt), fromEp);
 			}
@@ -4650,6 +4772,10 @@ namespace Smash4Online::Detail
 							sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), ra);
 						if (hasLocalCustomSpecPkt)
 							sock.SendTo(&localCustomSpecPkt, sizeof(localCustomSpecPkt), ra);
+						if (hasLocalCasualRulesPkt)
+							sock.SendTo(localCasualRulesPkt.data(), localCasualRulesPkt.size(), ra);
+						if (hasLocalEquipPkt)
+							sock.SendTo(localEquipPkt.data(), localEquipPkt.size(), ra);
 						if (hasLocalDlcCapsPkt)
 							sock.SendTo(&localDlcCapsPkt, sizeof(localDlcCapsPkt), ra);
 					}
@@ -4706,6 +4832,12 @@ namespace Smash4Online::Detail
 					g_cachedConfirmedS4skEcho.hasCustomSpecials = hasLocalCustomSpecPkt;
 					if (hasLocalCustomSpecPkt)
 						g_cachedConfirmedS4skEcho.customSpecialsPkt = localCustomSpecPkt;
+					g_cachedConfirmedS4skEcho.hasCasualRules = hasLocalCasualRulesPkt;
+					if (hasLocalCasualRulesPkt)
+						g_cachedConfirmedS4skEcho.casualRulesPkt = localCasualRulesPkt;
+					g_cachedConfirmedS4skEcho.hasEquip = hasLocalEquipPkt;
+					if (hasLocalEquipPkt)
+						g_cachedConfirmedS4skEcho.equipPkt = localEquipPkt;
 				}
 				cemuLog_log(LogType::Force, "[Smash4S4SK] Setup key matched: 0x{:016x} (acked={})",
 					static_cast<unsigned long long>(localKey), allAckedUs ? 1 : 0);
@@ -4852,6 +4984,10 @@ namespace Smash4Online::Detail
 						sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), ra);
 					if (hasLocalCustomSpecPkt)
 						sock.SendTo(&localCustomSpecPkt, sizeof(localCustomSpecPkt), ra);
+					if (hasLocalCasualRulesPkt)
+						sock.SendTo(localCasualRulesPkt.data(), localCasualRulesPkt.size(), ra);
+					if (hasLocalEquipPkt)
+						sock.SendTo(localEquipPkt.data(), localEquipPkt.size(), ra);
 					if (hasLocalDlcCapsPkt)
 						sock.SendTo(&localDlcCapsPkt, sizeof(localDlcCapsPkt), ra);
 				}

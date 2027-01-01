@@ -10,9 +10,14 @@
 #include <vulkan/vulkan_core.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <memory>
+#include <string>
+#include <string_view>
 
 namespace VulkanPipelineCachePolicy
 {
@@ -26,6 +31,81 @@ namespace VulkanPipelineCachePolicy
 	// Threshold above which a render-thread non-forcing pipeline probe
 	// (FAIL_ON_PIPELINE_COMPILE_REQUIRED) is flagged as an unexpected stall.
 	inline constexpr uint64_t kRenderProbeStallThresholdUs = 4'000ull;
+
+	// Sanitizes a pipeline-mode tag into a strict lowercase ASCII identifier
+	// ([a-z0-9_]) suitable for shaderCache/driver/vk/ filenames.
+	inline std::string SanitizePipelineCacheModeTag(std::string_view modeTag)
+	{
+		std::string clean;
+		clean.reserve(modeTag.size());
+		for (unsigned char ch : modeTag)
+		{
+			if (std::isalnum(ch) || ch == '_')
+				clean.push_back(static_cast<char>(std::tolower(ch)));
+		}
+		if (clean.empty())
+			return "unknown";
+		return clean;
+	}
+
+	// Builds the mode-partitioned driver VkPipelineCache filename so switching
+	// between Auto (stateless_gpl_spirv / stateless_gpl_glsl / legacy_gpl) and
+	// Classic (monolithic) or upgrading across shader modes never feeds
+	// incompatible driver cache blobs into vkCreatePipelineCache.
+	inline std::string BuildDriverPipelineCacheFilename(
+		uint64_t titleId,
+		std::string_view modeTag)
+	{
+		char prefix[24]{};
+		std::snprintf(prefix, sizeof(prefix), "%016llx", static_cast<unsigned long long>(titleId));
+		std::string out(prefix);
+		out.push_back('_');
+		out.append(SanitizePipelineCacheModeTag(modeTag));
+		out.append(".bin");
+		return out;
+	}
+
+	inline std::string BuildDriverPipelineCacheTempFilename(
+		uint64_t titleId,
+		std::string_view modeTag)
+	{
+		return BuildDriverPipelineCacheFilename(titleId, modeTag) + ".tmp";
+	}
+
+	// Legacy unpartitioned pre-mode-isolation cache filenames (purged on open so
+	// stale cross-mode blobs written by earlier versions never poison a new mode).
+	inline std::string BuildLegacyUnpartitionedDriverPipelineCacheFilename(uint64_t titleId)
+	{
+		char buf[32]{};
+		std::snprintf(buf, sizeof(buf), "%016llx.bin", static_cast<unsigned long long>(titleId));
+		return std::string(buf);
+	}
+
+	inline std::string BuildLegacyUnpartitionedDriverPipelineCacheTempFilename(uint64_t titleId)
+	{
+		return BuildLegacyUnpartitionedDriverPipelineCacheFilename(titleId) + ".tmp";
+	}
+
+	// Validates VkPipelineCacheHeaderVersionOne against the active physical device's
+	// vendorID, deviceID, and pipelineCacheUUID before passing raw bytes to vkCreatePipelineCache.
+	inline bool ValidateDriverPipelineCacheHeader(
+		const void* data,
+		size_t size,
+		uint32_t expectedVendorId,
+		uint32_t expectedDeviceId,
+		const uint8_t (&expectedUuid)[VK_UUID_SIZE]) noexcept
+	{
+		if (data == nullptr || size < sizeof(VkPipelineCacheHeaderVersionOne))
+			return false;
+		VkPipelineCacheHeaderVersionOne hdr{};
+		std::memcpy(&hdr, data, sizeof(hdr));
+		return (hdr.headerSize >= sizeof(VkPipelineCacheHeaderVersionOne)) &&
+			(hdr.headerSize <= size) &&
+			(hdr.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE) &&
+			(hdr.vendorID == expectedVendorId) &&
+			(hdr.deviceID == expectedDeviceId) &&
+			(std::memcmp(hdr.pipelineCacheUUID, expectedUuid, VK_UUID_SIZE) == 0);
+	}
 
 	enum class PipelineCacheTarget : uint8_t
 	{

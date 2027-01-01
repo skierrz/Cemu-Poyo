@@ -2227,6 +2227,19 @@ namespace Smash4Spectate
 			smetaInfo["maxHandicapPct"] = picojson::value(static_cast<double>(effMaxHandicapPct));
 			smetaInfo["substageVariant"] = picojson::value(static_cast<double>(std::clamp<int8_t>(setup.substageVariant, 0, 2)));
 			smetaInfo["pauseEnabled"] = picojson::value(rules.pauseEnabled);
+			if (setup.casual.has_non_default())
+			{
+				std::array<uint8_t, smash4_online::kS4rcWireBytes> s4rc{};
+				if (smash4_online::encode_s4rc_trailer(setup.casual, s4rc))
+				{
+					smetaInfo["casualS4rcHex"] = picojson::value(
+						smash4_online::bytes_to_lower_hex(s4rc.data(), s4rc.size()));
+				}
+			}
+			else
+			{
+				smetaInfo.erase("casualS4rcHex");
+			}
 
 			uint16_t maxSlotHandicapPct = 0u;
 			picojson::array playersArr;
@@ -2266,6 +2279,22 @@ namespace Smash4Spectate
 					for (uint8_t sp : ps.customSpecials)
 						spArr.emplace_back(static_cast<double>(sp <= 2u ? sp : 0u));
 					po["customSpecials"] = picojson::value(std::move(spArr));
+				}
+				if (setup.casual.equipment_mode != 0u)
+				{
+					const auto resolvedEq = setup.casual.resolve_slot_equipment(true, ps.equipment);
+					if (!resolvedEq.is_neutral())
+					{
+						picojson::object eo;
+						eo["attack"] = picojson::value(static_cast<double>(resolvedEq.attack));
+						eo["defense"] = picojson::value(static_cast<double>(resolvedEq.defense));
+						eo["speed"] = picojson::value(static_cast<double>(resolvedEq.speed));
+						picojson::array barr;
+						for (uint8_t b : resolvedEq.bonus_ids)
+							barr.emplace_back(static_cast<double>(b));
+						eo["bonuses"] = picojson::value(std::move(barr));
+						po["equipment"] = picojson::value(std::move(eo));
+					}
 				}
 				playersArr.emplace_back(std::move(po));
 
@@ -2406,6 +2435,21 @@ namespace Smash4Spectate
 					outSetup.substageVariant = static_cast<int8_t>(SafeIntFromDouble(it->second.get<double>(), 0, 2, 0));
 				if (auto it = mo.find("pauseEnabled"); it != mo.end() && it->second.is<bool>())
 					outSetup.pauseEnabled = it->second.get<bool>();
+				if (auto it = mo.find("casualS4rcHex"); it != mo.end() && it->second.is<std::string>())
+				{
+					std::array<uint8_t, smash4_online::kS4rcWireBytes> s4rc{};
+					if (smash4_online::hex_to_bytes_exact(it->second.get<std::string>(), s4rc.data(), s4rc.size()))
+					{
+						smash4_online::RoomCasualRules decoded{};
+						if (smash4_online::decode_s4rc_trailer(s4rc.data(), s4rc.size(), decoded))
+						{
+							outSetup.casual = decoded;
+							outSetup.casual.show_results = false; // Spectators & RoomWatch always skip Results cleanly
+							if (outSetup.casual.sudden_death_mode != 0u)
+								outSetup.competitiveTimeoutTiebreak = false;
+						}
+					}
+				}
 				bool hadScoreDisplay = false;
 				if (auto it = mo.find("style"); it != mo.end() && it->second.is<double>())
 					ruleOverrides.style = static_cast<uint8_t>(SafeIntFromDouble(it->second.get<double>(), 0, 2, ruleOverrides.style));
@@ -2543,6 +2587,31 @@ namespace Smash4Spectate
 							if (sarr[si].is<double>())
 								dst.customSpecials[si] = static_cast<uint8_t>(SafeIntFromDouble(sarr[si].get<double>(), 0, 2, 0));
 						}
+						dst.hasCustomSpecials = true;
+					}
+					if (auto eit = po.find("equipment"); eit != po.end() && eit->second.is<picojson::object>())
+					{
+						const auto& eo = eit->second.get<picojson::object>();
+						auto ein = [&](const char* k, int lo, int hi, int d) {
+							auto it2 = eo.find(k);
+							return (it2 != eo.end() && it2->second.is<double>())
+								? SafeIntFromDouble(it2->second.get<double>(), lo, hi, d)
+								: d;
+						};
+						dst.equipment.attack = static_cast<int16_t>(ein("attack", -200, 200, 0));
+						dst.equipment.defense = static_cast<int16_t>(ein("defense", -200, 200, 0));
+						dst.equipment.speed = static_cast<int16_t>(ein("speed", -200, 200, 0));
+						dst.equipment.bonus_ids = { smash4_online::kEquipBonusNone, smash4_online::kEquipBonusNone, smash4_online::kEquipBonusNone };
+						if (auto bit = eo.find("bonuses"); bit != eo.end() && bit->second.is<picojson::array>())
+						{
+							const auto& barr = bit->second.get<picojson::array>();
+							for (size_t bi = 0u; bi < 3u && bi < barr.size(); ++bi)
+							{
+								if (barr[bi].is<double>())
+									dst.equipment.bonus_ids[bi] = static_cast<uint8_t>(SafeIntFromDouble(barr[bi].get<double>(), 0, 255, 255));
+							}
+						}
+						dst.equipment.canonicalize(outSetup.casual.equip_stat_cap);
 					}
 				}
 			}

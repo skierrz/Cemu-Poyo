@@ -11,8 +11,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace
 {
@@ -283,6 +285,76 @@ namespace
 		PC_CHECK(snap.syncCompileStallsInMatch == 0u);
 	}
 
+	void TestModePartitionedDriverPipelineCacheIsolation()
+	{
+		constexpr uint64_t kSmash4UsaTitleId = 0x0005000010144F00ull;
+
+		// All shader pipeline modes produce strictly distinct driver cache filenames and
+		// never collide with the legacy unpartitioned "{titleId:016x}.bin" blob.
+		const std::string legacyName =
+			VulkanPipelineCachePolicy::BuildLegacyUnpartitionedDriverPipelineCacheFilename(kSmash4UsaTitleId);
+		const std::string legacyTmp =
+			VulkanPipelineCachePolicy::BuildLegacyUnpartitionedDriverPipelineCacheTempFilename(kSmash4UsaTitleId);
+		PC_CHECK(legacyName == "0005000010144f00.bin");
+		PC_CHECK(legacyTmp == "0005000010144f00.bin.tmp");
+
+		const char* kModes[] = {
+			"stateless_gpl_spirv",
+			"stateless_gpl_glsl",
+			"legacy_gpl",
+			"legacy_gpl_nolto",
+			"monolithic",
+		};
+		std::set<std::string> seen;
+		seen.insert(legacyName);
+		for (const char* mode : kModes)
+		{
+			const std::string name =
+				VulkanPipelineCachePolicy::BuildDriverPipelineCacheFilename(kSmash4UsaTitleId, mode);
+			const std::string tmp =
+				VulkanPipelineCachePolicy::BuildDriverPipelineCacheTempFilename(kSmash4UsaTitleId, mode);
+			PC_CHECK(name == std::string("0005000010144f00_") + mode + ".bin");
+			PC_CHECK(tmp == name + ".tmp");
+			PC_CHECK(seen.insert(name).second);
+		}
+
+		// Sanitization strips path traversal / punctuation and falls back to "unknown".
+		PC_CHECK(VulkanPipelineCachePolicy::SanitizePipelineCacheModeTag("Stateless_GPL+SPIRV") == "stateless_gplspirv");
+		PC_CHECK(VulkanPipelineCachePolicy::SanitizePipelineCacheModeTag("../evil/mode") == "evilmode");
+		PC_CHECK(VulkanPipelineCachePolicy::SanitizePipelineCacheModeTag("") == "unknown");
+		PC_CHECK(VulkanPipelineCachePolicy::SanitizePipelineCacheModeTag("///...") == "unknown");
+
+		// VkPipelineCacheHeaderVersionOne validation: accepts exact match, rejects mismatches/truncation.
+		const uint8_t uuidA[VK_UUID_SIZE] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+		const uint8_t uuidB[VK_UUID_SIZE] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,99 };
+		VkPipelineCacheHeaderVersionOne hdr{};
+		hdr.headerSize = sizeof(VkPipelineCacheHeaderVersionOne);
+		hdr.headerVersion = VK_PIPELINE_CACHE_HEADER_VERSION_ONE;
+		hdr.vendorID = 0x10DEu;
+		hdr.deviceID = 0x1401u;
+		std::memcpy(hdr.pipelineCacheUUID, uuidA, VK_UUID_SIZE);
+
+		std::vector<uint8_t> blob(sizeof(hdr) + 64u, 0xABu);
+		std::memcpy(blob.data(), &hdr, sizeof(hdr));
+		PC_CHECK(VulkanPipelineCachePolicy::ValidateDriverPipelineCacheHeader(blob.data(), blob.size(), 0x10DEu, 0x1401u, uuidA));
+		// Truncated / null
+		PC_CHECK(!VulkanPipelineCachePolicy::ValidateDriverPipelineCacheHeader(nullptr, blob.size(), 0x10DEu, 0x1401u, uuidA));
+		PC_CHECK(!VulkanPipelineCachePolicy::ValidateDriverPipelineCacheHeader(blob.data(), sizeof(hdr) - 1u, 0x10DEu, 0x1401u, uuidA));
+		// Mismatched vendor / device / UUID
+		PC_CHECK(!VulkanPipelineCachePolicy::ValidateDriverPipelineCacheHeader(blob.data(), blob.size(), 0x1002u, 0x1401u, uuidA));
+		PC_CHECK(!VulkanPipelineCachePolicy::ValidateDriverPipelineCacheHeader(blob.data(), blob.size(), 0x10DEu, 0x24A0u, uuidA));
+		PC_CHECK(!VulkanPipelineCachePolicy::ValidateDriverPipelineCacheHeader(blob.data(), blob.size(), 0x10DEu, 0x1401u, uuidB));
+		// Invalid headerSize / headerVersion
+		VkPipelineCacheHeaderVersionOne badHdr = hdr;
+		badHdr.headerSize = static_cast<uint32_t>(blob.size() + 1u);
+		std::memcpy(blob.data(), &badHdr, sizeof(badHdr));
+		PC_CHECK(!VulkanPipelineCachePolicy::ValidateDriverPipelineCacheHeader(blob.data(), blob.size(), 0x10DEu, 0x1401u, uuidA));
+		badHdr = hdr;
+		badHdr.headerVersion = static_cast<VkPipelineCacheHeaderVersion>(99);
+		std::memcpy(blob.data(), &badHdr, sizeof(badHdr));
+		PC_CHECK(!VulkanPipelineCachePolicy::ValidateDriverPipelineCacheHeader(blob.data(), blob.size(), 0x10DEu, 0x1401u, uuidA));
+	}
+
 	void TestSourceLevelInvariants(const std::filesystem::path& repoRoot)
 	{
 		const std::string vkRendererSrc = ReadWholeFile(repoRoot / "src/Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.cpp");
@@ -303,6 +375,28 @@ namespace
 		// P2 regression: deferred non-shutdown worker cache merge MUST keep scheduler dirty and
 		// never exit on mid-write shutdown flip while dirty worker/main state remains unflushed.
 		PC_CHECK(saveThreadBody.find("workerMergeDeferred") != std::string::npos);
+
+		// P0 regression (#605/#606): shaderCache/driver/vk/ MUST be partitioned per shader
+		// pipeline mode on BOTH load (CreatePipelineCache) and save (PipelineCacheSaveThread),
+		// never loading or writing unpartitioned "{:016x}.bin" blobs across modes, and must
+		// purge legacy unpartitioned blobs cleanly on open.
+		PC_CHECK(saveThreadBody.find("BuildDriverPipelineCacheFilename") != std::string::npos);
+		PC_CHECK(saveThreadBody.find("BuildDriverPipelineCacheTempFilename") != std::string::npos);
+		PC_CHECK(saveThreadBody.find(R"(L"{:016x}.bin")") == std::string::npos);
+
+		const std::string createCacheBody = ExtractFunctionBody(vkRendererSrc, "void VulkanRenderer::CreatePipelineCache(");
+		PC_CHECK(!createCacheBody.empty());
+		PC_CHECK(createCacheBody.find("BuildDriverPipelineCacheFilename") != std::string::npos);
+		PC_CHECK(createCacheBody.find("BuildDriverPipelineCacheTempFilename") != std::string::npos);
+		PC_CHECK(createCacheBody.find("BuildLegacyUnpartitionedDriverPipelineCacheFilename") != std::string::npos);
+		PC_CHECK(createCacheBody.find("ValidateDriverPipelineCacheHeader") != std::string::npos);
+		PC_CHECK(createCacheBody.find(R"("{:016x}.bin")") == std::string::npos);
+
+		// Post-init GPL log line must report stateless_gpl vs legacy_gpl honestly (never "disabled"
+		// when legacy_graphics_pipeline_library is active).
+		const std::string ctorBody = ExtractFunctionBody(vkRendererSrc, "VulkanRenderer::VulkanRenderer()");
+		PC_CHECK(!ctorBody.empty());
+		PC_CHECK(ctorBody.find("FormatGplPostInitStatus") != std::string::npos);
 
 		// P2 regression: ~VulkanRenderer() MUST stop CompileThreadPool_Stop() BEFORE joining
 		// m_pipeline_cache_save_thread so late worker compiles are flushed cleanly on exit.
@@ -360,6 +454,7 @@ int main()
 	TestWorkerCacheRoutingAndIntelThreadCap();
 	TestGplShaderObservabilityMatchSummary();
 	TestRenderThreadProbeStallObservability();
+	TestModePartitionedDriverPipelineCacheIsolation();
 	TestSourceLevelInvariants(CEMU_REPO_ROOT_DIR);
 
 	if (g_failures != 0)
