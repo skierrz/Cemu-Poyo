@@ -27812,22 +27812,31 @@ int main()
 				/*preserveTransport=*/false, /*cleanMatchResultDetach=*/false,
 				/*bo3Next=*/false, /*stayPaired=*/false, /*enterViewingResults=*/true));
 
-			// ViewingResults clean-detach gating: all 6 invariants checked independently.
+			// ViewingResults clean-detach gating: all 7 invariants checked independently
+			// (including sticky mid-match peer disconnect and latched in-game desync).
 			BFG_CHECK(ShouldEnterViewingResultsOnCleanDetach(
 				/*inRoom=*/true, /*autoSkip=*/false, /*midMatchDisc=*/false,
-				/*aborting=*/false, /*saltyRunback=*/false, /*outcomeAllows=*/true));
+				/*aborting=*/false, /*desyncDetected=*/false, /*saltyRunback=*/false, /*outcomeAllows=*/true));
 			BFG_CHECK(!ShouldEnterViewingResultsOnCleanDetach(
-				/*inRoom=*/false, false, false, false, false, true));
+				/*inRoom=*/false, false, false, false, false, false, true));
 			BFG_CHECK(!ShouldEnterViewingResultsOnCleanDetach(
-				true, /*autoSkip=*/true, false, false, false, true));
+				true, /*autoSkip=*/true, false, false, false, false, true));
 			BFG_CHECK(!ShouldEnterViewingResultsOnCleanDetach(
-				true, false, /*midMatchDisc=*/true, false, false, true));
+				true, false, /*midMatchDisc=*/true, false, false, false, true));
 			BFG_CHECK(!ShouldEnterViewingResultsOnCleanDetach(
-				true, false, false, /*aborting=*/true, false, true));
+				true, false, false, /*aborting=*/true, false, false, true));
+			{
+				const bool desyncEnter = ShouldEnterViewingResultsOnCleanDetach(
+					true, false, false, false, /*desyncDetected=*/true, false, true);
+				BFG_CHECK(!desyncEnter);
+				BFG_CHECK(ShouldSendDisconnectBurstOnRollbackDisengage(
+					/*preserveTransport=*/false, /*cleanMatchResultDetach=*/true,
+					/*bo3Next=*/false, /*stayPaired=*/false, desyncEnter));
+			}
 			BFG_CHECK(!ShouldEnterViewingResultsOnCleanDetach(
-				true, false, false, false, /*saltyRunback=*/true, true));
+				true, false, false, false, false, /*saltyRunback=*/true, true));
 			BFG_CHECK(!ShouldEnterViewingResultsOnCleanDetach(
-				true, false, false, false, false, /*outcomeAllows=*/false));
+				true, false, false, false, false, false, /*outcomeAllows=*/false));
 
 			auto openLoopbackPair = [](uint32_t sessionId,
 			                           Rollback::WiiuNetAdapter& peerA,
@@ -27892,7 +27901,7 @@ int main()
 				}
 				const bool p1EnterResults = ShouldEnterViewingResultsOnCleanDetach(
 					/*inRoom=*/true, /*autoSkip=*/false, /*midMatchDisc=*/false,
-					/*aborting=*/false, /*saltyRunback=*/false, /*outcomeAllows=*/true);
+					/*aborting=*/false, /*desyncDetected=*/false, /*saltyRunback=*/false, /*outcomeAllows=*/true);
 				BFG_CHECK(p1EnterResults);
 				BFG_CHECK(peerA.FlushMatchEndInputTail(Smash4Online::kMatchEndTailFlushFrames) ==
 				          Smash4Online::kMatchEndTailFlushFrames);
@@ -27917,14 +27926,14 @@ int main()
 					false, peerB.IsDisconnected(), peerB.IsPostMatchFastDetachTimedOut()));
 				const bool p2EnterResults = ShouldEnterViewingResultsOnCleanDetach(
 					/*inRoom=*/true, /*autoSkip=*/false, /*midMatchDisc=*/false,
-					/*aborting=*/false, /*saltyRunback=*/false, /*outcomeAllows=*/true);
+					/*aborting=*/false, /*desyncDetected=*/false, /*saltyRunback=*/false, /*outcomeAllows=*/true);
 				BFG_CHECK(p2EnterResults);
 				peerB.Shutdown(/*sendDisconnectBurst=*/false);
 			}
 
 			// 3) Asymmetric defense-in-depth: if an older peer sends kDisconnect AFTER MatchResult
-			//    (midMatchPeerDisconnectedLatched == false), P2 still enters ViewingResults;
-			//    genuine mid-match disconnect (midMatchPeerDisconnectedLatched == true) skips Results.
+			//    (midMatchPeerDisconnectedThisGame == false), P2 still enters ViewingResults;
+			//    genuine mid-match disconnect (midMatchPeerDisconnectedThisGame == true) skips Results.
 			{
 				Rollback::WiiuNetAdapter peerA;
 				Rollback::WiiuNetAdapter peerB;
@@ -27948,28 +27957,55 @@ int main()
 				BFG_CHECK(peerB.IsDisconnected());
 				// Post-GAME! clean detach (no mid-match latch): still enters ViewingResults.
 				BFG_CHECK(ShouldEnterViewingResultsOnCleanDetach(
-					true, false, /*midMatchDisc=*/false, false, false, true));
-				// Genuine mid-match disconnect (latched during InMatchActive): skips Results.
+					true, false, /*midMatchDisc=*/false, false, false, false, true));
+				// Genuine mid-match disconnect (sticky across MatchEndedPendingExit): skips Results.
 				BFG_CHECK(!ShouldEnterViewingResultsOnCleanDetach(
-					true, false, /*midMatchDisc=*/true, false, false, true));
+					true, false, /*midMatchDisc=*/true, false, false, false, true));
 				peerB.Shutdown(/*sendDisconnectBurst=*/false);
 			}
 
-			// 4) Source wiring: Smash4Session.cpp computes ShouldEnterViewingResultsOnCleanDetach
+			// 4) Source wiring: sticky g_midMatchPeerDisconnectedThisGame is NOT cleared by
+			//    MatchEndedPendingExit or RecordMatchResultFromGuestLocked, and Smash4Session.cpp
+			//    computes ShouldEnterViewingResultsOnCleanDetach (with midMatchPeerDisc + g_desyncDetectedInGame)
 			//    BEFORE ShouldSendDisconnectBurstOnRollbackDisengage and passes enterViewingResults.
 			{
-				std::ifstream ifs(fs::path(CEMU_REPO_ROOT_DIR) / "src/Cafe/Online/Smash4/Smash4Session.cpp", std::ios::binary);
-				BFG_CHECK(ifs.is_open());
-				std::ostringstream oss;
-				oss << ifs.rdbuf();
-				const std::string sessSrc = oss.str();
+				auto readSrc = [](const char* rel) {
+					std::ifstream ifs(fs::path(CEMU_REPO_ROOT_DIR) / rel, std::ios::binary);
+					BFG_CHECK(ifs.is_open());
+					std::ostringstream oss;
+					oss << ifs.rdbuf();
+					return oss.str();
+				};
+				const std::string sessSrc = readSrc("src/Cafe/Online/Smash4/Smash4Session.cpp");
+				const std::string stateSrc = readSrc("src/Cafe/Online/Smash4/Smash4State.cpp");
+				const std::string setupSrc = readSrc("src/Cafe/Online/Smash4/Smash4MatchSetup.cpp");
+
 				const size_t enterPos = sessSrc.find("ShouldEnterViewingResultsOnCleanDetach(");
 				const size_t burstPos = sessSrc.find("ShouldSendDisconnectBurstOnRollbackDisengage(");
 				BFG_CHECK(enterPos != std::string::npos);
 				BFG_CHECK(burstPos != std::string::npos);
 				BFG_CHECK(enterPos < burstPos);
+				const std::string enterSlice = sessSrc.substr(enterPos, 320u);
+				BFG_CHECK(enterSlice.find("midMatchPeerDisc") != std::string::npos);
+				BFG_CHECK(enterSlice.find("g_desyncDetectedInGame") != std::string::npos);
 				const std::string burstSlice = sessSrc.substr(burstPos, 260u);
 				BFG_CHECK(burstSlice.find("enterViewingResults") != std::string::npos);
+				BFG_CHECK(sessSrc.find("g_midMatchPeerDisconnectedThisGame = true;") != std::string::npos);
+
+				// RecordMatchResultFromGuestLocked must NOT clear g_midMatchPeerDisconnectedThisGame.
+				BFG_CHECK(setupSrc.find("g_midMatchPeerDisconnectedThisGame") == std::string::npos);
+
+				// TransitionPhaseLocked(MatchEndedPendingExit) must NOT clear g_midMatchPeerDisconnectedThisGame,
+				// while LaunchingMatch MUST reset it.
+				const size_t launchPos = stateSrc.find("if (next == MatchLifecyclePhase::LaunchingMatch)");
+				const size_t endedPos = stateSrc.find("else if (next == MatchLifecyclePhase::MatchEndedPendingExit)");
+				const size_t viewPos = stateSrc.find("else if (next == MatchLifecyclePhase::ViewingResults)");
+				BFG_CHECK(launchPos != std::string::npos && endedPos != std::string::npos && viewPos != std::string::npos);
+				BFG_CHECK(launchPos < endedPos && endedPos < viewPos);
+				const std::string launchSlice = stateSrc.substr(launchPos, endedPos - launchPos);
+				const std::string endedSlice = stateSrc.substr(endedPos, viewPos - endedPos);
+				BFG_CHECK(launchSlice.find("g_midMatchPeerDisconnectedThisGame = false;") != std::string::npos);
+				BFG_CHECK(endedSlice.find("g_midMatchPeerDisconnectedThisGame") == std::string::npos);
 			}
 
 			std::printf("  [PASS] Suite 123: Room Show Results (showRes=1) Clean-Detach P2 Race Fix\n");

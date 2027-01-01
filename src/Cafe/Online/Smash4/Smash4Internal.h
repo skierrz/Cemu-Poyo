@@ -1088,6 +1088,7 @@ namespace Smash4Online::Detail
 	extern int32_t g_lrasAbortSimFrame;
 	extern bool g_remoteLrasAbortLatched;
 	extern bool g_peerDisconnectedLatched;
+	extern bool g_midMatchPeerDisconnectedThisGame;
 	extern int g_disconnectCountdownFrames;
 	extern bool g_finalizeWinnerSeen;
 	extern bool g_matchEndedSeen;

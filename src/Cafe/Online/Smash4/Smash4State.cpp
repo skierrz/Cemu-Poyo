@@ -137,6 +137,7 @@ namespace Smash4Online::Detail
 			g_resultUpdateTicks = 0u;
 			g_gameEndSlowMoCompleted = false;
 			g_peerDisconnectedLatched = false;
+			g_midMatchPeerDisconnectedThisGame = false;
 			g_disconnectCountdownFrames = 0;
 			g_lrasHoldFrames = 0;
 			g_lrasLastSimFrame = UINT64_MAX;
@@ -930,6 +931,7 @@ namespace Smash4Online::Detail
 	int32_t g_lrasAbortSimFrame = -1;
 	bool g_remoteLrasAbortLatched = false;
 	bool g_peerDisconnectedLatched = false;
+	bool g_midMatchPeerDisconnectedThisGame = false;
 	int g_disconnectCountdownFrames = 0;
 	bool g_finalizeWinnerSeen = false;
 	bool g_matchEndedSeen = false;

@@ -10592,22 +10592,25 @@ namespace Smash4Online
 	}
 
 	// Decide whether a clean MatchResult rollback detach enters native MeleeViewResultScene
-	// (opt-in Room Show Results Screen). Mid-match peer disconnects, L+R+A+START / desync
-	// aborts, Salty Runback, autoSkipResults, non-room modes, and No-Contest / multi-winner
-	// outcomes always skip Results. A late post-GAME! transport kDisconnect from a peer that
-	// detached milliseconds earlier must not kick a peer that reached clean MatchResult.
+	// (opt-in Room Show Results Screen). Mid-match peer disconnects (sticky for the full game
+	// even if GAME!/TIME! latches during the 90f countdown), L+R+A+START / desync aborts,
+	// latched in-game desyncs, Salty Runback, autoSkipResults, non-room modes, and No-Contest /
+	// multi-winner outcomes always skip Results. A late post-GAME! transport kDisconnect from a
+	// peer that detached milliseconds earlier must not kick a peer that reached clean MatchResult.
 	inline constexpr bool ShouldEnterViewingResultsOnCleanDetach(
 		bool inRoomSessionMode,
 		bool autoSkipResults,
-		bool midMatchPeerDisconnectedLatched,
+		bool midMatchPeerDisconnectedThisGame,
 		bool abortingToCss,
+		bool desyncDetectedInGame,
 		bool saltyRunback,
 		bool outcomeAllowsResults) noexcept
 	{
 		return inRoomSessionMode &&
 		       !autoSkipResults &&
-		       !midMatchPeerDisconnectedLatched &&
+		       !midMatchPeerDisconnectedThisGame &&
 		       !abortingToCss &&
+		       !desyncDetectedInGame &&
 		       !saltyRunback &&
 		       outcomeAllowsResults;
 	}

@@ -6931,6 +6931,7 @@ namespace Smash4Online
 					g_pendingClearHandoverOnReturn = false;
 					g_pendingReenterStageSelectAfterCss = false;
 					g_peerDisconnectedLatched = false;
+					g_midMatchPeerDisconnectedThisGame = false;
 					g_disconnectCountdownFrames = 0;
 					g_desyncDetectedInGame = false;
 					g_desyncCountdownFrames = 0;
@@ -7429,7 +7430,9 @@ namespace Smash4Online
 					(curPhase == MatchLifecyclePhase::MatchEndedPendingExit) ||
 					IsCurrentGameResultDecided(g_activeGameNumber, g_recordedResultForGame);
 				hostPeerDisc = ResolveResultsDetachPeerDisconnect(
-					g_peerDisconnectedLatched, netHudPost.peerDisconnected, netHudPost.postMatchFastDetach);
+					g_peerDisconnectedLatched || g_midMatchPeerDisconnectedThisGame,
+					netHudPost.peerDisconnected,
+					netHudPost.postMatchFastDetach);
 				hostStallMs = netHudPost.postMatchFastDetach
 					? std::max(netHudPost.stallMs, kMatchEndHostStallDetachMs)
 					: netHudPost.stallMs;
@@ -7476,22 +7479,25 @@ namespace Smash4Online
 				std::lock_guard lk(g_mtx);
 				CommitConfirmedMatchResultIfReadyLocked(/*forceOnExit=*/true);
 				bo3Next = g_pendingBo3NextGame;
+				const bool midMatchPeerDisc =
+					g_peerDisconnectedLatched || g_midMatchPeerDisconnectedThisGame;
 				const bool postMatchFastDetachOnly =
-					!g_peerDisconnectedLatched && netHudDetach.postMatchFastDetach;
+					!midMatchPeerDisc && netHudDetach.postMatchFastDetach;
 				detachedOnPeerDisc = ResolveResultsDetachPeerDisconnect(
-					g_peerDisconnectedLatched, netHudDetach.peerDisconnected, netHudDetach.postMatchFastDetach);
+					midMatchPeerDisc, netHudDetach.peerDisconnected, netHudDetach.postMatchFastDetach);
 				const bool outcomeAllowsResults = DoesMatchEndOutcomeAllowViewingResultsLocked();
 				enterViewingResults = ShouldEnterViewingResultsOnCleanDetach(
 					g_inRoomSessionMode,
 					g_activeSetup.autoSkipResults,
-					g_peerDisconnectedLatched,
+					midMatchPeerDisc,
 					g_abortingToCss.load(std::memory_order_acquire),
+					g_desyncDetectedInGame,
 					g_activeSetup.saltyRunback,
 					outcomeAllowsResults);
 				stayPaired = ShouldStayPairedAfterResultsDetach(
 					bo3Next,
 					g_pairedRematchState == PairedRematchState::StayAfterGameEnd,
-					g_peerDisconnectedLatched || netHudDetach.peerDisconnected,
+					midMatchPeerDisc || netHudDetach.peerDisconnected,
 					postMatchFastDetachOnly);
 				g_pendingBo3NextGame = false;
 				g_pendingClearHandoverOnReturn = false;
@@ -8080,6 +8086,7 @@ namespace Smash4Online
 							if (dec.clearPeerDisconnectedLatch)
 							{
 								g_peerDisconnectedLatched = false;
+								g_midMatchPeerDisconnectedThisGame = false;
 								g_disconnectCountdownFrames = 0;
 							}
 							if (g_lrasAbortSimFrame < 0 && remoteLrasAbortFrame >= 0)
@@ -8095,6 +8102,7 @@ namespace Smash4Online
 					if (!g_desyncDetectedInGame && disc && !g_peerDisconnectedLatched)
 					{
 						g_peerDisconnectedLatched = true;
+						g_midMatchPeerDisconnectedThisGame = true;
 						g_disconnectCountdownFrames = 90;
 						cemuLog_log(LogType::Force, "[Smash4Online] Opponent disconnected (peerDisc={}, stallMs={}) - displaying banner for 90 live frames",
 							netHud.peerDisconnected ? 1 : 0, netHud.stallMs);
@@ -8125,6 +8133,7 @@ namespace Smash4Online
 					{
 						g_remoteLrasAbortLatched = true;
 						g_peerDisconnectedLatched = false;
+						g_midMatchPeerDisconnectedThisGame = false;
 						g_disconnectCountdownFrames = 0;
 						if (g_lrasAbortSimFrame < 0 && remoteLrasAbortFrame >= 0)
 							g_lrasAbortSimFrame = remoteLrasAbortFrame;
