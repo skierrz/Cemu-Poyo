@@ -7319,6 +7319,9 @@ namespace
 			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, false, 1.0, 0, 0, true) == 0ull);
 			// Steady-state EMA delta when not following peer
 			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, false, 1.0, 83, 0, false) == kBase + 83ull);
+			// Dead-zone prevention: followingPeer=true with unity speedScale (>= 0.999) still honors paceDeltaUs!
+			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, true, 1.0, 250, 0, false) == kBase + 250ull);
+			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, true, 0.9995, 83, 0, false) == kBase + 83ull);
 		}
 
 		// (d) Live fuzz bug regressions: 4KB JSON nesting bomb + float-cast-overflow (1e30)

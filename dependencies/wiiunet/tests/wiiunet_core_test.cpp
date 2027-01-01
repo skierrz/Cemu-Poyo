@@ -7170,6 +7170,522 @@ static void test_bug465_vfx_frame_drop_persistence_debounce() {
     std::printf("[PASS] test_bug465_vfx_frame_drop_persistence_debounce\n");
 }
 
+static void test_fast_vs_intermittent_slow_pacing_and_deadzone() {
+    // Structural regression suite for fast-vs-intermittent-slow pacing:
+    // - Subtest A: Fast 60 FPS peer vs intermittently slow 51-56 FPS peers (25-35% hitched
+    //   frames + periodic 250 ms lulls, 65 ms RTT, 8 ms jitter) must detect local_behind_,
+    //   match smoothly with near-zero steady stalls, zero dead-zone unthrottled frames,
+    //   keep mild 56 FPS slowdowns >= 0.88x (audio pitch-locked), and release cleanly.
+    // - Subtest B: Fast 60 FPS peer vs non-reporting intermittent-slow peer (wire sends
+    //   behind_known=1, behind=0 at ~53 FPS, 65 ms RTT, 8 ms jitter) must engage physics-
+    //   verified RTT-corrected inferred_behind, eliminate wall stalls, and release cleanly.
+    // - Subtest C: Direct unit regressions for stall-freeze lock (must keep ramping down
+    //   toward peer_speed while stalled above peer_speed, without ratcheting below it) and
+    //   dead-zone elimination (brief behind flicker must not snap to 1.000, and pace delta
+    //   must never be blindly zeroed while follow_speed >= 0.999).
+    // - Subtest D: Fast-vs-fast immunity under 65-140 ms RTT + 20-40 ms jitter + 4% loss +
+    //   250 ms spikes + isolated 1-interval 56 FPS VFX dips: ZERO local_behind_, ZERO
+    //   inferred_behind, ZERO peer_follow, and pace delta strictly inside [-167, +83] us/f.
+    constexpr uint64_t kBaseUs = 16683ull;
+
+    auto make_pad = [](int frame, int slot) {
+        InputBlob b{};
+        b.flags = kInputFlagConnected;
+        b.data[0] = static_cast<uint8_t>((frame * 7 + slot * 19) & 0xFF);
+        b.data[1] = static_cast<uint8_t>(((frame / 4) ^ (slot * 37)) & 0xFF);
+        return b;
+    };
+
+    auto make_session = [](int slot, uint32_t sid) {
+        SessionConfig sc{};
+        sc.session_id = sid;
+        sc.num_players = 2;
+        sc.local_slot = slot;
+        sc.local_delay = 2;
+        sc.max_rollback = 8;
+        sc.input_size = 8;
+        sc.enable_time_sync = true;
+        sc.enable_peer_follow = true;
+        sc.enable_input_compression = true;
+        sc.enable_packet_bundling = true;
+        sc.disconnect_timeout_us = 10'000'000ull;
+        return RollbackSession(sc);
+    };
+
+    struct Pkt {
+        uint64_t at = 0;
+        int from = 0;
+        int to = 0;
+        uint16_t len = 0;
+        std::array<uint8_t, kMaxDatagramBytes> data{};
+    };
+
+    struct SimResult {
+        bool p0_saw_local_behind = false;
+        bool p1_saw_local_behind = false;
+        uint64_t p0_followed_frames = 0u;
+        uint64_t p1_followed_frames = 0u;
+        uint64_t p0_inferred_frames = 0u;
+        uint64_t p1_inferred_frames = 0u;
+        uint64_t p0_steady_stalls = 0u;
+        uint64_t p0_deadzone_frames = 0u;
+        double p0_min_scale = 1.0;
+        int32_t max_steady_pos_delta = 0;
+        int32_t min_steady_neg_delta = 0;
+        bool p0_released = false;
+        bool p0_inferred_released = false;
+        bool any_desync = false;
+    };
+
+    auto run_2p_sim = [&](uint32_t sid,
+                          uint64_t sim_end_us,
+                          uint64_t steady_start_us,
+                          uint64_t steady_end_us,
+                          uint64_t base_ow_us,
+                          uint64_t jitter_span_us,
+                          uint32_t loss_pct,
+                          bool inject_spikes,
+                          uint64_t p1_sim_floor_us,
+                          auto&& p1_frame_hook) -> SimResult {
+        std::array<RollbackSession, 2> sess = {make_session(0, sid), make_session(1, sid)};
+        std::vector<Pkt> q;
+        q.reserve(4096u);
+        uint32_t rng = sid ^ 0x5A17C31Du;
+        auto next_u32 = [&]() {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            return rng;
+        };
+
+        auto flush = [&](int src, uint64_t now) {
+            sess[static_cast<size_t>(src)].drain_outgoing([&](int dst, const uint8_t* data, size_t len) {
+                if (loss_pct > 0u && (next_u32() % 100u) < loss_pct) return;
+                uint64_t ow = base_ow_us;
+                if (inject_spikes && src == 0 &&
+                    ((now >= 5'500'000ull && now < 5'750'000ull) ||
+                     (now >= 11'000'000ull && now < 11'250'000ull))) {
+                    ow += 250'000ull;
+                }
+                if (jitter_span_us > 0u) {
+                    const int64_t j =
+                        static_cast<int64_t>(next_u32() % (jitter_span_us + 1ull)) -
+                        static_cast<int64_t>(jitter_span_us / 2ull);
+                    ow = static_cast<uint64_t>(std::max<int64_t>(4'000ll, static_cast<int64_t>(ow) + j));
+                }
+                Pkt p{};
+                p.at = now + ow;
+                p.from = src;
+                p.to = dst;
+                p.len = static_cast<uint16_t>(len);
+                std::memcpy(p.data.data(), data, len);
+                q.push_back(p);
+            });
+        };
+
+        auto deliver = [&](int dst, uint64_t now) {
+            size_t wr = 0u;
+            for (size_t i = 0u; i < q.size(); ++i) {
+                if (q[i].to == dst && q[i].at <= now) {
+                    sess[static_cast<size_t>(dst)].on_packet_received(
+                        std::span<const uint8_t>(q[i].data.data(), q[i].len), now, q[i].from);
+                } else {
+                    if (wr != i) q[wr] = q[i];
+                    ++wr;
+                }
+            }
+            q.resize(wr);
+        };
+
+        for (uint64_t t = 0ull; t <= 450'000ull; t += 5'000ull) {
+            for (int i = 0; i < 2; ++i) {
+                deliver(i, t);
+                sess[static_cast<size_t>(i)].tick_network(t);
+                flush(i, t);
+            }
+        }
+
+        uint64_t next_due[2] = {500'000ull, 500'000ull};
+        SimResult res{};
+
+        for (uint64_t now = 500'000ull; now <= sim_end_us; now += 1'000ull) {
+            for (int i = 0; i < 2; ++i) {
+                deliver(i, now);
+                sess[static_cast<size_t>(i)].tick_network(now);
+                flush(i, now);
+                if (now >= next_due[i]) {
+                    auto& s = sess[static_cast<size_t>(i)];
+                    const int32_t cf = s.current_frame();
+                    s.submit_local_input(make_pad(cf, i), now);
+                    flush(i, now);
+                    const StepPlan plan = s.plan_step(now, true);
+                    flush(i, now);
+
+                    const auto st = s.stats();
+                    if (i == 0) {
+                        if (s.local_behind()) res.p0_saw_local_behind = true;
+                        if (st.peers[1].inferred_behind) ++res.p0_inferred_frames;
+                        if (!plan.stalled && !plan.need_rollback) {
+                            s.note_local_frame_timing(false, now);
+                        }
+                        const bool following = s.following_peer();
+                        const double scale = s.recommended_speed_scale();
+                        const int32_t dp = s.recommended_pace_delta_us();
+                        if (following) {
+                            ++res.p0_followed_frames;
+                            res.p0_min_scale = std::min(res.p0_min_scale, scale);
+                            if (scale >= 0.999 && dp == 0 && s.frames_ahead() > 0.5f && cf > 120) {
+                                ++res.p0_deadzone_frames;
+                            }
+                        }
+                        if (cf > 120) {
+                            res.max_steady_pos_delta = std::max(res.max_steady_pos_delta, dp);
+                            res.min_steady_neg_delta = std::min(res.min_steady_neg_delta, dp);
+                        }
+                        if (now >= steady_start_us && now < steady_end_us && plan.stalled) {
+                            ++res.p0_steady_stalls;
+                        }
+                        if (plan.stalled) {
+                            next_due[0] = now + 2'000ull;
+                        } else {
+                            const int hard_stall = s.recommended_hard_sync_stall_frames();
+                            const bool disc = (hard_stall <= 0) && s.consume_discrete_catchup_frame();
+                            if (hard_stall > 0) {
+                                next_due[0] += kBaseUs * static_cast<uint64_t>(1 + hard_stall);
+                            } else if (disc) {
+                                next_due[0] = now;
+                            } else if (following && scale < 0.999) {
+                                next_due[0] += static_cast<uint64_t>(
+                                    std::llround(static_cast<double>(kBaseUs) / std::clamp(scale, 0.50, 1.0)));
+                            } else {
+                                next_due[0] += static_cast<uint64_t>(
+                                    std::max<int64_t>(1000ll, static_cast<int64_t>(kBaseUs) + dp));
+                            }
+                            if (now > next_due[0] + kBaseUs) next_due[0] = now;
+                        }
+                    } else {
+                        if (st.peers[0].inferred_behind) ++res.p1_inferred_frames;
+                        if (s.following_peer()) ++res.p1_followed_frames;
+                        uint64_t step_us = kBaseUs;
+                        bool own_late = false;
+                        bool report_timing = true;
+                        p1_frame_hook(s, now, plan, step_us, own_late, report_timing);
+                        if (report_timing && !plan.stalled && !plan.need_rollback) {
+                            s.note_local_frame_timing(own_late, now);
+                        }
+                        if (s.local_behind()) res.p1_saw_local_behind = true;
+                        if (plan.stalled) {
+                            next_due[1] = now + 2'000ull;
+                        } else if (step_us > kBaseUs) {
+                            next_due[1] += step_us;
+                            if (now > next_due[1] + kBaseUs) next_due[1] = now;
+                        } else {
+                            const int hard_stall = s.recommended_hard_sync_stall_frames();
+                            const bool disc = (hard_stall <= 0) && s.consume_discrete_catchup_frame();
+                            const int32_t dp = s.recommended_pace_delta_us();
+                            if (hard_stall > 0) {
+                                next_due[1] += kBaseUs * static_cast<uint64_t>(1 + hard_stall);
+                            } else if (disc) {
+                                next_due[1] = now + p1_sim_floor_us;
+                            } else {
+                                const uint64_t target_period = static_cast<uint64_t>(
+                                    std::max<int64_t>(static_cast<int64_t>(p1_sim_floor_us),
+                                                      static_cast<int64_t>(kBaseUs) + dp));
+                                next_due[1] += target_period;
+                            }
+                            if (now > next_due[1] + kBaseUs) next_due[1] = now;
+                        }
+                    }
+                }
+            }
+        }
+
+        const auto end0 = sess[0].stats();
+        res.p0_released = !sess[0].following_peer();
+        res.p0_inferred_released = !end0.peers[1].inferred_behind;
+        res.any_desync = sess[0].desync_info().detected || sess[1].desync_info().detected;
+        return res;
+    };
+
+    // Subtest A1: Intermittent slow peer (30% 26 ms hitched frames + 70% 16.683 ms normal frames
+    // => ~51.3 FPS, only 30% own_late, 65 ms RTT, 8 ms jitter) for 12 s, then 8 s recovery to 60 FPS.
+    {
+        const SimResult r = run_2p_sim(
+            0x51000001u, 20'500'000ull, 3'500'000ull, 12'500'000ull,
+            32'500ull, 8'000ull, 0u, false, 14'000ull,
+            [&](RollbackSession& s1, uint64_t now, const StepPlan& /*plan*/,
+                uint64_t& step_us, bool& own_late, bool& report_timing) {
+                report_timing = true;
+                const bool slow_phase = (now < 12'500'000ull);
+                const int32_t f = s1.current_frame();
+                const bool hitched = slow_phase && ((f % 10) == 1 || (f % 10) == 4 || (f % 10) == 8);
+                step_us = hitched ? 26'000ull : kBaseUs;
+                own_late = hitched;
+            });
+        std::printf("  [pacing-A1-30pct-51fps] p1Behind=%d follow=%llu minScale=%.3f steadyStalls=%llu deadzone=%llu rel=%d\n",
+                    r.p1_saw_local_behind ? 1 : 0,
+                    static_cast<unsigned long long>(r.p0_followed_frames),
+                    r.p0_min_scale,
+                    static_cast<unsigned long long>(r.p0_steady_stalls),
+                    static_cast<unsigned long long>(r.p0_deadzone_frames),
+                    r.p0_released ? 1 : 0);
+        CHECK(!r.any_desync);
+        CHECK(r.p1_saw_local_behind);
+        CHECK(r.p0_followed_frames >= 300u);
+        CHECK(r.p0_min_scale >= 0.78 && r.p0_min_scale <= 0.90);
+        CHECK(r.p0_steady_stalls <= 2u);
+        CHECK(r.p0_deadzone_frames == 0u);
+        CHECK(r.p0_released);
+    }
+
+    // Subtest A2: Intermittent slow peer (~54.0 FPS via 25% 24 ms hitches) WITH periodic 1-interval
+    // (250 ms) healthy lulls every 2.5 s -> hysteresis prevents flicker & dead-zone unthrottled bursts!
+    {
+        const SimResult r = run_2p_sim(
+            0x51000002u, 20'500'000ull, 3'500'000ull, 12'500'000ull,
+            32'500ull, 8'000ull, 0u, false, 14'000ull,
+            [&](RollbackSession& s1, uint64_t now, const StepPlan& /*plan*/,
+                uint64_t& step_us, bool& own_late, bool& report_timing) {
+                report_timing = true;
+                const bool slow_phase = (now < 12'500'000ull);
+                const bool brief_lull = ((now / 250'000ull) % 10ull) == 9ull;
+                const int32_t f = s1.current_frame();
+                const bool hitched = slow_phase && !brief_lull && ((f % 4) == 0);
+                step_us = hitched ? 24'000ull : kBaseUs;
+                own_late = hitched;
+            });
+        std::printf("  [pacing-A2-25pct-lulls-54fps] p1Behind=%d follow=%llu minScale=%.3f steadyStalls=%llu deadzone=%llu rel=%d\n",
+                    r.p1_saw_local_behind ? 1 : 0,
+                    static_cast<unsigned long long>(r.p0_followed_frames),
+                    r.p0_min_scale,
+                    static_cast<unsigned long long>(r.p0_steady_stalls),
+                    static_cast<unsigned long long>(r.p0_deadzone_frames),
+                    r.p0_released ? 1 : 0);
+        CHECK(!r.any_desync);
+        CHECK(r.p1_saw_local_behind);
+        CHECK(r.p0_followed_frames >= 300u);
+        CHECK(r.p0_min_scale >= 0.84 && r.p0_min_scale <= 0.94);
+        CHECK(r.p0_steady_stalls <= 2u);
+        CHECK(r.p0_deadzone_frames == 0u);
+        CHECK(r.p0_released);
+    }
+
+    // Subtest A3: Mildly slow intermittent peer (35% 20 ms hitches => ~56.0 FPS, 65 ms RTT, 8 ms jitter):
+    // fast peer tracks smoothly around ~0.92-0.96x (strictly >= 0.88x so online BGM stays pitch-locked!),
+    // with near-zero stalls and zero dead-zone frames.
+    {
+        const SimResult r = run_2p_sim(
+            0x51000003u, 20'500'000ull, 4'000'000ull, 12'500'000ull,
+            32'500ull, 8'000ull, 0u, false, 14'000ull,
+            [&](RollbackSession& s1, uint64_t now, const StepPlan& /*plan*/,
+                uint64_t& step_us, bool& own_late, bool& report_timing) {
+                report_timing = true;
+                const bool slow_phase = (now < 12'500'000ull);
+                const int32_t f = s1.current_frame();
+                const bool hitched = slow_phase && ((f % 20) == 1 || (f % 20) == 4 || (f % 20) == 7 ||
+                                                    (f % 20) == 10 || (f % 20) == 13 || (f % 20) == 16 ||
+                                                    (f % 20) == 19);
+                step_us = hitched ? 20'000ull : kBaseUs;
+                own_late = hitched;
+            });
+        std::printf("  [pacing-A3-35pct-56fps] p1Behind=%d follow=%llu minScale=%.3f steadyStalls=%llu deadzone=%llu rel=%d\n",
+                    r.p1_saw_local_behind ? 1 : 0,
+                    static_cast<unsigned long long>(r.p0_followed_frames),
+                    r.p0_min_scale,
+                    static_cast<unsigned long long>(r.p0_steady_stalls),
+                    static_cast<unsigned long long>(r.p0_deadzone_frames),
+                    r.p0_released ? 1 : 0);
+        CHECK(!r.any_desync);
+        CHECK(r.p1_saw_local_behind);
+        CHECK(r.p0_followed_frames >= 250u);
+        CHECK(r.p0_min_scale >= 0.88 && r.p0_min_scale <= 0.96);
+        CHECK(r.p0_steady_stalls <= 2u);
+        CHECK(r.p0_deadzone_frames == 0u);
+        CHECK(r.p0_released);
+    }
+
+    // Subtest B: Non-reporting / unpatched modern intermittent-slow peer (wire sends behind_known=1,
+    // behind=0 while running ~53.0 FPS for 14 s, 65 ms RTT, 8 ms jitter, then recovers to 60 FPS).
+    // Fast peer MUST detect via physics-verified RTT-corrected inferred_behind, track smoothly
+    // with near-zero steady stalls, and release cleanly on recovery.
+    {
+        const SimResult r = run_2p_sim(
+            0x51000004u, 22'500'000ull, 5'500'000ull, 14'500'000ull,
+            32'500ull, 8'000ull, 0u, false, 14'500ull,
+            [&](RollbackSession& s1, uint64_t now, const StepPlan& /*plan*/,
+                uint64_t& step_us, bool& own_late, bool& report_timing) {
+                report_timing = false; // Simulates unpatched/non-reporting peer emitting behind_known=1, behind=0
+                own_late = false;
+                const bool slow_phase = (now < 14'500'000ull);
+                const int32_t f = s1.current_frame();
+                const bool hitched = slow_phase && ((f % 10) == 1 || (f % 10) == 4 || (f % 10) == 8);
+                step_us = hitched ? 24'000ull : kBaseUs;
+            });
+        std::printf("  [pacing-B-unpatched-53fps] p0Inferred=%llu follow=%llu minScale=%.3f steadyStalls=%llu deadzone=%llu rel=%d infRel=%d\n",
+                    static_cast<unsigned long long>(r.p0_inferred_frames),
+                    static_cast<unsigned long long>(r.p0_followed_frames),
+                    r.p0_min_scale,
+                    static_cast<unsigned long long>(r.p0_steady_stalls),
+                    static_cast<unsigned long long>(r.p0_deadzone_frames),
+                    r.p0_released ? 1 : 0,
+                    r.p0_inferred_released ? 1 : 0);
+        CHECK(!r.any_desync);
+        CHECK(!r.p1_saw_local_behind);
+        CHECK(r.p0_inferred_frames >= 200u);
+        CHECK(r.p0_followed_frames >= 200u);
+        CHECK(r.p0_min_scale >= 0.80 && r.p0_min_scale <= 0.93);
+        CHECK(r.p0_steady_stalls <= 2u);
+        CHECK(r.p0_deadzone_frames == 0u);
+        CHECK(r.p0_released);
+        CHECK(r.p0_inferred_released);
+    }
+
+    // Subtest C: Direct unit regressions for stall-freeze lock and dead-zone elimination.
+    {
+        RollbackSession s = make_session(0, 0x51000005u);
+        auto feed_remote = [&](int32_t remote_frame, int16_t remote_adv_q8, bool behind,
+                               uint8_t fps_hint, uint64_t now_us) {
+            WirePacket in{};
+            in.type = PacketType::kInput;
+            in.session_id = 0x51000005u;
+            in.sender_slot = 1;
+            in.peer_behind_known = true;
+            in.peer_behind = behind;
+            in.fps_hint = fps_hint;
+            in.latest_frame = remote_frame;
+            in.ack_frame = std::max(0, s.current_frame() - 1);
+            in.remote_adv_q8 = remote_adv_q8;
+            in.input_count = 1u;
+            in.inputs[0] = make_pad(remote_frame, 1);
+            std::array<uint8_t, kMaxDatagramBytes> buf{};
+            size_t len = 0u;
+            CHECK(encode_wire_packet(in, buf, len, 8));
+            s.on_packet_received(std::span<const uint8_t>(buf.data(), len), now_us, 1);
+        };
+
+        // Warm up cleanly to frame 120.
+        uint64_t t = 1'000'000ull;
+        for (int f = 0; f < 120; ++f) {
+            t += kBaseUs;
+            s.submit_local_input(make_pad(f, 0), t);
+            feed_remote(f, 0, false, 0u, t);
+            (void)s.plan_step(t, true);
+            s.drain_outgoing([](int, const uint8_t*, size_t) {});
+        }
+
+        // Drive peer_behind=true with 49 FPS hint and +3.5f lead until peer_follow engages.
+        int32_t remote_f = 115;
+        for (int k = 0; k < 60 && !s.following_peer(); ++k) {
+            t += kBaseUs;
+            const int32_t f = s.current_frame();
+            s.submit_local_input(make_pad(f, 0), t);
+            if ((k % 5) != 0) ++remote_f; // ~48 FPS
+            feed_remote(std::min(remote_f, f - 4), static_cast<int16_t>(-4 * 256), true, encode_fps_hint(48.0), t);
+            (void)s.plan_step(t, true);
+            s.drain_outgoing([](int, const uint8_t*, size_t) {});
+        }
+        CHECK(s.following_peer());
+        const double engaged_speed = s.recommended_speed_scale();
+        CHECK(engaged_speed >= 0.94 && engaged_speed < 0.99);
+
+        // C1: Immediately hit the 8-frame rollback wall and stall for 750 ms while peer stays
+        // behind at 48 FPS (frames == 0 during stall wall ticks). follow_speed_ MUST keep ramping
+        // down toward peer_speed (NOT freeze at ~0.96!) while never collapsing below ~0.78x.
+        while (s.current_frame() - remote_f < 8) {
+            t += kBaseUs;
+            const int32_t f = s.current_frame();
+            s.submit_local_input(make_pad(f, 0), t);
+            (void)s.plan_step(t, true);
+            s.drain_outgoing([](int, const uint8_t*, size_t) {});
+        }
+        for (int w = 0; w < 4; ++w) {
+            t += 260'000ull;
+            feed_remote(remote_f, static_cast<int16_t>(-5 * 256), true, encode_fps_hint(48.0), t);
+            const StepPlan sp = s.plan_step(t, true);
+            CHECK(sp.stalled);
+            s.drain_outgoing([](int, const uint8_t*, size_t) {});
+        }
+        const double stalled_speed = s.recommended_speed_scale();
+        std::printf("  [pacing-C1-stall-ramp] engaged=%.3f afterStall=%.3f\n", engaged_speed, stalled_speed);
+        CHECK(stalled_speed < engaged_speed - 0.05);
+        CHECK(stalled_speed >= 0.75);
+
+        // C2: Drop peer_behind for a SINGLE 250 ms interval while ahead > 1.0f -> follow_speed_
+        // must recover smoothly (never snap straight to 1.000 in 1 tick), and no dead zone occurs.
+        remote_f = s.current_frame() - 4;
+        for (int k = 0; k < 15; ++k) {
+            t += 19'000ull;
+            const int32_t f = s.current_frame();
+            s.submit_local_input(make_pad(f, 0), t);
+            ++remote_f;
+            feed_remote(remote_f, static_cast<int16_t>(-3 * 256), false, 0u, t);
+            (void)s.plan_step(t, true);
+            s.drain_outgoing([](int, const uint8_t*, size_t) {});
+        }
+        const double after_1_lull = s.recommended_speed_scale();
+        std::printf("  [pacing-C2-lull-step] afterStall=%.3f after1Lull=%.3f following=%d paceDelta=%d\n",
+                    stalled_speed, after_1_lull, s.following_peer() ? 1 : 0, s.recommended_pace_delta_us());
+        CHECK(after_1_lull <= stalled_speed + 0.055);
+        // Continue feeding behind=false while still ahead (> 0.5f) until follow releases:
+        // must NEVER enter the dead zone (following_peer && scale >= 0.999 && paceDelta == 0)
+        // and must hand off immediately to positive drift/wall-guard pacing upon release!
+        int deadzone_steps = 0;
+        for (int k = 0; k < 120 && s.following_peer(); ++k) {
+            t += kBaseUs;
+            const int32_t f = s.current_frame();
+            s.submit_local_input(make_pad(f, 0), t);
+            ++remote_f;
+            feed_remote(remote_f, static_cast<int16_t>(-3 * 256), false, 0u, t);
+            (void)s.plan_step(t, true);
+            s.drain_outgoing([](int, const uint8_t*, size_t) {});
+            if (s.following_peer() && s.recommended_speed_scale() >= 0.999 &&
+                s.frames_ahead() > 0.5f && s.recommended_pace_delta_us() == 0) {
+                ++deadzone_steps;
+            }
+        }
+        CHECK(deadzone_steps == 0);
+        CHECK(!s.following_peer());
+        CHECK(s.frames_ahead() > 0.5f);
+        CHECK(s.recommended_pace_delta_us() > 0);
+    }
+
+    // Subtest D: Fast-vs-Fast immunity (#421 + #465): 110 ms RTT + 35 ms jitter + 4% packet loss +
+    // 2x250 ms spikes + 2 isolated 1-interval 56 FPS VFX dips on P1 -> ZERO local_behind_, ZERO
+    // inferred_behind, ZERO peer_follow, and pace delta strictly inside [-167, +83] us/f!
+    {
+        const SimResult r = run_2p_sim(
+            0x51000006u, 16'500'000ull, 2'500'000ull, 16'500'000ull,
+            55'000ull, 35'000ull, 4u, true, 6'000ull,
+            [&](RollbackSession& s1, uint64_t /*now*/, const StepPlan& /*plan*/,
+                uint64_t& step_us, bool& own_late, bool& report_timing) {
+                report_timing = true;
+                const int32_t f = s1.current_frame();
+                const bool vfx_dip = (f >= 180 && f < 195) || (f >= 420 && f < 435);
+                step_us = vfx_dip ? 17'857ull : kBaseUs;
+                own_late = vfx_dip;
+            });
+        std::printf("  [pacing-D-fast-vs-fast] p0Beh=%d p1Beh=%d follow=%llu/%llu inf=%llu/%llu posDelta=%d negDelta=%d\n",
+                    r.p0_saw_local_behind ? 1 : 0,
+                    r.p1_saw_local_behind ? 1 : 0,
+                    static_cast<unsigned long long>(r.p0_followed_frames),
+                    static_cast<unsigned long long>(r.p1_followed_frames),
+                    static_cast<unsigned long long>(r.p0_inferred_frames),
+                    static_cast<unsigned long long>(r.p1_inferred_frames),
+                    r.max_steady_pos_delta, r.min_steady_neg_delta);
+        CHECK(!r.any_desync);
+        CHECK(!r.p0_saw_local_behind);
+        CHECK(!r.p1_saw_local_behind);
+        CHECK(r.p0_followed_frames == 0u);
+        CHECK(r.p1_followed_frames == 0u);
+        CHECK(r.p0_inferred_frames == 0u);
+        CHECK(r.p1_inferred_frames == 0u);
+        CHECK(r.max_steady_pos_delta <= 83);
+        CHECK(r.min_steady_neg_delta >= -167);
+    }
+
+    std::printf("[PASS] test_fast_vs_intermittent_slow_pacing_and_deadzone\n");
+}
+
 int main() {
     test_zero_alloc_hot_path();
     test_smash4_9b_parity_and_spring_return();
@@ -7200,9 +7716,10 @@ int main() {
     test_v0332_wall_pressure_escape_and_catchup_window();
     test_wave_e_port_block_relay_storm_split_route_and_adapter();
     test_bug465_vfx_frame_drop_persistence_debounce();
+    test_fast_vs_intermittent_slow_pacing_and_deadzone();
 
     if (g_failures == 0) {
-        std::printf("[PASS] wiiunet_core_test: all 29 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms+JpPppoeStride+VanillaDigitalClick+BrawlOnlineNatP0P1+3PSlowPeerJitterCutover+Smash4Hpad3Stage+EarlyInputDelayJudge+Bug420AsymFailover+Bug421LagPacing+LiveDelay2P4P+AsymDelayHitchRecovery+V0332WallGuardCatchup+WaveEPortBlockRelayStormAdapter+Bug465VfxDebounce)\n");
+        std::printf("[PASS] wiiunet_core_test: all 30 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms+JpPppoeStride+VanillaDigitalClick+BrawlOnlineNatP0P1+3PSlowPeerJitterCutover+Smash4Hpad3Stage+EarlyInputDelayJudge+Bug420AsymFailover+Bug421LagPacing+LiveDelay2P4P+AsymDelayHitchRecovery+V0332WallGuardCatchup+WaveEPortBlockRelayStormAdapter+Bug465VfxDebounce+FastVsIntermittentSlowPacing)\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] wiiunet_core_test: %d failure(s)\n", g_failures);
