@@ -4044,10 +4044,25 @@ namespace Smash4Online::Detail
 			{
 				if (barrier.applyItemMaskFallback)
 				{
-					std::lock_guard lk(g_mtx);
-					const uint8_t timedOutFreq = receivedRoomItemFreq;
-					ResolveS4imTimeoutFallback(inRoomMode, g_roomRules.itemFrequency, g_roomRules.itemSwitchMask);
-					receivedRoomItemFreq = g_roomRules.itemFrequency;
+					RoomRulesConfig fallbackRules{};
+					uint8_t timedOutFreq = 0u;
+					{
+						std::lock_guard lk(g_mtx);
+						timedOutFreq = receivedRoomItemFreq;
+						ResolveS4imTimeoutFallback(inRoomMode, g_roomRules.itemFrequency, g_roomRules.itemSwitchMask);
+						receivedRoomItemFreq = g_roomRules.itemFrequency;
+						fallbackRules = g_roomRules;
+					}
+					if (inRoomMode && BrawlOnlineCore::IsAvailable() && g_coreInited)
+					{
+						const auto curRm = GetEffectiveRoomSnapshot();
+						BrawlOnlineCore::RoomRulesSnapshot wr = curRm.rules;
+						wr.valid = true;
+						wr.itemFrequency = fallbackRules.itemFrequency;
+						wr.itemSwitchMask = fallbackRules.itemSwitchMask;
+						BrawlOnlineCore::RoomSetRules(wr);
+						RefreshSyncedRoomRulesSignatureSilently();
+					}
 					cemuLog_log(LogType::Force,
 						"[Smash4S4IM] Timed out waiting for Host S4IM after 2500ms (itemFreq={}, inRoom={}) - failing closed to items OFF",
 						static_cast<unsigned>(timedOutFreq),
@@ -4273,6 +4288,7 @@ namespace Smash4Online::Detail
 						if (g_roomRules.itemFrequency == 0u)
 						{
 							g_roomRules.itemSwitchMask = { 0u, 0u, 0u };
+							itemMaskGraceDeadline = std::chrono::steady_clock::time_point::max();
 						}
 						else if (!receivedItemMask &&
 						         itemMaskGraceDeadline == std::chrono::steady_clock::time_point::max())

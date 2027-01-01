@@ -170,10 +170,6 @@ namespace Smash4Online::Detail
 		{
 			g_onlineMenuTransitionState.sssPreBuildSetup.store(false, std::memory_order_release);
 		}
-		else if (next == MatchLifecyclePhase::CssInteractive)
-		{
-			g_exitDisposition = ExitDisposition::None;
-		}
 		if (next == MatchLifecyclePhase::RoomWatching)
 		{
 			g_roomLocalReady = false;

@@ -118,6 +118,17 @@ namespace
 			EXPECT_TRUE(HasExtension(exts, VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME));
 			EXPECT_EQ(chain.pipelineRobustnessFeature.pipelineRobustness, VK_TRUE);
 		}
+		if (HasSType(sTypes, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT))
+		{
+			EXPECT_TRUE(HasExtension(exts, VK_EXT_DEVICE_FAULT_EXTENSION_NAME));
+			EXPECT_EQ(chain.deviceFaultFeature.deviceFault, VK_TRUE);
+			EXPECT_EQ(chain.deviceFaultFeature.deviceFaultVendorBinary, VK_FALSE);
+		}
+		if (HasExtension(exts, VK_EXT_DEVICE_FAULT_EXTENSION_NAME))
+		{
+			EXPECT_TRUE(cfg.device_fault);
+			EXPECT_TRUE(HasSType(sTypes, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT));
+		}
 		if (HasExtension(exts, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME) ||
 			HasSType(sTypes, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT))
 		{
@@ -1135,6 +1146,121 @@ namespace
 		EXPECT_EQ(std::string(VulkanDeviceConfig::FormatGplPostInitStatus(false, true)), std::string("enabled (legacy_gpl)"));
 		EXPECT_EQ(std::string(VulkanDeviceConfig::FormatGplPostInitStatus(false, false)), std::string("disabled"));
 	}
+
+	void TestDeviceFaultConfigSanitizationAndFormatting()
+	{
+		// 1. Extension + feature gating, env opt-out, and Stage 2 minimal fallback stripping.
+		VulkanDeviceConfig::ExtensionAvailability ext{};
+		ext.device_fault = true;
+		VulkanDeviceConfig::QueriedFeatureSupport q{};
+		q.deviceFaultFeature = true;
+
+		const auto enabled = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+		EXPECT_TRUE(enabled.device_fault);
+		EXPECT_TRUE(enabled.HasAnyOptionalExtensionsOrFeatures());
+		VerifyVuidConsistency(enabled, q.instanceApiVersion, q.deviceApiVersion);
+		EXPECT_TRUE(HasExtension(VulkanDeviceConfig::BuildDeviceExtensionNames(enabled), VK_EXT_DEVICE_FAULT_EXTENSION_NAME));
+		{
+			const auto chainNames = VulkanDeviceConfig::DescribeEnabledFeatureChain(enabled);
+			EXPECT_TRUE(std::any_of(chainNames.begin(), chainNames.end(), [](const char* n) {
+				return std::strcmp(n, "deviceFault") == 0;
+			}));
+		}
+
+		// Feature bit false -> disabled even if extension is advertised.
+		q.deviceFaultFeature = false;
+		const auto noFeat = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+		EXPECT_FALSE(noFeat.device_fault);
+		VerifyVuidConsistency(noFeat, q.instanceApiVersion, q.deviceApiVersion);
+
+		// CEMU_VK_DEVICE_FAULT=0 / off / false -> disabled.
+		q.deviceFaultFeature = true;
+		for (const char* optOut : { "0", "false", "OFF", " no " })
+		{
+			q.deviceFaultEnvValue = optOut;
+			const auto disabled = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_FALSE(disabled.device_fault);
+			VerifyVuidConsistency(disabled, q.instanceApiVersion, q.deviceApiVersion);
+		}
+		q.deviceFaultEnvValue = "1";
+		EXPECT_TRUE(VulkanDeviceConfig::ResolveDeviceConfig(ext, q).device_fault);
+
+		// Stage 2 minimal fallback strips device_fault cleanly.
+		const auto stripped = VulkanDeviceConfig::StripOptionalFeaturesForSafeFallback(enabled);
+		EXPECT_FALSE(stripped.device_fault);
+		VerifyVuidConsistency(stripped, q.instanceApiVersion, q.deviceApiVersion);
+
+		// 2. PII & control-character sanitization in fault descriptions.
+		const std::array<std::string_view, 2> sensitive = { "AlicePlayer", "WORKSTATION-99" };
+		EXPECT_EQ(
+			VulkanDeviceFault::SanitizeFaultText("GPU page fault in shader\n\x07", sensitive),
+			std::string("GPU page fault in shader??"));
+		EXPECT_EQ(
+			VulkanDeviceFault::SanitizeFaultText("C:\\Users\\Alice\\shader.spv", sensitive),
+			std::string("(redacted: path)"));
+		EXPECT_EQ(
+			VulkanDeviceFault::SanitizeFaultText("/home/bob/cache/pipeline.bin", sensitive),
+			std::string("(redacted: path)"));
+		EXPECT_EQ(
+			VulkanDeviceFault::SanitizeFaultText("Host aliceplayer timed out", sensitive),
+			std::string("(redacted: host/user)"));
+		EXPECT_EQ(
+			VulkanDeviceFault::SanitizeFaultText("Device workstation-99 reset", sensitive),
+			std::string("(redacted: host/user)"));
+		EXPECT_EQ(
+			VulkanDeviceFault::SanitizeFaultText("", sensitive),
+			std::string("(empty)"));
+
+		// 3. Overflow-safe address range computation.
+		{
+			const auto r0 = VulkanDeviceFault::ComputeFaultAddressRange(0x12345678ULL, 0u);
+			EXPECT_EQ(r0.first, 0x12345678ULL);
+			EXPECT_EQ(r0.second, 0x12345678ULL);
+
+			const auto r4k = VulkanDeviceFault::ComputeFaultAddressRange(0x10001234ULL, 0x1000ULL);
+			EXPECT_EQ(r4k.first, 0x10001000ULL);
+			EXPECT_EQ(r4k.second, 0x10001FFFULL);
+
+			const auto rTop = VulkanDeviceFault::ComputeFaultAddressRange(UINT64_MAX - 8u, 100u);
+			EXPECT_EQ(rTop.first, UINT64_MAX - 8u);
+			EXPECT_EQ(rTop.second, UINT64_MAX);
+		}
+
+		// 4. Bounded multi-line report formatting (with truncation summary + vendorBinaryBytes note).
+		std::array<VkDeviceFaultAddressInfoEXT, 2> addrs{};
+		addrs[0].addressType = VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT;
+		addrs[0].reportedAddress = 0x0000700012345678ULL;
+		addrs[0].addressPrecision = 0x1000ULL;
+		addrs[1].addressType = VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_FAULT_EXT;
+		addrs[1].reportedAddress = 0x00000000DEAD0020ULL;
+		addrs[1].addressPrecision = 64ULL;
+
+		std::array<VkDeviceFaultVendorInfoEXT, 1> vends{};
+		std::snprintf(vends[0].description, VK_MAX_DESCRIPTION_SIZE, "MMU fault on C:\\Users\\Alice\\file");
+		vends[0].vendorFaultCode = 0x42ULL;
+		vends[0].vendorFaultData = 0xBEEFULL;
+
+		const auto lines = VulkanDeviceFault::FormatDeviceFaultSummary(
+			"SubmitCommandBuffer::vkQueueSubmit",
+			"GPU TDR fault",
+			4u,
+			addrs,
+			3u,
+			vends,
+			8192ULL,
+			sensitive);
+		EXPECT_TRUE(lines.size() == 6u);
+		EXPECT_TRUE(lines[0].find("SubmitCommandBuffer::vkQueueSubmit") != std::string::npos);
+		EXPECT_TRUE(lines[0].find("GPU TDR fault") != std::string::npos);
+		EXPECT_TRUE(lines[0].find("vendorBinaryBytes=8192") != std::string::npos);
+		EXPECT_TRUE(lines[1].find("invalid_write") != std::string::npos);
+		EXPECT_TRUE(lines[1].find("0x0000700012345000..0x0000700012345fff") != std::string::npos);
+		EXPECT_TRUE(lines[2].find("instruction_pointer_fault") != std::string::npos);
+		EXPECT_TRUE(lines[3].find("2 additional fault address entries omitted") != std::string::npos);
+		EXPECT_TRUE(lines[4].find("(redacted: path)") != std::string::npos);
+		EXPECT_TRUE(lines[4].find("code=0x42") != std::string::npos);
+		EXPECT_TRUE(lines[5].find("2 additional vendor fault entries omitted") != std::string::npos);
+	}
 }
 
 int main()
@@ -1151,6 +1277,7 @@ int main()
 	TestPreTuringNvidiaPascalGateAndMatrix();
 	TestLiveValidationErrorGuards00904_06894_12384();
 	TestFormatVulkanDriverVersionAndShaderPipelineMode();
+	TestDeviceFaultConfigSanitizationAndFormatting();
 
 	if (g_failures != 0)
 	{

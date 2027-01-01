@@ -558,6 +558,7 @@ private:
 			bool legacy_graphics_pipeline_library = false; // VK_EXT_graphics_pipeline_library (legacy VkRenderPass 4-part fallback)
 			bool extended_dynamic_state = false; // VK_EXT_extended_dynamic_state
 			bool extended_dynamic_state2 = false; // VK_EXT_extended_dynamic_state2
+			bool device_fault = false; // VK_EXT_device_fault (post-mortem VK_ERROR_DEVICE_LOST diagnostics)
 		}deviceExtensions;
 
 		struct
@@ -825,6 +826,10 @@ private:
 	std::vector<VKRDeferredImguiDelete::Entry> m_deferredImguiTextureDeletes;
 	bool m_cmdBufferRecording{ false };
 	std::atomic<bool> m_deviceLost{ false };
+	std::atomic<bool> m_deviceFaultLogged{ false };
+
+	void NotifyDeviceLost(const char* context);
+	void LogDeviceFaultInfoOnce(const char* context);
 
 	uint32 m_recordedDrawcalls{}; // number of drawcalls recorded into current command buffer
 	uint32 m_submitThreshold{}; // submit current buffer if recordedDrawcalls exceeds this number

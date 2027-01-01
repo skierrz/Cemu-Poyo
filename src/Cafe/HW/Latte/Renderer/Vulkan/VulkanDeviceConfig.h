@@ -8,6 +8,7 @@
 // can exhaustively verify Vulkan specification compliance (VUID parity) and
 // every device-creation fallback transition directly.
 
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanDeviceFault.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineLibrary.h"
 
 #include <vulkan/vulkan_core.h>
@@ -232,6 +233,7 @@ namespace VulkanDeviceConfig
 		bool graphics_pipeline_library = false;
 		bool extended_dynamic_state = false;
 		bool extended_dynamic_state2 = false;
+		bool device_fault = false;
 	};
 
 	struct QueriedFeatureSupport
@@ -245,6 +247,7 @@ namespace VulkanDeviceConfig
 		bool runningUnderWine = false;
 		const char* gplEnvValue = nullptr;
 		const char* gplLtoEnvValue = nullptr;
+		const char* deviceFaultEnvValue = nullptr;
 		bool requestStatelessGpl = false;
 		bool forceStatelessGplEnv = false;
 		bool explicitDynamicRendering = false;
@@ -272,6 +275,7 @@ namespace VulkanDeviceConfig
 		bool graphicsPipelineLibraryFastLinkingProp = false;
 		bool graphicsPipelineLibraryIndependentInterpProp = false;
 		bool shaderRoundingModeRTEFloat32Prop = false;
+		bool deviceFaultFeature = false;
 	};
 
 	struct ResolvedDeviceConfig
@@ -299,6 +303,7 @@ namespace VulkanDeviceConfig
 		bool graphics_pipeline_library = false;
 		bool extended_dynamic_state = false;
 		bool extended_dynamic_state2 = false;
+		bool device_fault = false;
 		bool stateless_gpl = false;
 		bool legacy_gpl = false;
 		bool pre_turing_nvidia = false;
@@ -339,7 +344,8 @@ namespace VulkanDeviceConfig
 				UseAttachmentFeedbackLoop() ||
 				graphics_pipeline_library ||
 				extended_dynamic_state ||
-				extended_dynamic_state2;
+				extended_dynamic_state2 ||
+				device_fault;
 		}
 	};
 
@@ -636,6 +642,11 @@ namespace VulkanDeviceConfig
 		out.graphics_pipeline_library = out.stateless_gpl || out.legacy_gpl;
 		out.pipeline_library = out.graphics_pipeline_library;
 
+		out.device_fault =
+			ext.device_fault &&
+			q.deviceFaultFeature &&
+			!VulkanDeviceFault::IsDeviceFaultEnvDisabled(q.deviceFaultEnvValue);
+
 		return out;
 	}
 
@@ -754,6 +765,8 @@ namespace VulkanDeviceConfig
 			extensions.emplace_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
 		if (cfg.extended_dynamic_state2)
 			extensions.emplace_back(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
+		if (cfg.device_fault)
+			extensions.emplace_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
 		return extensions;
 	}
 
@@ -788,6 +801,8 @@ namespace VulkanDeviceConfig
 			names.emplace_back("extendedDynamicState");
 		if (cfg.extended_dynamic_state2)
 			names.emplace_back("extendedDynamicState2");
+		if (cfg.device_fault)
+			names.emplace_back("deviceFault");
 		return names;
 	}
 
@@ -808,6 +823,7 @@ namespace VulkanDeviceConfig
 		VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gplDeviceFeature{};
 		VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds1Feature{};
 		VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2Feature{};
+		VkPhysicalDeviceFaultFeaturesEXT deviceFaultFeature{};
 
 		DeviceFeatureChain() = default;
 		DeviceFeatureChain(const DeviceFeatureChain&) = delete;
@@ -830,6 +846,7 @@ namespace VulkanDeviceConfig
 			gplDeviceFeature = {};
 			eds1Feature = {};
 			eds2Feature = {};
+			deviceFaultFeature = {};
 
 			void* head = nullptr;
 
@@ -920,6 +937,15 @@ namespace VulkanDeviceConfig
 				eds2Feature.pNext = head;
 				eds2Feature.extendedDynamicState2 = VK_TRUE;
 				head = &eds2Feature;
+			}
+			if (cfg.device_fault)
+			{
+				deviceFaultFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
+				deviceFaultFeature.pNext = head;
+				deviceFaultFeature.deviceFault = VK_TRUE;
+				// Never request raw opaque vendor binary dumps (may contain arbitrary GPU memory/PII).
+				deviceFaultFeature.deviceFaultVendorBinary = VK_FALSE;
+				head = &deviceFaultFeature;
 			}
 
 			return head;

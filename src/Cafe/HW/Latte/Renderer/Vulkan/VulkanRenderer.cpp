@@ -8,6 +8,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanDeviceConfig.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderProbe.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanDeviceFault.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineLibrary.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineLibraryCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineStableCache.h"
@@ -490,6 +491,7 @@ void VulkanRenderer::GetDeviceFeatures()
 	extAvail.graphics_pipeline_library = m_featureControl.deviceExtensions.graphics_pipeline_library;
 	extAvail.extended_dynamic_state = m_featureControl.deviceExtensions.extended_dynamic_state;
 	extAvail.extended_dynamic_state2 = m_featureControl.deviceExtensions.extended_dynamic_state2;
+	extAvail.device_fault = m_featureControl.deviceExtensions.device_fault;
 
 	const bool canQueryPcc = VulkanDeviceConfig::CanQueryPipelineCreationCacheControl(
 		extAvail, m_featureControl.instanceApiVersion, m_featureControl.deviceApiVersion);
@@ -607,6 +609,14 @@ void VulkanRenderer::GetDeviceFeatures()
 		prevStruct = &eds2Feature;
 	}
 
+	VkPhysicalDeviceFaultFeaturesEXT deviceFaultFeature{};
+	if (extAvail.device_fault)
+	{
+		deviceFaultFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
+		deviceFaultFeature.pNext = prevStruct;
+		prevStruct = &deviceFaultFeature;
+	}
+
 	VkPhysicalDeviceFeatures2 physicalDeviceFeatures2{};
 	physicalDeviceFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
 	physicalDeviceFeatures2.pNext = prevStruct;
@@ -648,6 +658,7 @@ void VulkanRenderer::GetDeviceFeatures()
 
 	const auto gplEnvOpt = ReadProcessEnvVar("CEMU_VK_GPL");
 	const auto gplLtoEnvOpt = ReadProcessEnvVar("CEMU_VK_GPL_LTO");
+	const auto deviceFaultEnvOpt = ReadProcessEnvVar("CEMU_VK_DEVICE_FAULT");
 	const auto statelessGplEnvOpt = ReadProcessEnvVar("CEMU_VK_STATELESS_GPL");
 	const auto pipeLibEnvOpt = ReadProcessEnvVar("CEMU_VK_PIPELINE_LIBRARIES");
 	const auto dynRendEnvOpt = ReadProcessEnvVar("CEMU_VK_DYNAMIC_RENDERING");
@@ -700,6 +711,7 @@ void VulkanRenderer::GetDeviceFeatures()
 	queried.runningUnderWine = m_featureControl.runningUnderWine;
 	queried.gplEnvValue = effectiveGplEnv;
 	queried.gplLtoEnvValue = gplLtoEnvOpt ? gplLtoEnvOpt->c_str() : nullptr;
+	queried.deviceFaultEnvValue = deviceFaultEnvOpt ? deviceFaultEnvOpt->c_str() : nullptr;
 	queried.requestStatelessGpl = requestStatelessGpl;
 	queried.forceStatelessGplEnv = forceStatelessGplEnv;
 	queried.explicitDynamicRendering = explicitDynamicRendering;
@@ -726,6 +738,7 @@ void VulkanRenderer::GetDeviceFeatures()
 	queried.graphicsPipelineLibraryFastLinkingProp = extAvail.graphics_pipeline_library && (gplProperties.graphicsPipelineLibraryFastLinking == VK_TRUE);
 	queried.graphicsPipelineLibraryIndependentInterpProp = extAvail.graphics_pipeline_library && (gplProperties.graphicsPipelineLibraryIndependentInterpolationDecoration == VK_TRUE);
 	queried.shaderRoundingModeRTEFloat32Prop = extAvail.shader_float_controls && (pfcp.shaderRoundingModeRTEFloat32 == VK_TRUE);
+	queried.deviceFaultFeature = extAvail.device_fault && (deviceFaultFeature.deviceFault == VK_TRUE);
 
 	const VulkanDeviceConfig::ResolvedDeviceConfig resolved = VulkanDeviceConfig::ResolveDeviceConfig(extAvail, queried);
 
@@ -753,6 +766,7 @@ void VulkanRenderer::GetDeviceFeatures()
 	m_featureControl.deviceExtensions.legacy_graphics_pipeline_library = resolved.legacy_gpl;
 	m_featureControl.deviceExtensions.extended_dynamic_state = resolved.extended_dynamic_state;
 	m_featureControl.deviceExtensions.extended_dynamic_state2 = resolved.extended_dynamic_state2;
+	m_featureControl.deviceExtensions.device_fault = resolved.device_fault;
 	m_featureControl.graphicsPipelineLibrary.fastLinking = resolved.gplCap.fastLinking;
 	m_featureControl.graphicsPipelineLibrary.independentInterpolationDecoration = resolved.gplCap.independentInterpolationDecoration;
 	m_featureControl.graphicsPipelineLibrary.ltoEnabled = resolved.UseLto();
@@ -859,6 +873,10 @@ void VulkanRenderer::GetDeviceFeatures()
 		resolved.gplCap.driverAllowed ? 1 : 0,
 		VulkanGpl::EnvToggleToString(resolved.gplCap.envToggle),
 		VulkanGpl::EnvToggleToString(resolved.gplCap.ltoEnvToggle));
+	cemuLog_log(LogType::Force, "Vulkan: VK_EXT_device_fault: {} (ext={}, feature={})",
+		resolved.device_fault ? "enabled" : "disabled",
+		extAvail.device_fault ? 1 : 0,
+		queried.deviceFaultFeature ? 1 : 0);
 	// get limits
 	m_featureControl.limits.minUniformBufferOffsetAlignment = std::max(prop2.properties.limits.minUniformBufferOffsetAlignment, (VkDeviceSize)4);
 	m_featureControl.limits.nonCoherentAtomSize = std::max(prop2.properties.limits.nonCoherentAtomSize, (VkDeviceSize)4);
@@ -1051,6 +1069,7 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		cfg.graphics_pipeline_library = cfg.stateless_gpl || cfg.legacy_gpl;
 		cfg.extended_dynamic_state = fc.deviceExtensions.extended_dynamic_state;
 		cfg.extended_dynamic_state2 = fc.deviceExtensions.extended_dynamic_state2;
+		cfg.device_fault = fc.deviceExtensions.device_fault;
 		cfg.gplCap.enabled = cfg.graphics_pipeline_library;
 		cfg.gplCap.fastLinking = fc.graphicsPipelineLibrary.fastLinking;
 		cfg.gplCap.independentInterpolationDecoration = fc.graphicsPipelineLibrary.independentInterpolationDecoration;
@@ -1083,6 +1102,7 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		fc.deviceExtensions.legacy_graphics_pipeline_library = cfg.legacy_gpl;
 		fc.deviceExtensions.extended_dynamic_state = cfg.extended_dynamic_state;
 		fc.deviceExtensions.extended_dynamic_state2 = cfg.extended_dynamic_state2;
+		fc.deviceExtensions.device_fault = cfg.device_fault;
 		fc.graphicsPipelineLibrary.fastLinking = cfg.gplCap.fastLinking;
 		fc.graphicsPipelineLibrary.independentInterpolationDecoration = cfg.gplCap.independentInterpolationDecoration;
 		fc.graphicsPipelineLibrary.ltoEnabled = cfg.gplCap.ltoEnabled;
@@ -2970,6 +2990,7 @@ VkDeviceCreateInfo VulkanRenderer::CreateDeviceCreateInfo(const std::vector<VkDe
 	cfg.graphics_pipeline_library = cfg.stateless_gpl || cfg.legacy_gpl;
 	cfg.extended_dynamic_state = m_featureControl.deviceExtensions.extended_dynamic_state;
 	cfg.extended_dynamic_state2 = m_featureControl.deviceExtensions.extended_dynamic_state2;
+	cfg.device_fault = m_featureControl.deviceExtensions.device_fault;
 	used_extensions = VulkanDeviceConfig::BuildDeviceExtensionNames(cfg);
 
 	return VulkanDeviceConfig::BuildDeviceCreateInfoHeader(
@@ -3075,6 +3096,7 @@ bool VulkanRenderer::CheckDeviceExtensionSupport(const VkPhysicalDevice device, 
 		info.deviceExtensions.pipeline_library &&
 		isExtensionAvailable(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
 	info.deviceExtensions.present_wait = isExtensionAvailable(VK_KHR_PRESENT_WAIT_EXTENSION_NAME) && isExtensionAvailable(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+	info.deviceExtensions.device_fault = isExtensionAvailable(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
 
 	// check for validation layers and frame debuggers
 	info.usingDebugMarkerTool = false;
@@ -4146,7 +4168,7 @@ void VulkanRenderer::DecoupledPresentThreadLoop()
 		if (waitRes != VK_SUCCESS)
 		{
 			if (waitRes == VK_ERROR_DEVICE_LOST)
-				m_deviceLost.store(true, std::memory_order_release);
+				NotifyDeviceLost("DecoupledPresent::vkWaitForFences");
 			cemuLog_log(LogType::Force, "[Vulkan] Decoupled present vkWaitForFences failed ({}); stopping present thread", (sint32)waitRes);
 			releaseSlot();
 			break;
@@ -4295,14 +4317,14 @@ void VulkanRenderer::DecoupledPresentThreadLoop()
 		if (submitRes != VK_SUCCESS)
 		{
 			if (submitRes == VK_ERROR_DEVICE_LOST)
-				m_deviceLost.store(true, std::memory_order_release);
+				NotifyDeviceLost("DecoupledPresent::vkQueueSubmit");
 			cemuLog_log(LogType::Force, "[Vulkan] Decoupled present vkQueueSubmit failed ({}); stopping present thread", (sint32)submitRes);
 			releaseSlot();
 			break;
 		}
 		if (presentRes == VK_ERROR_DEVICE_LOST)
 		{
-			m_deviceLost.store(true, std::memory_order_release);
+			NotifyDeviceLost("DecoupledPresent::vkQueuePresentKHR");
 			cemuLog_log(LogType::Force, "[Vulkan] Decoupled present vkQueuePresentKHR returned VK_ERROR_DEVICE_LOST; stopping present thread");
 			releaseSlot();
 			break;
@@ -4991,7 +5013,7 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 			break;
 		}
 		if (fenceStatus == VK_ERROR_DEVICE_LOST)
-			m_deviceLost.store(true, std::memory_order_release);
+			NotifyDeviceLost("ProcessFinishedCommandBuffers::vkGetFenceStatus");
 		UnrecoverableError(fmt::format("vkGetFenceStatus returned unexpected error {}", (sint32)fenceStatus).c_str());
 	}
 	if (finishedCmdBuffers)
@@ -4999,6 +5021,80 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 		ProcessDeferredImguiTextureDeletes(/*forceDrainAfterIdle=*/false);
 		LatteTextureReadback_UpdateFinishedTransfers(false);
 	}
+}
+
+void VulkanRenderer::NotifyDeviceLost(const char* context)
+{
+	m_deviceLost.store(true, std::memory_order_release);
+	LogDeviceFaultInfoOnce(context);
+}
+
+void VulkanRenderer::LogDeviceFaultInfoOnce(const char* context)
+{
+	if (m_deviceFaultLogged.exchange(true, std::memory_order_acq_rel))
+		return;
+	const char* ctx = (context && context[0] != '\0') ? context : "unknown";
+	if (m_logicalDevice == VK_NULL_HANDLE || !m_featureControl.deviceExtensions.device_fault || !vkGetDeviceFaultInfoEXT)
+	{
+		cemuLog_log(LogType::Force, "[Vulkan] Device fault ({}): VK_EXT_device_fault not enabled on this driver", ctx);
+		return;
+	}
+
+	VkDeviceFaultCountsEXT counts{};
+	counts.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT;
+	VkResult res = vkGetDeviceFaultInfoEXT(m_logicalDevice, &counts, nullptr);
+	if (res != VK_SUCCESS && res != VK_INCOMPLETE)
+	{
+		cemuLog_log(LogType::Force, "[Vulkan] Device fault ({}): vkGetDeviceFaultInfoEXT count query returned {}", ctx, static_cast<sint32>(res));
+		return;
+	}
+
+	const uint32_t totalAddresses = counts.addressInfoCount;
+	const uint32_t totalVendors = counts.vendorInfoCount;
+	const uint64_t vendorBinaryBytes = static_cast<uint64_t>(counts.vendorBinarySize);
+	counts.addressInfoCount = std::min(counts.addressInfoCount, VulkanDeviceFault::kMaxAddressInfos);
+	counts.vendorInfoCount = std::min(counts.vendorInfoCount, VulkanDeviceFault::kMaxVendorInfos);
+	// Never query opaque vendor binary dumps (may hold arbitrary GPU memory/PII).
+	counts.vendorBinarySize = 0;
+
+	std::array<VkDeviceFaultAddressInfoEXT, VulkanDeviceFault::kMaxAddressInfos> addrInfos{};
+	std::array<VkDeviceFaultVendorInfoEXT, VulkanDeviceFault::kMaxVendorInfos> vendInfos{};
+	VkDeviceFaultInfoEXT info{};
+	info.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT;
+	info.pAddressInfos = counts.addressInfoCount > 0 ? addrInfos.data() : nullptr;
+	info.pVendorInfos = counts.vendorInfoCount > 0 ? vendInfos.data() : nullptr;
+	info.pVendorBinaryData = nullptr;
+
+	res = vkGetDeviceFaultInfoEXT(m_logicalDevice, &counts, &info);
+	if (res != VK_SUCCESS && res != VK_INCOMPLETE)
+	{
+		cemuLog_log(LogType::Force, "[Vulkan] Device fault ({}): vkGetDeviceFaultInfoEXT info query returned {}", ctx, static_cast<sint32>(res));
+		return;
+	}
+
+	std::vector<std::string> envStorage;
+	std::vector<std::string_view> sensitiveTokens;
+	for (const char* envKey : { "USERNAME", "USER", "COMPUTERNAME", "HOSTNAME" })
+	{
+		if (auto val = ReadProcessEnvVar(envKey); val && !val->empty())
+			envStorage.push_back(std::move(*val));
+	}
+	sensitiveTokens.reserve(envStorage.size());
+	for (const auto& s : envStorage)
+		sensitiveTokens.emplace_back(s);
+
+	const size_t descLen = strnlen(info.description, VK_MAX_DESCRIPTION_SIZE);
+	const auto lines = VulkanDeviceFault::FormatDeviceFaultSummary(
+		ctx,
+		std::string_view(info.description, descLen),
+		totalAddresses,
+		std::span<const VkDeviceFaultAddressInfoEXT>(addrInfos.data(), std::min(counts.addressInfoCount, VulkanDeviceFault::kMaxAddressInfos)),
+		totalVendors,
+		std::span<const VkDeviceFaultVendorInfoEXT>(vendInfos.data(), std::min(counts.vendorInfoCount, VulkanDeviceFault::kMaxVendorInfos)),
+		vendorBinaryBytes,
+		sensitiveTokens);
+	for (const auto& line : lines)
+		cemuLog_log(LogType::Force, "{}", line);
 }
 
 void VulkanRenderer::WaitForNextFinishedCommandBuffer()
@@ -5013,7 +5109,7 @@ void VulkanRenderer::WaitForNextFinishedCommandBuffer()
 	else if (result != VK_SUCCESS)
 	{
 		if (result == VK_ERROR_DEVICE_LOST)
-			m_deviceLost.store(true, std::memory_order_release);
+			NotifyDeviceLost("WaitForNextFinishedCommandBuffer::vkWaitForFences");
 		UnrecoverableError(fmt::format("vkWaitForFences: Returned unhandled error {}", (sint32)result).c_str());
 	}
 	// process
@@ -5079,7 +5175,7 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 	if (result != VK_SUCCESS)
 	{
 		if (result == VK_ERROR_DEVICE_LOST)
-			m_deviceLost.store(true, std::memory_order_release);
+			NotifyDeviceLost("SubmitCommandBuffer::vkQueueSubmit");
 		UnrecoverableError(fmt::format("failed to submit command buffer. Error {}", result).c_str());
 	}
 	m_numSubmittedCmdBuffers++;
