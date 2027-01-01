@@ -535,6 +535,7 @@ namespace Smash4Online::Detail
 			cfg = g_roomRules;
 			g_onCssLive = false;
 			g_cssSceneThis = 0u;
+			g_nativeRuleModalEdits.Reset();
 			ClearCssLumenWidgetCachesAndPickerLocked();
 		}
 		WriteRoomRulesToAppState(cfg);
@@ -641,22 +642,29 @@ namespace Smash4Online::Detail
 					cfg.hasHandicapPolicyOverride = true;
 					cfg.damageRatio = std::clamp<uint8_t>(ReadU8(r + 0x04u), 5u, 20u);
 					cfg.stageChoice = NativeStageChoiceToRoom(ReadU8(r + 0x05u));
-					cfg.customFighters = (ReadU8(r + 0x06u) != 0u);
-					keepCustomRow = cfg.customFighters ? 1u : 0u;
 					cfg.teamAttack = (ReadU8(r + 0x0Bu) != 0u);
 					cfg.pauseNormal = (ReadU8(r + 0x0Cu) != 0u);
-					cfg.scoreDisplay = (ReadU8(r + 0x0Du) != 0u);
-					cfg.damageGauge = (ReadU8(r + 0x0Fu) != 0u);
-					cfg.casual.sd_penalty_2 = (ReadU8(r + 0x10u) == 0xFEu);
+					g_nativeRuleModalEdits.ResolveExitValues(
+						ReadU8(r + 0x06u),
+						ReadU8(r + 0x10u),
+						ReadU8(r + 0x0Du),
+						ReadU8(r + 0x0Fu),
+						cfg.customFighters,
+						cfg.casual.sd_penalty_2,
+						cfg.scoreDisplay,
+						cfg.damageGauge);
+					keepCustomRow = cfg.customFighters ? 1u : 0u;
 				}
 				EnsureValidStrikesForStarters(cfg);
 				g_roomRules = cfg;
+				if (!stayingInRuleSubmenu)
+					g_nativeRuleModalEdits.Reset();
 				g_cssMsbtRefreshPending = true;
 				g_cssNativeRulesDirty.store(true, std::memory_order_release);
 			}
 			// Mirror resolved timeMinutes back to both Time (+0x01) and Stock More Rules (+0x0A),
-			// keep +0x03 (Handicap / 4xM Input Buffer) and +0x06 (Custom Fighters) intact, and
-			// clear only the repurposed StageChoice row (+0x05).
+			// keep +0x03 (Handicap / 4xM Input Buffer), +0x06 (Custom Fighters), +0x0D (Score Display),
+			// +0x0F (Damage Gauge), and +0x10 (SD Penalty) intact, and clear StageChoice (+0x05).
 			for (const uint32_t off : { kAppRuleLiveOff, kAppRuleBackupOff })
 			{
 				WriteU8(kVaAppState + off + 0x01u, cfg.timeMinutes);
@@ -664,6 +672,9 @@ namespace Smash4Online::Detail
 				WriteU8(kVaAppState + off + 0x05u, 0u);
 				WriteU8(kVaAppState + off + 0x06u, keepCustomRow);
 				WriteU8(kVaAppState + off + 0x0Au, cfg.timeMinutes);
+				WriteU8(kVaAppState + off + 0x0Du, cfg.scoreDisplay ? 1u : 0u);
+				WriteU8(kVaAppState + off + 0x0Fu, cfg.damageGauge ? 1u : 0u);
+				WriteU8(kVaAppState + off + 0x10u, cfg.casual.sd_penalty_2 ? 0xFEu : 0xFFu);
 			}
 			PushRoomRulesToWire(cfg, false, true);
 		}
@@ -834,7 +845,7 @@ namespace Smash4Online
 	void SetRoomRulesModalCursor(int row) noexcept
 	{
 		std::lock_guard lk(g_mtx);
-		const int maxRows = (g_roomRulesTab == 0) ? 4 : ((g_roomRulesTab == 1) ? 9 : 10);
+		const int maxRows = (g_roomRulesTab == 0) ? 6 : ((g_roomRulesTab == 1) ? 9 : 10);
 		g_roomRulesCursor = std::clamp(row, 0, maxRows - 1);
 	}
 
@@ -1085,16 +1096,36 @@ namespace Smash4Online
 			}
 		};
 
+		bool editedCustomFighters = false;
+		bool editedSdPenalty = false;
+		bool editedScoreDisplay = false;
+		bool editedDamageGauge = false;
 		if (tab == 0) // CASUAL tab
 		{
 			if (row == 0) // Show Results Screen
 				cfg.casual.show_results = !cfg.casual.show_results;
 			else if (row == 1) // SD Penalty: -1 vs -2
+			{
 				cfg.casual.sd_penalty_2 = !cfg.casual.sd_penalty_2;
+				editedSdPenalty = true;
+			}
 			else if (row == 2) // Sudden Death: 0=Competitive %, 1=Classic 300%, 2=Off
 				cfg.casual.sudden_death_mode = static_cast<uint8_t>((static_cast<int>(cfg.casual.sudden_death_mode) + dir + 3) % 3);
 			else if (row == 3) // Custom Fighters (Quick Toggle)
+			{
 				cfg.customFighters = !cfg.customFighters;
+				editedCustomFighters = true;
+			}
+			else if (row == 4) // Score Display
+			{
+				cfg.scoreDisplay = !cfg.scoreDisplay;
+				editedScoreDisplay = true;
+			}
+			else if (row == 5) // Damage Gauge
+			{
+				cfg.damageGauge = !cfg.damageGauge;
+				editedDamageGauge = true;
+			}
 		}
 		else if (tab == 1) // EQUIPMENT tab
 		{
@@ -1221,15 +1252,35 @@ namespace Smash4Online
 				sp.enabled = false;
 		}
 		cfg.casual.canonicalize();
+		const bool inNativeRules = g_inNativeRuleFlow.load(std::memory_order_acquire);
+		const bool guestAppStateReadable = inNativeRules &&
+			memory_isAddressRangeAccessible(kVaAppState + kAppRuleLiveOff, 0x11u);
+		const uint8_t preCustomByte = guestAppStateReadable ? ReadU8(kVaAppState + kAppRuleLiveOff + 0x06u) : 0u;
+		const uint8_t preScoreByte = guestAppStateReadable ? ReadU8(kVaAppState + kAppRuleLiveOff + 0x0Du) : 0u;
+		const uint8_t preDamageByte = guestAppStateReadable ? ReadU8(kVaAppState + kAppRuleLiveOff + 0x0Fu) : 1u;
+		const uint8_t preSdByte = guestAppStateReadable ? ReadU8(kVaAppState + kAppRuleLiveOff + 0x10u) : 0xFFu;
 		{
 			std::lock_guard lk(g_mtx);
 			g_roomRules = cfg;
+			if (inNativeRules)
+			{
+				if (editedCustomFighters)
+					g_nativeRuleModalEdits.RecordCustomFightersEdit(preCustomByte);
+				if (editedSdPenalty)
+					g_nativeRuleModalEdits.RecordSdPenaltyEdit(preSdByte);
+				if (editedScoreDisplay)
+					g_nativeRuleModalEdits.RecordScoreDisplayEdit(preScoreByte);
+				if (editedDamageGauge)
+					g_nativeRuleModalEdits.RecordDamageGaugeEdit(preDamageByte);
+			}
 		}
-		if (g_inNativeRuleFlow.load(std::memory_order_acquire))
+		if (inNativeRules)
 		{
 			for (const uint32_t off : { kAppRuleLiveOff, kAppRuleBackupOff })
 			{
 				WriteU8(kVaAppState + off + 0x06u, cfg.customFighters ? 1u : 0u);
+				WriteU8(kVaAppState + off + 0x0Du, cfg.scoreDisplay ? 1u : 0u);
+				WriteU8(kVaAppState + off + 0x0Fu, cfg.damageGauge ? 1u : 0u);
 				WriteU8(kVaAppState + off + 0x10u, cfg.casual.sd_penalty_2 ? 0xFEu : 0xFFu);
 			}
 		}

@@ -811,6 +811,7 @@ namespace Smash4Online::Detail
 			constexpr uint32_t kBtnA     = 0x8000u;
 			constexpr uint32_t kBtnB     = 0x4000u;
 			constexpr uint32_t kBtnY     = 0x1000u;
+			constexpr uint32_t kBtnZR    = kCssMiiPickerBtnZR;
 			constexpr uint32_t kBtnL     = 0x0020u;
 			constexpr uint32_t kBtnR     = 0x0010u;
 			constexpr uint32_t kBtnPlus  = 0x0008u;
@@ -827,8 +828,8 @@ namespace Smash4Online::Detail
 			if (!wasOpen)
 			{
 				const bool openByBadgeA = cursorOverBadge && ((edgePress & kBtnA) != 0u);
-				const bool openByDpad = ((edgePress & (kBtnUp | kBtnDown)) != 0u);
-				if (openByBadgeA || openByDpad)
+				const bool openByZr = ((edgePress & kBtnZR) != 0u);
+				if (openByBadgeA || openByZr)
 				{
 					ApplyAllFighterLoadoutUiEvent(localSlot, localLiveFid,
 						PendingCssMiiSpecialsUiEvent{ CssMiiSpecialsUiEventKind::ToggleOpen, 0u, 0 });
@@ -839,7 +840,7 @@ namespace Smash4Online::Detail
 			}
 
 			step.consumedInput = true;
-			if ((edgePress & (kBtnB | kBtnPlus)) != 0u)
+			if ((edgePress & (kBtnB | kBtnPlus | kBtnZR)) != 0u)
 			{
 				ApplyAllFighterLoadoutUiEvent(localSlot, localLiveFid,
 					PendingCssMiiSpecialsUiEvent{ CssMiiSpecialsUiEventKind::Close, 0u, 0 });

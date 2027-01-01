@@ -450,6 +450,7 @@ namespace Smash4Online::Detail
 	smash4_online::CssFighterLoadoutOverride g_cssFighterLoadoutOverride{};
 	bool g_cssLoadoutGuestWritePending = false;
 	std::atomic<bool> g_roomRulesCasualBtnHovered{ false };
+	NativeRuleModalEditTracker g_nativeRuleModalEdits{};
 	bool g_cssMiiSpecialsBaselineLoaded = false;
 	std::string g_cssMiiSpecialsActiveCreateIdHex;
 	CssMiiSpecialsPickerState g_cssMiiSpecialsPicker{};

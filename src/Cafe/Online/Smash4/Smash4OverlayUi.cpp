@@ -2622,8 +2622,133 @@ namespace
 		// Clean dimmed backdrop covering the 16:9 viewport.
 		v.dl->AddRectFilled(ImVec2(v.gx, v.gy), ImVec2(v.gx + v.gw, v.gy + v.gh), IM_COL32(8, 10, 16, 178));
 
-		const float cardW = std::round(std::min(v.gw * 0.54f, 920.0f * v.sc));
-		const float cardH = std::round(std::min(v.gh * 0.78f, 740.0f * v.sc));
+		const int activeTab = std::clamp(s4.roomRulesTab, 0, 2);
+
+		// Build rows + plain Smash English descriptions for the active tab first so cardH hugs
+		// the content cleanly with ONE consistent typography scale across all 3 tabs.
+		struct RuleRowView
+		{
+			const char* label;
+			std::string value;
+			const char* desc;
+			bool accent = false;
+			bool dimmed = false;
+		};
+		std::vector<RuleRowView> rows;
+		const auto& rr = s4.roomRules;
+		const auto& cas = rr.casual;
+		const auto fmtStat = [](int16_t val) -> std::string {
+			if (val > 0) return "+" + std::to_string(val);
+			return std::to_string(val);
+		};
+		if (activeTab == 0)
+		{
+			rows.push_back({ "Show Results Screen", cas.show_results ? "On" : "Off",
+				"Show the post-match Victory and Results screen after each room match.",
+				cas.show_results, false });
+			rows.push_back({ "SD Penalty", cas.sd_penalty_2 ? "-2" : "-1",
+				"Points deducted for self-destructs in Time and Coin matches.",
+				cas.sd_penalty_2, false });
+			rows.push_back({ "Sudden Death", smash4_online::sudden_death_mode_label(cas.sudden_death_mode),
+				"Tiebreaker when time runs out: Competitive %, Classic 300%, or Off.",
+				cas.sudden_death_mode != 0u, false });
+			rows.push_back({ "Custom Fighters", rr.customFighters ? "On" : "Off",
+				"Allow players to choose custom special moves right on Character Select.",
+				rr.customFighters, false });
+			rows.push_back({ "Score Display", rr.scoreDisplay ? "On" : "Off",
+				"Display live KO score counters during Time and Coin battles.",
+				rr.scoreDisplay, false });
+			rows.push_back({ "Damage Gauge", rr.damageGauge ? "On" : "Off",
+				"Show fighter damage percentages on the HUD during matches.",
+				!rr.damageGauge, false });
+		}
+		else if (activeTab == 1)
+		{
+			const bool isCustomCap = (cas.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kPlayerCustom));
+			const bool isHostGlobal = (cas.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal));
+			const auto preset = smash4_online::detect_host_equipment_preset(cas);
+			rows.push_back({ "Equipment Policy", smash4_online::equipment_policy_mode_label(cas.equipment_mode),
+				"Off disables equipment, Player Custom unlocks CSS editor, Host Global syncs one preset.",
+				cas.equipment_mode != 0u, false });
+			rows.push_back({ "Quick Host Preset", smash4_online::host_equipment_preset_label(preset),
+				"One-click room-wide equipment preset (including Smooth Lander + Anchor Jump).",
+				preset != smash4_online::HostEquipmentPresetKind::kNone, false });
+			rows.push_back({ "Player Stat Cap", cas.equip_stat_cap == 0u ? "0 (Bonuses Only)" : ("+/-" + std::to_string(cas.equip_stat_cap)),
+				"Maximum Attack, Defense, and Speed allowed when Equipment Policy is Player Custom.",
+				isCustomCap, !isCustomCap });
+			rows.push_back({ "Global Attack", fmtStat(cas.global_equipment.attack),
+				"Uniform Attack stat applied to every fighter under Host Global equipment.",
+				isHostGlobal && cas.global_equipment.attack != 0, !isHostGlobal });
+			rows.push_back({ "Global Defense", fmtStat(cas.global_equipment.defense),
+				"Uniform Defense stat applied to every fighter under Host Global equipment.",
+				isHostGlobal && cas.global_equipment.defense != 0, !isHostGlobal });
+			rows.push_back({ "Global Speed", fmtStat(cas.global_equipment.speed),
+				"Uniform Speed stat applied to every fighter under Host Global equipment.",
+				isHostGlobal && cas.global_equipment.speed != 0, !isHostGlobal });
+			rows.push_back({ "Global Bonus 1", smash4_online::equipment_bonus_name(cas.global_equipment.bonus_ids[0]),
+				"First uniform equipment bonus effect applied to all fighters in the room.",
+				isHostGlobal && cas.global_equipment.bonus_ids[0] != smash4_online::kEquipBonusNone, !isHostGlobal });
+			rows.push_back({ "Global Bonus 2", smash4_online::equipment_bonus_name(cas.global_equipment.bonus_ids[1]),
+				"Second uniform equipment bonus effect applied to all fighters in the room.",
+				isHostGlobal && cas.global_equipment.bonus_ids[1] != smash4_online::kEquipBonusNone, !isHostGlobal });
+			rows.push_back({ "Global Bonus 3", smash4_online::equipment_bonus_name(cas.global_equipment.bonus_ids[2]),
+				"Third uniform equipment bonus effect applied to all fighters in the room.",
+				isHostGlobal && cas.global_equipment.bonus_ids[2] != smash4_online::kEquipBonusNone, !isHostGlobal });
+		}
+		else
+		{
+			const auto& sp = cas.special_smash;
+			const bool staminaOn = sp.enabled && sp.vital == static_cast<uint8_t>(smash4_online::SpecialVital::kStamina);
+			rows.push_back({ "Special Smash", sp.enabled ? "On" : "Off",
+				"Toggle Special Smash modifiers across every match played in this room.",
+				sp.is_active(), false });
+			rows.push_back({ "Match Type", smash4_online::special_vital_label(sp.vital),
+				"Choose Normal damage, 300% sudden damage, or Stamina HP battles.",
+				sp.enabled && sp.vital != 0u, !sp.enabled });
+			rows.push_back({ "Stamina HP", std::to_string(sp.stamina_hp) + " HP",
+				"Starting health for every fighter in Stamina battles (10 to 990 HP).",
+				staminaOn, !staminaOn });
+			rows.push_back({ "Size", smash4_online::special_size_label(sp.size),
+				"Scale fighters to Mega or Mini size for the entire match.",
+				sp.enabled && sp.size != 0u, !sp.enabled });
+			rows.push_back({ "Head", smash4_online::special_head_label(sp.head),
+				"Equip every fighter with a Flower or Bunny Hood headgear modifier.",
+				sp.enabled && sp.head != 0u, !sp.enabled });
+			rows.push_back({ "Body", smash4_online::special_body_label(sp.body),
+				"Apply Metal, Clear, Tail, Rocket Belt, Screw Attack, or Back Shield.",
+				sp.enabled && sp.body != 0u, !sp.enabled });
+			rows.push_back({ "Status", smash4_online::special_status_label(sp.status),
+				"Grant permanent Superspicy Curry or Franklin Badge reflect status.",
+				sp.enabled && sp.status != 0u, !sp.enabled });
+			rows.push_back({ "Gravity", smash4_online::special_weight_label(sp.weight),
+				"Switch match gravity between Normal, Light, and Heavy.",
+				sp.enabled && sp.weight != 0u, !sp.enabled });
+			rows.push_back({ "Speed", smash4_online::special_speed_label(sp.speed),
+				"Adjust match speed between Normal, Slow, and Fast.",
+				sp.enabled && sp.speed != 0u, !sp.enabled });
+			rows.push_back({ "Camera", smash4_online::special_camera_label(sp.camera),
+				"Choose Normal, Fixed full-stage, or Angled battle camera.",
+				sp.enabled && sp.camera != 0u, !sp.enabled });
+		}
+
+		// Unified Smash 4 typography & compact content-hugging modal height across all 3 tabs.
+		const float hdrH = std::round(50.0f * v.sc);
+		const float tabTopPad = std::round(10.0f * v.sc);
+		const float tabH = std::round(34.0f * v.sc);
+		const float listTopPad = std::round(10.0f * v.sc);
+		const float rowGap = std::round(5.0f * v.sc);
+		const float rowH = std::round(39.0f * v.sc);
+		const float listBotPad = std::round(10.0f * v.sc);
+		const float descH = std::round(38.0f * v.sc);
+		const float footerH = std::round(42.0f * v.sc);
+		const int rowCount = static_cast<int>(rows.size());
+		const float rowsBlockH = static_cast<float>(rowCount) * rowH +
+			static_cast<float>(std::max(0, rowCount - 1)) * rowGap;
+
+		const float cardW = std::round(std::min(v.gw * 0.58f, 980.0f * v.sc));
+		const float maxCardH = std::round(v.gh * 0.88f);
+		const float desiredCardH = hdrH + tabTopPad + tabH + listTopPad + rowsBlockH + listBotPad + descH + footerH;
+		const float cardH = std::round(std::min(maxCardH, desiredCardH));
 		const float cx0 = std::round(v.px(0.50f) - cardW * 0.5f);
 		const float cy0 = std::round(v.py(0.50f) - cardH * 0.5f);
 		const float cx1 = cx0 + cardW;
@@ -2637,16 +2762,15 @@ namespace
 		v.dl->AddRect(ImVec2(cx0, cy0), ImVec2(cx1, cy1), kInkBlack, cardRad, 0, std::max(2.6f, 3.0f * v.sc));
 
 		// Header strip
-		const float hdrH = std::round(54.0f * v.sc);
 		v.dl->AddRectFilled(ImVec2(cx0 + 2.0f, cy0 + 2.0f), ImVec2(cx1 - 2.0f, cy0 + hdrH),
 			IM_COL32(34, 37, 47, 255), cardRad, ImDrawFlags_RoundCornersTop);
 		v.dl->AddLine(ImVec2(cx0, cy0 + hdrH), ImVec2(cx1, cy0 + hdrH), kInkBlack, std::max(2.0f, 2.2f * v.sc));
-		const float titleSz = std::clamp(22.0f * v.sc, 15.0f, 44.0f);
+		const float titleSz = std::clamp(21.0f * v.sc, 14.5f, 42.0f);
 		ImFont* const titleFont = v.pickFolk(titleSz);
 		const char* hdrTxt = "CASUAL & SPECIAL RULES";
 		const ImVec2 hsz = titleFont->CalcTextSizeA(titleSz, FLT_MAX, 0.0f, hdrTxt);
 		AddShadowText(v.dl, titleFont, titleSz,
-			ImVec2(std::round(cx0 + 24.0f * v.sc), std::round(cy0 + (hdrH - hsz.y) * 0.5f)),
+			ImVec2(std::round(cx0 + 22.0f * v.sc), std::round(cy0 + (hdrH - hsz.y) * 0.5f)),
 			pal.textPrimary, hdrTxt, nullptr, 230);
 		if (!isHost)
 		{
@@ -2655,17 +2779,15 @@ namespace
 			const char* roTxt = "Host Only (View)";
 			const ImVec2 rsz = roFont->CalcTextSizeA(roSz, FLT_MAX, 0.0f, roTxt);
 			AddShadowText(v.dl, roFont, roSz,
-				ImVec2(std::round(cx1 - 24.0f * v.sc - rsz.x), std::round(cy0 + (hdrH - rsz.y) * 0.5f)),
+				ImVec2(std::round(cx1 - 22.0f * v.sc - rsz.x), std::round(cy0 + (hdrH - rsz.y) * 0.5f)),
 				pal.textSecondary, roTxt, nullptr, 210);
 		}
 
 		// 3-Tab strip (CASUAL | EQUIPMENT | SPECIAL SMASH) with native L/R circular discs
-		const float tabY0 = cy0 + hdrH + std::round(10.0f * v.sc);
-		const float tabH = std::round(36.0f * v.sc);
+		const float tabY0 = cy0 + hdrH + tabTopPad;
 		const float tabPadX = std::round(22.0f * v.sc);
-		const int activeTab = std::clamp(s4.roomRulesTab, 0, 2);
 		static constexpr const char* kTabLabels[3] = { "CASUAL", "EQUIPMENT", "SPECIAL SMASH" };
-		const float lrSz = std::clamp(14.0f * v.sc, 11.0f, 28.0f);
+		const float lrSz = std::clamp(13.5f * v.sc, 10.5f, 26.0f);
 		const float lW = CalcButtonBadgeWidth(v.small, v.icons, lrSz, "L", s4.localPadIsGc);
 		const float rW = CalcButtonBadgeWidth(v.small, v.icons, lrSz, "R", s4.localPadIsGc);
 		const float lrH = std::ceil(lrSz * 1.32f);
@@ -2679,7 +2801,7 @@ namespace
 		const float tabsAreaX1 = cx1 - tabPadX - rW - std::round(12.0f * v.sc);
 		const float tabGap = std::round(8.0f * v.sc);
 		const float singleTabW = (tabsAreaX1 - tabsAreaX0 - tabGap * 2.0f) / 3.0f;
-		const float tabFontSz = std::clamp(15.0f * v.sc, 11.5f, 30.0f);
+		const float tabFontSz = std::clamp(14.5f * v.sc, 11.0f, 28.0f);
 		ImFont* const tabFont = v.pickFolk(tabFontSz);
 		for (int t = 0; t < 3; ++t)
 		{
@@ -2700,81 +2822,32 @@ namespace
 				sel ? kSmashGold : pal.textSecondary, kTabLabels[t], nullptr, 220);
 		}
 
-		// Build rows for active tab
-		struct RuleRowView { const char* label; std::string value; bool accent = false; bool dimmed = false; };
-		std::vector<RuleRowView> rows;
-		const auto& rr = s4.roomRules;
-		const auto& cas = rr.casual;
-		const auto fmtStat = [](int16_t val) -> std::string {
-			if (val > 0) return "+" + std::to_string(val);
-			return std::to_string(val);
-		};
-		if (activeTab == 0)
-		{
-			rows.push_back({ "Show Results Screen", cas.show_results ? "On" : "Off", cas.show_results, false });
-			rows.push_back({ "SD Penalty", cas.sd_penalty_2 ? "-2" : "-1", cas.sd_penalty_2, false });
-			rows.push_back({ "Sudden Death", smash4_online::sudden_death_mode_label(cas.sudden_death_mode), cas.sudden_death_mode != 0u, false });
-			rows.push_back({ "Custom Fighters", rr.customFighters ? "On" : "Off", rr.customFighters, false });
-		}
-		else if (activeTab == 1)
-		{
-			const bool isCustomCap = (cas.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kPlayerCustom));
-			const bool isHostGlobal = (cas.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal));
-			const auto preset = smash4_online::detect_host_equipment_preset(cas);
-			rows.push_back({ "Equipment Policy", smash4_online::equipment_policy_mode_label(cas.equipment_mode), cas.equipment_mode != 0u, false });
-			rows.push_back({ "Quick Host Preset", smash4_online::host_equipment_preset_label(preset), preset != smash4_online::HostEquipmentPresetKind::kNone, false });
-			rows.push_back({ "Player Stat Cap", cas.equip_stat_cap == 0u ? "0 (Bonuses Only)" : ("+/-" + std::to_string(cas.equip_stat_cap)), isCustomCap, !isCustomCap });
-			rows.push_back({ "Global Attack", fmtStat(cas.global_equipment.attack), isHostGlobal && cas.global_equipment.attack != 0, !isHostGlobal });
-			rows.push_back({ "Global Defense", fmtStat(cas.global_equipment.defense), isHostGlobal && cas.global_equipment.defense != 0, !isHostGlobal });
-			rows.push_back({ "Global Speed", fmtStat(cas.global_equipment.speed), isHostGlobal && cas.global_equipment.speed != 0, !isHostGlobal });
-			rows.push_back({ "Global Bonus 1", smash4_online::equipment_bonus_name(cas.global_equipment.bonus_ids[0]), isHostGlobal && cas.global_equipment.bonus_ids[0] != smash4_online::kEquipBonusNone, !isHostGlobal });
-			rows.push_back({ "Global Bonus 2", smash4_online::equipment_bonus_name(cas.global_equipment.bonus_ids[1]), isHostGlobal && cas.global_equipment.bonus_ids[1] != smash4_online::kEquipBonusNone, !isHostGlobal });
-			rows.push_back({ "Global Bonus 3", smash4_online::equipment_bonus_name(cas.global_equipment.bonus_ids[2]), isHostGlobal && cas.global_equipment.bonus_ids[2] != smash4_online::kEquipBonusNone, !isHostGlobal });
-		}
-		else
-		{
-			const auto& sp = cas.special_smash;
-			const bool staminaOn = sp.enabled && sp.vital == static_cast<uint8_t>(smash4_online::SpecialVital::kStamina);
-			rows.push_back({ "Special Smash", sp.enabled ? "On" : "Off", sp.is_active(), false });
-			rows.push_back({ "Vital Mode", smash4_online::special_vital_label(sp.vital), sp.enabled && sp.vital != 0u, !sp.enabled });
-			rows.push_back({ "Stamina HP", std::to_string(sp.stamina_hp) + " HP", staminaOn, !staminaOn });
-			rows.push_back({ "Size", smash4_online::special_size_label(sp.size), sp.enabled && sp.size != 0u, !sp.enabled });
-			rows.push_back({ "Head", smash4_online::special_head_label(sp.head), sp.enabled && sp.head != 0u, !sp.enabled });
-			rows.push_back({ "Body", smash4_online::special_body_label(sp.body), sp.enabled && sp.body != 0u, !sp.enabled });
-			rows.push_back({ "Status", smash4_online::special_status_label(sp.status), sp.enabled && sp.status != 0u, !sp.enabled });
-			rows.push_back({ "Gravity", smash4_online::special_weight_label(sp.weight), sp.enabled && sp.weight != 0u, !sp.enabled });
-			rows.push_back({ "Speed", smash4_online::special_speed_label(sp.speed), sp.enabled && sp.speed != 0u, !sp.enabled });
-			rows.push_back({ "Camera", smash4_online::special_camera_label(sp.camera), sp.enabled && sp.camera != 0u, !sp.enabled });
-		}
-
-		// Render crisp Smash 4 rectangular rule rows + semicircular stadium value pills
-		const float footerH = std::round(44.0f * v.sc);
-		const float listY0 = tabY0 + tabH + std::round(12.0f * v.sc);
-		const float listY1 = cy1 - footerH - std::round(10.0f * v.sc);
-		const float availH = std::max(120.0f, listY1 - listY0);
-		const int rowCount = static_cast<int>(rows.size());
-		const float rowGap = std::round(6.0f * v.sc);
-		const float rowH = std::min(std::round(48.0f * v.sc), std::floor((availH - rowGap * static_cast<float>(std::max(0, rowCount - 1))) / static_cast<float>(std::max(1, rowCount))));
+		// Render crisp Smash 4 rectangular rule rows + generous semicircular stadium value pills
+		const float descY0 = cy1 - footerH - descH;
+		const float listY0 = tabY0 + tabH + listTopPad;
+		const float availH = std::max(80.0f, (descY0 - listBotPad) - listY0);
+		const float effRowH = std::min(rowH, std::floor((availH - rowGap * static_cast<float>(std::max(0, rowCount - 1))) / static_cast<float>(std::max(1, rowCount))));
 		const int curRow = std::clamp(s4.roomRulesCursor, 0, std::max(0, rowCount - 1));
-		const float rowFontSz = std::clamp(rowH * 0.42f, 11.5f, 22.0f * v.sc);
+		// Uniform typography across ALL 3 tabs (no shrinking/growing between CASUAL, EQUIPMENT, SPECIAL SMASH)
+		const float rowFontSz = std::clamp(16.0f * v.sc, 12.0f, 30.0f);
 		ImFont* const rowFont = v.pickGothic(rowFontSz);
-		const float valFontSz = std::clamp(rowH * 0.40f, 11.0f, 20.5f * v.sc);
+		const float valFontSz = std::clamp(15.0f * v.sc, 11.5f, 28.0f);
 		ImFont* const valFont = v.pickFolk(valFontSz);
 
 		for (int i = 0; i < rowCount; ++i)
 		{
 			const float rx0 = cx0 + tabPadX;
 			const float rx1 = cx1 - tabPadX;
-			const float ry0 = std::round(listY0 + static_cast<float>(i) * (rowH + rowGap));
-			const float ry1 = ry0 + rowH;
+			const float ry0 = std::round(listY0 + static_cast<float>(i) * (effRowH + rowGap));
+			const float ry1 = ry0 + effRowH;
 			const float rCy = (ry0 + ry1) * 0.5f;
 			const bool sel = (i == curRow);
 			const bool hov = allowMouse && (mp.x >= rx0 && mp.x <= rx1 && mp.y >= ry0 && mp.y <= ry1);
 			if (hov && !sel)
 				Smash4Online::SetRoomRulesModalCursor(i);
 
-			const float pillW = std::round(std::min(340.0f * v.sc, (rx1 - rx0) * 0.46f));
-			const float pillH = std::round(rowH * 0.72f);
+			const float pillW = std::round(std::min(430.0f * v.sc, (rx1 - rx0) * 0.49f));
+			const float pillH = std::round(effRowH * 0.74f);
 			const float pillX1 = rx1 - std::round(14.0f * v.sc);
 			const float pillX0 = pillX1 - pillW;
 			const float pillY0 = std::round(rCy - pillH * 0.5f);
@@ -2793,50 +2866,82 @@ namespace
 				}
 			}
 
-			const ImU32 rowFill = sel ? IM_COL32(52, 56, 70, 255) : (hov ? IM_COL32(41, 45, 56, 246) : IM_COL32(32, 35, 44, 240));
+			const bool dimmed = rows[i].dimmed;
+			const ImU32 rowFill = sel
+				? IM_COL32(52, 56, 70, 255)
+				: (hov ? IM_COL32(41, 45, 56, 246) : (dimmed ? IM_COL32(28, 31, 39, 232) : IM_COL32(32, 35, 44, 244)));
 			const float rRad = std::round(6.0f * v.sc);
 			v.dl->AddRectFilled(ImVec2(rx0, ry0), ImVec2(rx1, ry1), rowFill, rRad);
 			v.dl->AddRect(ImVec2(rx0, ry0), ImVec2(rx1, ry1), sel ? kSmashGold : kInkBlack, rRad, 0, sel ? std::max(2.0f, 2.2f * v.sc) : 1.3f);
 
-			const ImU32 lblCol = rows[i].dimmed ? pal.textMuted : (sel ? IM_COL32(255, 255, 255, 255) : pal.textPrimary);
+			const ImU32 kDimText = IM_COL32(148, 154, 168, 224);
+			const ImU32 lblCol = dimmed ? kDimText : (sel ? IM_COL32(255, 255, 255, 255) : pal.textPrimary);
 			const ImVec2 lsz = rowFont->CalcTextSizeA(rowFontSz, FLT_MAX, 0.0f, rows[i].label);
 			AddShadowText(v.dl, rowFont, rowFontSz,
 				ImVec2(std::round(rx0 + 16.0f * v.sc), std::round(rCy - lsz.y * 0.5f)),
 				lblCol, rows[i].label, nullptr, 210);
 
-			// Semicircular stadium value pill (r = h/2) flanked by < > arrows
-			const ImU32 pillFill = rows[i].accent ? IM_COL32(54, 48, 28, 250) : IM_COL32(20, 22, 29, 248);
-			const ImU32 pillRim = sel ? kSmashGold : (rows[i].accent ? FadeColor(kSmashGold, 0.65f) : IM_COL32(180, 188, 204, 96));
+			// Semicircular stadium value pill (r = h/2) flanked by < > arrows with wide text clearance
+			const ImU32 pillFill = dimmed
+				? IM_COL32(22, 24, 31, 212)
+				: (rows[i].accent ? IM_COL32(54, 48, 28, 250) : IM_COL32(20, 22, 29, 248));
+			const ImU32 pillRim = sel
+				? kSmashGold
+				: (dimmed ? IM_COL32(118, 124, 138, 72)
+				          : (rows[i].accent ? FadeColor(kSmashGold, 0.65f) : IM_COL32(180, 188, 204, 96)));
 			v.dl->AddRectFilled(ImVec2(pillX0, pillY0), ImVec2(pillX1, pillY0 + pillH), pillFill, pillRad);
 			v.dl->AddRect(ImVec2(pillX0, pillY0), ImVec2(pillX1, pillY0 + pillH), pillRim, pillRad, 0, sel ? 1.8f : 1.2f);
 
 			if (isHost)
 			{
-				const float triH = std::max(4.0f, pillH * 0.22f);
-				const float triW = std::max(4.5f, pillH * 0.24f);
-				const ImU32 arrCol = sel ? kSmashGold : pal.textSecondary;
-				const float lx = pillX0 + std::round(14.0f * v.sc);
-				const float rx = pillX1 - std::round(14.0f * v.sc);
+				const float triH = std::max(4.0f, pillH * 0.21f);
+				const float triW = std::max(4.5f, pillH * 0.23f);
+				const ImU32 arrCol = dimmed
+					? IM_COL32(102, 108, 122, 150)
+					: (sel ? kSmashGold : pal.textSecondary);
+				const float lx = pillX0 + std::round(15.0f * v.sc);
+				const float rx = pillX1 - std::round(15.0f * v.sc);
 				v.dl->AddTriangleFilled(ImVec2(lx - triW * 0.5f, rCy), ImVec2(lx + triW * 0.5f, rCy - triH), ImVec2(lx + triW * 0.5f, rCy + triH), arrCol);
 				v.dl->AddTriangleFilled(ImVec2(rx + triW * 0.5f, rCy), ImVec2(rx - triW * 0.5f, rCy + triH), ImVec2(rx - triW * 0.5f, rCy - triH), arrCol);
 			}
 
-			const float textAreaW = std::max(40.0f, pillW - 44.0f * v.sc);
+			// Wide 32px*sc inset on each side so value text NEVER touches the < > triangles
+			const float textAreaW = std::max(40.0f, pillW - 64.0f * v.sc);
 			float fitSz = valFontSz;
 			ImFont* fitFont = valFont;
 			ImVec2 vsz = fitFont->CalcTextSizeA(fitSz, FLT_MAX, 0.0f, rows[i].value.c_str());
 			if (vsz.x > textAreaW && vsz.x > 1.0f)
 			{
-				fitSz = std::max(10.0f, valFontSz * (textAreaW / vsz.x));
+				fitSz = std::max(10.5f, valFontSz * (textAreaW / vsz.x));
 				fitFont = v.pickGothic(fitSz);
 				vsz = fitFont->CalcTextSizeA(fitSz, FLT_MAX, 0.0f, rows[i].value.c_str());
 			}
-			const ImU32 valCol = rows[i].dimmed
-				? pal.textMuted
+			const ImU32 valCol = dimmed
+				? kDimText
 				: (rows[i].accent ? kSmashGold : IM_COL32(246, 248, 252, 255));
 			AddShadowText(v.dl, fitFont, fitSz,
 				ImVec2(std::round((pillX0 + pillX1 - vsz.x) * 0.5f), std::round(rCy - vsz.y * 0.5f)),
 				valCol, rows[i].value.c_str(), nullptr, 220);
+		}
+
+		// Smash-4-style focused-rule description bar right above the control legend
+		v.dl->AddRectFilled(ImVec2(cx0 + 2.0f, descY0), ImVec2(cx1 - 2.0f, descY0 + descH), IM_COL32(20, 22, 29, 250));
+		v.dl->AddLine(ImVec2(cx0, descY0), ImVec2(cx1, descY0), IM_COL32(72, 78, 94, 140), 1.0f);
+		if (curRow >= 0 && curRow < rowCount && rows[curRow].desc && rows[curRow].desc[0])
+		{
+			const float dSz = std::clamp(13.8f * v.sc, 10.5f, 24.0f);
+			ImFont* const dFont = v.pickGothic(dSz);
+			const float dAvailW = std::max(100.0f, (cx1 - cx0) - tabPadX * 2.0f);
+			float dFit = dSz;
+			ImVec2 dsz = dFont->CalcTextSizeA(dFit, FLT_MAX, 0.0f, rows[curRow].desc);
+			if (dsz.x > dAvailW && dsz.x > 1.0f)
+			{
+				dFit = std::max(10.0f, dSz * (dAvailW / dsz.x));
+				dsz = dFont->CalcTextSizeA(dFit, FLT_MAX, 0.0f, rows[curRow].desc);
+			}
+			AddShadowText(v.dl, dFont, dFit,
+				ImVec2(std::round(cx0 + tabPadX), std::round(descY0 + (descH - dsz.y) * 0.5f)),
+				pal.textSecondary, rows[curRow].desc, nullptr, 195);
 		}
 
 		// Flush bottom control legend bar
@@ -2854,7 +2959,21 @@ namespace
 		{
 			fx += DrawButtonBadge(v.dl, v.small, v.icons, fSz, ImVec2(fx, std::round(fCy - bH * 0.5f)),
 				"A", IM_COL32(44, 128, 72, 240), IM_COL32(255, 255, 255, 255), s4.localPadIsGc) + 6.0f * v.sc;
-			const char* chgTxt = "/ Left-Right Change";
+			// Clean geometric < > directional glyph badge matching (A), [L][R], and (B)
+			const float lrPillW = std::round(bH * 1.55f);
+			const float lrPillY0 = std::round(fCy - bH * 0.5f);
+			const float lrPillRad = bH * 0.5f;
+			v.dl->AddRectFilled(ImVec2(fx, lrPillY0), ImVec2(fx + lrPillW, lrPillY0 + bH), IM_COL32(52, 56, 68, 240), lrPillRad);
+			v.dl->AddRect(ImVec2(fx, lrPillY0), ImVec2(fx + lrPillW, lrPillY0 + bH), kInkBlack, lrPillRad, 0, 1.3f);
+			const float aH = std::max(3.5f, bH * 0.24f);
+			const float aW = std::max(4.0f, bH * 0.26f);
+			const float lCx = fx + lrPillW * 0.30f;
+			const float rCx = fx + lrPillW * 0.70f;
+			v.dl->AddTriangleFilled(ImVec2(lCx - aW * 0.5f, fCy), ImVec2(lCx + aW * 0.5f, fCy - aH), ImVec2(lCx + aW * 0.5f, fCy + aH), pal.textPrimary);
+			v.dl->AddTriangleFilled(ImVec2(rCx + aW * 0.5f, fCy), ImVec2(rCx - aW * 0.5f, fCy + aH), ImVec2(rCx - aW * 0.5f, fCy - aH), pal.textPrimary);
+			fx += lrPillW + 7.0f * v.sc;
+
+			const char* chgTxt = "Change";
 			const ImVec2 csz = fFont->CalcTextSizeA(fSz, FLT_MAX, 0.0f, chgTxt);
 			AddShadowText(v.dl, fFont, fSz, ImVec2(fx, std::round(fCy - csz.y * 0.5f)), pal.textSecondary, chgTxt, nullptr, 200);
 			fx += csz.x + 18.0f * v.sc;
@@ -3862,37 +3981,59 @@ namespace
 		const bool pickerOpen = !readOnly && s4.cssMiiSpecialsPickerOpen;
 
 		char codeStr[5] = {};
+		bool specialsCustomized = false;
 		for (int i = 0; i < 4; ++i)
-			codeStr[i] = static_cast<char>('1' + std::min<uint8_t>(s4.cssMiiSpecials[static_cast<size_t>(i)], 2u));
+		{
+			const uint8_t mv = std::min<uint8_t>(s4.cssMiiSpecials[static_cast<size_t>(i)], 2u);
+			if (mv != 0u)
+				specialsCustomized = true;
+			codeStr[i] = static_cast<char>('1' + mv);
+		}
 		codeStr[4] = '\0';
 
+		const bool hasNonDefaultEqSuffix =
+			!s4.cssLoadoutBadgeSuffix.empty() && s4.cssLoadoutBadgeSuffix != "Custom";
 		std::string badgeTxt;
-		if (s4.cssLoadoutSpecialsAllowed && !s4.cssLoadoutBadgeSuffix.empty())
+		if (s4.cssLoadoutSpecialsAllowed && specialsCustomized && hasNonDefaultEqSuffix)
 			badgeTxt = std::string(codeStr) + " | " + s4.cssLoadoutBadgeSuffix;
-		else if (s4.cssLoadoutSpecialsAllowed)
+		else if (s4.cssLoadoutSpecialsAllowed && specialsCustomized)
 			badgeTxt = codeStr;
-		else if (!s4.cssLoadoutBadgeSuffix.empty())
+		else if (hasNonDefaultEqSuffix)
 			badgeTxt = s4.cssLoadoutBadgeSuffix;
 		else
-			badgeTxt = "Equip";
+			badgeTxt = "Custom";
 
 		const auto& baseBadge = readOnly
 			? layout.badgeLockedRect
 			: (pickerOpen ? layout.openBadgeRect : layout.badgeRect);
-		const float codeSz = std::clamp(13.8f * v.sc, 10.5f, 34.0f);
+		const float codeSz = std::clamp(13.2f * v.sc, 10.5f, 30.0f);
 		ImFont* const badgeFont = v.pickFolk(codeSz);
 		const ImVec2 txtSz = badgeFont->CalcTextSizeA(codeSz, FLT_MAX, 0.0f, badgeTxt.c_str());
-		const float wrenchSz = readOnly ? 0.0f : std::clamp(12.2f * v.sc, 9.5f, 28.0f);
-		const float gap = readOnly ? 0.0f : std::round(4.0f * v.sc);
-		const float maxCardBadgeW = std::max(baseBadge.Width(), layout.pickerRect.Width() - 12.0f * v.sc);
-		const float desiredW = std::clamp(txtSz.x + wrenchSz + gap + 22.0f * v.sc, baseBadge.Width(), maxCardBadgeW);
-		const float bcx = (baseBadge.x0 + baseBadge.x1) * 0.5f;
-		const float bcy = (baseBadge.y0 + baseBadge.y1) * 0.5f;
+		const char* openBtnLbl = s4.localPadIsGc ? "Z" : "ZR";
+		const float btnSz = std::clamp(11.8f * v.sc, 9.5f, 24.0f);
+		const float btnW = readOnly ? 0.0f : CalcButtonBadgeWidth(v.small, v.icons, btnSz, openBtnLbl, s4.localPadIsGc);
+		const float btnH = std::ceil(btnSz * 1.32f);
+		const float gap = readOnly ? 0.0f : std::round(6.0f * v.sc);
+		const float cardLeftSafe = layout.cardRect.x0 + std::round(10.0f * v.sc);
+		const float cardRightSafe = layout.cardRect.x1 - std::round(10.0f * v.sc);
+		const float maxCardBadgeW = std::max(72.0f * v.sc, cardRightSafe - cardLeftSafe);
+		const float desiredW = std::clamp(btnW + gap + txtSz.x + 20.0f * v.sc, 78.0f * v.sc, maxCardBadgeW);
+		const float desiredH = std::max(baseBadge.Height(), btnH + 8.0f * v.sc);
 		auto adjBadge = baseBadge;
-		adjBadge.x0 = bcx - desiredW * 0.5f;
-		adjBadge.x1 = bcx + desiredW * 0.5f;
+		adjBadge.y0 = std::round(layout.portraitRect.y0 + 8.0f * v.sc);
+		adjBadge.y1 = adjBadge.y0 + std::round(desiredH);
+		if (s4.cssMiiSpecialsHasTeamFlag)
+		{
+			const float bcx = (baseBadge.x0 + baseBadge.x1) * 0.5f;
+			adjBadge.x0 = std::clamp(bcx - desiredW * 0.5f, cardLeftSafe, std::max(cardLeftSafe, cardRightSafe - desiredW));
+		}
+		else
+		{
+			adjBadge.x0 = cardLeftSafe;
+		}
+		adjBadge.x1 = std::min(cardRightSafe, adjBadge.x0 + desiredW);
 
-		const bool badgeHoveredByMouse = allowMouse && adjBadge.Contains(mp.x, mp.y, 2.0f * v.sc);
+		const bool badgeHoveredByMouse = allowMouse && adjBadge.Contains(mp.x, mp.y, 4.0f * v.sc);
 		if (!pickerOpen && allowMouse && badgeHoveredByMouse && !prevMouseHoveredBadge)
 			enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::HoverTick);
 		prevMouseHoveredBadge = (!pickerOpen && allowMouse && badgeHoveredByMouse);
@@ -3907,38 +4048,34 @@ namespace
 		const float by1 = std::round(adjBadge.y1);
 		const float bw = bx1 - bx0;
 		const float bh = by1 - by0;
+		const float bcy = (by0 + by1) * 0.5f;
 		const float bRad = bh * 0.5f;
 
 		v.dl->AddRectFilled(ImVec2(bx0 + 1.0f, by0 + 2.0f * v.sc), ImVec2(bx1 + 1.0f, by1 + 2.0f * v.sc),
-			IM_COL32(0, 0, 0, readOnly ? 84 : 132), bRad);
-		if (badgeActive)
-		{
-			const float gp = std::max(2.0f, 2.4f * v.sc);
-			v.dl->AddRect(ImVec2(bx0 - gp, by0 - gp), ImVec2(bx1 + gp, by1 + gp),
-				IM_COL32(255, 206, 57, 170), bRad + gp, 0, std::max(2.0f, 2.4f * v.sc));
-		}
+			IM_COL32(0, 0, 0, readOnly ? 84 : 140), bRad);
 		const ImU32 badgeFill = readOnly
-			? IM_COL32(194, 198, 208, 222)
-			: (badgeActive ? IM_COL32(255, 248, 212, 255) : IM_COL32(246, 245, 241, 252));
-		const ImU32 badgeInk = readOnly ? IM_COL32(38, 42, 52, 228) : IM_COL32(18, 20, 26, 255);
+			? IM_COL32(36, 40, 50, 224)
+			: (badgeActive ? IM_COL32(46, 51, 66, 252) : IM_COL32(22, 25, 34, 244));
+		const ImU32 badgeRim = badgeActive ? kSmashGold : IM_COL32(220, 226, 238, 128);
+		const ImU32 badgeTxtCol = readOnly
+			? IM_COL32(178, 184, 198, 228)
+			: (badgeActive ? kSmashGold : IM_COL32(246, 248, 252, 255));
 		v.dl->AddRectFilled(ImVec2(bx0, by0), ImVec2(bx1, by1), badgeFill, bRad);
-		if (badgeActive)
-		{
-			const float inOff = std::max(1.4f, 1.7f * v.sc);
-			v.dl->AddRect(ImVec2(bx0 + inOff, by0 + inOff), ImVec2(bx1 - inOff, by1 - inOff),
-				kSmashGold, std::max(1.0f, bRad - inOff), 0, std::max(1.4f, 1.7f * v.sc));
-		}
-		v.dl->AddRect(ImVec2(bx0, by0), ImVec2(bx1, by1), kInkBlack, bRad, 0, std::max(2.0f, 2.5f * v.sc));
+		v.dl->AddRect(ImVec2(bx0 + 1.4f, by0 + 1.4f), ImVec2(bx1 - 1.4f, by1 - 1.4f),
+			badgeRim, std::max(1.0f, bRad - 1.4f), 0, badgeActive ? 1.8f : 1.1f);
+		v.dl->AddRect(ImVec2(bx0, by0), ImVec2(bx1, by1), kInkBlack, bRad, 0, std::max(2.0f, 2.4f * v.sc));
 
-		const float contentW = wrenchSz + gap + txtSz.x;
+		const float contentW = btnW + gap + txtSz.x;
 		float tx = std::round(bx0 + (bw - contentW) * 0.5f);
 		if (!readOnly)
 		{
-			DrawSmash4WrenchGlyph(v.dl, tx + wrenchSz * 0.5f, bcy, wrenchSz, badgeInk, badgeFill);
-			tx += wrenchSz + gap;
+			const ImU32 btnBg = s4.localPadIsGc ? IM_COL32(78, 66, 178, 248) : IM_COL32(58, 64, 80, 248);
+			tx += DrawButtonBadge(v.dl, v.small, v.icons, btnSz,
+				ImVec2(tx, std::round(bcy - btnH * 0.5f)),
+				openBtnLbl, btnBg, IM_COL32(255, 255, 255, 255), s4.localPadIsGc) + gap;
 		}
 		v.dl->PushClipRect(ImVec2(bx0 + 4.0f, by0), ImVec2(bx1 - 4.0f, by1), true);
-		v.dl->AddText(badgeFont, codeSz, ImVec2(tx, std::round(bcy - txtSz.y * 0.5f)), badgeInk, badgeTxt.c_str());
+		AddShadowText(v.dl, badgeFont, codeSz, ImVec2(tx, std::round(bcy - txtSz.y * 0.5f)), badgeTxtCol, badgeTxt.c_str(), nullptr, 220);
 		v.dl->PopClipRect();
 
 		if (!pickerOpen)
@@ -3946,14 +4083,15 @@ namespace
 
 		const auto& pr = layout.pickerRect;
 		const float px0 = std::round(pr.x0);
-		const float py0 = std::round(pr.y0);
+		const float py0 = std::round(std::max(pr.y0, by1 + 4.0f * v.sc));
 		const float px1 = std::round(pr.x1);
 		const float py1 = std::round(pr.y1);
 		const float pRad = std::round(7.0f * v.sc);
 
 		if (allowMouse &&
 		    (ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsMouseClicked(ImGuiMouseButton_Right)) &&
-		    !pr.Contains(mp.x, mp.y) && !adjBadge.Contains(mp.x, mp.y, 2.0f * v.sc))
+		    !(mp.x >= px0 && mp.x <= px1 && mp.y >= py0 && mp.y <= py1) &&
+		    !adjBadge.Contains(mp.x, mp.y, 4.0f * v.sc))
 		{
 			enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::Close);
 		}

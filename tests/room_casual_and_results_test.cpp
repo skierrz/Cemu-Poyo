@@ -191,6 +191,78 @@ namespace
 		CHECK(kVaResultCanSaveReplay == 0x02186DD8u);
 		CHECK(kVaAppStateStaminaHpBase == 0x1048901Cu);
 	}
+
+	void TestLiveQaInteractionFixesA1A2A3()
+	{
+		using namespace Smash4Online;
+
+		// A.1: RuleViewRuleScene sets onCss=false while inNativeRuleFlow=true and prompt=None.
+		// FilterCanonicalMenuInput MUST NOT early-return before reaching the (X) Casual Rules hook.
+		CHECK(ShouldRouteCanonicalInputPastCssGate(/*onCss=*/false, /*inNativeRuleFlow=*/true, CodePromptKind::None));
+		CHECK(ShouldRouteCanonicalInputPastCssGate(/*onCss=*/true, /*inNativeRuleFlow=*/false, CodePromptKind::None));
+		CHECK(ShouldRouteCanonicalInputPastCssGate(/*onCss=*/false, /*inNativeRuleFlow=*/false, CodePromptKind::RoomRulesModal));
+		CHECK(!ShouldRouteCanonicalInputPastCssGate(/*onCss=*/false, /*inNativeRuleFlow=*/false, CodePromptKind::None));
+
+		// A.2: Toggling Custom Fighters / SD Penalty / Score Display / Damage Gauge in RoomRulesModal
+		// MUST persist across RuleViewRuleScene::exit_scene even when retail guest widget writes stale bytes.
+		{
+			NativeRuleModalEditTracker tracker{};
+			tracker.RecordCustomFightersEdit(/*guestByteBeforeEdit=*/0u);
+			tracker.RecordSdPenaltyEdit(/*guestByteBeforeEdit=*/0xFFu);
+			tracker.RecordScoreDisplayEdit(/*guestByteBeforeEdit=*/0u);
+			tracker.RecordDamageGaugeEdit(/*guestByteBeforeEdit=*/1u);
+			// Second modal toggle preserves the original pre-modal guest baseline
+			tracker.RecordCustomFightersEdit(/*guestByteBeforeEdit=*/1u);
+
+			bool customFighters = true;
+			bool sdPenalty2 = true;
+			bool scoreDisplay = true;
+			bool damageGauge = false;
+			// Retail RuleViewRuleScene::exit_scene writes back stale pre-modal widget values (0, 0xFF, 0, 1):
+			tracker.ResolveExitValues(0u, 0xFFu, 0u, 1u, customFighters, sdPenalty2, scoreDisplay, damageGauge);
+			CHECK(customFighters == true);
+			CHECK(sdPenalty2 == true);
+			CHECK(scoreDisplay == true);
+			CHECK(damageGauge == false);
+
+			// If user ALSO subsequently changes a native widget row on RuleViewRuleScene to a different byte:
+			bool customFighters2 = false;
+			bool sdPenalty2_2 = false;
+			bool scoreDisplay2 = false;
+			bool damageGauge2 = true;
+			tracker.ResolveExitValues(1u, 0xFEu, 1u, 0u, customFighters2, sdPenalty2_2, scoreDisplay2, damageGauge2);
+			CHECK(customFighters2 == true);
+			CHECK(sdPenalty2_2 == true);
+			CHECK(scoreDisplay2 == true);
+			CHECK(damageGauge2 == false);
+		}
+
+		// A.3: Room All-Fighter Loadout Picker open trigger MUST use Z/ZR (and badge hover + A),
+		// with ZERO overlap with D-Pad Quick Chat, while Mii-only 1v1/Offline preserves D-Pad + badge A.
+		{
+			const uint32_t roomClosedNoHover = ResolveCssLoadoutClosedOpenTriggerMask(/*useAllFighterEditor=*/true, /*cursorOverBadge=*/false);
+			CHECK((roomClosedNoHover & kCssMiiPickerBtnZR) == kCssMiiPickerBtnZR);
+			CHECK((roomClosedNoHover & kCssMiiPickerDpadMask) == 0u);
+			CHECK((roomClosedNoHover & kCssMiiPickerBtnA) == 0u);
+
+			const uint32_t roomClosedHover = ResolveCssLoadoutClosedOpenTriggerMask(/*useAllFighterEditor=*/true, /*cursorOverBadge=*/true);
+			CHECK((roomClosedHover & kCssMiiPickerBtnZR) == kCssMiiPickerBtnZR);
+			CHECK((roomClosedHover & kCssMiiPickerBtnA) == kCssMiiPickerBtnA);
+			CHECK((roomClosedHover & kCssMiiPickerDpadMask) == 0u);
+
+			const uint32_t miiOnlyClosed = ResolveCssLoadoutClosedOpenTriggerMask(/*useAllFighterEditor=*/false, /*cursorOverBadge=*/false);
+			CHECK((miiOnlyClosed & kCssMiiPickerDpadMask) == kCssMiiPickerDpadMask);
+			CHECK((miiOnlyClosed & kCssMiiPickerBtnZR) == 0u);
+
+			ModalInputCrossSourceDeduper deduper{};
+			// Pressing D-Pad UP while closed in Room All-Fighter mode MUST NOT open picker (leaves D-Pad to QuickChat)
+			CHECK(FilterCssMiiSpecialsClosedOpenTrigger(deduper, 0u, 100u, 1000000, false, kCssMiiPickerBtnUp, kCssMiiPickerBtnUp, true) == 0u);
+			// Pressing Z/ZR while closed in Room All-Fighter mode MUST open picker cleanly on VPAD or GC
+			CHECK(FilterCssMiiSpecialsClosedOpenTrigger(deduper, 0u, 101u, 1016667, false, kCssMiiPickerBtnZR, 0u, true) == kCssMiiPickerBtnZR);
+			// Hovering badge + pressing A MUST open picker cleanly
+			CHECK(FilterCssMiiSpecialsClosedOpenTrigger(deduper, 0u, 102u, 1033334, true, kCssMiiPickerBtnA, 0u, true) == kCssMiiPickerBtnA);
+		}
+	}
 } // namespace
 
 int main()
@@ -199,6 +271,7 @@ int main()
 	TestSuddenDeathTiebreakPolicy();
 	TestS4skCasualAndEquipmentDeterminism();
 	TestScratchArenaAndAddressInvariants();
+	TestLiveQaInteractionFixesA1A2A3();
 	std::printf("CemuRoomCasualAndResultsTest: ALL PASS\n");
 	return 0;
 }

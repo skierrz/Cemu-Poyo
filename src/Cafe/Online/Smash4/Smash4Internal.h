@@ -501,6 +501,7 @@ namespace Smash4Online::Detail
 	extern smash4_online::CssFighterLoadoutOverride g_cssFighterLoadoutOverride;
 	extern bool g_cssLoadoutGuestWritePending;
 	extern std::atomic<bool> g_roomRulesCasualBtnHovered;
+	extern NativeRuleModalEditTracker g_nativeRuleModalEdits;
 	extern bool g_cssMiiSpecialsBaselineLoaded;
 	extern std::string g_cssMiiSpecialsActiveCreateIdHex;
 	extern CssMiiSpecialsPickerState g_cssMiiSpecialsPicker;

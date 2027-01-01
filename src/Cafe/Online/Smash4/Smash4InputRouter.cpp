@@ -1501,8 +1501,9 @@ namespace Smash4Online
 
 			const uint32_t srcIdx = std::min<uint32_t>(static_cast<uint32_t>(src), 2u);
 			auto& st = g_srcInput[srcIdx];
+			const bool inNativeRuleFlow = g_inNativeRuleFlow.load(std::memory_order_acquire);
 
-			if (!onCss && prompt == CodePromptKind::None)
+			if (!ShouldRouteCanonicalInputPastCssGate(onCss, inNativeRuleFlow, prompt))
 			{
 				CloseCssMiiSpecialsPickerIfOpen();
 				if (ShouldDrainModalCloseReleaseFrame(st.lastFrameConsumedByModal, hold, release))
@@ -1672,7 +1673,7 @@ namespace Smash4Online
 							std::lock_guard lk(g_mtx);
 							tab = std::clamp(g_roomRulesTab, 0, 2);
 						}
-						const int maxRows = (tab == 0) ? 4 : ((tab == 1) ? 9 : 10);
+						const int maxRows = (tab == 0) ? 6 : ((tab == 1) ? 9 : 10);
 						int cur = 0;
 						{
 							std::lock_guard lk(g_mtx);
@@ -1733,7 +1734,7 @@ namespace Smash4Online
 					return true;
 				}
 			}
-			if (g_inNativeRuleFlow.load(std::memory_order_acquire))
+			if (inNativeRuleFlow)
 			{
 				CloseCssMiiSpecialsPickerIfOpen();
 				bool onMainRuleScene = false;
@@ -1741,12 +1742,21 @@ namespace Smash4Online
 					std::lock_guard lk(g_mtx);
 					onMainRuleScene = g_inRoomSessionMode && (g_currentScene == "RuleViewRuleScene");
 				}
-				if (onMainRuleScene && newFrame && (edgePress & kBtnX) != 0u)
+				if (onMainRuleScene && newFrame)
 				{
-					OpenCodePrompt(CodePromptKind::RoomRulesModal);
-					st.lastFrameConsumedByModal = true;
-					zeroAll();
-					return true;
+					uint32_t ruleEdgePress = edgePress;
+					uint32_t ruleDirStep = 0u;
+					{
+						std::lock_guard lk(g_mtx);
+						g_modalCrossSourceDeduper.Filter(srcIdx, frameNow, nowUs, ruleDirStep, ruleEdgePress);
+					}
+					if ((ruleEdgePress & kBtnX) != 0u)
+					{
+						OpenCodePrompt(CodePromptKind::RoomRulesModal);
+						st.lastFrameConsumedByModal = true;
+						zeroAll();
+						return true;
+					}
 				}
 				return false;
 			}
@@ -2352,10 +2362,10 @@ namespace Smash4Online
 				// ---- Native Card-Bound Mii Specials Picker & Top-Left [Wrench 2122] Badge ----
 				// Handled before Room/Solo CSS actions so while open, stick + D-Pad navigate the
 				// 4 rows and A/B/START close cleanly with zero leak into Ready-up, coin recall,
-				// or costume cycling; while closed, hovering [Wrench 2122] + A or pressing D-Pad
-				// pops the card-bound picker open immediately.
+				// or costume cycling; while closed, Room All-Fighter Loadout uses Z/ZR or hovering
+				// the badge + A (zero D-Pad QuickChat collision), while Mii-only preserves D-Pad + badge A.
 				bool consumedMiiDpad = false;
-				if (!consumedQuickChat && localSlot >= 0 && localSlot < 8)
+				if (localSlot >= 0 && localSlot < 8)
 				{
 					const uint32_t miiSlotBase = kVaCssSelectionBlock + static_cast<uint32_t>(localSlot) * kCssSlotStride;
 					const uint8_t miiSlotKind = ReadU8(miiSlotBase + 0x1Eu);
@@ -2365,24 +2375,27 @@ namespace Smash4Online
 						std::lock_guard lk(g_mtx);
 						roomAllowsAllFighterEditor = inRoom &&
 							smash4_online::CssFighterLoadoutOverride::is_editor_visible(
-								true, g_roomRules.customFighters, g_roomRules.casual, miiLocalFid);
+								true, g_roomRules.customFighters, g_roomRules.casual, miiLocalFid) &&
+							(!IsMiiUiFighter(miiLocalFid) || g_roomRules.casual.equipment_mode != 0u);
 					}
 					const bool eligibleFighter = IsMiiUiFighter(miiLocalFid) || roomAllowsAllFighterEditor;
 					const bool miiCoinPlaced = (miiSlotKind == 2u) && eligibleFighter && !IsLocalCoinHeldInHandForSlot(localSlot);
-					const bool canHandleMiiSpecials = CanProcessCssMiiSpecialsInput(
-						onCss,
-						snap.cssSceneVisible,
-						snap.bootCurtainActive,
-						snap.locked,
-						localSittingOut,
-						miiSlotKind,
-						miiCoinPlaced,
-						roomAllowsAllFighterEditor ? static_cast<uint8_t>(1u) : miiLocalFid,
-						prompt,
-						snap.quickChatOpen,
-						/*subWidgetOpen=*/false, // already early-returned at Priority 5 entry
-						Rollback::IsSessionRunning(),
-						Rollback::IsResimulating());
+					const bool canHandleMiiSpecials =
+						(!consumedQuickChat || roomAllowsAllFighterEditor) &&
+						CanProcessCssMiiSpecialsInput(
+							onCss,
+							snap.cssSceneVisible,
+							snap.bootCurtainActive,
+							snap.locked,
+							localSittingOut,
+							miiSlotKind,
+							miiCoinPlaced,
+							roomAllowsAllFighterEditor ? static_cast<uint8_t>(1u) : miiLocalFid,
+							prompt,
+							snap.quickChatOpen,
+							/*subWidgetOpen=*/false, // already early-returned at Priority 5 entry
+							Rollback::IsSessionRunning(),
+							Rollback::IsResimulating());
 					const bool wasPickerOpen = IsCssMiiSpecialsPickerOpen();
 					if (!canHandleMiiSpecials)
 					{
@@ -2417,7 +2430,7 @@ namespace Smash4Online
 								std::lock_guard lk(g_mtx);
 								pickerEdgePress = FilterCssMiiSpecialsClosedOpenTrigger(
 									g_modalCrossSourceDeduper, srcIdx, frameNow, nowUs,
-									cursorOverBadge, edgePress, dirStep);
+									cursorOverBadge, edgePress, dirStep, roomAllowsAllFighterEditor);
 							}
 							const auto step = HandleCssMiiSpecialsControllerInput(
 								localSlot, miiLocalFid, miiCoinPlaced, true, cursorOverBadge, pickerEdgePress, 0u);
@@ -2427,7 +2440,8 @@ namespace Smash4Online
 								return true;
 							}
 						}
-						const uint32_t stripMask = ComputeCssMiiSpecialsClosedStripMask(cursorOverBadge);
+						const uint32_t stripMask = ResolveCssLoadoutClosedOpenTriggerMask(
+							roomAllowsAllFighterEditor, cursorOverBadge);
 						if (((hold | trig | release) & stripMask) != 0u)
 						{
 							hold &= ~stripMask;

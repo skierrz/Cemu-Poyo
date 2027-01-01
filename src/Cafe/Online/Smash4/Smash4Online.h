@@ -2867,9 +2867,102 @@ namespace Smash4Online
 	inline constexpr uint32_t kCssMiiPickerBtnRight = 0x0400u;
 	inline constexpr uint32_t kCssMiiPickerBtnUp    = 0x0200u;
 	inline constexpr uint32_t kCssMiiPickerBtnDown  = 0x0100u;
+	inline constexpr uint32_t kCssMiiPickerBtnZR    = 0x0040u;
 	inline constexpr uint32_t kCssMiiPickerBtnPlus  = 0x0008u;
 	inline constexpr uint32_t kCssMiiPickerDpadMask =
 		kCssMiiPickerBtnLeft | kCssMiiPickerBtnRight | kCssMiiPickerBtnUp | kCssMiiPickerBtnDown;
+
+	// Returns true when FilterCanonicalMenuInput must advance past the CSS entry gate into
+	// edge tracking and modal/native-rule routing (including RuleViewRuleScene where onCss=false).
+	inline constexpr bool ShouldRouteCanonicalInputPastCssGate(
+		bool onCss,
+		bool inNativeRuleFlow,
+		CodePromptKind prompt) noexcept
+	{
+		return onCss || inNativeRuleFlow || (prompt != CodePromptKind::None);
+	}
+
+	// Tracks host edits made inside the in-room Casual & Special Rules modal while native
+	// RuleViewRuleScene is open so retail RuleViewRuleScene::exit_scene cannot silently revert
+	// Custom Fighters, SD Penalty, Score Display, or Damage Gauge back to stale widget state.
+	struct NativeRuleModalEditTracker
+	{
+		bool customFightersEdited = false;
+		uint8_t customFightersGuestAtEdit = 0u;
+		bool sdPenaltyEdited = false;
+		uint8_t sdPenaltyGuestAtEdit = 0xFFu;
+		bool scoreDisplayEdited = false;
+		uint8_t scoreDisplayGuestAtEdit = 0u;
+		bool damageGaugeEdited = false;
+		uint8_t damageGaugeGuestAtEdit = 1u;
+
+		constexpr void Reset() noexcept
+		{
+			customFightersEdited = false;
+			customFightersGuestAtEdit = 0u;
+			sdPenaltyEdited = false;
+			sdPenaltyGuestAtEdit = 0xFFu;
+			scoreDisplayEdited = false;
+			scoreDisplayGuestAtEdit = 0u;
+			damageGaugeEdited = false;
+			damageGaugeGuestAtEdit = 1u;
+		}
+
+		constexpr void RecordCustomFightersEdit(uint8_t guestByteBeforeEdit) noexcept
+		{
+			if (!customFightersEdited)
+			{
+				customFightersEdited = true;
+				customFightersGuestAtEdit = guestByteBeforeEdit;
+			}
+		}
+
+		constexpr void RecordSdPenaltyEdit(uint8_t guestByteBeforeEdit) noexcept
+		{
+			if (!sdPenaltyEdited)
+			{
+				sdPenaltyEdited = true;
+				sdPenaltyGuestAtEdit = guestByteBeforeEdit;
+			}
+		}
+
+		constexpr void RecordScoreDisplayEdit(uint8_t guestByteBeforeEdit) noexcept
+		{
+			if (!scoreDisplayEdited)
+			{
+				scoreDisplayEdited = true;
+				scoreDisplayGuestAtEdit = guestByteBeforeEdit;
+			}
+		}
+
+		constexpr void RecordDamageGaugeEdit(uint8_t guestByteBeforeEdit) noexcept
+		{
+			if (!damageGaugeEdited)
+			{
+				damageGaugeEdited = true;
+				damageGaugeGuestAtEdit = guestByteBeforeEdit;
+			}
+		}
+
+		constexpr void ResolveExitValues(uint8_t liveCustomByte,
+		                                 uint8_t liveSdByte,
+		                                 uint8_t liveScoreByte,
+		                                 uint8_t liveDamageGaugeByte,
+		                                 bool& ioCustomFighters,
+		                                 bool& ioSdPenalty2,
+		                                 bool& ioScoreDisplay,
+		                                 bool& ioDamageGauge) const noexcept
+		{
+			if (!customFightersEdited || liveCustomByte != customFightersGuestAtEdit)
+				ioCustomFighters = (liveCustomByte != 0u);
+			if (!sdPenaltyEdited || liveSdByte != sdPenaltyGuestAtEdit)
+				ioSdPenalty2 = (liveSdByte == 0xFEu);
+			if (!scoreDisplayEdited || liveScoreByte != scoreDisplayGuestAtEdit)
+				ioScoreDisplay = (liveScoreByte != 0u);
+			if (!damageGaugeEdited || liveDamageGaugeByte != damageGaugeGuestAtEdit)
+				ioDamageGauge = (liveDamageGaugeByte != 0u);
+		}
+	};
 
 	// Retail Smash 4 Wii U Lumen CSS canvas dimensions (matching PanelMgr & Cursor stateObj+0x78/+0x7C).
 	inline constexpr float kCssLumenCanvasWidth = 1920.0f;
@@ -3288,6 +3381,19 @@ namespace Smash4Online
 	inline constexpr uint32_t ComputeCssMiiSpecialsClosedStripMask(bool cursorOverBadge) noexcept
 	{
 		return kCssMiiPickerDpadMask | (cursorOverBadge ? kCssMiiPickerBtnA : 0u);
+	}
+
+	// Non-colliding open/strip mask for Room All-Fighter Loadout Editor vs Mii-only CSS picker:
+	// - In Room All-Fighter Loadout mode, Z/ZR (kCssMiiPickerBtnZR) opens the card-bound drawer
+	//   alongside badge-hover + A, leaving D-Pad 100% free for Quick Chat with zero collision.
+	// - In Mii-only 1v1/Offline mode, preserves existing D-Pad + badge-hover A trigger.
+	inline constexpr uint32_t ResolveCssLoadoutClosedOpenTriggerMask(
+		bool useAllFighterEditor,
+		bool cursorOverBadge) noexcept
+	{
+		if (useAllFighterEditor)
+			return kCssMiiPickerBtnZR | (cursorOverBadge ? kCssMiiPickerBtnA : 0u);
+		return ComputeCssMiiSpecialsClosedStripMask(cursorOverBadge);
 	}
 
 	// Drains held modal-close frames AND the final falling-edge release bit on the exact frame the
@@ -11346,14 +11452,15 @@ namespace Smash4Online
 		int64_t nowUs,
 		bool cursorOverBadge,
 		uint32_t edgePress,
-		uint32_t dirStep) noexcept
+		uint32_t dirStep,
+		bool useAllFighterEditor = false) noexcept
 	{
 		const uint32_t openTriggerMask =
-			kCssMiiPickerDpadMask | (cursorOverBadge ? kCssMiiPickerBtnA : 0u);
+			ResolveCssLoadoutClosedOpenTriggerMask(useAllFighterEditor, cursorOverBadge);
 		uint32_t filteredPress = edgePress & openTriggerMask;
 		if (filteredPress == 0u)
 			return 0u;
-		uint32_t filteredDir = ((filteredPress & kCssMiiPickerDpadMask) != 0u)
+		uint32_t filteredDir = (!useAllFighterEditor && (filteredPress & kCssMiiPickerDpadMask) != 0u)
 			? (dirStep & kCssMiiPickerDpadMask)
 			: 0u;
 		deduper.Filter(srcIdx, bootFrame, nowUs, filteredDir, filteredPress);
