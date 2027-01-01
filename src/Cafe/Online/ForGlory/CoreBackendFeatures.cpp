@@ -3144,10 +3144,10 @@ namespace ForGloryOnline::CoreBackend
 		{
 			// Matches app/src/common/quick_chat.ts DEFAULT_QUICK_CHAT 1:1 (group = up/right/down/left, dir = up/right/down/left).
 			return {
-				"ggs", "one more", "brb", "good luck",
-				"well played", "that was fun", "thanks", "too good",
-				"sorry", "my b", "lol", "wow",
-				"gotta go", "one sec", "let's play again later", "bad connection",
+				"ggs", "brb", "good luck", "one more",
+				"sorry", "lol", "nerf jigglypuff", "my b",
+				"gotta go", "let's play again later", "bad connection", "one sec",
+				"well played", "thanks", "too good", "that was fun",
 			};
 		}
 
@@ -3203,9 +3203,23 @@ namespace ForGloryOnline::CoreBackend
 							std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
 							picojson::value parsed;
 							const std::string err = picojson::parse(parsed, raw);
-							if (err.empty() && parsed.is<picojson::array>())
+							const picojson::array* arrPtr = nullptr;
+							if (err.empty())
 							{
-								const auto& arr = parsed.get<picojson::array>();
+								if (parsed.is<picojson::array>())
+								{
+									arrPtr = &parsed.get<picojson::array>();
+								}
+								else if (parsed.is<picojson::object>())
+								{
+									const auto& obj = parsed.get<picojson::object>();
+									if (auto it = obj.find("messages"); it != obj.end() && it->second.is<picojson::array>())
+										arrPtr = &it->second.get<picojson::array>();
+								}
+							}
+							if (arrPtr != nullptr)
+							{
+								const auto& arr = *arrPtr;
 								std::vector<std::string> next(kQuickChatSlots);
 								for (size_t i = 0; i < kQuickChatSlots && i < arr.size(); ++i)
 								{
