@@ -27106,23 +27106,43 @@ int main()
 			replyOk.max_players = 2u;
 			replyOk.room_code = code;
 			replyOk.detail = "room updated";
+			auto pumpSnapshotUntil = [&](auto&& pred, int timeoutMs = 250) {
+				auto snap = BrawlOnlineCore::GetRoomSnapshot();
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+				while (!pred(snap) && std::chrono::steady_clock::now() < deadline)
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					snap = BrawlOnlineCore::GetRoomSnapshot();
+				}
+				return snap;
+			};
+			auto getLastRosterSeq = [&]() -> uint32_t {
+				std::lock_guard lk(D::g_mtx);
+				return D::g_lastRoomRosterSeq;
+			};
+
 			sendPkt(replyOk, cliAddr);
 			const auto r2 = build2pRoster(code, 2u, false, false);
 			::sendto(mockMm, reinterpret_cast<const char*>(r2.data()), static_cast<int>(r2.size()), 0,
 				reinterpret_cast<const sockaddr*>(&cliAddr), sizeof(cliAddr));
-			(void)BrawlOnlineCore::GetRoomSnapshot();
+			(void)pumpSnapshotUntil([&](const auto& s) {
+				return s.inRoom && !s.joining && s.localSlot == 0 && getLastRosterSeq() >= 2u;
+			});
 
 			BrawlOnlineCore::RoomSetLocalLock(true, 1u, 2u, 0u, 2u);
 			const auto r3 = build2pRoster(code, 3u, true, false);
 			::sendto(mockMm, reinterpret_cast<const char*>(r3.data()), static_cast<int>(r3.size()), 0,
 				reinterpret_cast<const sockaddr*>(&cliAddr), sizeof(cliAddr));
-			const auto snapReady = BrawlOnlineCore::GetRoomSnapshot();
+			const auto snapReady = pumpSnapshotUntil([&](const auto& s) {
+				return s.inRoom && !s.joining && s.localSlot == 0 && s.slots[0].ready && getLastRosterSeq() >= 3u;
+			});
 			BFG_CHECK(snapReady.inRoom && !snapReady.joining);
 			BFG_CHECK(snapReady.localSlot == 0 && snapReady.slots[0].ready);
+			BFG_CHECK(getLastRosterSeq() >= 3u);
 
 			// 2. Brief disconnect triggers BeginRejoin -> local slot ready MUST clear immediately,
 			//    and RoomSetLocalLock(true) while joining MUST NOT re-latch ready!
-			std::this_thread::sleep_for(std::chrono::milliseconds(115));
+			std::this_thread::sleep_for(std::chrono::milliseconds(120));
 			const auto snapRejoining = BrawlOnlineCore::GetRoomSnapshot();
 			BFG_CHECK(snapRejoining.joining);
 			BFG_CHECK(!snapRejoining.slots[0].ready);
@@ -27158,7 +27178,9 @@ int main()
 			const auto rStaleReady = build2pRoster(code, 3u, true, true);
 			::sendto(mockMm, reinterpret_cast<const char*>(rStaleReady.data()), static_cast<int>(rStaleReady.size()), 0,
 				reinterpret_cast<const sockaddr*>(&rejoinAddr), sizeof(rejoinAddr));
-			const auto snapAfterStale = BrawlOnlineCore::GetRoomSnapshot();
+			const auto snapAfterStale = pumpSnapshotUntil([&](const auto& s) {
+				return !s.joining && s.slots[1].ready;
+			});
 			BFG_CHECK(!snapAfterStale.joining);
 			BFG_CHECK(!snapAfterStale.slots[0].ready);
 			BFG_CHECK(snapAfterStale.slots[1].ready);
@@ -27186,7 +27208,7 @@ int main()
 			const auto rUnready = build2pRoster(code, 4u, false, true);
 			::sendto(mockMm, reinterpret_cast<const char*>(rUnready.data()), static_cast<int>(rUnready.size()), 0,
 				reinterpret_cast<const sockaddr*>(&rejoinAddr), sizeof(rejoinAddr));
-			(void)BrawlOnlineCore::GetRoomSnapshot();
+			(void)pumpSnapshotUntil([&](const auto&) { return getLastRosterSeq() >= 4u; });
 			while (recvRaw(raw, cliAddr, 5)) {}
 
 			BrawlOnlineCore::RoomSetLocalLock(true, 1u, 2u, 0u, 2u);

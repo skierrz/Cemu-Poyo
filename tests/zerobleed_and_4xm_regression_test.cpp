@@ -5601,6 +5601,9 @@ namespace
 			std::error_code ec;
 			std::filesystem::path repoRoot;
 			for (const auto& cand : {
+#ifdef CEMU_REPO_ROOT_DIR
+			         std::filesystem::path(CEMU_REPO_ROOT_DIR),
+#endif
 			         std::filesystem::current_path(ec),
 			         std::filesystem::current_path(ec).parent_path(),
 			         std::filesystem::path(__FILE__).parent_path().parent_path() })
