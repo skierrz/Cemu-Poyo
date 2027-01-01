@@ -218,6 +218,8 @@ public:
 
 	void HandleScreenshotRequest(LatteTextureView* texView, bool padView) override;
 	void HandleOverlayScreenshotRequest(bool padView) override;
+	void HandleClipReadback(LatteTextureView* texView, bool padView) override;
+	void FlushClipReadback() override;
 
 	void QueryMemoryInfo();
 	void QueryAvailableFormats();
@@ -484,6 +486,10 @@ private:
 	// Decoupled offscreen TV target ring + dedicated Present thread (eliminates VBlank stalls on LatteThread)
 	struct DecoupledPresentState;
 	std::unique_ptr<DecoupledPresentState> m_mainDecoupledPresent{};
+	struct ClipReadbackRingState;
+	std::unique_ptr<ClipReadbackRingState> m_clipReadbackRing{};
+	void DrainClipReadbackRing(bool waitAll);
+	void ShutdownClipReadbackRing();
 	mutable std::mutex m_queueSubmitMutex;
 	VkSemaphore m_pendingAcquireSemaphore = VK_NULL_HANDLE;
 

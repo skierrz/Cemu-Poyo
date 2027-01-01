@@ -1013,6 +1013,7 @@ void LatteRenderTarget_copyToBackbuffer(LatteTextureView* textureView, bool isPa
 	cemu_assert(shader);
 	g_renderer->DrawBackbufferQuad(textureView, shader, filter==LatteTextureView::MagFilter::kLinear, imageX, imageY, imageWidth, imageHeight, isPadView, clearBackground);
 	g_renderer->HandleScreenshotRequest(textureView, isPadView);
+	g_renderer->HandleClipReadback(textureView, isPadView);
 	OnlinePlugin::PrepareOverlay(isPadView,
 	                             static_cast<float>(imageX), static_cast<float>(imageY),
 	                             static_cast<float>(imageWidth), static_cast<float>(imageHeight),

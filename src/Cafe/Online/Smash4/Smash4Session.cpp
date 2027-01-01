@@ -6956,6 +6956,80 @@ namespace Smash4Online
 		// Rollback::HandleBoundary() or unilaterally-detached peer (2P/3P/4P/2v2 or mixed 0.3.10) to hang
 		// MeleeScene waiting for PPC guest HookUpdateResult() ticks (#173).
 		MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
+#if defined(ENABLE_4GLORY_PLUGIN)
+		// Post-GAME! S4AF local button capture: lets players tap L+R+Z during the "GAME!" slow-mo
+		// window right after a match-ending KO and still clip the final 20 seconds cleanly.
+		if (curPhase == MatchLifecyclePhase::MatchEndedPendingExit &&
+		    !g_abortingToCss.load(std::memory_order_acquire) &&
+		    !Rollback::IsResimulating() &&
+		    !Rollback::IsReplayPlaybackActive() &&
+		    BrawlOnlineCore::IsAvailable() && g_coreInited && IsForGloryMode())
+		{
+			static uint64_t s_lastAfterEndSampleSwap = 0ull;
+			if (bootFrame != s_lastAfterEndSampleSwap)
+			{
+				s_lastAfterEndSampleSwap = bootFrame;
+				int localSlotNow = 0;
+				{
+					std::lock_guard lk(g_mtx);
+					localSlotNow = std::clamp(g_activeHandover.localSlot, 0, 7);
+				}
+				const uint8_t gcMaskNow = g_gcSlotMask.load(std::memory_order_acquire);
+				const bool usesGc = (gcMaskNow & static_cast<uint8_t>(1u << localSlotNow)) != 0u;
+				wiiunet::smash4::Smash4Pad pad{};
+				smash4_online::PadType padType = smash4_online::PadType::kGcc;
+				bool havePad = false;
+				if (usesGc)
+				{
+					GameCube::PadStatus gc{};
+					if (Rollback::TryGetRollbackGCInput(localSlotNow, gc))
+					{
+						pad.buttons = static_cast<uint16_t>(gc.buttons & 0x0FFFu);
+						pad.tl = gc.triggerL;
+						pad.tr = gc.triggerR;
+						padType = smash4_online::PadType::kGcc;
+						havePad = true;
+					}
+				}
+				else
+				{
+					Rollback::PadInput p{};
+					if (Rollback::TryGetRollbackInput(localSlotNow, p))
+					{
+						if (p.hasRawKpad)
+						{
+							pad.buttons = static_cast<uint16_t>(p.kpadHold & 0xFFFFu);
+							padType = smash4_online::is_kpad_nunchuk_dev_type(p.kpadDevType)
+								? smash4_online::PadType::kNunchuk
+								: smash4_online::PadType::kWiimote;
+						}
+						else
+						{
+							pad.buttons = ForGloryOnline::CoreBackend::Detail::MapVpadButtonsToSmash4Hpad(p.buttons);
+							const float tl = std::isfinite(p.triggerL) ? std::clamp(p.triggerL, 0.0f, 1.0f) : 0.0f;
+							const float tr = std::isfinite(p.triggerR) ? std::clamp(p.triggerR, 0.0f, 1.0f) : 0.0f;
+							pad.tl = static_cast<uint8_t>(std::clamp<int>(
+								static_cast<int>(std::lrint(tl * wiiunet::smash4::kTriggerMax)),
+								0, wiiunet::smash4::kTriggerMax));
+							pad.tr = static_cast<uint8_t>(std::clamp<int>(
+								static_cast<int>(std::lrint(tr * wiiunet::smash4::kTriggerMax)),
+								0, wiiunet::smash4::kTriggerMax));
+							padType = smash4_online::PadType::kPro;
+						}
+						havePad = true;
+					}
+				}
+				if (havePad)
+				{
+					const uint16_t canonicalBtns =
+						smash4_online::extract_canonical_clip_buttons(pad, padType);
+					const uint32_t finalF = static_cast<uint32_t>(Rollback::GetSimFrame());
+					ForGloryOnline::CoreBackend::ReplayRecordAfterEndLocalButtons(
+						finalF, canonicalBtns, /*keyboardEdge=*/false);
+				}
+			}
+		}
+#endif
 		if ((curPhase == MatchLifecyclePhase::InMatchActive || curPhase == MatchLifecyclePhase::MatchEndedPendingExit) &&
 		    !g_abortingToCss.load(std::memory_order_acquire) &&
 		    Rollback::IsActive())

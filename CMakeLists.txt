@@ -986,6 +986,24 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		set_property(TARGET CemuRoomCodeUiTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuRoomCodeUi COMMAND CemuRoomCodeUiTest)
+
+	add_executable(CemuClipRenderPipelineTest
+		tests/clip_render_pipeline_test.cpp
+	)
+	target_compile_definitions(CemuClipRenderPipelineTest PRIVATE
+		ENABLE_4GLORY_PLUGIN=1
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
+	target_include_directories(CemuClipRenderPipelineTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuClipRenderPipelineTest PRIVATE
+		smash4_online::core
+	)
+	if(MSVC)
+		set_property(TARGET CemuClipRenderPipelineTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuClipRenderPipeline COMMAND CemuClipRenderPipelineTest)
 endif()
 
 if(CEMU_BUILD_TESTS)

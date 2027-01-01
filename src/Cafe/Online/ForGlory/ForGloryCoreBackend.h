@@ -13,6 +13,7 @@
 
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
+#include "smash4_online/clip_hotkey_watcher.h"
 #include "smash4_online/ruleset_json.h"
 #include "smash4_online/spectate_stream.h"
 #include "smash4_online/wave1_policy.h"
@@ -63,6 +64,10 @@ namespace ForGloryOnline::CoreBackend
 	void SetOfflineDelayChangedCallback(OfflineDelayChangedFn cb) noexcept;
 	using MuteMusicChangedFn = void (*)(bool muted) noexcept;
 	void SetMuteMusicChangedCallback(MuteMusicChangedFn cb) noexcept;
+	using ClipSavedToastFn = void (*)() noexcept;
+	void SetClipSavedToastCallback(ClipSavedToastFn cb) noexcept;
+	smash4_online::ClipHotkeyConfig GetClipHotkeyConfig() noexcept;
+	void SetClipHotkeyConfigForTest(const smash4_online::ClipHotkeyConfig& cfg) noexcept;
 
 	// Returns the active Rollback::ITransportAdapter backed by Rollback::WiiuNetAdapter
 	// (nullptr when compiled in standalone test mode without RollbackNet).
@@ -361,6 +366,10 @@ namespace ForGloryOnline::CoreBackend
 	void SetReplayRecordingEnabledOverride(std::optional<bool> enabled);
 	bool ReplayBeginGame(const BrawlOnlineCore::ReplaySessionMeta& meta);
 	void ReplayRecordFrame(const BrawlOnlineCore::ReplayFrameRecord& rec);
+	void ReplayRecordFighterTelemetry(const smash4_online::ReplayFighterTelemetryFrame& physTelemetry);
+	void ReplayRecordAfterEndLocalButtons(uint32_t finalMatchFrame,
+	                                      uint16_t canonicalButtons,
+	                                      bool keyboardEdge = false);
 	void ReplayEndGame(const std::string& endgJson, uint32_t lastFrame);
 	bool ReplayLoadForPlayback(const std::string& path, BrawlOnlineCore::LoadedReplay& out, std::string& errOut);
 	bool ReplayLoadParsed(const std::string& path, smash4_online::ParsedSm4Rep& out, std::string& errOut);

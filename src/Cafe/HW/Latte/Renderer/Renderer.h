@@ -75,6 +75,8 @@ public:
 
 	virtual void HandleScreenshotRequest(LatteTextureView* texView, bool padView){}
 	virtual void HandleOverlayScreenshotRequest(bool padView){}
+	virtual void HandleClipReadback(LatteTextureView* texView, bool padView){}
+	virtual void FlushClipReadback(){}
 
 	virtual void DrawBackbufferQuad(LatteTextureView* texView, RendererOutputShader* shader, bool useLinearTexFilter,
 												sint32 imageX, sint32 imageY, sint32 imageWidth, sint32 imageHeight,

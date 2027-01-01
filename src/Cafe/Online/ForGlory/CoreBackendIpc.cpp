@@ -46,6 +46,8 @@ namespace ForGloryOnline::CoreBackend
 				g_pendingIpcPopupNotice = std::move(notice);
 		}
 		std::string g_lastMusicOffIpcReqId;
+		std::string g_lastClipHotkeyIpcReqId;
+		smash4_online::ClipHotkeyConfig g_clipHotkeyConfig{};
 		bool g_requestUpdateLatched = false;
 		std::string g_requestUpdateVersion;
 		bool g_seenLauncherIpcThisRun = false;
@@ -64,6 +66,7 @@ namespace ForGloryOnline::CoreBackend
 		std::optional<int> g_lastOnlineDelayFrames{};
 		OfflineDelayChangedFn g_offlineDelayChangedCb = nullptr;
 		MuteMusicChangedFn g_muteMusicChangedCb = nullptr;
+		ClipSavedToastFn g_clipSavedToastCb = nullptr;
 
 		OfflineDelayRuntimeState CurrentOfflineDelayRuntimeLocked() noexcept
 		{
@@ -647,6 +650,67 @@ namespace ForGloryOnline::CoreBackend
 				cb(parsed.music_off);
 		}
 
+		void PollClipHotkeyIpcLocked(bool force)
+		{
+			(void)force;
+			if (g_onlineDir.empty())
+				return;
+			const std::filesystem::path ipcPath = g_onlineDir / "clip-hotkey.json";
+			std::string raw;
+			const IpcClaimStatus claim = ClaimAndReadIpcFileLocked(ipcPath, "clip-hotkey.json", 8192u, raw);
+			if (claim == IpcClaimStatus::NotFound || claim == IpcClaimStatus::RetryLater)
+				return;
+			if (claim != IpcClaimStatus::Ok)
+			{
+				EmitLog(std::string("[ForGlory:IPC] rejected clip-hotkey.json (") +
+					(claim == IpcClaimStatus::Empty ? "empty payload" : "payload exceeds 8192 B") + ")");
+				return;
+			}
+			picojson::value root;
+			const std::string parseErr = picojson::parse(root, raw);
+			if (!parseErr.empty() || !root.is<picojson::object>())
+			{
+				EmitLog("[ForGlory:IPC] rejected clip-hotkey.json (malformed json)");
+				return;
+			}
+			const auto& obj = root.get<picojson::object>();
+			auto itV = obj.find("v");
+			auto itId = obj.find("id");
+			auto itEn = obj.find("enabled");
+			auto itBtn = obj.find("buttons");
+			if (itV == obj.end() || !itV->second.is<double>() || static_cast<int>(itV->second.get<double>()) != 1 ||
+			    itId == obj.end() || !itId->second.is<std::string>() ||
+			    itEn == obj.end() || !itEn->second.is<bool>() ||
+			    itBtn == obj.end() || !itBtn->second.is<double>())
+			{
+				EmitLog("[ForGlory:IPC] rejected clip-hotkey.json (invalid schema)");
+				return;
+			}
+			const std::string reqId = itId->second.get<std::string>();
+			if (reqId.empty() || reqId.size() > 128u)
+			{
+				EmitLog("[ForGlory:IPC] rejected clip-hotkey.json (invalid id)");
+				return;
+			}
+			if (reqId == g_lastClipHotkeyIpcReqId)
+				return;
+			const double rawBtn = itBtn->second.get<double>();
+			if (!std::isfinite(rawBtn) || rawBtn < 0.0 || rawBtn > 65535.0)
+			{
+				EmitLog("[ForGlory:IPC] rejected clip-hotkey.json (buttons out of range)");
+				return;
+			}
+			const uint16_t mask = static_cast<uint16_t>(static_cast<uint32_t>(rawBtn) & smash4_online::kClipBtnValidMask);
+			if (!smash4_online::is_valid_clip_chord(mask))
+			{
+				EmitLog("[ForGlory:IPC] rejected clip-hotkey.json (empty or collides with LRAS)");
+				return;
+			}
+			g_lastClipHotkeyIpcReqId = reqId;
+			g_clipHotkeyConfig.enabled = itEn->second.get<bool>();
+			g_clipHotkeyConfig.chord_mask = mask;
+		}
+
 		void PollJoinRoomIpcLocked(bool force)
 		{
 			if (g_onlineDir.empty())
@@ -657,6 +721,7 @@ namespace ForGloryOnline::CoreBackend
 			g_lastIpcPollMs = now;
 			PollInputDelayIpcLocked(force);
 			PollMusicOffIpcLocked(force);
+			PollClipHotkeyIpcLocked(force);
 			if (g_offlineOnlyLaunch || g_trainingModpackLaunch ||
 			    ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
 			{

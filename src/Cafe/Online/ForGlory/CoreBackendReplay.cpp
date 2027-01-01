@@ -1,6 +1,7 @@
 #include "Cafe/Online/ForGlory/CoreBackendReplay.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
+#include "smash4_online/clip_hotkey_watcher.h"
 #include "smash4_online/guest_layout.h"
 #include "smash4_online/kpad_codec.h"
 #include "smash4_online/mii_sync.h"
@@ -25,10 +26,13 @@ namespace ForGloryOnline::CoreBackend
 	namespace Detail
 	{
 		smash4_online::ReplayRecorder g_replayRecorder;
+		smash4_online::ClipHotkeyWatcher g_clipHotkeyWatcher;
 		bool g_replayRecording = false;
 		std::string g_lastReplayPath;
 		uint32_t g_replayFramesRecorded = 0u;
 		uint8_t g_replayActivePortsMask = 0u;
+		uint8_t g_replayLocalDenseSlot = smash4_online::kReplayNoSlot;
+		std::array<smash4_online::PadType, wiiunet::kMaxPlayers> g_replayDensePadTypes{};
 		std::string g_replayMatchId;
 		uint32_t g_replayGameNum = 1u;
 		std::filesystem::path g_replayDirOverride;
@@ -889,15 +893,34 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_replayMatchId = meta.matchId.empty() ? "smash4" : meta.matchId;
 		Detail::g_replayGameNum = meta.gameNumber;
 		Detail::g_replayFramesRecorded = 0u;
+		Detail::g_replayLocalDenseSlot = rm.local_slot;
+		Detail::g_replayDensePadTypes.fill(smash4_online::PadType::kGcc);
+		if (rm.has_match_setup)
+		{
+			std::array<uint8_t, wiiunet::kMaxPlayers> denseToPhys{};
+			std::array<int8_t, wiiunet::kMaxPlayers> physToDense{};
+			(void)Detail::BuildDenseSlotMap(Detail::g_replayActivePortsMask, rm.num_players, denseToPhys, physToDense);
+			for (const auto& mp : rm.match_setup.players)
+			{
+				if (mp.slot < wiiunet::kMaxPlayers)
+				{
+					const int8_t d = physToDense[mp.slot];
+					if (d >= 0 && d < static_cast<int8_t>(wiiunet::kMaxPlayers))
+						Detail::g_replayDensePadTypes[static_cast<size_t>(d)] = mp.pad_type;
+				}
+			}
+		}
 
 		if (recordEnabled)
 		{
 			Detail::g_replayRecorder.begin(rm);
+			Detail::g_clipHotkeyWatcher.begin(Detail::g_clipHotkeyConfig, rm.local_slot, true);
 			Detail::g_replayRecording = true;
 		}
 		else
 		{
 			Detail::g_replayRecorder.reset();
+			Detail::g_clipHotkeyWatcher.reset();
 			Detail::g_replayRecording = false;
 		}
 
@@ -919,69 +942,157 @@ namespace ForGloryOnline::CoreBackend
 
 	void ReplayRecordFrame(const BrawlOnlineCore::ReplayFrameRecord& rec)
 	{
-		std::lock_guard lk(Detail::g_mtx);
-		const bool wantReplay = Detail::g_replayRecording && Detail::g_replayRecorder.active();
-		const bool wantSpectate = Detail::IsSpectateUploaderActiveLocked();
-		if (!wantReplay && !wantSpectate)
-			return;
-
-		const uint8_t effectiveMask = (Detail::g_replayActivePortsMask != 0u)
-			? Detail::g_replayActivePortsMask
-			: rec.portsMask;
-		std::array<smash4_online::ReplaySlotInput, wiiunet::kMaxPlayers> slotInputs{};
-		std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> spectatePads{};
-		uint8_t spectateActiveCount = 0u;
-		size_t denseIdx = 0u;
-		for (size_t s = 0u; s < static_cast<size_t>(wiiunet::kMaxPlayers); ++s)
+		ClipSavedToastFn toastCbToInvoke = nullptr;
 		{
-			wiiunet::smash4::Smash4Pad unpacked{};
-			const bool hasInput = (rec.portsMask & static_cast<uint8_t>(1u << s)) != 0u;
-			if (hasInput)
+			std::lock_guard lk(Detail::g_mtx);
+			const bool wantReplay = Detail::g_replayRecording && Detail::g_replayRecorder.active();
+			const bool wantSpectate = Detail::IsSpectateUploaderActiveLocked();
+			if (!wantReplay && !wantSpectate)
+				return;
+
+			const uint8_t effectiveMask = (Detail::g_replayActivePortsMask != 0u)
+				? Detail::g_replayActivePortsMask
+				: rec.portsMask;
+			std::array<smash4_online::ReplaySlotInput, wiiunet::kMaxPlayers> slotInputs{};
+			std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> spectatePads{};
+			uint8_t spectateActiveCount = 0u;
+			size_t denseIdx = 0u;
+			for (size_t s = 0u; s < static_cast<size_t>(wiiunet::kMaxPlayers); ++s)
 			{
-				Detail::UnpackReplayPadToSmash4Pad(rec.padSlots[s], unpacked);
-				spectatePads[s] = unpacked;
-				++spectateActiveCount;
-			}
-			if ((effectiveMask & static_cast<uint8_t>(1u << s)) != 0u &&
-			    denseIdx < static_cast<size_t>(wiiunet::kMaxPlayers))
-			{
+				wiiunet::smash4::Smash4Pad unpacked{};
+				const bool hasInput = (rec.portsMask & static_cast<uint8_t>(1u << s)) != 0u;
 				if (hasInput)
 				{
-					slotInputs[denseIdx].input_flags = smash4_online::kReplayInputFlagConnected;
-					slotInputs[denseIdx].pad = unpacked;
+					Detail::UnpackReplayPadToSmash4Pad(rec.padSlots[s], unpacked);
+					spectatePads[s] = unpacked;
+					++spectateActiveCount;
 				}
-				++denseIdx;
-			}
-		}
-
-		if (wantReplay)
-		{
-			if (Detail::g_replayRecorder.on_confirmed_replay_frame(
-			        static_cast<int32_t>(rec.frame), slotInputs, 0ull, rec.checksum))
-				++Detail::g_replayFramesRecorded;
-		}
-		if (wantSpectate)
-		{
-			const uint8_t spectateMask = (rec.portsMask != 0u) ? rec.portsMask : effectiveMask;
-			uint8_t effCount = spectateActiveCount;
-			if (rec.portsMask == 0u)
-			{
-				effCount = 0u;
-				for (size_t s = 0u; s < static_cast<size_t>(wiiunet::kMaxPlayers); ++s)
+				if ((effectiveMask & static_cast<uint8_t>(1u << s)) != 0u &&
+				    denseIdx < static_cast<size_t>(wiiunet::kMaxPlayers))
 				{
-					if ((spectateMask & static_cast<uint8_t>(1u << s)) != 0u)
-						++effCount;
+					if (hasInput)
+					{
+						slotInputs[denseIdx].input_flags = smash4_online::kReplayInputFlagConnected;
+						slotInputs[denseIdx].pad = unpacked;
+					}
+					++denseIdx;
 				}
 			}
-			const uint8_t effPlayers = static_cast<uint8_t>(
-				std::clamp<uint8_t>(effCount, 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers)));
-			(void)SpectatePushConfirmedFrame(
-				static_cast<int32_t>(rec.frame),
-				spectateMask,
-				spectatePads,
-				effPlayers,
-				rec.checksum);
+
+			if (wantReplay)
+			{
+				if (Detail::g_replayRecorder.on_confirmed_replay_frame(
+				        static_cast<int32_t>(rec.frame), slotInputs, 0ull, rec.checksum))
+				{
+					++Detail::g_replayFramesRecorded;
+					const uint8_t localDense = Detail::g_replayLocalDenseSlot;
+					if (localDense < Detail::g_replayRecorder.num_players() &&
+					    (slotInputs[localDense].input_flags & smash4_online::kReplayInputFlagConnected) != 0u)
+					{
+						const uint16_t canonicalBtns = smash4_online::extract_canonical_clip_buttons(
+							slotInputs[localDense].pad,
+							Detail::g_replayDensePadTypes[localDense]);
+						smash4_online::ReplayClipBookmark bm{};
+						if (Detail::g_clipHotkeyWatcher.on_confirmed_frame(
+						        static_cast<int32_t>(rec.frame), canonicalBtns, /*keyboard=*/false, &bm))
+						{
+							(void)Detail::g_replayRecorder.record_clip_bookmark(bm);
+							toastCbToInvoke = Detail::g_clipSavedToastCb;
+						}
+					}
+				}
+			}
+			if (wantSpectate)
+			{
+				const uint8_t spectateMask = (rec.portsMask != 0u) ? rec.portsMask : effectiveMask;
+				uint8_t effCount = spectateActiveCount;
+				if (rec.portsMask == 0u)
+				{
+					effCount = 0u;
+					for (size_t s = 0u; s < static_cast<size_t>(wiiunet::kMaxPlayers); ++s)
+					{
+						if ((spectateMask & static_cast<uint8_t>(1u << s)) != 0u)
+							++effCount;
+					}
+				}
+				const uint8_t effPlayers = static_cast<uint8_t>(
+					std::clamp<uint8_t>(effCount, 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers)));
+				(void)SpectatePushConfirmedFrame(
+					static_cast<int32_t>(rec.frame),
+					spectateMask,
+					spectatePads,
+					effPlayers,
+					rec.checksum);
+			}
 		}
+		if (toastCbToInvoke)
+			toastCbToInvoke();
+	}
+
+	void ReplayRecordFighterTelemetry(const smash4_online::ReplayFighterTelemetryFrame& physTelemetry)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		if (!Detail::g_replayRecording || !Detail::g_replayRecorder.active())
+			return;
+		std::array<uint8_t, wiiunet::kMaxPlayers> denseToPhys{};
+		std::array<int8_t, wiiunet::kMaxPlayers> physToDense{};
+		(void)Detail::BuildDenseSlotMap(
+			Detail::g_replayActivePortsMask,
+			Detail::g_replayRecorder.num_players(),
+			denseToPhys,
+			physToDense);
+
+		smash4_online::ReplayFighterTelemetryFrame dense{};
+		dense.frame_index = physTelemetry.frame_index;
+		const uint8_t numPlayers = Detail::g_replayRecorder.num_players();
+		for (uint8_t d = 0u; d < numPlayers; ++d)
+		{
+			const uint8_t phys = denseToPhys[d];
+			if (phys >= wiiunet::kMaxPlayers)
+				continue;
+			auto sl = physTelemetry.slots[phys];
+			if (sl.last_attacker_slot < wiiunet::kMaxPlayers)
+			{
+				const int8_t attDense = physToDense[sl.last_attacker_slot];
+				sl.last_attacker_slot = (attDense >= 0 && attDense < static_cast<int8_t>(numPlayers))
+					? static_cast<uint8_t>(attDense)
+					: smash4_online::kReplayNoSlot;
+			}
+			else
+			{
+				sl.last_attacker_slot = smash4_online::kReplayNoSlot;
+			}
+			if (sl.fighter_kind == smash4_online::kReplayUnknownFighter &&
+			    d < Detail::g_replayRecorder.meta().players.size())
+			{
+				sl.fighter_kind = Detail::g_replayRecorder.meta().players[d].fighter_id;
+			}
+			dense.slots[d] = sl;
+		}
+		(void)Detail::g_replayRecorder.on_confirmed_fighter_telemetry(dense);
+	}
+
+	void ReplayRecordAfterEndLocalButtons(uint32_t finalMatchFrame,
+	                                      uint16_t canonicalButtons,
+	                                      bool keyboardEdge)
+	{
+		ClipSavedToastFn toastCbToInvoke = nullptr;
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			if (!Detail::g_replayRecording || !Detail::g_replayRecorder.active())
+				return;
+			const uint8_t localDense = Detail::g_replayLocalDenseSlot;
+			(void)Detail::g_replayRecorder.append_after_end_button(localDense, canonicalButtons);
+			smash4_online::ReplayClipBookmark bm{};
+			if (Detail::g_clipHotkeyWatcher.on_after_end_frame(
+			        static_cast<int32_t>(finalMatchFrame), canonicalButtons, keyboardEdge, &bm))
+			{
+				(void)Detail::g_replayRecorder.record_clip_bookmark(bm);
+				toastCbToInvoke = Detail::g_clipSavedToastCb;
+			}
+		}
+		if (toastCbToInvoke)
+			toastCbToInvoke();
 	}
 
 	void ReplayEndGame(const std::string& endgJson, uint32_t lastFrame)
@@ -1029,6 +1140,7 @@ namespace ForGloryOnline::CoreBackend
 					return;
 				}
 				Detail::g_replayRecorder.reset();
+				Detail::g_clipHotkeyWatcher.reset();
 
 				const std::time_t tt = std::time(nullptr);
 				std::tm tmBuf{};
