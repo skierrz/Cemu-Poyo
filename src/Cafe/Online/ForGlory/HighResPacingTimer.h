@@ -29,7 +29,8 @@
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
 #elif defined(__APPLE__)
-#include <mach/mach_time.h>
+#include <pthread/qos.h>
+#include <time.h>
 #elif defined(__linux__)
 #include <time.h>
 #endif
@@ -147,9 +148,18 @@ namespace Rollback
 			if (nowUs >= targetUs)
 				return true;
 
+#if defined(__APPLE__)
+			// macOS XNU timer coalescing can add ~1 ms jitter even at QOS_CLASS_USER_INTERACTIVE
+			// (and ~1.5-2 ms on virtualized CI hosts), so keep a 2 ms yield tail when precision
+			// pacing is requested (`spinTailUs > 0`) while leaving `spinTailUs == 0` 100% idle.
+			const uint64_t effectiveSpinUs = (spinTailUs > 0ull)
+				? std::max<uint64_t>(spinTailUs, 2000ull)
+				: 0ull;
+#else
 			const uint64_t effectiveSpinUs = (spinTailUs > 0ull)
 				? (m_isHighRes ? spinTailUs : std::max<uint64_t>(spinTailUs, kFallbackPacingSpinTailUs))
 				: 0ull;
+#endif
 
 			const uint64_t remUs = targetUs - nowUs;
 			if (remUs > effectiveSpinUs)
@@ -274,16 +284,12 @@ namespace Rollback
 #if defined(__APPLE__)
 			if (m_isHighRes)
 			{
-				static const mach_timebase_info_data_t kTimebase = []() noexcept {
-					mach_timebase_info_data_t info{};
-					(void)::mach_timebase_info(&info);
-					if (info.numer == 0u || info.denom == 0u)
-					{
-						info.numer = 1u;
-						info.denom = 1u;
-					}
-					return info;
-				}();
+				thread_local bool s_qosElevated = false;
+				if (!s_qosElevated)
+				{
+					(void)::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+					s_qosElevated = true;
+				}
 				while (true)
 				{
 					if (shouldStop())
@@ -291,11 +297,11 @@ namespace Rollback
 					const uint64_t nowUs = SteadyNowUs();
 					if (nowUs >= sleepTargetUs)
 						return true;
-					const uint64_t sliceUs = std::min<uint64_t>(sleepTargetUs - nowUs, 2000ull);
-					const uint64_t sliceNs = sliceUs * 1000ull;
-					const uint64_t deltaTicks = static_cast<uint64_t>(
-						(static_cast<unsigned __int128>(sliceNs) * kTimebase.denom) / kTimebase.numer);
-					(void)::mach_wait_until(::mach_absolute_time() + deltaTicks);
+					const uint64_t sliceUs = std::min<uint64_t>(sleepTargetUs - nowUs, 1000ull);
+					struct timespec req{};
+					req.tv_sec = static_cast<time_t>(sliceUs / 1'000'000ull);
+					req.tv_nsec = static_cast<long>((sliceUs % 1'000'000ull) * 1000ull);
+					(void)::nanosleep(&req, nullptr);
 				}
 			}
 #elif defined(__linux__)

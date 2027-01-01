@@ -12,6 +12,9 @@
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 
 #include "TestEnv.h"
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
 
 #include "smash4_online/matchmaking_client.h"
 #include "wiiunet/nat_traversal.h"
@@ -595,6 +598,14 @@ namespace
 
 			while (!stop.load(std::memory_order_acquire))
 			{
+#if defined(__APPLE__)
+				thread_local bool s_relayQos = false;
+				if (!s_relayQos)
+				{
+					(void)::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+					s_relayQos = true;
+				}
+#endif
 				const uint64_t now = NowUs();
 				while (!pq.empty() && now >= pq.top().deliverAtUs)
 				{
@@ -707,7 +718,13 @@ namespace
 					}
 				}
 				if (!anyRx)
-					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				{
+					fd_set rfds;
+					FD_ZERO(&rfds);
+					FD_SET(sock, &rfds);
+					timeval tv{ 0, 500 };
+					(void)::select(static_cast<int>(sock) + 1, &rfds, nullptr, nullptr, &tv);
+				}
 			}
 		}
 	};
@@ -823,6 +840,14 @@ namespace
 
 			while (!stop.load(std::memory_order_acquire))
 			{
+#if defined(__APPLE__)
+				thread_local bool s_natProxyQos = false;
+				if (!s_natProxyQos)
+				{
+					(void)::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+					s_natProxyQos = true;
+				}
+#endif
 				const uint64_t now = NowUs();
 				while (!pq.empty() && now >= pq.top().deliverAtUs)
 				{
@@ -925,7 +950,15 @@ namespace
 				}
 
 				if (!anyRx)
-					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				{
+					fd_set rfds;
+					FD_ZERO(&rfds);
+					FD_SET(sockForA, &rfds);
+					FD_SET(sockForB, &rfds);
+					const int nfds = static_cast<int>(std::max(sockForA, sockForB)) + 1;
+					timeval tv{ 0, 500 };
+					(void)::select(nfds, &rfds, nullptr, nullptr, &tv);
+				}
 			}
 		}
 	};
@@ -2996,6 +3029,8 @@ int main(int argc, char** argv)
 {
 #ifdef _WIN32
 	timeBeginPeriod(1);
+#elif defined(__APPLE__)
+	(void)::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
 	bool onlyIndividual = false;
 	for (int i = 1; i < argc; ++i)

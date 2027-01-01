@@ -24381,7 +24381,19 @@ namespace
 			replyOk.detail = "room created";
 			sendPkt(replyOk, cliAddr);
 
-			const auto snapConfirmed = BrawlOnlineCore::GetRoomSnapshot();
+			BrawlOnlineCore::RoomSnapshot snapConfirmed{};
+			bool armedConfirmed = false;
+			for (int waitIter = 0; waitIter < 25; ++waitIter)
+			{
+				snapConfirmed = BrawlOnlineCore::GetRoomSnapshot();
+				{
+					std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+					armedConfirmed = ForGloryOnline::CoreBackend::Detail::g_roomRejoin.IsArmedFor(createdCode);
+				}
+				if (snapConfirmed.inRoom && !snapConfirmed.joining && armedConfirmed)
+					break;
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			}
 			BFG_CHECK(snapConfirmed.inRoom);
 			BFG_CHECK(!snapConfirmed.joining);
 			{
