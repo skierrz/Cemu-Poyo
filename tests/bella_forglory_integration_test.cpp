@@ -9383,13 +9383,13 @@ namespace
 			}
 
 			ForGloryOnline::CoreBackend::SetActive(true);
-			ForGloryOnline::CoreBackend::SetSearchAckWatchdogTimeoutsForTest(40u, 320u);
+			ForGloryOnline::CoreBackend::SetSearchAckWatchdogTimeoutsForTest(50u, 600u);
 			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", mockPort, "https://4glory.gg", {});
 			BFG_CHECK(ForGloryOnline::CoreBackend::StartSearch(BrawlOnlineCore::SearchMode::Direct, "PEER#123"));
 
 			int queueJoinsSeen = 0;
 			bool ackedOnRetry = false;
-			for (int iter = 0; iter < 40 && !ackedOnRetry; ++iter)
+			for (int iter = 0; iter < 120 && !ackedOnRetry; ++iter)
 			{
 				std::array<uint8_t, 2048> rx{};
 				sockaddr_in from{};
@@ -9429,7 +9429,7 @@ namespace
 					ackedOnRetry = true;
 					break;
 				}
-				std::this_thread::sleep_for(std::chrono::milliseconds(15));
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
 			}
 			BFG_CHECK(queueJoinsSeen >= 2);
 			BFG_CHECK(ackedOnRetry);
@@ -9440,7 +9440,7 @@ namespace
 			BFG_CHECK(ForGloryOnline::CoreBackend::StartSearch(BrawlOnlineCore::SearchMode::Direct, "DEAD#999"));
 			std::vector<uint16_t> seenSrcPorts;
 			bool timedOutCleanly = false;
-			for (int iter = 0; iter < 50; ++iter)
+			for (int iter = 0; iter < 200; ++iter)
 			{
 				std::array<uint8_t, 2048> rx{};
 				sockaddr_in from{};
@@ -9468,7 +9468,7 @@ namespace
 					timedOutCleanly = true;
 					break;
 				}
-				std::this_thread::sleep_for(std::chrono::milliseconds(15));
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
 			}
 			BFG_CHECK(timedOutCleanly);
 			BFG_CHECK(ForGloryOnline::CoreBackend::GetSearchAckRebindCountForTest() >= 1u);

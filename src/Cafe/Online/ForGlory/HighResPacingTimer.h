@@ -29,8 +29,11 @@
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
 #elif defined(__APPLE__)
+#include <cerrno>
 #include <pthread/qos.h>
+#include <sys/event.h>
 #include <time.h>
+#include <unistd.h>
 #elif defined(__linux__)
 #include <time.h>
 #endif
@@ -78,6 +81,8 @@ namespace Rollback
 		{
 #if defined(_WIN32)
 			return m_timer != nullptr;
+#elif defined(__APPLE__)
+			return m_kq >= 0;
 #else
 			return false;
 #endif
@@ -89,6 +94,13 @@ namespace Rollback
 #if defined(_WIN32)
 			if (m_cancelEvent != nullptr)
 				::SetEvent(m_cancelEvent);
+#elif defined(__APPLE__)
+			if (m_kq >= 0)
+			{
+				struct kevent ev{};
+				EV_SET(&ev, kMacCancelIdent, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+				(void)::kevent(m_kq, &ev, 1, nullptr, 0, nullptr);
+			}
 #endif
 		}
 
@@ -98,6 +110,13 @@ namespace Rollback
 #if defined(_WIN32)
 			if (m_cancelEvent != nullptr)
 				::ResetEvent(m_cancelEvent);
+#elif defined(__APPLE__)
+			if (m_kq >= 0)
+			{
+				struct kevent out{};
+				struct timespec zeroTs{};
+				(void)::kevent(m_kq, nullptr, 0, &out, 1, &zeroTs);
+			}
 #endif
 		}
 
@@ -149,11 +168,19 @@ namespace Rollback
 				return true;
 
 #if defined(__APPLE__)
-			// macOS XNU timer coalescing can add ~1 ms jitter even at QOS_CLASS_USER_INTERACTIVE
-			// (and ~1.5-2 ms on virtualized CI hosts), so keep a 2 ms yield tail when precision
-			// pacing is requested (`spinTailUs > 0`) while leaving `spinTailUs == 0` 100% idle.
+			// macOS XNU kqueue(EVFILT_TIMER | NOTE_CRITICAL) wakes within ~50-200 us on bare-metal
+			// Apple Silicon, keeping CPU idle for ~97% of a 16.67 ms frame. On virtualized macOS
+			// hosts where the hypervisor quantizes kernel waits to ~10 ms, adapt the spin-tail floor
+			// from observed wake overshoot (capped at 12 ms) ONLY when precision pacing (`spinTailUs > 0`)
+			// is requested, leaving background idle waits (`spinTailUs == 0`) 100% CPU-idle.
+			const uint64_t baseSpinUs = m_isHighRes
+				? std::max<uint64_t>(spinTailUs, 500ull)
+				: std::max<uint64_t>(spinTailUs, kFallbackPacingSpinTailUs);
+			const uint64_t adaptiveSpinUs = (m_observedOvershootUs > 0ull)
+				? std::min<uint64_t>(m_observedOvershootUs + 250ull, 12'000ull)
+				: 0ull;
 			const uint64_t effectiveSpinUs = (spinTailUs > 0ull)
-				? std::max<uint64_t>(spinTailUs, 2000ull)
+				? std::max<uint64_t>(baseSpinUs, adaptiveSpinUs)
 				: 0ull;
 #else
 			const uint64_t effectiveSpinUs = (spinTailUs > 0ull)
@@ -165,8 +192,20 @@ namespace Rollback
 			if (remUs > effectiveSpinUs)
 			{
 				const uint64_t sleepUs = remUs - effectiveSpinUs;
-				if (!KernelWaitUs(sleepUs, targetUs - effectiveSpinUs, shouldStop))
+				const uint64_t sleepTargetUs = targetUs - effectiveSpinUs;
+				if (!KernelWaitUs(sleepUs, sleepTargetUs, shouldStop, stopFlag != nullptr, spinTailUs > 0ull))
 					return false;
+#if defined(__APPLE__)
+				if (spinTailUs > 0ull)
+				{
+					const uint64_t wokeUs = SteadyNowUs();
+					const uint64_t overUs = (wokeUs > sleepTargetUs) ? (wokeUs - sleepTargetUs) : 0ull;
+					if (overUs > m_observedOvershootUs)
+						m_observedOvershootUs = std::min<uint64_t>(overUs, 12'000ull);
+					else
+						m_observedOvershootUs = (m_observedOvershootUs * 7ull + overUs) / 8ull;
+				}
+#endif
 			}
 
 			if (shouldStop())
@@ -225,7 +264,20 @@ namespace Rollback
 			// Graceful fallback for older Windows builds (< Win10 1803) or explicit fallback testing.
 			m_timer = ::CreateWaitableTimerW(nullptr, FALSE, nullptr);
 			m_isHighRes = false;
-#elif defined(__APPLE__) || defined(__linux__)
+#elif defined(__APPLE__)
+			m_kq = -1;
+			m_observedOvershootUs = 0ull;
+			if (mode == PacingTimerMode::ForceSleepUntil)
+				return;
+			m_kq = ::kqueue();
+			if (m_kq >= 0)
+			{
+				struct kevent ev{};
+				EV_SET(&ev, kMacCancelIdent, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+				(void)::kevent(m_kq, &ev, 1, nullptr, 0, nullptr);
+				m_isHighRes = (mode == PacingTimerMode::Auto);
+			}
+#elif defined(__linux__)
 			m_isHighRes = (mode == PacingTimerMode::Auto);
 #endif
 		}
@@ -243,17 +295,30 @@ namespace Rollback
 				::CloseHandle(m_cancelEvent);
 				m_cancelEvent = nullptr;
 			}
+#elif defined(__APPLE__)
+			if (m_kq >= 0)
+			{
+				::close(m_kq);
+				m_kq = -1;
+			}
+			m_observedOvershootUs = 0ull;
 #endif
 			m_isHighRes = false;
 		}
 
 		template <typename StopFn>
-		bool KernelWaitUs(uint64_t sleepUs, uint64_t sleepTargetUs, StopFn&& shouldStop) noexcept
+		bool KernelWaitUs(uint64_t sleepUs,
+		                  uint64_t sleepTargetUs,
+		                  StopFn&& shouldStop,
+		                  bool hasExternalStop,
+		                  bool hasSpinTail) noexcept
 		{
 			if (sleepUs == 0ull)
 				return !shouldStop();
 
 #if defined(_WIN32)
+			(void)hasExternalStop;
+			(void)hasSpinTail;
 			if (m_timer != nullptr)
 			{
 				// Relative negative 100 ns units (1 us = 10 ticks).
@@ -282,14 +347,22 @@ namespace Rollback
 #endif
 
 #if defined(__APPLE__)
-			if (m_isHighRes)
+			if (m_kq >= 0)
 			{
-				thread_local bool s_qosElevated = false;
-				if (!s_qosElevated)
+				if (m_isHighRes)
 				{
-					(void)::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-					s_qosElevated = true;
+					thread_local bool s_qosElevated = false;
+					if (!s_qosElevated)
+					{
+						(void)::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+						s_qosElevated = true;
+					}
 				}
+				unsigned int timerFlags = NOTE_USECONDS;
+#ifdef NOTE_CRITICAL
+				if (m_isHighRes)
+					timerFlags |= NOTE_CRITICAL;
+#endif
 				while (true)
 				{
 					if (shouldStop())
@@ -297,14 +370,41 @@ namespace Rollback
 					const uint64_t nowUs = SteadyNowUs();
 					if (nowUs >= sleepTargetUs)
 						return true;
-					const uint64_t sliceUs = std::min<uint64_t>(sleepTargetUs - nowUs, 1000ull);
-					struct timespec req{};
-					req.tv_sec = static_cast<time_t>(sliceUs / 1'000'000ull);
-					req.tv_nsec = static_cast<long>((sliceUs % 1'000'000ull) * 1000ull);
-					(void)::nanosleep(&req, nullptr);
+					const uint64_t remSliceUs = sleepTargetUs - nowUs;
+					const uint64_t sliceUs = hasExternalStop
+						? std::min<uint64_t>(remSliceUs, 2000ull)
+						: std::min<uint64_t>(remSliceUs, 60'000'000ull);
+					struct kevent change{};
+					EV_SET(&change, kMacTimerIdent, EVFILT_TIMER, EV_ADD | EV_ONESHOT,
+					       timerFlags, static_cast<intptr_t>(std::max<uint64_t>(sliceUs, 1ull)), nullptr);
+					struct kevent out{};
+					const int rc = ::kevent(m_kq, &change, 1, &out, 1, nullptr);
+					if (rc < 0)
+					{
+						if (errno == EINTR)
+							continue;
+						break;
+					}
+					if (rc > 0 && out.filter == EVFILT_USER)
+					{
+						if (shouldStop())
+						{
+							struct kevent del{};
+							EV_SET(&del, kMacTimerIdent, EVFILT_TIMER, EV_DELETE, 0, 0, nullptr);
+							(void)::kevent(m_kq, &del, 1, nullptr, 0, nullptr);
+							return false;
+						}
+						continue;
+					}
+					if (shouldStop())
+						return false;
+					if (hasSpinTail && !hasExternalStop && remSliceUs <= 60'000'000ull)
+						return true;
 				}
 			}
 #elif defined(__linux__)
+			(void)hasExternalStop;
+			(void)hasSpinTail;
 			if (m_isHighRes)
 			{
 				while (true)
@@ -351,6 +451,11 @@ namespace Rollback
 #if defined(_WIN32)
 		HANDLE m_timer = nullptr;
 		HANDLE m_cancelEvent = nullptr;
+#elif defined(__APPLE__)
+		static constexpr uintptr_t kMacTimerIdent = 1u;
+		static constexpr uintptr_t kMacCancelIdent = 2u;
+		int m_kq = -1;
+		uint64_t m_observedOvershootUs = 0ull;
 #endif
 	};
 } // namespace Rollback
