@@ -32,6 +32,52 @@ namespace VulkanPipelineCachePolicy
 	// (FAIL_ON_PIPELINE_COMPILE_REQUIRED) is flagged as an unexpected stall.
 	inline constexpr uint64_t kRenderProbeStallThresholdUs = 4'000ull;
 
+	// AMD Windows Vulkan driver (amdvlk64.dll) internal disk pipeline archive env toggle.
+	// When left enabled, amdvlk64.dll persists pipeline binaries into
+	// %LOCALAPPDATA%\AMD\VkCache\<ExeHash><GpuHash>.parc keyed only by executable name
+	// and GPU hash (ignoring pipeline mode), causing cross-mode poisoning on switch
+	// between stateless_gpl_spirv and monolithic. Disabling only the driver's internal
+	// disk archive keeps in-memory caching and Cemu's mode-partitioned VkPipelineCache
+	// fully active.
+	inline constexpr const char* kAmdVkInternalDiskCacheEnvVar =
+		"AMD_VK_ENABLE_INTERNAL_PIPELINECACHING_TO_DISK";
+	inline constexpr const char* kAmdVkInternalDiskCacheDisabledValue = "0";
+
+	enum class AmdDiskCacheIsolationResult : uint8_t
+	{
+		AppliedDefaultDisabled = 0,
+		PreservedExistingOverride = 1,
+		SetFailed = 2,
+	};
+
+	// Returns true when AMD_VK_ENABLE_INTERNAL_PIPELINECACHING_TO_DISK is unset or
+	// whitespace-only, so startup should default it to "0" before vulkan-1.dll loads.
+	// Any explicit non-empty user override ("0", "1", etc.) is preserved untouched.
+	inline bool ShouldDisableAmdInternalPipelineDiskCache(const char* existingEnvValue) noexcept
+	{
+		if (existingEnvValue == nullptr)
+			return true;
+		while (*existingEnvValue != '\0' && std::isspace(static_cast<unsigned char>(*existingEnvValue)))
+			++existingEnvValue;
+		return *existingEnvValue == '\0';
+	}
+
+	template <typename GetEnvFn, typename SetEnvFn>
+	inline AmdDiskCacheIsolationResult ApplyAmdInternalPipelineDiskCacheIsolation(
+		GetEnvFn&& getEnv,
+		SetEnvFn&& setEnv)
+	{
+		std::string existing;
+		if (getEnv(kAmdVkInternalDiskCacheEnvVar, existing) &&
+			!ShouldDisableAmdInternalPipelineDiskCache(existing.c_str()))
+		{
+			return AmdDiskCacheIsolationResult::PreservedExistingOverride;
+		}
+		return setEnv(kAmdVkInternalDiskCacheEnvVar, kAmdVkInternalDiskCacheDisabledValue)
+			? AmdDiskCacheIsolationResult::AppliedDefaultDisabled
+			: AmdDiskCacheIsolationResult::SetFailed;
+	}
+
 	// Sanitizes a pipeline-mode tag into a strict lowercase ASCII identifier
 	// ([a-z0-9_]) suitable for shaderCache/driver/vk/ filenames.
 	inline std::string SanitizePipelineCacheModeTag(std::string_view modeTag)
