@@ -555,8 +555,8 @@ namespace Smash4Online::Detail
 				CanonicalizePreBuildAppStateTailBytes(rPtr, tailLen);
 			}
 		}
-		// Items (canonical 96-bit item switch mask: zeroed when Off, synced mask when On)
-		std::array<uint32_t, 3> roomItemMask{ 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+		// Items (canonical 96-bit item switch mask: fail-closed zeroed default unless room/replay enables items)
+		std::array<uint32_t, 3> roomItemMask{ 0u, 0u, 0u };
 		{
 			std::lock_guard lk(g_mtx);
 			roomItemMask = ((Rollback::IsReplayPlaybackActive() || Rollback::IsSpectatePlaybackActive()) &&

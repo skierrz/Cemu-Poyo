@@ -14623,7 +14623,8 @@ namespace Smash4Online
 	// - When a peer explicitly advertised S4MP (advertisedMiiMissing), do NOT prematurely drop their
 	//   Mii on 450ms miiGraceExpired (which forces hasMii=0 vs 1 S4SK mismatch); keep 450ms grace
 	//   strictly for legacy Mii peers that did not advertise S4MP.
-	// - An expired Mii grace never short-circuits an active S4IM wait or skips the all-ON fallback (#174).
+	// - An expired Mii grace never short-circuits an active S4IM wait or skips the fail-closed
+	//   items-OFF fallback (#174).
 	inline constexpr S4msPreMatchBarrierDecision EvaluateS4msPreMatchBarrierDecision(
 		bool isHostSlot0,
 		bool allGotBase,
@@ -14662,6 +14663,35 @@ namespace Smash4Online
 			out.applyItemMaskFallback = needItemMask && itemMaskGraceExpired;
 		}
 		return out;
+	}
+
+	// Fail-closed S4IM timeout fallback: never silently fabricate all-items-ON (0xFFFFFFFF)
+	// when Host's 96-bit item switch mask fails to arrive within 2500ms; force items OFF
+	// (competitive default) so mismatched item states cannot slip into gameplay silently.
+	inline constexpr void ResolveS4imTimeoutFallback(
+		bool /*inRoomMode*/,
+		uint8_t& ioItemFrequency,
+		std::array<uint32_t, 3>& outItemSwitchMask) noexcept
+	{
+		ioItemFrequency = 0u;
+		outItemSwitchMask = { 0u, 0u, 0u };
+	}
+
+	// Exact replay BGM resolution (backward-compatible: 0xFF means stage default / legacy replay).
+	inline constexpr uint8_t ResolveReplayBgmId(
+		uint8_t setupBgmId,
+		uint8_t observedBgmId = 0xFFu) noexcept
+	{
+		if (setupBgmId != 0xFFu)
+			return setupBgmId;
+		return (observedBgmId != 0xFFu) ? observedBgmId : 0xFFu;
+	}
+
+	inline uint8_t NormalizeReplayBgmIdFromJson(double raw, bool present) noexcept
+	{
+		if (!present || !std::isfinite(raw) || raw < 0.0 || raw > 255.0)
+			return 0xFFu;
+		return static_cast<uint8_t>(raw);
 	}
 
 	using ForGloryOnline::Hygiene::TryParseGameCubeControllerUuid;

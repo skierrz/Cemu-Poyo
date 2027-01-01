@@ -7,6 +7,7 @@
 #include "WindowSystem.h"
 #include "input/api/Controller.h"
 #include "input/api/DirectInput/DirectInputEnumPolicy.h"
+#include "input/api/SDL/SDLButtonPolicy.h"
 #include "input/api/SDL/SDLHintPolicy.h"
 #include "input/api/Wiimote/WiimoteScanPolicy.h"
 #include "input/emulated/ClassicController.h"
@@ -2033,12 +2034,14 @@ namespace
 		const auto* hLibusb = findHint(hintsGc, "SDL_HIDAPI_LIBUSB");
 		const auto* hDinput = findHint(hintsGc, "SDL_JOYSTICK_DIRECTINPUT");
 		const auto* hThread = findHint(hintsGc, "SDL_JOYSTICK_THREAD");
+		const auto* hMinFocus = findHint(hintsGc, "SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS");
 		CHECK(hGc && std::string_view(hGc->value) == "0" && hGc->overridePriority);
 		CHECK(hLibusbGc && std::string_view(hLibusbGc->value) == "0" && hLibusbGc->overridePriority);
 		CHECK(hIgnore && std::string_view(hIgnore->value) == "0x057e/0x0337" && hIgnore->overridePriority);
 		CHECK(hLibusb && std::string_view(hLibusb->value) == "0" && hLibusb->overridePriority);
 		CHECK(hDinput && std::string_view(hDinput->value) == "0" && hDinput->overridePriority);
 		CHECK(hThread && std::string_view(hThread->value) == "1" && hThread->overridePriority);
+		CHECK(hMinFocus && std::string_view(hMinFocus->value) == "0" && hMinFocus->overridePriority);
 
 		const auto hintsNoGc = SDLHintPolicy::BuildSdlInitHints(/*nativeGcLibusbEnabled=*/false);
 		const auto* hGcOff = findHint(hintsNoGc, "SDL_JOYSTICK_HIDAPI_GAMECUBE");
@@ -2046,6 +2049,8 @@ namespace
 		CHECK(findHint(hintsNoGc, "SDL_HIDAPI_LIBUSB") == nullptr);
 		CHECK(findHint(hintsNoGc, "SDL_JOYSTICK_DIRECTINPUT") != nullptr);
 		CHECK(findHint(hintsNoGc, "SDL_JOYSTICK_THREAD") != nullptr);
+		const auto* hMinFocusNoGc = findHint(hintsNoGc, "SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS");
+		CHECK(hMinFocusNoGc && std::string_view(hMinFocusNoGc->value) == "0" && hMinFocusNoGc->overridePriority);
 
 		// DirectInput bounded timeout runner: default is 3000ms, fast enum completes, hung driver times out cleanly.
 		CHECK(DirectInputEnumPolicy::kDefaultEnumTimeoutMs == 3000u);
@@ -2115,6 +2120,76 @@ namespace
 			CHECK(exEvents[3] == "uninit");
 		}
 	}
+
+	// 26. Unnamed SDL joystick "Button N" encoding, unmapped-button mask, and ControllerBase axis/button reads.
+	void TestSdlUnnamedJoystickButtonPolicyAndAxisRead()
+	{
+		// Encoding sits strictly above kButtonMAX so it never collides with axes/triggers.
+		const uint32_t btn0 = SDLButtonPolicy::EncodeRawJoystickButton(0u);
+		const uint32_t btn2 = SDLButtonPolicy::EncodeRawJoystickButton(2u);
+		const uint32_t btn19 = SDLButtonPolicy::EncodeRawJoystickButton(19u);
+		const uint32_t btn63 = SDLButtonPolicy::EncodeRawJoystickButton(63u);
+		CHECK(btn0 > kButtonMAX);
+		CHECK(SDLButtonPolicy::IsRawJoystickButton(btn0));
+		CHECK(SDLButtonPolicy::IsRawJoystickButton(btn2));
+		CHECK(SDLButtonPolicy::IsRawJoystickButton(btn63));
+		CHECK(!SDLButtonPolicy::IsRawJoystickButton(0u));
+		CHECK(!SDLButtonPolicy::IsRawJoystickButton(kAxisXP));
+		CHECK(!SDLButtonPolicy::IsRawJoystickButton(SDLButtonPolicy::kRawJoystickButtonBase + 64u));
+		CHECK(SDLButtonPolicy::DecodeRawJoystickButton(btn0) == 0u);
+		CHECK(SDLButtonPolicy::DecodeRawJoystickButton(btn2) == 2u);
+		CHECK(SDLButtonPolicy::DecodeRawJoystickButton(btn19) == 19u);
+		CHECK(SDLButtonPolicy::FormatRawJoystickButtonName(btn0) == "Button 0");
+		CHECK(SDLButtonPolicy::FormatRawJoystickButtonName(btn2) == "Button 2");
+		CHECK(SDLButtonPolicy::FormatRawJoystickButtonName(btn19) == "Button 19");
+
+		// DIY B0XX / GP2040-CE with 16 joystick buttons where SDL maps 0,1,3,4,5 -> 2 and 6..15 remain unmapped.
+		const int mapped[] = { 0, 1, 3, 4, 5, -1, 99 };
+		const uint64_t unmappedMask = SDLButtonPolicy::ComputeUnmappedJoystickButtonMask(16, mapped, std::size(mapped));
+		CHECK((unmappedMask & (1ull << 0u)) == 0ull);
+		CHECK((unmappedMask & (1ull << 1u)) == 0ull);
+		CHECK((unmappedMask & (1ull << 2u)) != 0ull);
+		CHECK((unmappedMask & (1ull << 3u)) == 0ull);
+		CHECK((unmappedMask & (1ull << 6u)) != 0ull);
+		CHECK((unmappedMask & (1ull << 15u)) != 0ull);
+		CHECK((unmappedMask & (1ull << 16u)) == 0ull);
+		CHECK(SDLButtonPolicy::ComputeUnmappedJoystickButtonMask(0, nullptr, 0u) == 0ull);
+
+		// Verify ControllerBase::get_axis_value() returns 1.0f when an unnamed raw joystick button is held
+		// and 0.0f when released (so VPAD/Pro/Classic/GC mappings all read it cleanly).
+		class FakeUnnamedSdlController final : public ControllerBase
+		{
+		public:
+			FakeUnnamedSdlController() : ControllerBase("fake_sdl_rect", "Rectangle") {}
+			std::string_view api_name() const override { return "SDLController"; }
+			InputAPI::Type api() const override { return InputAPI::SDLController; }
+			bool is_connected() override { return true; }
+			bool heldBtn2 = false;
+			ControllerState raw_state() override
+			{
+				ControllerState st{};
+				if (heldBtn2)
+					st.buttons.SetButtonState(SDLButtonPolicy::EncodeRawJoystickButton(2u), true);
+				return st;
+			}
+		};
+
+		FakeUnnamedSdlController ctrl;
+		ctrl.calibrate();
+		ctrl.update_state();
+		CHECK(!ctrl.is_button_down(btn2));
+		CHECK(ctrl.get_axis_value(btn2) == 0.0f);
+
+		ctrl.heldBtn2 = true;
+		ctrl.update_state();
+		CHECK(ctrl.is_button_down(btn2));
+		CHECK(ctrl.get_axis_value(btn2) == 1.0f);
+
+		ctrl.heldBtn2 = false;
+		ctrl.update_state();
+		CHECK(!ctrl.is_button_down(btn2));
+		CHECK(ctrl.get_axis_value(btn2) == 0.0f);
+	}
 } // namespace
 
 int main()
@@ -2145,6 +2220,7 @@ int main()
 	TestWiimoteScanPolicyNullProductDedupAndPause();
 	TestReplaySpectateRumbleAndMidMatchGcPortPolicy();
 	TestSdlOverrideHintsAndDirectInputTimeoutGuard();
+	TestSdlUnnamedJoystickButtonPolicyAndAxisRead();
 
 	if (g_failures != 0)
 	{

@@ -3912,10 +3912,13 @@ namespace Smash4Online::Detail
 				if (barrier.applyItemMaskFallback)
 				{
 					std::lock_guard lk(g_mtx);
-					g_roomRules.itemSwitchMask = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+					const uint8_t timedOutFreq = receivedRoomItemFreq;
+					ResolveS4imTimeoutFallback(inRoomMode, g_roomRules.itemFrequency, g_roomRules.itemSwitchMask);
+					receivedRoomItemFreq = g_roomRules.itemFrequency;
 					cemuLog_log(LogType::Force,
-						"[Smash4S4IM] Timed out waiting for Host S4IM after 2500ms (itemFreq={}) - falling back to all-items-ON",
-						static_cast<unsigned>(receivedRoomItemFreq));
+						"[Smash4S4IM] Timed out waiting for Host S4IM after 2500ms (itemFreq={}, inRoom={}) - failing closed to items OFF",
+						static_cast<unsigned>(timedOutFreq),
+						inRoomMode ? 1 : 0);
 				}
 				allPicksComplete = true;
 				refreshLocalRoomRulesPkt();

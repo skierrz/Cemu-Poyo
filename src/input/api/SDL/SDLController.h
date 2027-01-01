@@ -58,5 +58,7 @@ private:
 	
 	std::array<bool, SDL_GAMEPAD_BUTTON_COUNT> m_buttons{};
 	std::array<bool, SDL_GAMEPAD_AXIS_COUNT> m_axis{};
+	uint64_t m_unmapped_joystick_button_mask = 0ull;
+	int m_num_joystick_buttons = 0;
 };
 

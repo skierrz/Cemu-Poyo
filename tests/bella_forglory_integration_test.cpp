@@ -26324,7 +26324,7 @@ int main()
 			BFG_CHECK(!ResolveInCharaMakeEditorSceneOnSceneChange("MeleeScene", true));
 			std::printf("  [PASS] Suite 113: #454 CharaMake Mii Editor Sync-Compile Scene Policy\n");
 		}
-		std::printf("[114/114] TestBug495UnrankedRematchCleanDetachAndStayPaired...\n");
+		std::printf("[114/116] TestBug495UnrankedRematchCleanDetachAndStayPaired...\n");
 		std::fflush(stdout);
 		{
 			using Smash4Online::ResolveResultsDetachPeerDisconnect;
@@ -26619,7 +26619,45 @@ int main()
 
 			std::printf("  [PASS] Suite 115: #500/#502 Offline --training-modpack ExpHeap Deferred-Model GC Un-Starvation Guard\n");
 		}
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 115 SUITES PASSED\n");
+		std::printf("[116/116] TestS4imFailClosedAndReplayBgmMetadata...\n");
+		std::fflush(stdout);
+		{
+			// 1. S4IM 2500ms timeout MUST fail closed to items OFF (0, {0,0,0}), NEVER all-items-ON (0xFFFFFFFF).
+			for (bool inRoom : { false, true })
+			{
+				for (uint8_t freq : { uint8_t{1u}, uint8_t{2u}, uint8_t{3u} })
+				{
+					uint8_t effFreq = freq;
+					std::array<uint32_t, 3> mask{ 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+					Smash4Online::ResolveS4imTimeoutFallback(inRoom, effFreq, mask);
+					BFG_CHECK(effFreq == 0u);
+					BFG_CHECK(mask[0] == 0u && mask[1] == 0u && mask[2] == 0u);
+					const auto effMask = Smash4Online::ResolveEffectiveOnlineItemSwitchMask(effFreq, mask);
+					BFG_CHECK(effMask[0] == 0u && effMask[1] == 0u && effMask[2] == 0u);
+				}
+			}
+			// Barrier still waits until itemMaskGraceExpired before triggering fail-closed fallback.
+			const auto waitIm = Smash4Online::EvaluateS4msPreMatchBarrierDecision(
+				false, true, true, false, true, true, 2u, false, false);
+			BFG_CHECK(!waitIm.shouldComplete && !waitIm.applyItemMaskFallback);
+			const auto expIm = Smash4Online::EvaluateS4msPreMatchBarrierDecision(
+				false, true, true, false, true, true, 2u, false, true);
+			BFG_CHECK(expIm.shouldComplete && expIm.applyItemMaskFallback);
+
+			// 2. Exact Replay BGM ID resolution & JSON normalization (backward-compatible 0xFF default).
+			BFG_CHECK(Smash4Online::ResolveReplayBgmId(7u, 0xFFu) == 7u);
+			BFG_CHECK(Smash4Online::ResolveReplayBgmId(0xFFu, 12u) == 12u);
+			BFG_CHECK(Smash4Online::ResolveReplayBgmId(7u, 12u) == 7u);
+			BFG_CHECK(Smash4Online::ResolveReplayBgmId(0xFFu, 0xFFu) == 0xFFu);
+			BFG_CHECK(Smash4Online::NormalizeReplayBgmIdFromJson(0.0, false) == 0xFFu);
+			BFG_CHECK(Smash4Online::NormalizeReplayBgmIdFromJson(14.0, true) == 14u);
+			BFG_CHECK(Smash4Online::NormalizeReplayBgmIdFromJson(255.0, true) == 255u);
+			BFG_CHECK(Smash4Online::NormalizeReplayBgmIdFromJson(-1.0, true) == 0xFFu);
+			BFG_CHECK(Smash4Online::NormalizeReplayBgmIdFromJson(256.0, true) == 0xFFu);
+			BFG_CHECK(Smash4Online::NormalizeReplayBgmIdFromJson(std::numeric_limits<double>::quiet_NaN(), true) == 0xFFu);
+			std::printf("  [PASS] Suite 116: S4IM Fail-Closed Item-Sync & Exact Replay BGM Metadata\n");
+		}
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 116 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
