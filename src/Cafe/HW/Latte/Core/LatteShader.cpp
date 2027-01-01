@@ -98,10 +98,8 @@ bool LatteShader_IsStatelessModeEnabled()
 	return GetConfig().vk_stateless_shaders.GetValue();
 }
 
-bool LatteShader_IsDirectSpirvEnabled()
+bool LatteShader_IsDirectSpirvConfigEnabled()
 {
-	if (!LatteShader_IsStatelessModeEnabled())
-		return false;
 	static const sint32 s_envOverride = []() -> sint32 {
 		const char* v = std::getenv("CEMU_VK_SPIRV_TRANSLATOR");
 		if (!v || !*v)
@@ -111,6 +109,11 @@ bool LatteShader_IsDirectSpirvEnabled()
 	if (s_envOverride >= 0)
 		return s_envOverride != 0;
 	return GetConfig().vk_spirv_translator.GetValue();
+}
+
+bool LatteShader_IsDirectSpirvEnabled()
+{
+	return LatteShader_IsStatelessModeEnabled() && LatteShader_IsDirectSpirvConfigEnabled();
 }
 
 void LatteShader_GetDirectSpirvCounts(uint64& outDirect, uint64& outFallback)

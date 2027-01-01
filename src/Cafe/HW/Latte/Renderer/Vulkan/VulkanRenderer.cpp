@@ -1392,9 +1392,10 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 	}
 
 	{
+		const bool statelessGplEnabled = m_featureControl.deviceExtensions.graphics_pipeline_library;
 		const auto shaderMode = VulkanDeviceConfig::ClassifyShaderPipelineMode(
-			m_featureControl.deviceExtensions.graphics_pipeline_library,
-			LatteShader_IsDirectSpirvEnabled(),
+			statelessGplEnabled,
+			statelessGplEnabled && LatteShader_IsDirectSpirvConfigEnabled(),
 			m_featureControl.deviceExtensions.legacy_graphics_pipeline_library);
 		m_featureControl.shaderPipelineModeTelemetry = VulkanDeviceConfig::ShaderPipelineModeTelemetryName(shaderMode);
 		cemuLog_log(LogType::Force,
@@ -1474,6 +1475,11 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		{
 			cemuLog_log(LogType::Force, "Vulkan: Missing extended dynamic state entry points; disabling GPL path");
 			m_featureControl.deviceExtensions.graphics_pipeline_library = false;
+			const auto fallbackMode = VulkanDeviceConfig::ClassifyShaderPipelineMode(
+				false,
+				false,
+				m_featureControl.deviceExtensions.legacy_graphics_pipeline_library);
+			m_featureControl.shaderPipelineModeTelemetry = VulkanDeviceConfig::ShaderPipelineModeTelemetryName(fallbackMode);
 		}
 	}
 	cemuLog_log(LogType::Force, "Vulkan: VK_KHR_dynamic_rendering: {}", m_featureControl.deviceExtensions.dynamic_rendering ? "enabled" : "disabled");

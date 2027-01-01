@@ -6,6 +6,7 @@ void LatteSHRC_Init();
 void LatteSHRC_UnloadAll();
 
 bool LatteShader_IsStatelessModeEnabled();
+bool LatteShader_IsDirectSpirvConfigEnabled();
 bool LatteShader_IsDirectSpirvEnabled();
 void LatteShader_GetDirectSpirvCounts(uint64& outDirect, uint64& outFallback);
 LatteDecompilerSemanticLocationMap& LatteShader_GetSemanticLocationMap();

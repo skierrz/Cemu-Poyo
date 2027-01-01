@@ -16,8 +16,11 @@
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.h"
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerInternal.h"
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerInstructions.h"
+#include "Cafe/HW/Latte/Renderer/Renderer.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanDeviceConfig.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanGplCache.h"
 #include "Cafe/HW/Latte/SpirvTranslator/LatteSpirvTranslator.h"
+#include "config/CemuConfig.h"
 
 #include <glslang/SPIRV/spirv.hpp>
 
@@ -361,6 +364,62 @@ namespace
 			}
 		}
 	}
+
+	void TestDirectSpirvConfigAndShaderPipelineModeWithoutRenderer()
+	{
+		// Reproduces VulkanRenderer::VulkanRenderer() precondition where g_renderer is still nullptr.
+		// Calling LatteShader_IsDirectSpirvEnabled() there always returned false, misclassifying every
+		// Turing+/RADV Direct-SPIR-V client as stateless_gpl_glsl.
+		VKFIX_CHECK(g_renderer == nullptr);
+		VKFIX_CHECK(!LatteShader_IsDirectSpirvEnabled());
+
+		const char* envOverride = std::getenv("CEMU_VK_SPIRV_TRANSLATOR");
+		if (envOverride && *envOverride)
+			return;
+
+		const bool prevCfg = GetConfig().vk_spirv_translator.GetValue();
+
+		GetConfig().vk_spirv_translator.SetValue(true);
+		VKFIX_CHECK(LatteShader_IsDirectSpirvConfigEnabled());
+		{
+			const bool statelessGpl = true;
+			const auto mode = VulkanDeviceConfig::ClassifyShaderPipelineMode(
+				statelessGpl,
+				statelessGpl && LatteShader_IsDirectSpirvConfigEnabled(),
+				false);
+			VKFIX_CHECK(mode == VulkanDeviceConfig::ShaderPipelineMode::StatelessGplSpirv);
+			VKFIX_CHECK(std::strcmp(VulkanDeviceConfig::ShaderPipelineModeLogName(mode), "stateless_gpl+spirv") == 0);
+			VKFIX_CHECK(std::strcmp(VulkanDeviceConfig::ShaderPipelineModeTelemetryName(mode), "stateless_gpl_spirv") == 0);
+		}
+		{
+			const bool statelessGpl = false;
+			const auto legacyMode = VulkanDeviceConfig::ClassifyShaderPipelineMode(
+				statelessGpl,
+				statelessGpl && LatteShader_IsDirectSpirvConfigEnabled(),
+				true);
+			VKFIX_CHECK(legacyMode == VulkanDeviceConfig::ShaderPipelineMode::LegacyGpl);
+			const auto monoMode = VulkanDeviceConfig::ClassifyShaderPipelineMode(
+				statelessGpl,
+				statelessGpl && LatteShader_IsDirectSpirvConfigEnabled(),
+				false);
+			VKFIX_CHECK(monoMode == VulkanDeviceConfig::ShaderPipelineMode::Monolithic);
+		}
+
+		GetConfig().vk_spirv_translator.SetValue(false);
+		VKFIX_CHECK(!LatteShader_IsDirectSpirvConfigEnabled());
+		{
+			const bool statelessGpl = true;
+			const auto mode = VulkanDeviceConfig::ClassifyShaderPipelineMode(
+				statelessGpl,
+				statelessGpl && LatteShader_IsDirectSpirvConfigEnabled(),
+				false);
+			VKFIX_CHECK(mode == VulkanDeviceConfig::ShaderPipelineMode::StatelessGplGlsl);
+			VKFIX_CHECK(std::strcmp(VulkanDeviceConfig::ShaderPipelineModeLogName(mode), "stateless_gpl+glsl") == 0);
+			VKFIX_CHECK(std::strcmp(VulkanDeviceConfig::ShaderPipelineModeTelemetryName(mode), "stateless_gpl_glsl") == 0);
+		}
+
+		GetConfig().vk_spirv_translator.SetValue(prevCfg);
+	}
 }
 
 int main()
@@ -368,6 +427,7 @@ int main()
 	TestTopologyClassAndMinimalHashRects();
 	TestSpirvRemappedZeroCountNoOffsetOverlap();
 	TestSpirvStrictMulNonFiniteLiteralGuard();
+	TestDirectSpirvConfigAndShaderPipelineModeWithoutRenderer();
 
 	if (g_failures != 0)
 	{
