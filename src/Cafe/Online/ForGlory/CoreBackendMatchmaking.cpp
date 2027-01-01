@@ -658,6 +658,18 @@ namespace ForGloryOnline::CoreBackend
 			g_roomMatchStartRequestedAtMs = 0u;
 		}
 
+		void ClearLocalRoomReadyLocked() noexcept
+		{
+			g_roomMatchStartRequested = false;
+			g_roomMatchStartRequestedAtMs = 0u;
+			g_roomLobbySync.localIntendedReady = false;
+			g_roomLobbySync.serverConfirmedReady = false;
+			g_roomLobbySync.readyReconcileTxMs = 0u;
+			if (g_room.localSlot >= 0 && g_room.localSlot < static_cast<int>(g_room.slots.size()))
+				g_room.slots[static_cast<size_t>(g_room.localSlot)].ready = false;
+			g_lastSentRoomMemberStateValid = false;
+		}
+
 		void StagePendingRoomRotationConfigLocked(uint8_t rotationPolicy, uint8_t activeSeatCap, uint8_t maxWinStreak) noexcept
 		{
 			const uint8_t normPolicy = static_cast<uint8_t>(smash4_online::normalize_room_rotation_mode(rotationPolicy));
@@ -1135,7 +1147,7 @@ namespace ForGloryOnline::CoreBackend
 			g_roomOptimisticSlotMutationPending = false;
 			g_roomReplyCountNewerThanRoster = false;
 			g_lastRoomRosterCatchupReqMs = 0u;
-			g_room.joining = false;
+			g_room.joining = g_roomRejoin.rejoining && (g_mmClient.room_current_players() == 0u);
 			g_room.error = false;
 			if (g_room.code.empty())
 				g_room.code = normRosterCode;
@@ -1354,27 +1366,36 @@ namespace ForGloryOnline::CoreBackend
 			bool hostCapPendingIgnored = false;
 			ReconcileHostRoomCapacityLocked(
 				mmMaxP, occupiedCount, hasConfirmedMmMax, /*countRetryAttempt=*/false, hostCapPendingIgnored);
+			const bool serverRosterLocalReady =
+				(g_room.localSlot >= 0 && g_room.localSlot < static_cast<int>(g_room.slots.size()))
+					? g_room.slots[static_cast<size_t>(g_room.localSlot)].ready
+					: false;
 			const bool hostSawNewGuestJoin =
 				(g_room.isHost && !g_ipcAutoStartRoomHost &&
 				 g_lastRoomPlayerCount > 0u && occupiedCount > g_lastRoomPlayerCount);
 			if (hostSawNewGuestJoin)
 			{
 				g_roomMatchStartRequested = false;
+				g_roomMatchStartRequestedAtMs = 0u;
 				g_roomLobbySync.localIntendedReady = false;
 				if (g_room.localSlot >= 0 && g_room.localSlot < static_cast<int>(g_room.slots.size()) &&
 				    g_room.slots[static_cast<size_t>(g_room.localSlot)].ready)
 				{
 					g_room.slots[static_cast<size_t>(g_room.localSlot)].ready = false;
-					SendRoomMemberStateLocked(/*wantsRoster=*/false, /*force=*/true);
+					SendRoomMemberStateLocked(/*wantsRoster=*/true, /*force=*/true);
 				}
 			}
-			// Reconcile local intended READY against authoritative RoomRoster (fixes post-Game-1
-			// race where Guest/Host readied while room.in_game was clearing or a 0x27 packet dropped).
-			// If authoritative roster marks us sittingOut or watching (e.g. host force-sit-out or
-			// RoomWatch), unconditionally clear localIntendedReady and g_roomMatchStartRequested.
+			// Reconcile local intended READY bidirectionally against authoritative RoomRoster:
+			// - If authoritative roster marks us sittingOut or watching, clear localIntendedReady.
+			// - If localIntendedReady is true while server says ready=false (dropped 0x27 or
+			//   post-Game-1 race), re-assert READY.
+			// - If localIntendedReady is false while server still says ready=true (e.g. Attempt #1
+			//   rejoin on same UDP port or dropped un-ready packet), snap local snapshot to false
+			//   and immediately push ready=false so server and client never diverge.
 			if (g_room.localSlot >= 0 && g_room.localSlot < static_cast<int>(g_room.slots.size()))
 			{
 				auto& localSl = g_room.slots[static_cast<size_t>(g_room.localSlot)];
+				g_roomLobbySync.serverConfirmedReady = serverRosterLocalReady;
 				if (localSl.sittingOut || localSl.watching)
 				{
 					localSl.ready = false;
@@ -1400,6 +1421,24 @@ namespace ForGloryOnline::CoreBackend
 						g_roomLobbySync.readyReconcileTxMs = nowMs;
 						SendRoomMemberStateLocked(/*wantsRoster=*/true, /*force=*/true);
 					}
+				}
+				else if (!g_roomLobbySync.localIntendedReady &&
+				         localSl.occupied && !localSl.inGame && localSl.ready)
+				{
+					localSl.ready = false;
+					g_roomMatchStartRequested = false;
+					g_roomMatchStartRequestedAtMs = 0u;
+					const uint64_t nowMs = MonotonicNowMs();
+					if (g_roomLobbySync.readyReconcileTxMs == 0u ||
+					    (nowMs - g_roomLobbySync.readyReconcileTxMs) >= 500u)
+					{
+						g_roomLobbySync.readyReconcileTxMs = nowMs;
+						SendRoomMemberStateLocked(/*wantsRoster=*/true, /*force=*/true);
+					}
+				}
+				else if (serverRosterLocalReady == g_roomLobbySync.localIntendedReady)
+				{
+					g_roomLobbySync.readyReconcileTxMs = 0u;
 				}
 			}
 			g_lastRoomPlayerCount = occupiedCount;
@@ -3136,10 +3175,13 @@ namespace ForGloryOnline::CoreBackend
 							(g_searchMode == BrawlOnlineCore::SearchMode::Direct && !g_activeDirectCode.empty());
 						if (decoded.status == smash4_online::MatchmakingError::kOk && !isDirectReply)
 						{
+							const bool completedRejoin = g_roomRejoin.rejoining;
 							const std::string confirmedCode =
 								!decoded.room_code.empty() ? decoded.room_code : g_room.code;
 							if (!confirmedCode.empty())
 								g_roomRejoin.OnConfirmedRoomActivity(confirmedCode, MonotonicNowMs());
+							if (completedRejoin)
+								g_lastSentRoomMemberStateValid = false;
 						}
 						else if (decoded.status != smash4_online::MatchmakingError::kOk &&
 						         decoded.status != smash4_online::MatchmakingError::kNotEnoughPlayers &&
@@ -3374,6 +3416,7 @@ namespace ForGloryOnline::CoreBackend
 					{
 						if (g_roomRejoin.BeginRejoin(nowMs))
 						{
+							ClearLocalRoomReadyLocked();
 							g_room.joining = true;
 							g_room.error = false;
 							g_room.statusText = "Reconnecting to room " + g_roomRejoin.rejoinRoomCode + "...";
@@ -3578,7 +3621,22 @@ namespace ForGloryOnline::CoreBackend
 						if (guestSlotsChanged && g_initialized)
 							WriteGameStatusLocked(true);
 						if (!g_lastSentRoomMemberStateValid && g_room.localSlot >= 0)
-							SendRoomMemberStateLocked(/*wantsRoster=*/false, /*force=*/true);
+						{
+							SendRoomMemberStateLocked(/*wantsRoster=*/true, /*force=*/true);
+						}
+						else if (g_room.localSlot >= 0 && g_room.localSlot < static_cast<int>(g_room.slots.size()) &&
+						         !g_room.joining && !g_handoverConsumed)
+						{
+							const auto& localSl = g_room.slots[static_cast<size_t>(g_room.localSlot)];
+							if (localSl.occupied && !localSl.inGame && !localSl.sittingOut && !localSl.watching &&
+							    g_roomLobbySync.localIntendedReady != g_roomLobbySync.serverConfirmedReady &&
+							    (g_roomLobbySync.readyReconcileTxMs == 0u ||
+							     (nowMs - g_roomLobbySync.readyReconcileTxMs) >= 1000u))
+							{
+								g_roomLobbySync.readyReconcileTxMs = nowMs;
+								SendRoomMemberStateLocked(/*wantsRoster=*/true, /*force=*/true);
+							}
+						}
 					}
 					else
 					{
@@ -3922,8 +3980,8 @@ namespace ForGloryOnline::CoreBackend
 					}
 					else if (liveAct == RoomRejoinState::LivenessAction::BeginRejoin)
 					{
-						g_roomMatchStartRequested = false;
 						g_roomLobbySync.Reset();
+						ClearLocalRoomReadyLocked();
 						g_room.joining = true;
 						g_room.error = false;
 						g_room.statusText = "Reconnecting to room " + g_roomRejoin.rejoinRoomCode + "...";
@@ -4045,8 +4103,8 @@ namespace ForGloryOnline::CoreBackend
 			else if (mmSt == smash4_online::MatchmakingState::kFailed)
 			{
 				g_lastSearchError = g_mmClient.last_error_notice();
-				g_roomMatchStartRequested = false;
 				g_roomLobbySync.Reset();
+				ClearLocalRoomReadyLocked();
 				g_ipcAutoStartRoomHost = false;
 				g_roomRejoin.Clear();
 				if (g_room.inRoom || g_room.joining)
@@ -4087,6 +4145,7 @@ namespace ForGloryOnline::CoreBackend
 					g_hasRoomRosterSnapshot = false;
 					g_roomRosterMatchedLocalSlot = -1;
 					g_roomOptimisticSlotMutationPending = false;
+					ClearLocalRoomReadyLocked();
 					const std::string targetCode = g_roomRejoin.rejoinRoomCode;
 					g_mmClient.reset();
 					ConfigureMmClientLocked();
@@ -4113,7 +4172,7 @@ namespace ForGloryOnline::CoreBackend
 				{
 					g_mmClient.reset();
 					g_roomLobbySync.Reset();
-					g_roomMatchStartRequested = false;
+					ClearLocalRoomReadyLocked();
 					g_ipcAutoStartRoomHost = false;
 					g_room.inRoom = false;
 					g_room.joining = false;
@@ -5744,7 +5803,7 @@ namespace ForGloryOnline::CoreBackend
 		if (Detail::g_room.slots.size() < minSlots)
 			Detail::g_room.slots.resize(minSlots);
 		auto& sl = Detail::g_room.slots[Detail::g_room.localSlot];
-		const bool effReady = ready && !sl.sittingOut && !sl.watching;
+		const bool effReady = ready && !sl.sittingOut && !sl.watching && !Detail::g_room.joining;
 		sl.ready = effReady;
 		sl.fighterId = fighterId;
 		sl.costumeId = costumeId;
@@ -5769,6 +5828,8 @@ namespace ForGloryOnline::CoreBackend
 			Detail::g_roomLobbySync.readyReconcileTxMs = 0u;
 		}
 		Detail::SendRoomMemberStateLocked(/*wantsRoster=*/true);
+		if (effReady != Detail::g_roomLobbySync.serverConfirmedReady)
+			Detail::g_roomLobbySync.readyReconcileTxMs = Detail::MonotonicNowMs();
 	}
 
 	void RoomSetScreen(uint8_t screen)

@@ -6012,9 +6012,10 @@ namespace Smash4Online
 	}
 
 	// Reconcile local CSS ready/lock latches against authoritative room slot flags.
-	// Whenever the local player is sitting out or watching (whether via local toggle,
-	// Host Force-Sit-Out, or RoomWatch), both g_roomLocalReady and g_onlineCssLock MUST
-	// clear immediately so CSS input and START un-sit-out are never deadlocked.
+	// Whenever the local player is sitting out, watching, reconnecting (roomJoining), or the
+	// authoritative backend/server snapshot says local ready is false (e.g. brief disconnect
+	// rejoin or new-guest host unready), both g_roomLocalReady and g_onlineCssLock MUST clear
+	// immediately so local CSS UI and server truth never diverge.
 	inline constexpr bool ReconcileRoomLocalReadyAndCssLock(
 		bool inRoom,
 		int localSlot,
@@ -6022,9 +6023,14 @@ namespace Smash4Online
 		bool localWatching,
 		bool charPickActive,
 		bool& roomLocalReady,
-		bool& onlineCssLock) noexcept
+		bool& onlineCssLock,
+		bool roomJoining = false,
+		bool authoritativeLocalReady = true) noexcept
 	{
-		if (!inRoom || localSlot < 0 || (!localSittingOut && !localWatching))
+		const bool mustClear =
+			roomJoining ||
+			(localSlot >= 0 && (localSittingOut || localWatching || !authoritativeLocalReady));
+		if (!inRoom || !mustClear)
 			return false;
 		bool changed = false;
 		if (roomLocalReady)
@@ -6528,11 +6534,12 @@ namespace Smash4Online
 		bool onlineLocked,
 		bool roomLocalReady,
 		bool mayLock = true,
-		bool miiSpecialsPickerOpen = false) noexcept
+		bool miiSpecialsPickerOpen = false,
+		bool roomJoining = false) noexcept
 	{
 		if (!coinPlaced || onlineLocked || roomLocalReady || !mayLock || miiSpecialsPickerOpen)
 			return false;
-		if (inRoom && (roomLocalSlot < 0 || roomLocalSlot >= 4 || localSittingOut))
+		if (inRoom && (roomLocalSlot < 0 || roomLocalSlot >= 4 || localSittingOut || roomJoining))
 			return false;
 		return true;
 	}

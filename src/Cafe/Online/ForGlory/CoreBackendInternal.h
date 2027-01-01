@@ -693,6 +693,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 
 		PendingOp pendingOp = PendingOp::None;
 		bool localIntendedReady = false;
+		bool serverConfirmedReady = false;
 		bool ipv6RefreshQueued = false;
 		bool lastSentWatching = false;
 		uint8_t lastSentMaxPlayers = 0u;
@@ -704,6 +705,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		{
 			pendingOp = PendingOp::None;
 			localIntendedReady = false;
+			serverConfirmedReady = false;
 			ipv6RefreshQueued = false;
 			lastSentWatching = false;
 			lastSentMaxPlayers = 0u;

@@ -2586,23 +2586,72 @@ namespace Smash4Online
 				out.roomWinStreakHolderName = !ws.name.empty() ? ws.name : ("P" + std::to_string(room.winStreakSlot + 1u));
 			}
 			out.roomBenchEntries = BuildRoomBenchEntries(room);
-			if (out.inRoomMode && room.inRoom && room.localSlot >= 0 &&
-			    room.localSlot < static_cast<int>(room.slots.size()))
+			if (out.inRoomMode && room.inRoom)
 			{
-				const auto& localSl = room.slots[static_cast<size_t>(room.localSlot)];
-				if (localSl.sittingOut || localSl.watching)
+				const bool hasLocalSl =
+					(room.localSlot >= 0 && room.localSlot < static_cast<int>(room.slots.size()));
+				const bool localSittingOut = hasLocalSl && room.slots[static_cast<size_t>(room.localSlot)].sittingOut;
+				const bool localWatching = hasLocalSl && room.slots[static_cast<size_t>(room.localSlot)].watching;
+				bool mockActiveSnap = false;
 				{
+					std::lock_guard lk(g_mtx);
+					mockActiveSnap = g_mockRoomActive;
+				}
+				const bool liveBackend = (!mockActiveSnap && BrawlOnlineCore::IsAvailable() && g_coreInited);
+				const bool authLocalReady = (!liveBackend || !hasLocalSl)
+					? true
+					: room.slots[static_cast<size_t>(room.localSlot)].ready;
+				if (localSittingOut || localWatching || room.joining || !authLocalReady)
+				{
+					bool needFreshVerify = false;
 					bool cleared = false;
 					bool roomReadyAfter = out.roomLocalReady;
 					bool cssLockedAfter = out.cssLocked;
+					if (localSittingOut || localWatching || room.joining)
 					{
 						std::lock_guard lk(g_mtx);
 						cleared = ReconcileRoomLocalReadyAndCssLock(
-							true, room.localSlot, localSl.sittingOut, localSl.watching,
-							g_charPickActive, g_roomLocalReady, g_onlineCssLock);
+							true, room.localSlot, localSittingOut, localWatching,
+							g_charPickActive, g_roomLocalReady, g_onlineCssLock,
+							room.joining, authLocalReady);
+						if (cleared)
+						{
+							g_lastReportedRoomReady = false;
+							g_cssLastRoomLockSig = 0u;
+						}
 						roomReadyAfter = g_roomLocalReady;
 						cssLockedAfter = g_onlineCssLock || (out.state == State::Searching) ||
 							g_roomLocalReady || g_pairedCssLocalReady;
+					}
+					else
+					{
+						std::lock_guard lk(g_mtx);
+						needFreshVerify = (g_roomLocalReady || (!g_charPickActive && g_onlineCssLock));
+					}
+					if (needFreshVerify)
+					{
+						const auto freshRoom = GetEffectiveRoomSnapshot();
+						std::lock_guard lk(g_mtx);
+						if (freshRoom.inRoom && !g_mockRoomActive && BrawlOnlineCore::IsAvailable() && g_coreInited)
+						{
+							const bool freshHasSl =
+								(freshRoom.localSlot >= 0 && freshRoom.localSlot < static_cast<int>(freshRoom.slots.size()));
+							const bool freshSit = freshHasSl && freshRoom.slots[static_cast<size_t>(freshRoom.localSlot)].sittingOut;
+							const bool freshWatch = freshHasSl && freshRoom.slots[static_cast<size_t>(freshRoom.localSlot)].watching;
+							const bool freshAuthReady = freshHasSl ? freshRoom.slots[static_cast<size_t>(freshRoom.localSlot)].ready : true;
+							cleared = ReconcileRoomLocalReadyAndCssLock(
+								true, freshRoom.localSlot, freshSit, freshWatch,
+								g_charPickActive, g_roomLocalReady, g_onlineCssLock,
+								freshRoom.joining, freshAuthReady);
+							if (cleared)
+							{
+								g_lastReportedRoomReady = false;
+								g_cssLastRoomLockSig = 0u;
+							}
+							roomReadyAfter = g_roomLocalReady;
+							cssLockedAfter = g_onlineCssLock || (out.state == State::Searching) ||
+								g_roomLocalReady || g_pairedCssLocalReady;
+						}
 					}
 					out.roomLocalReady = roomReadyAfter;
 					out.cssLocked = cssLockedAfter;
@@ -3685,6 +3734,7 @@ namespace Smash4Online
 
 	void RoomSetReady(bool ready)
 	{
+		bool mockActive = false;
 		bool coinPlaced = false;
 		uint8_t liveFid = 0xFFu;
 		uint8_t liveCid = 0u;
@@ -3695,8 +3745,7 @@ namespace Smash4Online
 			std::lock_guard lk(g_mtx);
 			if (g_charPickActive)
 				return;
-			g_roomLocalReady = ready;
-			g_onlineCssLock = ready;
+			mockActive = g_mockRoomActive;
 			coinPlaced = g_localCoinPlaced;
 			liveFid = g_localLiveFighterId;
 			liveCid = g_localLiveCostumeId;
@@ -3704,9 +3753,20 @@ namespace Smash4Online
 			remCid = g_rememberedCostumeId;
 			stocks = g_roomRules.stocks;
 		}
-		if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+		if (!mockActive && BrawlOnlineCore::IsAvailable() && g_coreInited)
 		{
 			const auto snap = BrawlOnlineCore::GetRoomSnapshot();
+			if (ready && snap.inRoom)
+			{
+				const bool slotBlocked =
+					snap.joining ||
+					snap.localSlot < 0 ||
+					(snap.localSlot < static_cast<int>(snap.slots.size()) &&
+					 (snap.slots[static_cast<size_t>(snap.localSlot)].sittingOut ||
+					  snap.slots[static_cast<size_t>(snap.localSlot)].watching));
+				if (slotBlocked)
+					return;
+			}
 			uint8_t pickFid = 0xFFu;
 			uint8_t pickCid = 0u;
 			if (!coinPlaced || liveFid == 0xFFu)
@@ -3721,7 +3781,19 @@ namespace Smash4Online
 			uint8_t sendCid = 0u;
 			ResolveRoomMemberBroadcastFighter(coinPlaced, liveFid, liveCid, ready, remFid, remCid, sendFid, sendCid);
 			sendCid = CanonicalizeLocalWireCostumeId(sendFid, sendCid, GetLocalRandomWireByte());
+			// Update CoreBackend local lock BEFORE latching g_roomLocalReady so concurrent readers
+			// never observe g_roomLocalReady == true while RoomSnapshot still has localSlot.ready == false.
 			BrawlOnlineCore::RoomSetLocalLock(ready, snap.gameNumber, sendFid, sendCid, stocks);
+		}
+		{
+			std::lock_guard lk(g_mtx);
+			if (g_charPickActive)
+				return;
+			g_roomLocalReady = ready;
+			g_onlineCssLock = ready;
+			g_lastReportedRoomReady = ready;
+			if (!ready)
+				g_cssLastRoomLockSig = 0u;
 		}
 		UpdateOnlineCssMsbtOverrides();
 	}
