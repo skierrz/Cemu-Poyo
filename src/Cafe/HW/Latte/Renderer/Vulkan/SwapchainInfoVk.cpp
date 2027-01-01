@@ -244,6 +244,11 @@ bool SwapchainInfoVk::AcquireImage()
 	if (result < 0)
 	{
 		swapchainImageIndex = -1;
+		if (result == VK_ERROR_DEVICE_LOST)
+		{
+			if (auto* renderer = VulkanRenderer::GetInstance())
+				renderer->NotifyDeviceLost("SwapchainInfoVk::AcquireImage");
+		}
 		if (result != VK_ERROR_OUT_OF_DATE_KHR)
 			throw std::runtime_error(fmt::format("Failed to acquire next image: {}", result));
 		return false;

@@ -664,6 +664,8 @@ void VulkanGplCache::CompileStageInternal(StageLibrary* lib, bool isRenderThread
 	}
 	else
 	{
+		if (res == VK_ERROR_DEVICE_LOST)
+			m_renderer->NotifyDeviceLost("VulkanGplCache::CompileStageInternal");
 		m_pipelineCreateFailures.fetch_add(1, std::memory_order_relaxed);
 		VulkanShaderObs::RecordPipelineCreateFailure();
 		cemuLog_log(LogType::Force, "VulkanGPL: Failed to create {} stage library for {:016x}_{:016x}: err={}",
@@ -1318,6 +1320,8 @@ PipelineInfo* VulkanGplCache::GetOrLinkPipeline(
 	VkResult res = vkCreateGraphicsPipelines(m_renderer->GetLogicalDevice(), VK_NULL_HANDLE, 1, &pipeInfo, nullptr, &linkedPipe);
 	if (res != VK_SUCCESS || linkedPipe == VK_NULL_HANDLE)
 	{
+		if (res == VK_ERROR_DEVICE_LOST)
+			m_renderer->NotifyDeviceLost("VulkanGplCache::GetOrLinkPipeline");
 		m_pipelineCreateFailures.fetch_add(1, std::memory_order_relaxed);
 		VulkanShaderObs::RecordPipelineCreateFailure();
 		cemuLog_log(LogType::Force, "VulkanGPL: Failed to link 4-part pipeline: err={}", (sint32)res);

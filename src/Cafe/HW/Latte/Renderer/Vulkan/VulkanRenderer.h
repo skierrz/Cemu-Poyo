@@ -837,7 +837,7 @@ private:
 	std::atomic<bool> m_deviceLost{ false };
 	std::atomic<bool> m_deviceFaultLogged{ false };
 	std::atomic<bool> m_shaderProbePhaseBComplete{ false };
-	std::atomic<bool> m_runtimeDeviceLostDemoted{ false };
+	std::once_flag m_runtimeDeviceLostDemoteOnce;
 
 	void PersistRuntimeDeviceLostSelfDemotionOnce(const char* context);
 	void LogDeviceFaultInfoOnce(const char* context);

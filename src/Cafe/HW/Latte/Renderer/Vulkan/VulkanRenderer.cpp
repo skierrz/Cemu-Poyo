@@ -5061,35 +5061,40 @@ void VulkanRenderer::PersistRuntimeDeviceLostSelfDemotionOnce(const char* contex
 {
 	if (!m_shaderProbePhaseBComplete.load(std::memory_order_acquire))
 		return;
-	if (m_runtimeDeviceLostDemoted.exchange(true, std::memory_order_acq_rel))
-		return;
+	std::call_once(m_runtimeDeviceLostDemoteOnce, [this, context]() noexcept {
+		try
+		{
+			VulkanShaderProbe::RuntimeDeviceLostPersistInput persistIn{};
+			persistIn.userOverride = m_featureControl.shaderProbe.userOverride;
+			persistIn.activeTier = static_cast<VulkanShaderProbe::ProbeTier>(m_featureControl.shaderProbe.activeTier);
+			persistIn.maxAllowedTier = static_cast<VulkanShaderProbe::ProbeTier>(m_featureControl.shaderProbe.maxAllowedTier);
+			persistIn.hwCanLegacyGpl = m_featureControl.shaderProbe.hwCanLegacyGpl;
+			persistIn.fingerprintKey = m_featureControl.shaderProbe.fingerprintKey;
+			persistIn.gpuName = m_selectedDeviceName;
+			persistIn.driverVersion = m_featureControl.formattedDriverVersion;
+			persistIn.requestedMode = m_featureControl.shaderProbe.requestedMode;
+			persistIn.cacheFilePath = m_featureControl.shaderProbe.cacheFilePath;
+			persistIn.userDataSidecarPath = m_featureControl.shaderProbe.userDataSidecarPath;
+			persistIn.onlineDirSidecarPath = m_featureControl.shaderProbe.onlineDirSidecarPath;
 
-	VulkanShaderProbe::RuntimeDeviceLostPersistInput persistIn{};
-	persistIn.userOverride = m_featureControl.shaderProbe.userOverride;
-	persistIn.activeTier = static_cast<VulkanShaderProbe::ProbeTier>(m_featureControl.shaderProbe.activeTier);
-	persistIn.maxAllowedTier = static_cast<VulkanShaderProbe::ProbeTier>(m_featureControl.shaderProbe.maxAllowedTier);
-	persistIn.hwCanLegacyGpl = m_featureControl.shaderProbe.hwCanLegacyGpl;
-	persistIn.fingerprintKey = m_featureControl.shaderProbe.fingerprintKey;
-	persistIn.gpuName = m_selectedDeviceName;
-	persistIn.driverVersion = m_featureControl.formattedDriverVersion;
-	persistIn.requestedMode = m_featureControl.shaderProbe.requestedMode;
-	persistIn.cacheFilePath = m_featureControl.shaderProbe.cacheFilePath;
-	persistIn.userDataSidecarPath = m_featureControl.shaderProbe.userDataSidecarPath;
-	persistIn.onlineDirSidecarPath = m_featureControl.shaderProbe.onlineDirSidecarPath;
-
-	const auto dec = VulkanShaderProbe::PersistRuntimeDeviceLostDemotion(persistIn);
-	if (dec.shouldDemote)
-	{
-		const char* ctx = (context && context[0] != '\0') ? context : "unknown";
-		cemuLog_log(LogType::Force,
-			"[Vulkan] Runtime VK_ERROR_DEVICE_LOST ({}): persisted shader probe self-demotion {} -> {} (result={}, reason={}, schemaVer={})",
-			ctx,
-			VulkanShaderProbe::ProbeTierToString(persistIn.activeTier),
-			VulkanShaderProbe::ProbeTierToString(dec.nextTier),
-			VulkanShaderProbe::ProbeResultToString(dec.probeResult),
-			VulkanShaderProbe::FallbackReasonToString(dec.fallbackReason),
-			VulkanShaderProbe::kShaderProbeSchemaVersion);
-	}
+			const auto dec = VulkanShaderProbe::PersistRuntimeDeviceLostDemotion(persistIn);
+			if (dec.shouldDemote)
+			{
+				const char* ctx = (context && context[0] != '\0') ? context : "unknown";
+				cemuLog_log(LogType::Force,
+					"[Vulkan] Runtime VK_ERROR_DEVICE_LOST ({}): persisted shader probe self-demotion {} -> {} (result={}, reason={}, schemaVer={})",
+					ctx,
+					VulkanShaderProbe::ProbeTierToString(persistIn.activeTier),
+					VulkanShaderProbe::ProbeTierToString(dec.nextTier),
+					VulkanShaderProbe::ProbeResultToString(dec.probeResult),
+					VulkanShaderProbe::FallbackReasonToString(dec.fallbackReason),
+					VulkanShaderProbe::kShaderProbeSchemaVersion);
+			}
+		}
+		catch (...)
+		{
+		}
+	});
 }
 
 void VulkanRenderer::LogDeviceFaultInfoOnce(const char* context)
@@ -6256,6 +6261,8 @@ VkPipeline VulkanRenderer::backbufferBlit_createGraphicsPipeline(VkDescriptorSet
 	result = vkCreateGraphicsPipelines(m_logicalDevice, m_pipeline_cache, 1, &pipelineInfo, nullptr, &pipeline);
 	if (result != VK_SUCCESS)
 	{
+		if (result == VK_ERROR_DEVICE_LOST)
+			NotifyDeviceLost("CreateBackbufferBlitPipeline::vkCreateGraphicsPipelines");
 		VulkanShaderObs::RecordPipelineCreateFailure();
 		cemuLog_log(LogType::Force, "Failed to create graphics pipeline. Error {}", result);
 		throw std::runtime_error(fmt::format("Failed to create graphics pipeline: {}", result));
