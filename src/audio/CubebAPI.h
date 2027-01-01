@@ -1,11 +1,11 @@
 #pragma once
 
 #include "AudioLatencyRing.h"
+#include "CubebStreamLifecycle.h"
 #include "IAudioAPI.h"
 
 #include <cubeb/cubeb.h>
 
-#include <atomic>
 #include <memory>
 #include <mutex>
 
@@ -18,7 +18,7 @@ public:
 		CubebDeviceDescription(cubeb_devid devid, std::string device_id, const std::wstring& name)
 			: DeviceDescription(name), m_devid(devid), m_device_id(std::move(device_id)) { }
 
-		std::wstring GetIdentifier() const override { return  boost::nowide::widen(m_device_id); }
+		std::wstring GetIdentifier() const override { return boost::nowide::widen(m_device_id); }
 		cubeb_devid GetDeviceId() const { return m_devid; }
 
 	private:
@@ -58,14 +58,30 @@ public:
 	static void Destroy();
 
 private:
+	struct StreamOps
+	{
+		using StreamHandle = cubeb_stream*;
+		using DeviceId = cubeb_devid;
+
+		CubebAPI* owner = nullptr;
+		cubeb_stream_params output_params{};
+
+		int InitStream(DeviceId devid, StreamHandle* outStream);
+		int StartStream(StreamHandle stream);
+		int StopStream(StreamHandle stream);
+		void DestroyStream(StreamHandle stream);
+		int SetStreamVolume(StreamHandle stream, float volume);
+		void OnLog(const char* message);
+	};
+
 	inline static cubeb* s_context = nullptr;
 
-	cubeb_stream* m_stream = nullptr;
-	std::atomic<bool> m_is_playing{false};
-	std::atomic<bool> m_stream_error{false};
-
+	// Declaration order matters: m_lifecycle is destroyed first so the cubeb
+	// render thread is stopped and joined before m_ring and m_mutex tear down.
 	mutable std::mutex m_mutex;
 	AudioLatencyRing m_ring;
+	CubebStreamLifecycle<StreamOps> m_lifecycle;
+
 	static long data_cb(cubeb_stream* stream, void* user, const void* inputbuffer, void* outputbuffer, long nframes);
 	static void state_cb(cubeb_stream* stream, void* user, cubeb_state state);
 };

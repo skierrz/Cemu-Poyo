@@ -1047,6 +1047,20 @@ if(CEMU_BUILD_TESTS)
 	endif()
 	add_test(NAME CemuAudioLatency COMMAND CemuAudioLatencyTest)
 
+	add_executable(CemuCubebStreamLifecycleTest
+		tests/cubeb_stream_lifecycle_test.cpp
+	)
+	target_compile_definitions(CemuCubebStreamLifecycleTest PRIVATE
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
+	target_include_directories(CemuCubebStreamLifecycleTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	if(MSVC)
+		set_property(TARGET CemuCubebStreamLifecycleTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuCubebStreamLifecycle COMMAND CemuCubebStreamLifecycleTest)
+
 	if(TARGET CemuTestCoreBackendObj)
 		add_executable(CemuBackgroundAudioTest
 			tests/background_audio_test.cpp
