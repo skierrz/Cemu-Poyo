@@ -310,6 +310,55 @@ namespace
 			VerifyDrawListVerticesInRect(dl, 0.0f, 0.0f, 1920.0f, 1080.0f);
 			ImGui::EndFrame();
 			CHECK(ForGloryOnline::InputDisplayUi::GetStatusJson().find("\"type\":\"gc\"") != std::string::npos);
+
+			// 4e. Default bottom-left footprint (165 permille width, x=16, y=818) stays cleanly left of P1 portrait
+			//     at 1080p (right edge <= 355 px), and pressed vs unpressed A produces higher peak green alpha.
+			ForGloryOnline::InputDisplayUi::Reset();
+			InputDisplayConfig defCfg{};
+			defCfg.enabled = true;
+			CHECK(defCfg.x_permille == 16 && defCfg.y_permille == 818 && defCfg.width_permille == 165);
+			ForGloryOnline::InputDisplayUi::ApplyConfig(defCfg);
+
+			GameCube::PadStatus gcIdle = GameCube::PadStatus::Neutral();
+			ForGloryOnline::InputDisplayUi::ObserveLocalGcPad(0u, gcIdle);
+			ImGui::NewFrame();
+			dl = ImGui::GetBackgroundDrawList();
+			CHECK(ForGloryOnline::InputDisplayUi::RenderToDrawList(
+				dl, io.Fonts->Fonts[0], 0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f, false, true) == 1u);
+			float maxRightX = 0.0f;
+			uint8_t maxGreenAlphaIdle = 0u;
+			for (int i = 0; i < dl->VtxBuffer.Size; ++i)
+			{
+				const ImDrawVert& v = dl->VtxBuffer[i];
+				maxRightX = std::max(maxRightX, v.pos.x);
+				const uint8_t r = static_cast<uint8_t>((v.col >> IM_COL32_R_SHIFT) & 0xFFu);
+				const uint8_t g = static_cast<uint8_t>((v.col >> IM_COL32_G_SHIFT) & 0xFFu);
+				const uint8_t a = static_cast<uint8_t>((v.col >> IM_COL32_A_SHIFT) & 0xFFu);
+				if (g > 200u && r < 60u)
+					maxGreenAlphaIdle = std::max(maxGreenAlphaIdle, a);
+			}
+			ImGui::EndFrame();
+			CHECK(maxRightX <= 360.0f);
+
+			GameCube::PadStatus gcPressA = gcIdle;
+			gcPressA.buttons = GameCube::BTN_A;
+			ForGloryOnline::InputDisplayUi::ObserveLocalGcPad(0u, gcPressA);
+			ImGui::NewFrame();
+			dl = ImGui::GetBackgroundDrawList();
+			CHECK(ForGloryOnline::InputDisplayUi::RenderToDrawList(
+				dl, io.Fonts->Fonts[0], 0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f, false, true) == 1u);
+			uint8_t maxGreenAlphaPressed = 0u;
+			for (int i = 0; i < dl->VtxBuffer.Size; ++i)
+			{
+				const ImDrawVert& v = dl->VtxBuffer[i];
+				const uint8_t r = static_cast<uint8_t>((v.col >> IM_COL32_R_SHIFT) & 0xFFu);
+				const uint8_t g = static_cast<uint8_t>((v.col >> IM_COL32_G_SHIFT) & 0xFFu);
+				const uint8_t a = static_cast<uint8_t>((v.col >> IM_COL32_A_SHIFT) & 0xFFu);
+				if (g > 200u && r < 60u)
+					maxGreenAlphaPressed = std::max(maxGreenAlphaPressed, a);
+			}
+			ImGui::EndFrame();
+			CHECK(maxGreenAlphaIdle > 0u && maxGreenAlphaPressed > maxGreenAlphaIdle);
 		}
 
 		ImGui::DestroyContext(ctx);

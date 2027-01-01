@@ -368,7 +368,12 @@ namespace ForGloryOnline::InputDisplayUi
 
 			for (const LayoutElement& e : get_layout(ControllerType::GameCube))
 			{
+				constexpr float kPplusIdleColoredAlphaScale = 0.68f;
+				const bool isColoredBtn = (e.mask == kBtnA || e.mask == kBtnB || e.mask == kBtnZ);
 				const ImU32 colElem = ToImCol32(e.color, opacity);
+				const ImU32 colElemIdle = isColoredBtn
+					? ToImCol32(e.color, opacity * kPplusIdleColoredAlphaScale)
+					: colElem;
 
 				switch (e.kind)
 				{
@@ -437,9 +442,9 @@ namespace ForGloryOnline::InputDisplayUi
 							dl->AddRectFilled(ImVec2(p0.x + inset, p0.y + inset),
 							                  ImVec2(p1.x - inset, p1.y - inset),
 							                  colInterior, std::max(0.5f, rounding - inset));
-							dl->AddRect(p0, p1, colElem, rounding, 0, rim);
+							dl->AddRect(p0, p1, colElemIdle, rounding, 0, rim);
 							DrawCenteredLabel(dl, font, ImVec2((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f),
-							                  std::max(7.6f * k, 6.0f), e.label, colElem, colHalo, shadowOff);
+							                  std::max(7.6f * k, 6.0f), e.label, colElemIdle, colHalo, shadowOff);
 						}
 						break;
 					}
@@ -462,8 +467,8 @@ namespace ForGloryOnline::InputDisplayUi
 						else
 						{
 							dl->AddCircleFilled(center, std::max(1.0f, r - rim * 0.45f), colInterior, 32);
-							dl->AddCircle(center, r, colElem, 32, rim);
-							DrawCenteredLabel(dl, font, center, lblPx, e.label, colElem, colHalo, shadowOff);
+							dl->AddCircle(center, r, colElemIdle, 32, rim);
+							DrawCenteredLabel(dl, font, center, lblPx, e.label, colElemIdle, colHalo, shadowOff);
 						}
 						break;
 					}
