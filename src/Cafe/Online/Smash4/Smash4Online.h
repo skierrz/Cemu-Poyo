@@ -9547,12 +9547,21 @@ namespace Smash4Online
 	};
 	static_assert(sizeof(PairedCssKeepalivePacket) == 16);
 
+	inline constexpr uint8_t kS4dcReasonGracefulDisconnect = 1u;
+	inline constexpr uint8_t kS4dcReasonAppShutdown = 2u;
+	inline constexpr uint8_t kS4dcReasonPreMatchAbort = 3u;
+	// Once a remote peer has begun transmitting S4MS/S4SK every 50ms, 3000ms of complete silence
+	// (60 consecutive missed packets) means the peer aborted or disconnected (covers older clients
+	// that do not emit S4DC on pre-match abort, while preserving full 12s cold-boot grace for peers
+	// not yet heard).
+	inline constexpr uint64_t kS4msHeardPeerSilenceTimeoutMs = 3000ull;
+
 	struct alignas(4) PairedCssDisconnectPacket
 	{
 		char magic[4];        // "S4DC"
 		uint8_t version;      // 1
 		uint8_t slot;         // 0..7
-		uint8_t reason;       // 1=graceful_disconnect, 2=app_shutdown
+		uint8_t reason;       // 1=graceful_disconnect, 2=app_shutdown, 3=prematch_abort
 		uint8_t reserved;     // 0
 		uint32_t matchIdHash; // FNV-1a low 32 bits of matchId (0 = wildcard)
 		uint32_t seq;         // burst index 0..2
@@ -9605,6 +9614,60 @@ namespace Smash4Online
 		if (pkt.version != 1u || pkt.slot >= 8u || pkt.slot == localSlot)
 			return false;
 		return (expectedMatchHash == 0u || pkt.matchIdHash == 0u || pkt.matchIdHash == expectedMatchHash);
+	}
+
+	inline bool TryParseS4msAbortPacket(
+		const uint8_t* raw,
+		int len,
+		uint8_t localSlot,
+		uint32_t expectedMatchHash,
+		uint8_t& outPeerSlot,
+		uint8_t& outReason) noexcept
+	{
+		if (!raw || len != static_cast<int>(sizeof(PairedCssDisconnectPacket)))
+			return false;
+		if (std::memcmp(raw, "S4DC", 4) != 0)
+			return false;
+		PairedCssDisconnectPacket dc{};
+		std::memcpy(&dc, raw, sizeof(dc));
+		if (!IsValidRemoteDisconnectPacket(dc, localSlot, expectedMatchHash))
+			return false;
+		if (dc.reason < kS4dcReasonGracefulDisconnect || dc.reason > kS4dcReasonPreMatchAbort)
+			return false;
+		outPeerSlot = dc.slot;
+		outReason = dc.reason;
+		return true;
+	}
+
+	enum class S4msWaitExitReason : uint8_t
+	{
+		Continue = 0,
+		Complete = 1,
+		PeerAbortPacket = 2,
+		LocalShutdown = 3,
+		HeardPeerSilentTimeout = 4,
+		DeadlineExpired = 5,
+	};
+
+	inline constexpr S4msWaitExitReason EvaluateS4msWaitLoopExit(
+		bool localShutdown,
+		bool peerAbortReceived,
+		bool barrierComplete,
+		bool anyHeardPeerSilent,
+		uint64_t elapsedMs,
+		uint64_t totalTimeoutMs) noexcept
+	{
+		if (localShutdown)
+			return S4msWaitExitReason::LocalShutdown;
+		if (peerAbortReceived)
+			return S4msWaitExitReason::PeerAbortPacket;
+		if (barrierComplete)
+			return S4msWaitExitReason::Complete;
+		if (anyHeardPeerSilent)
+			return S4msWaitExitReason::HeardPeerSilentTimeout;
+		if (elapsedMs >= totalTimeoutMs)
+			return S4msWaitExitReason::DeadlineExpired;
+		return S4msWaitExitReason::Continue;
 	}
 
 	// Dead-peer liveness on paired Unranked/Direct CSS:

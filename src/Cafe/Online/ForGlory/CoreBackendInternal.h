@@ -725,6 +725,22 @@ namespace ForGloryOnline::CoreBackend::Detail
 			unconfirmedTxMs = 0u;
 			unconfirmedSinceMs = 0u;
 		}
+
+		// Explicit retry-op resolution so PendingOp::None NEVER silently falls through to RoomJoin
+		// when a host's initial RoomCreate UDP datagram is dropped (#554).
+		static constexpr PendingOp ResolveRetryOp(PendingOp op, bool isHost) noexcept
+		{
+			switch (op)
+			{
+			case PendingOp::Create:
+				return PendingOp::Create;
+			case PendingOp::Join:
+				return PendingOp::Join;
+			case PendingOp::None:
+			default:
+				return isHost ? PendingOp::Create : PendingOp::Join;
+			}
+		}
 	};
 
 	// BrawlOnline-parity client room auto-rejoin state machine:
