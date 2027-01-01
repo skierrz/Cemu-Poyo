@@ -7223,13 +7223,16 @@ namespace
 			BFG_CHECK(m.TryAcceptLauncherIpc());
 		}
 
-		// (c1) Auto Input Delay: 110ms -> 3f (Brawl Online curve), pre-Frame-0 probe, and CSS rematch persistence!
+		// (c1) Auto Input Delay: calibrated physics curve (#616), pre-Frame-0 probe, and CSS rematch persistence!
 		{
 			using namespace ForGloryOnline;
 			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 40.0f, 1) == 1);
-			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 95.0f, 1) == 2);
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 47.0f, 0.8f, 1) == 2);
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 75.0f, 1) == 2);
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 91.0f, 1) == 3);
 			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 110.0f, 1) == 3);
-			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 150.0f, 1) == 4);
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 120.0f, 1) == 4);
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 150.0f, 1) == 5);
 
 			CoreBackend::Detail::WiiuNetCoreTransport tr;
 			DelayPolicyConfig pol{};

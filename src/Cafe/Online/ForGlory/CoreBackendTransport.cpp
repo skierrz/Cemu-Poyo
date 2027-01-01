@@ -1535,7 +1535,7 @@ namespace ForGloryOnline::CoreBackend
 			if (logAutoDelay)
 			{
 				char buf[256]{};
-				const float effRtt = appliedRtt + 2.0f * appliedJitter;
+				const float effRtt = ComputeEffectiveRttMs(appliedRtt, appliedJitter);
 				std::snprintf(buf, sizeof(buf),
 					"[4GloryNet] Auto input delay resolved pre-Frame-0: delay=%df (rtt=%.1fms, jitter=%.1fms, histJit=%.1fms, eff=%.1fms, profile=%s)",
 					appliedDelay, static_cast<double>(appliedRtt), static_cast<double>(appliedJitter),
@@ -2872,7 +2872,7 @@ namespace ForGloryOnline::CoreBackend
 					est = m_peerQualityCacheByKey[key].ObserveProbe(probeRttMs, probeJitterMs);
 					sampledAnyPerSlot = true;
 				}
-				const float score = est.effectiveRttMs + 2.0f * est.effectiveJitterMs;
+				const float score = ComputeEffectiveRttMs(est.effectiveRttMs, est.effectiveJitterMs);
 				if (!matchedAny || score > worstScore)
 				{
 					worstScore = score;
@@ -2889,7 +2889,7 @@ namespace ForGloryOnline::CoreBackend
 			{
 				PeerLinkQualityState tmp{};
 				const auto scalarEst = tmp.ObserveProbe(probeRttMs, probeJitterMs);
-				const float scalarScore = scalarEst.effectiveRttMs + 2.0f * scalarEst.effectiveJitterMs;
+				const float scalarScore = ComputeEffectiveRttMs(scalarEst.effectiveRttMs, scalarEst.effectiveJitterMs);
 				if (scalarScore > worstScore)
 					worst = scalarEst;
 			}
@@ -2931,7 +2931,7 @@ namespace ForGloryOnline::CoreBackend
 				const PeerLinkQualityEstimate est = (it != m_peerQualityCacheByKey.end())
 					? it->second.ResolveEffective(slotRtt, slotJit)
 					: PeerLinkQualityState{}.ResolveEffective(slotRtt, slotJit);
-				const float score = est.effectiveRttMs + 2.0f * est.effectiveJitterMs;
+				const float score = ComputeEffectiveRttMs(est.effectiveRttMs, est.effectiveJitterMs);
 				if (!matchedAny || score > worstScore)
 				{
 					worstScore = score;
@@ -2944,7 +2944,7 @@ namespace ForGloryOnline::CoreBackend
 			if (m_cfg.numPlayers >= 3 && !sampledAnyPerSlot && liveRttMs > 0.0f && std::isfinite(liveRttMs))
 			{
 				const auto scalarEst = PeerLinkQualityState{}.ResolveEffective(liveRttMs, liveJitterMs);
-				const float scalarScore = scalarEst.effectiveRttMs + 2.0f * scalarEst.effectiveJitterMs;
+				const float scalarScore = ComputeEffectiveRttMs(scalarEst.effectiveRttMs, scalarEst.effectiveJitterMs);
 				if (scalarScore > worstScore)
 					worst = scalarEst;
 			}

@@ -3789,7 +3789,8 @@ namespace Rollback
 			}
 		}
 
-		// Select the worst active remote peer by effective P95 RTT (rtt + 2 * jitter) across ALL peers.
+		// Select the worst active remote peer by effective P95 RTT (rtt + 2 * max(jitter, 3ms))
+		// across ALL peers so multi-peer worst-link selection matches ComputeEffectiveLocalDelay.
 		float worstScore = -1.0f;
 		float worstRtt = 0.0f;
 		float worstJit = 0.0f;
@@ -3801,7 +3802,8 @@ namespace Rollback
 			float jit = 0.0f;
 			if (!SampleVerifiedPeerRttAndJitterForSlot(s, rtt, jit))
 				continue;
-			const float score = rtt + 2.0f * jit;
+			const float safeJit = (std::isfinite(jit) && jit > 0.0f) ? std::clamp(jit, 0.0f, 150.0f) : 0.0f;
+			const float score = rtt + 2.0f * std::max(safeJit, 3.0f);
 			if (score > worstScore)
 			{
 				worstScore = score;

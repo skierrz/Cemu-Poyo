@@ -1840,8 +1840,9 @@ namespace
 		SIM_CHECK(ok0);
 		SIM_CHECK(ok1.load());
 		SIM_CHECK(peer1.PeerRoute(0) == wiiunet::RelayRouteKind::kDirectP2P);
-		// 110ms direct RTT under Normal profile (100 < 110 <= 140) -> delay=3f pre-Frame-0!
-		SIM_CHECK(delay0 == 3);
+		// 110ms direct RTT (+ real OS loop jitter -> ~113-124ms eff) under calibrated Normal curve
+		// (<85 -> 2f, <120 -> 3f, <155 -> 4f) -> delay=3f..4f pre-Frame-0 (never <=2f)!
+		SIM_CHECK(delay0 >= 3 && delay0 <= 4);
 		SIM_CHECK(RunSimulatedRollbackFrames(peer1, 20));
 
 		peer1.Shutdown();
@@ -2595,16 +2596,18 @@ namespace
 
 			SIM_CHECK(ok0);
 			SIM_CHECK(ok1.load());
-			// 76ms base + 16ms jitter -> eff > 100ms MUST resolve delay=3f pre-Frame-0 (NEVER jitter=0.0ms -> 2f!).
+			// 76ms base + 16ms jitter -> eff >= 108ms MUST promote to 3f..4f pre-Frame-0 (NEVER jitter=0.0ms -> 2f!).
 			SIM_CHECK(liveJit >= 8.0f);
-			SIM_CHECK(resolvedDelay == 3);
+			SIM_CHECK(resolvedDelay >= 3 && resolvedDelay <= 4);
 
 			bool sawNonZeroJitterLog = false;
+			const std::string expectedDelayTag =
+				"Auto input delay resolved pre-Frame-0: delay=" + std::to_string(resolvedDelay) + "f";
 			{
 				std::lock_guard lk(logMtx);
 				for (const auto& l : logs)
 				{
-					if (l.find("Auto input delay resolved pre-Frame-0: delay=3f") != std::string::npos &&
+					if (l.find(expectedDelayTag) != std::string::npos &&
 					    l.find("jitter=0.0ms") == std::string::npos)
 					{
 						sawNonZeroJitterLog = true;

@@ -997,40 +997,40 @@ namespace
 		p1.Shutdown();
 	}
 
-	// Regression #9 (Fix 2.3): AutoDelayProfile high-ping curve keeps <=180ms unchanged
-	// while uncapping >180ms cleanly up to kMaxInputDelayFrames (6f).
+	// Regression #9 (Fix 2.3 + #616): AutoDelayProfile physics-aligned curve with 3.0ms
+	// live-jitter headroom floor (+6ms min margin) and 35ms steps up to kMaxInputDelayFrames (6f).
 	void TestAutoDelayHighPingCurve()
 	{
 		using ForGloryOnline::AutoDelayProfile;
 		using ForGloryOnline::ComputeEffectiveLocalDelay;
 		using ForGloryOnline::DelayMode;
 
-		// Normal curve (<50ms -> 1f, 50..100ms -> 2f, <=140 -> 3f, <=180 -> 4f) plus Smooth/Aggressive <=180ms.
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 49.9f, 0.0f, 1) == 1);
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 50.0f, 0.0f, 1) == 2);
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 50.1f, 0.0f, 1) == 2);
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 100.0f, 0.0f, 1) == 2);
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 100.1f, 0.0f, 1) == 3);
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 140.0f, 0.0f, 1) == 3);
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 140.1f, 0.0f, 1) == 4);
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 180.0f, 0.0f, 1) == 4);
-
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 35.0f, 0.0f, 1) == 1);
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 75.0f, 0.0f, 1) == 2);
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 115.0f, 0.0f, 1) == 3);
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 155.0f, 0.0f, 1) == 4);
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 155.1f, 0.0f, 1) == 5);
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 180.0f, 0.0f, 1) == 5);
-
-		// >180ms high-RTT EU<->US links uncap cleanly to 5f / 6f (within kMaxInputDelayFrames=6).
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 180.1f, 0.0f, 1) == 5);
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 185.0f, 5.0f, 1) == 5);
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 230.0f, 0.0f, 1) == 5);
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 230.1f, 0.0f, 1) == 6);
+		// Normal curve (effRtt = rtt + 2*max(jit, 3.0): <50 -> 1f, <85 -> 2f, <120 -> 3f, <155 -> 4f, <190 -> 5f, >=190 -> 6f).
+		// With 0ms probe jitter (6ms headroom floor): <44 -> 1f, 44..78.9 -> 2f, 79..113.9 -> 3f, 114..148.9 -> 4f, 149..183.9 -> 5f, >=184 -> 6f.
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 43.9f, 0.0f, 1) == 1);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 44.0f, 0.0f, 1) == 2);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 78.9f, 0.0f, 1) == 2);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 79.0f, 0.0f, 1) == 3);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 113.9f, 0.0f, 1) == 3);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 114.0f, 0.0f, 1) == 4);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 148.9f, 0.0f, 1) == 4);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 149.0f, 0.0f, 1) == 5);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 183.9f, 0.0f, 1) == 5);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 184.0f, 0.0f, 1) == 6);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 185.0f, 5.0f, 1) == 6);
 		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 400.0f, 0.0f, 1) == 6);
 
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 200.0f, 0.0f, 1) == 5);
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 200.1f, 0.0f, 1) == 6);
+		// Smooth curve (<35 -> 1f, <70 -> 2f, <105 -> 3f, <140 -> 4f, <175 -> 5f, >=175 -> 6f).
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 28.9f, 0.0f, 1) == 1);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 29.0f, 0.0f, 1) == 2);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 63.9f, 0.0f, 1) == 2);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 64.0f, 0.0f, 1) == 3);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 98.9f, 0.0f, 1) == 3);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 99.0f, 0.0f, 1) == 4);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 133.9f, 0.0f, 1) == 4);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 134.0f, 0.0f, 1) == 5);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 168.9f, 0.0f, 1) == 5);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 169.0f, 0.0f, 1) == 6);
 		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 400.0f, 0.0f, 1) == 6);
 
 		// Hostile floats remain safely clamped.
@@ -1039,8 +1039,8 @@ namespace
 		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, qnan, 0.0f, 2) == 2);
 		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, inf, 0.0f, 2) == 2);
 		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, -inf, 0.0f, 2) == 2);
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 185.0f, qnan, 1) == 5);
-		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 185.0f, inf, 1) == 5);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 185.0f, qnan, 1) == 6);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 185.0f, inf, 1) == 6);
 
 		std::printf("[OK] TestAutoDelayHighPingCurve\n");
 	}
@@ -1256,6 +1256,116 @@ namespace
 		Rollback::ResetDelayedLocalMappedVpadHold();
 		std::printf("[OK] TestDelayedLocalMappedLrasAlignmentAcrossDelays (delays 0, 1, 3, 8 + stalled duplicate guard)\n");
 	}
+
+	// Regression #11 (#616): Auto Input Delay borderline RTT + live-jitter headroom.
+	// - Borderline 47ms RTT with quiet 0.8ms pre-match probe MUST pick 2f (not 1f).
+	// - Borderline 91ms RTT MUST pick 3f (not 2f).
+	// - Crisp LAN / low-ping 15-30ms + low jitter MUST stay 1f.
+	// - High-jitter links MUST promote cleanly.
+	// - Manual / Fixed 0..6f overrides MUST stay untouched regardless of RTT/jitter.
+	// - Exhaustive property invariants: monotonicity in RTT and jitter, strict profile ordering
+	//   1 <= Aggressive <= Normal <= Smooth <= 6, and adjacent profile gap <= 1f.
+	void TestBug616AutoDelayBorderlineAndJitterHeadroom()
+	{
+		using ForGloryOnline::AutoDelayProfile;
+		using ForGloryOnline::ComputeEffectiveLocalDelay;
+		using ForGloryOnline::DelayMode;
+
+		// #616 exact forensic cases:
+		// 620225381:g1 (47ms RTT, 0.8ms idle pre-match jitter -> in-match rose to 3.8ms) -> 2f (not 1f)
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 47.0f, 0.8f, 1) == 2);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 47.0f, 0.0f, 1) == 2);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 47.0f, 3.8f, 1) == 2);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 44.0f, 0.8f, 1) == 2);
+
+		// 620225526:g1/g2 (91ms RTT -> 2f caused 45-48% rollbacks) -> 3f (not 2f)
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 91.0f, 0.0f, 1) == 3);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 91.0f, 0.8f, 1) == 3);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 91.0f, 3.5f, 1) == 3);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 85.0f, 1.0f, 1) == 3);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 79.0f, 0.8f, 1) == 3);
+
+		// Crisp LAN / low-ping 15-30ms + low jitter MUST remain 1f (never sluggish at 2f).
+		for (float rtt : { 5.0f, 10.0f, 15.0f, 20.0f, 25.0f, 30.0f, 35.0f, 40.0f })
+		{
+			HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, rtt, 0.5f, 1) == 1);
+			HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, rtt, 2.0f, 1) == 1);
+		}
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 30.0f, 3.0f, 1) == 1);
+
+		// High-jitter promotion across tiers.
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 25.0f, 13.0f, 1) == 2);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 30.0f, 10.0f, 1) == 2);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 60.0f, 15.0f, 1) == 3);
+		HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 95.0f, 15.0f, 1) == 4);
+
+		// Manual / Fixed override (0..6f) completely untouched across all RTTs & jitter.
+		for (int fixed = 0; fixed <= 6; ++fixed)
+		{
+			for (float rtt : { 10.0f, 47.0f, 91.0f, 180.0f, 350.0f })
+			{
+				HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Fixed, AutoDelayProfile::Normal, fixed, rtt, 0.8f, 2) == fixed);
+				HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Fixed, AutoDelayProfile::Aggressive, fixed, rtt, 25.0f, 2) == fixed);
+				HRTT_CHECK(ComputeEffectiveLocalDelay(DelayMode::Fixed, AutoDelayProfile::Smooth, fixed, rtt, 25.0f, 2) == fixed);
+			}
+		}
+
+		// Property invariants over dense (rtt, jitter, numPlayers) grid:
+		// 1) Bounds: 1 <= delay <= 6 for all Auto profiles with valid RTT.
+		// 2) Ordering: Aggressive <= Normal <= Smooth, with adjacent spread <= 1f.
+		// 3) Monotonicity: non-decreasing in RTT and non-decreasing in jitter.
+		int reached[7] = {};
+		for (int np : { 2, 3, 4 })
+		{
+			for (int j = 0; j <= 40; j += 2)
+			{
+				int prevAgg = 1, prevNorm = 1, prevSmooth = 1;
+				for (int r = 1; r <= 260; r += 2)
+				{
+					const float rtt = static_cast<float>(r);
+					const float jit = static_cast<float>(j);
+					const int dAgg = ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, rtt, jit, 1, np);
+					const int dNorm = ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, rtt, jit, 1, np);
+					const int dSmooth = ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, rtt, jit, 1, np);
+					HRTT_CHECK(dAgg >= 1 && dAgg <= 6);
+					HRTT_CHECK(dNorm >= 1 && dNorm <= 6);
+					HRTT_CHECK(dSmooth >= 1 && dSmooth <= 6);
+					HRTT_CHECK(dAgg <= dNorm && dNorm <= dSmooth);
+					HRTT_CHECK((dNorm - dAgg) <= 1 && (dSmooth - dNorm) <= 1);
+					HRTT_CHECK(dAgg >= prevAgg && dNorm >= prevNorm && dSmooth >= prevSmooth);
+					prevAgg = dAgg;
+					prevNorm = dNorm;
+					prevSmooth = dSmooth;
+					if (np == 2)
+						++reached[dNorm];
+				}
+			}
+			for (int r = 5; r <= 220; r += 5)
+			{
+				int prevNorm = 1;
+				for (int j = 0; j <= 40; j += 1)
+				{
+					const int dNorm = ComputeEffectiveLocalDelay(
+						DelayMode::Auto, AutoDelayProfile::Normal, 2,
+						static_cast<float>(r), static_cast<float>(j), 1, np);
+					HRTT_CHECK(dNorm >= prevNorm);
+					prevNorm = dNorm;
+				}
+			}
+		}
+		// Reachability counter: Normal must exercise every delay tier 1..6 across the sweep.
+		for (int tier = 1; tier <= 6; ++tier)
+			HRTT_CHECK(reached[tier] > 0);
+
+		// ComputeEffectiveRttMs headroom floor verification (quiet idle probe vs live jitter).
+		HRTT_CHECK(ForGloryOnline::ComputeEffectiveRttMs(47.0f, 0.8f) == 53.0f);
+		HRTT_CHECK(ForGloryOnline::ComputeEffectiveRttMs(47.0f, 3.0f) == 53.0f);
+		HRTT_CHECK(ForGloryOnline::ComputeEffectiveRttMs(47.0f, 3.8f) > 54.5f &&
+		           ForGloryOnline::ComputeEffectiveRttMs(47.0f, 3.8f) < 54.7f);
+		HRTT_CHECK(ForGloryOnline::ComputeEffectiveRttMs(91.0f, 0.0f) == 97.0f);
+
+		std::printf("[OK] TestBug616AutoDelayBorderlineAndJitterHeadroom\n");
+	}
 }
 
 int main()
@@ -1270,6 +1380,7 @@ int main()
 	TestStallFramesVsStallPollsSplit();
 	TestAutoDelayHighPingCurve();
 	TestDelayedLocalMappedLrasAlignmentAcrossDelays();
+	TestBug616AutoDelayBorderlineAndJitterHeadroom();
 	if (g_failures > 0)
 	{
 		std::fprintf(stderr, "FAILED (%d assertion failures)\n", g_failures);
