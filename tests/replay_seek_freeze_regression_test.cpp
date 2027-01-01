@@ -153,8 +153,10 @@ namespace
 			std::atomic<uint32_t> fsaRepliesDelivered{ 0u };
 			std::atomic<uint32_t> capturesCompleted{ 0u };
 			std::atomic<uint64_t> fsaMutationGen{ 1u };
+			std::atomic<bool> workerStarted{ false };
 
 			std::thread fsaThread([&]() {
+				workerStarted.store(true, std::memory_order_release);
 				size_t slot = 0u;
 				while (!stopWorker.load(std::memory_order_acquire))
 				{
@@ -175,10 +177,20 @@ namespace
 					if (numLive > 0u)
 					{
 						tracker.FinishReplyDelivery();
-						fsaRepliesDelivered.fetch_add(1u, std::memory_order_relaxed);
+						fsaRepliesDelivered.fetch_add(1u, std::memory_order_release);
 					}
 				}
 			});
+
+			// Synchronize thread startup so fsaThread actively overlaps with the 500 capture iterations
+			// even under heavy parallel CTest scheduling load.
+			const auto startWaitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+			while ((!workerStarted.load(std::memory_order_acquire) ||
+			        fsaRepliesDelivered.load(std::memory_order_acquire) == 0u) &&
+			       std::chrono::steady_clock::now() < startWaitDeadline)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
 
 			const auto t0 = std::chrono::steady_clock::now();
 			constexpr uint32_t kIterations = 500u;
