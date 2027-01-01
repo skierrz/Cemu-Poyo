@@ -80,8 +80,8 @@ namespace Rollback
 			if (elapsedMsOut) *elapsedMsOut = 0u;
 			return IsConnected() ? PreMatchConnectState::Succeeded : PreMatchConnectState::Idle;
 		}
-		virtual void CancelPreMatchAsync() noexcept {}
-		virtual void StopSession(bool preserveTransport) = 0;
+		virtual void CancelPreMatchAsync(bool /*sendDisconnectBurst*/ = true) noexcept {}
+		virtual void StopSession(bool preserveTransport, bool sendDisconnectBurst = true) = 0;
 		virtual void PollNetwork() = 0;
 		virtual bool StepSession(
 			const PadInput& localInput,
@@ -303,7 +303,7 @@ namespace Rollback
 		                                                  int delay, bool gcMode, uint8_t gcSlotMask = 0);
 		std::optional<std::string> RequestDirectStart();
 		bool ShouldAutoStartAtBoundary(uint64_t bootSwapCount) const;
-		void StopSession(bool preserveTransport = false);
+		void StopSession(bool preserveTransport = false, bool sendDisconnectBurst = true);
 
 		// Starts the GekkoNet session and runs S0 + content-hash handshake across all peers.
 		bool StartSession(uint64_t localRamHash, uint64_t localThrHash, uint64_t timeoutMs = 30000);
@@ -319,10 +319,10 @@ namespace Rollback
 			if (elapsedMsOut) *elapsedMsOut = 0u;
 			return IsConnected() ? PreMatchConnectState::Succeeded : PreMatchConnectState::Idle;
 		}
-		void CancelPreMatchAsync() noexcept
+		void CancelPreMatchAsync(bool sendDisconnectBurst = true) noexcept
 		{
 			if (ITransportAdapter* tr = m_transport.load(std::memory_order_acquire))
-				tr->CancelPreMatchAsync();
+				tr->CancelPreMatchAsync(sendDisconnectBurst);
 		}
 
 		// Pump UDP socket (including optional simulated latency queue) and demux BrawlOnline 'S' subframe suggestions.

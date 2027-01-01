@@ -1448,7 +1448,7 @@ namespace Rollback
 		return true;
 	}
 
-	void RollbackNet::StopSession(bool preserveTransport)
+	void RollbackNet::StopSession(bool preserveTransport, bool sendDisconnectBurst)
 	{
 		StopSubframeSelfTestFeeder();
 		m_mappedSampler.Stop();
@@ -1460,7 +1460,7 @@ namespace Rollback
 			Rollback::SetCurrentFrameDueNs(0LL);
 			RollbackNet* expected = this;
 			(void)g_activeNet.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
-			tr->StopSession(preserveTransport);
+			tr->StopSession(preserveTransport, sendDisconnectBurst);
 			return;
 		}
 		m_stopRequested.store(true, std::memory_order_release);

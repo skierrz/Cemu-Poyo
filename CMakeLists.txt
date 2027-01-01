@@ -484,7 +484,10 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		src/Cafe/Online/Smash4/Smash4Persistence.cpp
 		$<TARGET_OBJECTS:CemuTestCoreBackendObj>
 	)
-	target_compile_definitions(CemuBellaForGloryIntegrationTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_compile_definitions(CemuBellaForGloryIntegrationTest PRIVATE
+		ENABLE_4GLORY_PLUGIN=1
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
 	target_include_directories(CemuBellaForGloryIntegrationTest PRIVATE
 		${CMAKE_CURRENT_SOURCE_DIR}/src
 	)
@@ -686,6 +689,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 	)
 	target_compile_definitions(CemuWaitingRoomRestoreRegressionTest PRIVATE
 		ENABLE_4GLORY_PLUGIN=1
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
 	)
 	target_include_directories(CemuWaitingRoomRestoreRegressionTest PRIVATE
 		${CMAKE_CURRENT_SOURCE_DIR}/src

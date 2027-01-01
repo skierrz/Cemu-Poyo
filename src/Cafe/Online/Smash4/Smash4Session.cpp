@@ -1668,7 +1668,7 @@ namespace Smash4Online
 			if (IsForGloryMode())
 				ForGloryOnline::CoreBackend::ShutdownPreservedTransportSilently();
 #endif
-			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
+			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false, /*sendDisconnectBurst=*/false);
 			if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 				BrawlOnlineCore::NotifyMatchSessionEnded();
 			BumpFilterSnapEpoch();
@@ -1912,7 +1912,7 @@ namespace Smash4Online
 			if (IsForGloryMode())
 				ForGloryOnline::CoreBackend::ShutdownPreservedTransportSilently();
 #endif
-			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
+			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false, /*sendDisconnectBurst=*/false);
 			if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 			{
 				if (wasSearching)
@@ -6903,8 +6903,11 @@ namespace Smash4Online
 				const bool matchResultLatched =
 					(curPhase == MatchLifecyclePhase::MatchEndedPendingExit) ||
 					IsCurrentGameResultDecided(g_activeGameNumber, g_recordedResultForGame);
-				hostPeerDisc = g_peerDisconnectedLatched || netHudPost.peerDisconnected;
-				hostStallMs = netHudPost.stallMs;
+				hostPeerDisc = ResolveResultsDetachPeerDisconnect(
+					g_peerDisconnectedLatched, netHudPost.peerDisconnected, netHudPost.postMatchFastDetach);
+				hostStallMs = netHudPost.postMatchFastDetach
+					? std::max(netHudPost.stallMs, kMatchEndHostStallDetachMs)
+					: netHudPost.stallMs;
 				hostElapsedMs = (g_matchResultWallMs != 0u && nowMsPost >= g_matchResultWallMs)
 					? (nowMsPost - g_matchResultWallMs)
 					: 0u;
@@ -6947,11 +6950,15 @@ namespace Smash4Online
 				std::lock_guard lk(g_mtx);
 				CommitConfirmedMatchResultIfReadyLocked(/*forceOnExit=*/true);
 				bo3Next = g_pendingBo3NextGame;
-				detachedOnPeerDisc = g_peerDisconnectedLatched || netHudDetach.peerDisconnected;
+				const bool postMatchFastDetachOnly =
+					!g_peerDisconnectedLatched && netHudDetach.postMatchFastDetach;
+				detachedOnPeerDisc = ResolveResultsDetachPeerDisconnect(
+					g_peerDisconnectedLatched, netHudDetach.peerDisconnected, netHudDetach.postMatchFastDetach);
 				stayPaired = ShouldStayPairedAfterResultsDetach(
 					bo3Next,
 					g_pairedRematchState == PairedRematchState::StayAfterGameEnd,
-					detachedOnPeerDisc);
+					g_peerDisconnectedLatched || netHudDetach.peerDisconnected,
+					postMatchFastDetachOnly);
 				g_pendingBo3NextGame = false;
 				g_pendingClearHandoverOnReturn = false;
 				g_roomLocalReady = false;
@@ -6999,10 +7006,16 @@ namespace Smash4Online
 				BrawlOnlineCore::SpectateEndGame();
 			}
 			// Flush a symmetric match-end input tail to all 2P/3P/4P remote peers BEFORE
-			// sending kDisconnect and closing the socket so peers 1-6 frames behind still
-			// confirm anchor + buffer cleanly without stalling (#173).
+			// closing the socket so peers 1-15 frames behind still confirm anchor + buffer
+			// cleanly without stalling (#173). Suppress kDisconnect burst when staying paired
+			// or advancing Bo3/Bo5/Bo7 so a peer still finishing Slot 0x71 never drops pairing (#495).
 			(void)Rollback::FlushMatchEndInputTail(kMatchEndTailFlushFrames);
-			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
+			const bool sendDisconnectBurst = ShouldSendDisconnectBurstOnRollbackDisengage(
+				/*preserveTransport=*/false,
+				/*cleanMatchResultDetach=*/true,
+				bo3Next,
+				stayPaired);
+			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false, sendDisconnectBurst);
 			Rollback::SetPreFrameZeroRollbackIsolationActive(false);
 			StopMatchDriveKeepAwake();
 			bool armPostSetRankedChat = false;
@@ -7912,11 +7925,6 @@ namespace Smash4Online
 				(void)RoomSetWatching(false);
 				Rollback::SetSpectatePlayback(false, 0u, 0u, {});
 				Rollback::SetPreFrameZeroRollbackIsolationActive(false);
-				if (hadLeftCss)
-				{
-					Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
-					StopMatchDriveKeepAwake();
-				}
 				g_pendingForceLaunchGuest.store(false, std::memory_order_release);
 				g_abortingToCss.store(false, std::memory_order_release);
 				g_pendingMeleeAbortFlags.store(false, std::memory_order_release);
@@ -7934,50 +7942,104 @@ namespace Smash4Online
 					g_onlineCssLock = false;
 					g_roomBarFocused = false;
 				}
-				if (hadLeftCss && Rollback::HasBaseSnapshot())
+				const bool restoreAttempted = hadLeftCss && Rollback::HasBaseSnapshot();
+				const bool restoredBase = restoreAttempted && RestoreBaseSnapshotPreservingSaveData(coreIndex);
+				bool inRoomSessionSnap = false;
+				bool baseCssBuiltForRoomSnap = false;
 				{
-					if (RestoreBaseSnapshotPreservingSaveData(coreIndex))
+					std::lock_guard lk(g_mtx);
+					inRoomSessionSnap = g_inRoomSessionMode;
+					baseCssBuiltForRoomSnap = g_baseSnapshotCssBuiltForRoom;
+				}
+				const RoomWatchExitPostRestorePlan rwPlan = ResolveRoomWatchExitPostRestorePlan(
+					hadLeftCss,
+					restoreAttempted,
+					restoredBase,
+					Rollback::IsActive(),
+					inRoomSessionSnap,
+					baseCssBuiltForRoomSnap);
+				// Disengage gameplay rollback AFTER RestoreBaseSnapshotPreservingSaveData (and on
+				// any failed/skipped restore path) because Rollback::RestoreBaseSnapshot()
+				// unconditionally sets g_active = true + SetSingleThreadSchedulerBypass.
+				if (rwPlan.disengageRollbackAfterRestore)
+					Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
+				if (rwPlan.stopMatchDriveKeepAwake)
+					StopMatchDriveKeepAwake();
+				if (restoredBase)
+				{
+					WriteBE32(kVaGlobalModeId, 0x01u);
+					RestoreMeleeBattleModeInGuest(/*onlyIfWaitingRoomMode=*/false);
+					const bool slot0Human =
+						memory_isAddressRangeAccessible(kVaCssSelectionBlock + 0x18u + 0x06u, 1u) &&
+						(ReadU8(kVaCssSelectionBlock + 0x18u + 0x06u) == 2u);
+					WriteCssPadSlotsToGuest(0, slot0Human);
+					const PracticeExitCssState exitCss = ResolvePracticeExitCssState();
+					int restoreTagSlot = 0;
 					{
-						WriteBE32(kVaGlobalModeId, 0x01u);
-						RestoreMeleeBattleModeInGuest(/*onlyIfWaitingRoomMode=*/false);
-						const bool slot0Human =
-							memory_isAddressRangeAccessible(kVaCssSelectionBlock + 0x18u + 0x06u, 1u) &&
-							(ReadU8(kVaCssSelectionBlock + 0x18u + 0x06u) == 2u);
-						WriteCssPadSlotsToGuest(0, slot0Human);
-						{
-							std::lock_guard lk(g_mtx);
-							if (g_baseSnapshotSeqSceneThis >= 0x10000000u)
-								g_seqSceneThis = g_baseSnapshotSeqSceneThis;
-							if (g_baseSnapshotSceneMgrThis >= 0x01000000u)
-								g_sceneMgrThis = g_baseSnapshotSceneMgrThis;
-							g_cssSceneThis = g_baseSnapshotCssSceneThis;
-							g_cssBuiltForRoom = g_baseSnapshotCssBuiltForRoom;
-							g_onlineCssSession = true;
-							g_onCssLive = true;
-							g_cssExitingToMenu = false;
-							g_cssEntryLifecycle.OnCssPush(Rollback::GetBootSwapCount());
+						std::lock_guard lk(g_mtx);
+						if (g_baseSnapshotSeqSceneThis >= 0x10000000u)
+							g_seqSceneThis = g_baseSnapshotSeqSceneThis;
+						if (g_baseSnapshotSceneMgrThis >= 0x01000000u)
+							g_sceneMgrThis = g_baseSnapshotSceneMgrThis;
+						g_cssSceneThis = g_baseSnapshotCssSceneThis;
+						g_cssBuiltForRoom = g_baseSnapshotCssBuiltForRoom;
+						if (g_inRoomSessionMode && g_lastRoomLocalSlot >= 0 && g_lastRoomLocalSlot < 4)
+							restoreTagSlot = g_lastRoomLocalSlot;
+						g_onlineCssSession = true;
+						g_onCssLive = rwPlan.onCssLiveAfterRestore;
+						g_cssExitingToMenu = false;
+						g_cssEntryLifecycle.OnCssPush(Rollback::GetBootSwapCount());
+						if (rwPlan.markCssEntryLive)
 							g_cssEntryLifecycle.OnCssUpdateLive(1u);
-							g_onlineCssLock = false;
-							g_roomLocalReady = false;
-							g_localCoinPlaced = false;
-							g_cssUpdateFrame = 0u;
-							g_cssMsbtRefreshPending = true;
-							g_currentScene = "CharacterSelectNormalScene";
-							ClearCssLumenWidgetCachesAndPickerLocked();
-							g_cssLastPanelClosedMask = 0xFFu;
-							g_lastCommittedPanel.fill({});
-							g_lastPanelNameText.fill({});
-							g_lastPanelStatusText.fill({});
+						g_onlineCssLock = false;
+						g_roomLocalReady = false;
+						g_localCoinPlaced = exitCss.localCoinPlaced;
+						g_localLiveFighterId = exitCss.localLiveFighterId;
+						g_localLiveCostumeId = exitCss.localLiveCostumeId;
+						g_pendingLocalCommit = exitCss.pendingLocalCommit;
+						g_cssUpdateFrame = 0u;
+						g_cssMsbtRefreshPending = true;
+						g_currentScene = "CharacterSelectNormalScene";
+						ClearCssLumenWidgetCachesAndPickerLocked();
+						g_cssLastPanelClosedMask = 0xFFu;
+						g_cssLastPanelOccMask = 0xFFu;
+						g_cssLastPanelHidePromptMask = 0xFFu;
+						g_cssLastPanelWinVisMask = 0xFFu;
+						g_cssLast1v1HideP2 = -1;
+						g_cssLastRoomLockSig = 0u;
+						g_lastCommittedPanel.fill({});
+						g_lastPanelNameText.fill({});
+						g_lastPanelStatusText.fill({});
+						g_cssCoinPosSync.ResetAll();
+						if (rwPlan.needCssModeRebuild)
+						{
+							g_cssAutoJoinedThisEntry = false;
+							g_lastRoomLocalSlot = -1;
+							g_roomSlotTransitionFrame = 0;
+							g_panelP1McForced = false;
+							g_cssBoundLumenTexts.clear();
+							g_cssReadyBannerShown = false;
 						}
-						g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
-						g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
-						g_cssVisitMiiRestore.Reset();
-						(void)RestoreRememberedNameTagToCssSlot(0);
 					}
+					g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
+					g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
+					g_cssVisitMiiRestore.Reset();
+					if (rwPlan.restoreNameTagNow)
+						(void)RestoreRememberedNameTagToCssSlot(restoreTagSlot);
 				}
 				else
 				{
 					std::lock_guard lk(g_mtx);
+					if (rwPlan.armCssSceneReplace)
+					{
+						g_onCssLive = false;
+						g_cssAutoJoinedThisEntry = false;
+						g_lastRoomLocalSlot = -1;
+						g_roomSlotTransitionFrame = 0;
+						g_panelP1McForced = false;
+						g_cssBoundLumenTexts.clear();
+						g_cssReadyBannerShown = false;
+					}
 					g_onlineCssLock = false;
 					g_roomLocalReady = false;
 					g_cssMsbtRefreshPending = true;
@@ -7990,10 +8052,12 @@ namespace Smash4Online
 				TransitionPhase(MatchLifecyclePhase::CssInteractive, ExitDisposition::None);
 				BumpFilterSnapEpoch();
 				UpdateOnlineCssMsbtOverrides();
+				if (rwPlan.armCssSceneReplace)
+					ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
 				if (!rwExitNotice.empty())
 					SetRoomRulesToast(rwExitNotice, 4);
-				cemuLog_log(LogType::Force, "[Smash4Online] Exited in-process RoomWatch -> seamlessly re-synced to Room CSS (restoredBase={})",
-					hadLeftCss ? 1 : 0);
+				cemuLog_log(LogType::Force, "[Smash4Online] Exited in-process RoomWatch -> seamlessly re-synced to Room CSS (restoredBase={}, rebuildCss={}, rollbackActive={})",
+					restoredBase ? 1 : 0, rwPlan.needCssModeRebuild ? 1 : 0, Rollback::IsActive() ? 1 : 0);
 				return;
 			}
 		}
@@ -8642,7 +8706,12 @@ namespace Smash4Online
 			// live RTT & route cleanly before transport shutdown.
 			if (!g_abortingToCss.load(std::memory_order_relaxed))
 				(void)Rollback::FlushMatchEndInputTail(kMatchEndTailFlushFrames);
-			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
+			const bool sendDisconnectBurstRet = ShouldSendDisconnectBurstOnRollbackDisengage(
+				/*preserveTransport=*/false,
+				/*cleanMatchResultDetach=*/!wasAbortedRet,
+				bo3NextGame,
+				stayPairedNext);
+			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false, sendDisconnectBurstRet);
 			Rollback::SetPreFrameZeroRollbackIsolationActive(false);
 			StopMatchDriveKeepAwake();
 			bool keepPostSetRankedChat = false;

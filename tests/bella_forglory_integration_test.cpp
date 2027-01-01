@@ -25849,7 +25849,7 @@ int main()
 			}
 			std::printf("  [PASS] Suite 110: #449/#450 300%% Sudden Death 0-Stock Post-Match Transition Desync Fence\n");
 		}
-		std::printf("[111/113] TestMultiModQueuePlayInAndPairedSuppression...\n");
+		std::printf("[111/114] TestMultiModQueuePlayInAndPairedSuppression...\n");
 		std::fflush(stdout);
 		{
 			const fs::path tmpDir = fs::temp_directory_path() / "cemu_bella_forglory_mmq_111";
@@ -26094,7 +26094,7 @@ int main()
 		//    FORGLORY_ACCOUNT_TOKEN, FORGLORY_MODE, FORGLORY_ENABLE_REPLAYS=1, FORGLORY_STREAM_GAMES=1)
 		//    opens zero MM sockets, blocks StartSearch/RoomCreate/RoomJoin, skips async HTTP fetches,
 		//    disables replay recording, and forces rectangle taunt-shield & wiiunet backend OFF.
-		std::printf("[112/113] TestTrainingModpackFailClosedIsolation...\n");
+		std::printf("[112/114] TestTrainingModpackFailClosedIsolation...\n");
 		std::fflush(stdout);
 		{
 			using namespace ForGloryOnline::Hygiene;
@@ -26286,7 +26286,7 @@ int main()
 			std::filesystem::remove_all(tmDir, tmEc);
 			std::printf("  [PASS] Suite 112: Sm4sh Training Modpack Track A Fail-Closed Isolation\n");
 		}
-		std::printf("[113/113] TestCharaMakeMiiEditorSyncCompileScenePolicy...\n");
+		std::printf("[113/114] TestCharaMakeMiiEditorSyncCompileScenePolicy...\n");
 		std::fflush(stdout);
 		{
 			using Smash4Online::IsCharaMakeEditorSyncCompileScene;
@@ -26321,7 +26321,241 @@ int main()
 			BFG_CHECK(!ResolveInCharaMakeEditorSceneOnSceneChange("MeleeScene", true));
 			std::printf("  [PASS] Suite 113: #454 CharaMake Mii Editor Sync-Compile Scene Policy\n");
 		}
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 113 SUITES PASSED\n");
+		std::printf("[114/114] TestBug495UnrankedRematchCleanDetachAndStayPaired...\n");
+		std::fflush(stdout);
+		{
+			using Smash4Online::ResolveResultsDetachPeerDisconnect;
+			using Smash4Online::ShouldSendDisconnectBurstOnRollbackDisengage;
+			using Smash4Online::ShouldStayPairedAfterResultsDetach;
+
+			// 1) Pure policy invariants:
+			// Clean MatchResult detach for stayPaired (Unranked/Direct) or bo3Next (Ranked/Room Bo3+)
+			// MUST NOT emit a kDisconnect burst, while non-paired endings and all aborts MUST.
+			BFG_CHECK(!ShouldSendDisconnectBurstOnRollbackDisengage(
+				/*preserveTransport=*/false, /*cleanMatchResultDetach=*/true, /*bo3Next=*/false, /*stayPaired=*/true));
+			BFG_CHECK(!ShouldSendDisconnectBurstOnRollbackDisengage(
+				/*preserveTransport=*/false, /*cleanMatchResultDetach=*/true, /*bo3Next=*/true, /*stayPaired=*/false));
+			BFG_CHECK(ShouldSendDisconnectBurstOnRollbackDisengage(
+				/*preserveTransport=*/false, /*cleanMatchResultDetach=*/true, /*bo3Next=*/false, /*stayPaired=*/false));
+			BFG_CHECK(ShouldSendDisconnectBurstOnRollbackDisengage(
+				/*preserveTransport=*/false, /*cleanMatchResultDetach=*/false, /*bo3Next=*/false, /*stayPaired=*/true));
+			BFG_CHECK(ShouldSendDisconnectBurstOnRollbackDisengage(
+				/*preserveTransport=*/false, /*cleanMatchResultDetach=*/false, /*bo3Next=*/true, /*stayPaired=*/false));
+			BFG_CHECK(!ShouldSendDisconnectBurstOnRollbackDisengage(
+				/*preserveTransport=*/true, /*cleanMatchResultDetach=*/false, /*bo3Next=*/false, /*stayPaired=*/false));
+
+			// Distinguish genuine mid-match latch or explicit peer kDisconnect from clean post-MatchResult
+			// rollback fast-detach timeout (no kDisconnect received).
+			BFG_CHECK(!ResolveResultsDetachPeerDisconnect(false, false, false));
+			BFG_CHECK(!ResolveResultsDetachPeerDisconnect(false, true, true));
+			BFG_CHECK(ResolveResultsDetachPeerDisconnect(false, true, false));
+			BFG_CHECK(ResolveResultsDetachPeerDisconnect(true, false, false));
+			BFG_CHECK(ResolveResultsDetachPeerDisconnect(true, true, true));
+
+			BFG_CHECK(ShouldStayPairedAfterResultsDetach(false, true, false, false));
+			BFG_CHECK(ShouldStayPairedAfterResultsDetach(false, true, true, true));
+			BFG_CHECK(!ShouldStayPairedAfterResultsDetach(false, true, true, false));
+			BFG_CHECK(!ShouldStayPairedAfterResultsDetach(true, true, false, false));
+			BFG_CHECK(!ShouldStayPairedAfterResultsDetach(true, false, false, false));
+			BFG_CHECK(!ShouldStayPairedAfterResultsDetach(false, false, false, false));
+
+			auto openLoopbackPair = [](uint32_t sessionId,
+			                           Rollback::WiiuNetAdapter& peerA,
+			                           Rollback::WiiuNetAdapter& peerB) -> bool {
+				Rollback::WiiuNetConfig cfgA{};
+				cfgA.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+				cfgA.sessionId = sessionId;
+				cfgA.localSlot = 0;
+				cfgA.numPlayers = 2;
+				cfgA.localDelay = 1;
+				cfgA.maxRollback = 8;
+				cfgA.gcMode = true;
+				cfgA.enableEarlyInputs = false;
+				cfgA.bindHost = "127.0.0.1";
+				cfgA.disconnectTimeoutUs = 4'000'000ull;
+
+				Rollback::WiiuNetConfig cfgB = cfgA;
+				cfgB.localSlot = 1;
+
+				std::string errA, errB;
+				if (!peerA.OpenSocket(cfgA, errA) || !peerB.OpenSocket(cfgB, errB))
+					return false;
+				const uint16_t portA = peerA.BoundPort();
+				const uint16_t portB = peerB.BoundPort();
+				if (portA == 0u || portB == 0u)
+					return false;
+				if (!peerA.SetPeer(wiiunet::PeerEndpoint{ 1, "127.0.0.1", portB }, errA) ||
+				    !peerB.SetPeer(wiiunet::PeerEndpoint{ 0, "127.0.0.1", portA }, errB))
+					return false;
+				bool okA = false, okB = false;
+				std::thread tA([&] { okA = peerA.CompleteHandshake(errA, true); });
+				std::thread tB([&] { okB = peerB.CompleteHandshake(errB, true); });
+				tA.join();
+				tB.join();
+				return okA && okB;
+			};
+
+			Rollback::PadInput neutral{};
+			neutral.hasRawGC = true;
+			neutral.rawGC = GameCube::PadStatus::Neutral();
+
+			// 2) Live 2-peer loopback: Unranked 1v1 clean MatchResult + stayPaired=1 where Peer A
+			//    finishes Slot 0x71 10 frames before Peer B. Peer A flushes input tail and shuts
+			//    down WITHOUT kDisconnect burst; Peer B finishes remaining frames cleanly and
+			//    keeps stayPaired=1 with zero false peerDisconnected!
+			{
+				Rollback::WiiuNetAdapter peerA;
+				Rollback::WiiuNetAdapter peerB;
+				BFG_CHECK(openLoopbackPair(0x34393501u, peerA, peerB));
+				std::vector<Rollback::WiiuNetAdvanceOp> opsA, opsB;
+				for (int f = 0; f < 20; ++f)
+				{
+					const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+					BFG_CHECK(peerA.StepSession(neutral, nowUs, [](int32_t) { return true; }, opsA, /*blockingWait=*/true));
+					BFG_CHECK(peerB.StepSession(neutral, nowUs, [](int32_t) { return true; }, opsB, /*blockingWait=*/true));
+				}
+				// Advance Peer A ahead of Peer B (Peer A reaches end of Slot 0x71 earlier).
+				for (int f = 0; f < 6; ++f)
+				{
+					const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+					BFG_CHECK(peerA.StepSession(neutral, nowUs, [](int32_t) { return true; }, opsA, /*blockingWait=*/false));
+				}
+				const size_t flushed = peerA.FlushMatchEndInputTail(Smash4Online::kMatchEndTailFlushFrames);
+				BFG_CHECK(flushed == Smash4Online::kMatchEndTailFlushFrames);
+				const bool sendBurst = ShouldSendDisconnectBurstOnRollbackDisengage(
+					/*preserveTransport=*/false, /*cleanMatchResultDetach=*/true, /*bo3Next=*/false, /*stayPaired=*/true);
+				BFG_CHECK(!sendBurst);
+				peerA.Shutdown(sendBurst);
+
+				// Peer B polls and finishes the remaining 10 frames cleanly with zero kDisconnect.
+				for (int f = 0; f < 10; ++f)
+				{
+					const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+					peerB.PollNetwork(nowUs);
+					BFG_CHECK(!peerB.IsDisconnected());
+					BFG_CHECK(peerB.StepSession(neutral, nowUs, [](int32_t) { return true; }, opsB, /*blockingWait=*/false));
+				}
+				peerB.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+				BFG_CHECK(!peerB.IsDisconnected());
+				BFG_CHECK(!peerB.IsPostMatchFastDetachTimedOut());
+				const bool peerBDetachedOnDisc = ResolveResultsDetachPeerDisconnect(
+					false, peerB.IsDisconnected(), peerB.IsPostMatchFastDetachTimedOut());
+				BFG_CHECK(!peerBDetachedOnDisc);
+				BFG_CHECK(ShouldStayPairedAfterResultsDetach(
+					false, true, peerB.IsDisconnected(), peerB.IsPostMatchFastDetachTimedOut()));
+				peerB.Shutdown(/*sendDisconnectBurst=*/false);
+			}
+
+			// 3) Live 2-peer loopback: Post-MatchResult fast-detach timeout when Peer A detached
+			//    silently and Peer B advances past the flushed tail (e.g. packet loss / >8f lag).
+			//    Peer B MUST detach promptly (zero hang) AND preserve stayPaired=1 via
+			//    IsPostMatchFastDetachTimedOut()==true!
+			{
+				Rollback::WiiuNetAdapter peerA;
+				Rollback::WiiuNetAdapter peerB;
+				BFG_CHECK(openLoopbackPair(0x34393502u, peerA, peerB));
+				std::vector<Rollback::WiiuNetAdvanceOp> opsA, opsB;
+				for (int f = 0; f < 12; ++f)
+				{
+					const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+					BFG_CHECK(peerA.StepSession(neutral, nowUs, [](int32_t) { return true; }, opsA, /*blockingWait=*/true));
+					BFG_CHECK(peerB.StepSession(neutral, nowUs, [](int32_t) { return true; }, opsB, /*blockingWait=*/true));
+				}
+				peerA.Shutdown(/*sendDisconnectBurst=*/false);
+				peerB.SetPostMatchStallTimeoutUs(50'000ull);
+				const auto t0 = std::chrono::steady_clock::now();
+				bool timedOut = false;
+				for (int f = 0; f < 24; ++f)
+				{
+					if (!peerB.StepSession(neutral, Rollback::WiiuNetAdapter::NowUs(),
+					                       [](int32_t) { return true; }, opsB, /*blockingWait=*/true))
+					{
+						timedOut = true;
+						break;
+					}
+				}
+				const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+					std::chrono::steady_clock::now() - t0).count();
+				BFG_CHECK(timedOut);
+				BFG_CHECK(elapsedMs < 1000);
+				BFG_CHECK(peerB.IsDisconnected());
+				BFG_CHECK(peerB.IsPostMatchFastDetachTimedOut());
+				BFG_CHECK(!ResolveResultsDetachPeerDisconnect(
+					false, peerB.IsDisconnected(), peerB.IsPostMatchFastDetachTimedOut()));
+				BFG_CHECK(ShouldStayPairedAfterResultsDetach(
+					false, true, peerB.IsDisconnected(), peerB.IsPostMatchFastDetachTimedOut()));
+				peerB.Shutdown(/*sendDisconnectBurst=*/false);
+			}
+
+			// 4) Live 2-peer loopback: Genuine opponent quit / Alt+F4 / abort emits kDisconnect
+			//    burst. Peer B observes IsDisconnected()==true with IsPostMatchFastDetachTimedOut()==false
+			//    and drops stayPaired=0 immediately without hanging!
+			{
+				Rollback::WiiuNetAdapter peerA;
+				Rollback::WiiuNetAdapter peerB;
+				BFG_CHECK(openLoopbackPair(0x34393503u, peerA, peerB));
+				std::vector<Rollback::WiiuNetAdvanceOp> opsA, opsB;
+				for (int f = 0; f < 12; ++f)
+				{
+					const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+					BFG_CHECK(peerA.StepSession(neutral, nowUs, [](int32_t) { return true; }, opsA, /*blockingWait=*/true));
+					BFG_CHECK(peerB.StepSession(neutral, nowUs, [](int32_t) { return true; }, opsB, /*blockingWait=*/true));
+				}
+				peerB.SetPostMatchStallTimeoutUs(2'000'000ull);
+				const bool sendBurstAbort = ShouldSendDisconnectBurstOnRollbackDisengage(
+					/*preserveTransport=*/false, /*cleanMatchResultDetach=*/false, /*bo3Next=*/false, /*stayPaired=*/true);
+				BFG_CHECK(sendBurstAbort);
+				peerA.Shutdown(sendBurstAbort);
+
+				bool sawDisc = false;
+				const auto t0 = std::chrono::steady_clock::now();
+				while (std::chrono::duration_cast<std::chrono::milliseconds>(
+				           std::chrono::steady_clock::now() - t0).count() < 500)
+				{
+					peerB.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+					if (peerB.IsDisconnected())
+					{
+						sawDisc = true;
+						break;
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				BFG_CHECK(sawDisc);
+				BFG_CHECK(!peerB.IsPostMatchFastDetachTimedOut());
+				BFG_CHECK(ResolveResultsDetachPeerDisconnect(
+					false, peerB.IsDisconnected(), peerB.IsPostMatchFastDetachTimedOut()));
+				BFG_CHECK(!ShouldStayPairedAfterResultsDetach(
+					false, true, peerB.IsDisconnected(), peerB.IsPostMatchFastDetachTimedOut()));
+				peerB.Shutdown(/*sendDisconnectBurst=*/false);
+			}
+
+			// 5) Transport StopSession(false, false) cancels cleanly without sending kDisconnect,
+			//    and Smash4Session.cpp routes BOTH 1c-bis and Step 5 through the pure policy helpers.
+			{
+				using St = Rollback::PreMatchConnectState;
+				ForGloryOnline::CoreBackend::Detail::WiiuNetCoreTransport transport;
+				BFG_CHECK(transport.PollPreMatchAsync() == St::Idle);
+				transport.StopSession(/*preserveTransport=*/false, /*sendDisconnectBurst=*/false);
+				BFG_CHECK(transport.PollPreMatchAsync() == St::Canceled);
+
+				const fs::path sessionPath =
+					fs::path(CEMU_REPO_ROOT_DIR) / "src" / "Cafe" / "Online" / "Smash4" / "Smash4Session.cpp";
+				std::ifstream ifs(sessionPath, std::ios::binary);
+				BFG_CHECK(ifs.is_open());
+				std::ostringstream oss;
+				oss << ifs.rdbuf();
+				const std::string src = oss.str();
+				const size_t firstPolicy = src.find("ShouldSendDisconnectBurstOnRollbackDisengage(");
+				const size_t secondPolicy = (firstPolicy != std::string::npos)
+					? src.find("ShouldSendDisconnectBurstOnRollbackDisengage(", firstPolicy + 1u)
+					: std::string::npos;
+				BFG_CHECK(firstPolicy != std::string::npos && secondPolicy != std::string::npos);
+				BFG_CHECK(src.find("ResolveResultsDetachPeerDisconnect(") != std::string::npos);
+			}
+
+			std::printf("  [PASS] Suite 114: #495 Unranked Rematch Clean Rollback Detach & stayPaired Preservation\n");
+		}
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 114 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

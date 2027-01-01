@@ -1901,6 +1901,7 @@ namespace Rollback
 			       m_sessionReady.load(std::memory_order_acquire);
 		}
 		bool IsDisconnected() const noexcept { return m_disconnected.load(std::memory_order_acquire); }
+		bool IsPostMatchFastDetachTimedOut() const noexcept { return m_postMatchFastDetachTimedOut.load(std::memory_order_acquire); }
 		uint64_t CurrentStallMs() const noexcept;
 		uint16_t BoundPort() const noexcept { return m_transport.bound_port(); }
 		bool RelayActive() const noexcept { return m_relayActive.load(std::memory_order_acquire); }
@@ -2202,6 +2203,7 @@ namespace Rollback
 		std::atomic<bool> m_connected{false};
 		std::atomic<bool> m_sessionReady{false};
 		std::atomic<bool> m_disconnected{false};
+		std::atomic<bool> m_postMatchFastDetachTimedOut{false};
 		std::atomic<bool> m_stopRequested{false};
 		std::atomic<bool> m_earlyHookArmed{false};
 		std::atomic<int32_t> m_cachedCurrentFrame{0};

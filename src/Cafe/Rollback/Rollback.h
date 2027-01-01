@@ -380,19 +380,20 @@ namespace Rollback
 
 	bool StartPreMatchAsync(uint64_t timeoutMs = 30000);
 	PreMatchConnectState PollPreMatchAsync(uint64_t* elapsedMsOut = nullptr);
-	void CancelPreMatchAsync();
+	void CancelPreMatchAsync(bool sendDisconnectBurst = true);
 
 	bool CaptureBaseSnapshot(int32_t coreIndex);
 	bool HasBaseSnapshot();
 	bool RestoreBaseSnapshot(int32_t& coreIndex);
 	bool EngageGameplayMatchRollback(int32_t coreIndex, bool startNetSession);
-	void DisengageGameplayMatchRollback(bool preserveTransport = false);
+	void DisengageGameplayMatchRollback(bool preserveTransport = false, bool sendDisconnectBurst = true);
 	uint64_t GetCurrentMatchRamHash();
 	uint64_t GetCachedMatchRamHash();
 	struct NetHudMetrics
 	{
 		bool connected = false;
 		bool peerDisconnected = false;
+		bool postMatchFastDetach = false;
 		int localSlot = 0;
 		std::string remoteName;
 		std::string remoteCode;

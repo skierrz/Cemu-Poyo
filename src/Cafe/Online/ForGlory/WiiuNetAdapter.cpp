@@ -830,6 +830,7 @@ namespace Rollback
 		if (attemptGen == 0u)
 			m_stopRequested.store(false, std::memory_order_release);
 		m_disconnected.store(false, std::memory_order_release);
+		m_postMatchFastDetachTimedOut.store(false, std::memory_order_release);
 		m_postMatchStallTimeoutUs.store(0u, std::memory_order_release);
 		m_lastError.clear();
 		m_effectiveBindHost = ResolveEffectiveBindHost(m_cfg);
@@ -1242,6 +1243,7 @@ namespace Rollback
 		ResetLoopWatchLatch(nowUs, m_loopWatch.stall_report_count());
 		m_connected.store(true, std::memory_order_release);
 		m_disconnected.store(false, std::memory_order_release);
+		m_postMatchFastDetachTimedOut.store(false, std::memory_order_release);
 		if (publishReady)
 			m_sessionReady.store(true, std::memory_order_release);
 		else
@@ -1524,11 +1526,12 @@ namespace Rollback
 		const bool wasRelayActive = m_relayActive.exchange(false, std::memory_order_acq_rel);
 		if (relayToClose)
 		{
-			if (sendDisconnectBurst && relayToClose->is_open())
+			if ((sendDisconnectBurst || wasRelayActive) && relayToClose->is_open())
 			{
-				// Synchronously drain queued bridge datagrams (kSetupActionLrasAbort,
-				// kSetupActionDesyncAbort, kDisconnect burst) onto the real WAN UDP socket
-				// before RelayClient::close() stops the worker thread and closes bridge_sock.
+				// Synchronously drain queued bridge datagrams (match-end input tail,
+				// kSetupActionLrasAbort, kSetupActionDesyncAbort, or kDisconnect burst)
+				// onto the real WAN UDP socket before RelayClient::close() stops the
+				// worker thread and closes bridge_sock.
 				const uint64_t flushUs = NowUs();
 				relayToClose->poll_once(flushUs);
 				relayToClose->poll_once(flushUs + 1000ull);
@@ -1932,7 +1935,10 @@ namespace Rollback
 	void WiiuNetAdapter::UpdateDisconnectedFlagLocked() noexcept
 	{
 		if (m_session.any_peer_disconnected())
+		{
+			m_postMatchFastDetachTimedOut.store(false, std::memory_order_release);
 			m_disconnected.store(true, std::memory_order_release);
+		}
 	}
 
 	size_t WiiuNetAdapter::PollNetworkLocked(uint64_t nowUs, bool holdRx, bool& outNeedLatchStall) noexcept
@@ -2931,6 +2937,7 @@ namespace Rollback
 			if (peerDisc)
 			{
 				ClearStallStart(curUs);
+				m_postMatchFastDetachTimedOut.store(false, std::memory_order_release);
 				m_disconnected.store(true, std::memory_order_release);
 				m_lastError = "remote peer disconnected";
 				return false;
@@ -2959,8 +2966,11 @@ namespace Rollback
 			if (effectiveTimeoutUs > 0u && curUs > stallStartUs && (curUs - stallStartUs) >= effectiveTimeoutUs)
 			{
 				ClearStallStart(curUs);
+				const bool isPostMatchFastDetach =
+					(postMatchCapUs > 0u && effectiveTimeoutUs == postMatchCapUs);
+				m_postMatchFastDetachTimedOut.store(isPostMatchFastDetach, std::memory_order_release);
 				m_disconnected.store(true, std::memory_order_release);
-				m_lastError = (postMatchCapUs > 0u && effectiveTimeoutUs == postMatchCapUs)
+				m_lastError = isPostMatchFastDetach
 					? "post-match rollback fast-detach timeout"
 					: "rollback stall watchdog timeout";
 				return false;
@@ -3284,6 +3294,7 @@ namespace Rollback
 		ResetLoopWatchLatch(nowUs, m_loopWatch.stall_report_count());
 		m_stopRequested.store(false, std::memory_order_release);
 		m_disconnected.store(false, std::memory_order_release);
+		m_postMatchFastDetachTimedOut.store(false, std::memory_order_release);
 		m_connected.store(true, std::memory_order_release);
 		m_sessionReady.store(true, std::memory_order_release);
 		return true;
@@ -3824,6 +3835,7 @@ namespace Rollback
 		m_loopWatch.set_phase("frame0_prepare");
 		ResetLoopWatchLatch(nowUs, m_loopWatch.stall_report_count());
 		m_disconnected.store(false, std::memory_order_release);
+		m_postMatchFastDetachTimedOut.store(false, std::memory_order_release);
 		m_stopRequested.store(false, std::memory_order_release);
 		if (m_connected.load(std::memory_order_acquire))
 			m_sessionReady.store(true, std::memory_order_release);

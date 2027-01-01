@@ -8376,6 +8376,53 @@ namespace Smash4Online
 		return inRoomSessionMode != baseSnapshotCssBuiltForRoom;
 	}
 
+	struct RoomWatchExitPostRestorePlan
+	{
+		bool disengageRollbackAfterRestore = false;
+		bool stopMatchDriveKeepAwake = false;
+		bool needCssModeRebuild = false;
+		bool onCssLiveAfterRestore = false;
+		bool markCssEntryLive = false;
+		bool restoreNameTagNow = false;
+		bool armCssSceneReplace = false;
+	};
+
+	// Pure decision helper for RoomWatch -> Room CSS exit after the optional BaseSnapshot
+	// restore step completes. Rollback::RestoreBaseSnapshot() unconditionally sets
+	// g_active = true + SetSingleThreadSchedulerBypass, so gameplay rollback MUST be
+	// disengaged AFTER RestoreBaseSnapshotPreservingSaveData() (and on any failed/skipped
+	// restore path when leaving gameplay or when rollback is active) so menus never run
+	// uncapped at 2-4x speed. Likewise, if BaseSnapshot was captured in a different CSS
+	// mode (e.g. 2-panel Direct/Ranked 1v1 before joining a 3P-8P Room), arm a clean
+	// Room 4-panel CSS rebuild instead of staying live on a stale 2-panel CSS.
+	inline constexpr RoomWatchExitPostRestorePlan ResolveRoomWatchExitPostRestorePlan(
+		bool hadLeftCss,
+		bool restoreAttempted,
+		bool restoreSucceeded,
+		bool rollbackActiveNow,
+		bool inRoomSessionMode,
+		bool baseSnapshotCssBuiltForRoom) noexcept
+	{
+		RoomWatchExitPostRestorePlan plan{};
+		plan.disengageRollbackAfterRestore =
+			hadLeftCss || restoreAttempted || restoreSucceeded || rollbackActiveNow;
+		plan.stopMatchDriveKeepAwake = hadLeftCss || rollbackActiveNow;
+		if (restoreSucceeded)
+		{
+			plan.needCssModeRebuild = ShouldRebuildCssAfterPracticeBaseRestore(
+				inRoomSessionMode, baseSnapshotCssBuiltForRoom);
+			plan.onCssLiveAfterRestore = !plan.needCssModeRebuild;
+			plan.markCssEntryLive = !plan.needCssModeRebuild;
+			plan.restoreNameTagNow = !plan.needCssModeRebuild;
+			plan.armCssSceneReplace = plan.needCssModeRebuild;
+		}
+		else if (hadLeftCss)
+		{
+			plan.armCssSceneReplace = true;
+		}
+		return plan;
+	}
+
 	// Determine whether RoomLeave() should arm an async BaseSnapshot restore back to CSS.
 	// Only arm when the game has actually left CSS into PracticeScene (or popped CSS awaiting
 	// PracticeScene launch), AND the caller is NOT already exiting to menus or synchronously
@@ -9606,13 +9653,52 @@ namespace Smash4Online
 		}
 	}
 
-	// Never carry StayAfterGameEnd into paired CSS if the peer disconnected during Results / match end.
+	// Suppress outbound rollback kDisconnect bursts when disengaging cleanly after MatchResult
+	// into a paired rematch (Unranked/Direct stayPaired) or Bo3/Bo5/Bo7 next game (bo3Next).
+	// Emitting kDisconnect while a peer is 5-15 frames behind finishing Slot 0x71 GAME!/TIME!
+	// falsely trips peerDisconnected=true on the lagging peer and drops stayPaired (#495).
+	// Keep kDisconnect bursts active for genuine aborts, exits, cancels, and non-paired endings.
+	inline constexpr bool ShouldSendDisconnectBurstOnRollbackDisengage(
+		bool preserveTransport,
+		bool cleanMatchResultDetach,
+		bool bo3Next,
+		bool stayPaired) noexcept
+	{
+		if (preserveTransport)
+			return false;
+		if (cleanMatchResultDetach && (bo3Next || stayPaired))
+			return false;
+		return true;
+	}
+
+	// Distinguish a genuine opponent disconnect (mid-match latch or explicit post-MatchResult
+	// peer kDisconnect) from a clean post-MatchResult rollback fast-detach timeout triggered
+	// when the peer already finished Slot 0x71 and closed gameplay rollback silently (#495).
+	inline constexpr bool ResolveResultsDetachPeerDisconnect(
+		bool midMatchPeerDisconnectedLatched,
+		bool transportPeerDisconnected,
+		bool postMatchFastDetach) noexcept
+	{
+		if (midMatchPeerDisconnectedLatched)
+			return true;
+		return transportPeerDisconnected && !postMatchFastDetach;
+	}
+
+	// Never carry StayAfterGameEnd into paired CSS if the peer genuinely disconnected during
+	// the match or Results (mid-match latch or explicit peer kDisconnect). A post-MatchResult
+	// rollback fast-detach timeout without peer disconnect keeps stayPaired so both peers meet
+	// on Paired CSS via S4CP (which still enforces liveness timeout if the peer vanished) (#495).
 	inline constexpr bool ShouldStayPairedAfterResultsDetach(
 		bool bo3Next,
 		bool stayAfterGameEnd,
-		bool peerDisconnected) noexcept
+		bool peerDisconnected,
+		bool postMatchFastDetachOnly = false) noexcept
 	{
-		return !bo3Next && stayAfterGameEnd && !peerDisconnected;
+		if (bo3Next || !stayAfterGameEnd)
+			return false;
+		if (peerDisconnected && !postMatchFastDetachOnly)
+			return false;
+		return true;
 	}
 
 	inline constexpr bool IsRandomFighterUiOrInternalId(uint8_t fid) noexcept
