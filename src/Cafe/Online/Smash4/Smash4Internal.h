@@ -1179,6 +1179,7 @@ namespace Smash4Online::Detail
 	uint64_t ComputeMatchSetupKey(const MatchSetup& setup, uint8_t gcSlotMask) noexcept;
 #if defined(ENABLE_4GLORY_PLUGIN)
 	bool BuildLocalHandshakeSetupKeyBlob(const MatchSetup& setup, int localSlot, uint8_t gcSlotMask, std::vector<uint8_t>& out) noexcept;
+	bool StampLocalHandshakeSetupKeyBlobForLaunch(const MatchSetup& setup, int localSlot, uint8_t gcSlotMask) noexcept;
 	void ResetLocalCrossplayDigestCache() noexcept;
 	bool LookupLocalCrossplayDigest(int32_t frame, Rollback::DesyncDigestV2Summary& out) noexcept;
 #endif
@@ -1235,6 +1236,8 @@ namespace Smash4Online::Detail
 	void SendS4ssPeerLeaveBurst() noexcept;
 	bool PumpS4ssSocket() noexcept;
 	void SendS4cpPacket() noexcept;
+	void NotifyS4cpLocalUnlocked() noexcept;
+	void NotifyS4cpLocalPayloadChanged() noexcept;
 	void StartRankedCharPick(const BrawlOnlineCore::MatchHandover& ho, const MatchSetup& setup,
 	                         int winnerSlot, bool skipStageStrike, bool preLockLocal = false) noexcept;
 	void StartPairedRematchCss(const BrawlOnlineCore::MatchHandover& ho, const MatchSetup& prevSetup) noexcept;

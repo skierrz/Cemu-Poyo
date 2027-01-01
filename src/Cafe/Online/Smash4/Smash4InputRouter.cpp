@@ -2022,6 +2022,7 @@ namespace Smash4Online
 				bool pairedRematchLocked = false;
 				bool charPickActiveCopy = false;
 				bool charPickMyLockedCopy = false;
+				bool charPickPeerLockedCopy = false;
 				bool pairedCssLocalReadyCopy = false;
 				std::string pairedOppLocked;
 				std::chrono::steady_clock::time_point searchStartCopy{};
@@ -2031,6 +2032,7 @@ namespace Smash4Online
 					                      (g_pairedRematchState == PairedRematchState::ActiveOnCss);
 					charPickActiveCopy = g_charPickActive;
 					charPickMyLockedCopy = g_charPickMyLocked;
+					charPickPeerLockedCopy = g_charPickPeerLocked;
 					pairedCssLocalReadyCopy = g_pairedCssLocalReady;
 					pairedOppLocked = g_pairedOpponentName;
 					searchStartCopy = g_searchStartedAt;
@@ -2040,7 +2042,7 @@ namespace Smash4Online
 				const bool canUnready =
 					(ResolveCssUnselectFighterAction(
 						true, true, curState, snap.searchMode, inRoom,
-						pairedRematchLocked, charPickMyLockedCopy) ==
+						pairedRematchLocked, charPickMyLockedCopy, charPickPeerLockedCopy) ==
 					 CssUnselectFighterAction::UnreadyAndAllowUnselect);
 
 				// When a native CSS sub-widget (Nametag dropdown / Name Entry / Mii picker) is open,
@@ -2117,6 +2119,7 @@ namespace Smash4Online
 									g_onlineCssLock = false;
 									g_cssMsbtRefreshPending = true;
 								}
+								NotifyS4cpLocalUnlocked();
 								SendS4cpPacket();
 								BumpFilterSnapEpoch();
 								UpdateOnlineCssMsbtOverrides();
@@ -2139,6 +2142,7 @@ namespace Smash4Online
 									g_cssCoinEntrySnapPending = false;
 									g_cssMsbtRefreshPending = true;
 								}
+								NotifyS4cpLocalUnlocked();
 								SendS4cpPacket();
 								BumpFilterSnapEpoch();
 								UpdateOnlineCssMsbtOverrides();

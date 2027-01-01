@@ -470,6 +470,17 @@ namespace Smash4Online::Detail
 			out);
 	}
 
+	bool StampLocalHandshakeSetupKeyBlobForLaunch(const MatchSetup& setup, int localSlot, uint8_t gcSlotMask) noexcept
+	{
+		if (!IsForGloryMode() || !setup.startNetSession)
+			return false;
+		std::vector<uint8_t> s4skBlob;
+		if (!BuildLocalHandshakeSetupKeyBlob(setup, localSlot, gcSlotMask, s4skBlob))
+			return false;
+		ForGloryOnline::CoreBackend::SetLocalHandshakeAppBlob(s4skBlob.data(), s4skBlob.size());
+		return true;
+	}
+
 	void ResetLocalCrossplayDigestCache() noexcept
 	{
 		auto& cache = CrossplayDigestCache();

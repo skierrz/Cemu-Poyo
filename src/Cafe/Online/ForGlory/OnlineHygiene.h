@@ -518,6 +518,11 @@ namespace ForGloryOnline::Hygiene
 	// when closing pre-match sockets. Completes in ~1 RTT when both sides ACK,
 	// or falls back cleanly at the bounded linger deadline for legacy peers.
 
+	inline constexpr bool ShouldAdvertiseS4cpPeerLockAck(bool localLocked, uint8_t receivedPeerMask) noexcept
+	{
+		return localLocked && receivedPeerMask != 0u;
+	}
+
 	struct MutualAckTeardownState
 	{
 		static constexpr uint64_t kDefaultLingerMs = 250ull;
@@ -549,14 +554,41 @@ namespace ForGloryOnline::Hygiene
 			return static_cast<uint8_t>((1u << localSlot) | receivedPeerMask);
 		}
 
-		void OnPeerTerminal(uint8_t peerSlot, uint8_t peerAckMask) noexcept
+		void OnPeerTerminal(uint8_t peerSlot, uint8_t peerAckMask, bool acceptAckForLocal = true) noexcept
 		{
 			if (peerSlot >= 8u || peerSlot == localSlot)
 				return;
 			const uint8_t peerBit = static_cast<uint8_t>(1u << peerSlot);
 			receivedPeerMask |= peerBit;
-			if ((peerAckMask & static_cast<uint8_t>(1u << localSlot)) != 0u)
+			if (acceptAckForLocal && (peerAckMask & static_cast<uint8_t>(1u << localSlot)) != 0u)
 				peerAckedUsMask |= peerBit;
+		}
+
+		void OnPeerUnlocked(uint8_t peerSlot) noexcept
+		{
+			if (peerSlot >= 8u || peerSlot == localSlot)
+				return;
+			const uint8_t peerBit = static_cast<uint8_t>(1u << peerSlot);
+			receivedPeerMask &= static_cast<uint8_t>(~peerBit);
+			peerAckedUsMask &= static_cast<uint8_t>(~peerBit);
+			armed = false;
+			completed = false;
+			lingerDeadlineMs = 0ull;
+			nextSendMs = 0ull;
+		}
+
+		void OnLocalUnlocked() noexcept
+		{
+			peerAckedUsMask = 0u;
+			armed = false;
+			completed = false;
+			lingerDeadlineMs = 0ull;
+			nextSendMs = 0ull;
+		}
+
+		void OnLocalPayloadChanged() noexcept
+		{
+			OnLocalUnlocked();
 		}
 
 		void Arm(uint64_t nowMs, uint64_t lingerMs = kDefaultLingerMs) noexcept

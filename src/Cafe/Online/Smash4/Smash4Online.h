@@ -8492,11 +8492,15 @@ namespace Smash4Online
 		BrawlOnlineCore::SearchMode mode,
 		bool inRoom,
 		bool pairedRematchActive,
-		bool charPickMyLocked) noexcept
+		bool charPickMyLocked,
+		bool charPickAllPeersLocked = false) noexcept
 	{
 		if (!isOnlineCss)
 			return CssUnselectFighterAction::RunOriginal;
 		if (curState == State::LaunchingMatch || curState == State::StageStriking)
+			return CssUnselectFighterAction::BlockWithError;
+		if (charPickMyLocked && charPickAllPeersLocked &&
+		    (pairedRematchActive || curState == State::RankedCharPick || inRoom))
 			return CssUnselectFighterAction::BlockWithError;
 		if (!inRoom && !pairedRematchActive && charPickMyLocked &&
 		    (curState == State::RankedCharPick || mode == BrawlOnlineCore::SearchMode::Ranked))

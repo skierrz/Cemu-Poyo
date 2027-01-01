@@ -1061,6 +1061,9 @@ namespace Smash4Online::Detail
 			PublishRollbackSlotPadTypesFromSetup(setup);
 			const auto slotPadTypes = ExtractSlotPadTypesFromSetup(setup);
 			const uint8_t gcMask = g_gcSlotMask.load(std::memory_order_acquire);
+#if defined(ENABLE_4GLORY_PLUGIN)
+			(void)StampLocalHandshakeSetupKeyBlobForLaunch(setup, ho.localSlot, gcMask);
+#endif
 			if (auto err = ConfigureGameplayNetForActiveEngine(ho, gcMask, &slotPadTypes))
 			{
 				cemuLog_log(LogType::Force, "[Smash4Online] Post-strike netplay configure failed: {}", *err);

@@ -27275,7 +27275,312 @@ int main()
 
 			std::printf("  [PASS] Suite 120: #585 Room Brief-Disconnect -> Reconnect Ready Reconciliation & Unacked-Ready Retry\n");
 		}
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 120 SUITES PASSED\n");
+		// =========================================================================
+		// Suite 121: #618/#619 S4CP Lock/Unlock Teardown Race, Pre-Connect S4SK
+		//            Handshake Barrier Ordering, and DesyncReport Setup Forensics
+		// =========================================================================
+		{
+			auto readSrc = [](const char* rel) {
+				std::ifstream ifs(fs::path(CEMU_REPO_ROOT_DIR) / rel, std::ios::binary);
+				BFG_CHECK(ifs.is_open());
+				std::ostringstream oss;
+				oss << ifs.rdbuf();
+				return oss.str();
+			};
+			const std::string peerSrc = readSrc("src/Cafe/Online/Smash4/Smash4PeerTransport.cpp");
+			const std::string sssSrc = readSrc("src/Cafe/Online/Smash4/Smash4StageSelect.cpp");
+			const std::string cssSrc = readSrc("src/Cafe/Online/Smash4/Smash4Css.cpp");
+			const std::string inputSrc = readSrc("src/Cafe/Online/Smash4/Smash4InputRouter.cpp");
+			const std::string sessSrc = readSrc("src/Cafe/Online/Smash4/Smash4Session.cpp");
+
+			// 1. Bug 1A source-wiring invariants:
+			//    (a) SendS4cpPacket MUST gate kS4cpFlagPeerLockAck on localLocked (never ACK while unlocked).
+			BFG_CHECK(peerSrc.find("ShouldAdvertiseS4cpPeerLockAck(myLockedSnap, g_s4cpTeardown.receivedPeerMask)") != std::string::npos);
+			//    (b) PumpS4cpSocket MUST call OnPeerUnlocked(rx.slot) on remote unlock / mid-lock pick change.
+			BFG_CHECK(peerSrc.find("g_s4cpTeardown.OnPeerUnlocked(rx.slot);") != std::string::npos);
+			//    (c) Local unlock sites and locked nametag/KeyConfig resync MUST invalidate g_s4cpTeardown.
+			BFG_CHECK(cssSrc.find("NotifyS4cpLocalUnlocked();") != std::string::npos);
+			BFG_CHECK(cssSrc.find("NotifyS4cpLocalPayloadChanged();") != std::string::npos);
+			const size_t inputUnlock1 = inputSrc.find("NotifyS4cpLocalUnlocked();");
+			BFG_CHECK(inputUnlock1 != std::string::npos);
+			BFG_CHECK(inputSrc.find("NotifyS4cpLocalUnlocked();", inputUnlock1 + 1u) != std::string::npos);
+
+			// 2. Bug 1B source-wiring invariants:
+			//    EVERY ConfigureGameplayNetForActiveEngine callsite MUST stamp S4SK BEFORE
+			//    ConfigureGameplayNetForActiveEngine / StartPreMatchAsync, and Smash4PeerTransport
+			//    MUST NOT overwrite localAppBlob to empty (nullptr, 0u).
+			auto checkStampBeforeConfigure = [](const std::string& src, size_t expectedCount) {
+				size_t pos = 0u;
+				size_t count = 0u;
+				while ((pos = src.find("ConfigureGameplayNetForActiveEngine(", pos)) != std::string::npos)
+				{
+					// Skip function definition header line ("std::optional<std::string> ConfigureGameplayNetForActiveEngine(").
+					const size_t lineStart = src.rfind('\n', pos);
+					const std::string prefix = src.substr(lineStart == std::string::npos ? 0u : lineStart, pos - (lineStart == std::string::npos ? 0u : lineStart));
+					if (prefix.find("std::optional<std::string>") != std::string::npos)
+					{
+						pos += 36u;
+						continue;
+					}
+					const size_t windowStart = (pos > 400u) ? (pos - 400u) : 0u;
+					const std::string before = src.substr(windowStart, pos - windowStart);
+					BFG_CHECK(before.find("StampLocalHandshakeSetupKeyBlobForLaunch(") != std::string::npos);
+					++count;
+					pos += 36u;
+				}
+				BFG_CHECK(count == expectedCount);
+			};
+			checkStampBeforeConfigure(peerSrc, 2u);
+			checkStampBeforeConfigure(sssSrc, 1u);
+			checkStampBeforeConfigure(sessSrc, 1u);
+			BFG_CHECK(peerSrc.find("SetLocalHandshakeAppBlob(nullptr, 0u)") == std::string::npos);
+
+			// 3. Verify S4SK envelope catches exact #618/#619 Roy (55, c1) vs Sonic (35, c2) mismatch.
+			{
+				using namespace Smash4Online;
+				MatchSetup setupRoy{};
+				setupRoy.stageId = 49u;
+				setupRoy.stageForm = 1u;
+				setupRoy.matchSeed = 0xba350da5a2c47f5cULL;
+				setupRoy.players[0].active = true;
+				setupRoy.players[0].fighterId = 55u;
+				setupRoy.players[0].costumeId = 1u;
+				setupRoy.players[0].padSlot = 0;
+				setupRoy.players[1].active = true;
+				setupRoy.players[1].fighterId = 57u;
+				setupRoy.players[1].costumeId = 6u;
+				setupRoy.players[1].padSlot = 1;
+
+				MatchSetup setupSonic = setupRoy;
+				setupSonic.players[0].fighterId = 35u;
+				setupSonic.players[0].costumeId = 2u;
+
+				const std::array<uint8_t, 32> manifest{};
+				const EffectiveHandicapPolicy hcPol{};
+				const uint64_t keyRoy = ComputeMatchSetupKeyPure(
+					setupRoy, 0x00u, manifest, 1u, 10u, 0u, false, true, false, hcPol);
+				const uint64_t keySonic = ComputeMatchSetupKeyPure(
+					setupSonic, 0x00u, manifest, 1u, 10u, 0u, false, true, false, hcPol);
+				BFG_CHECK(keyRoy != keySonic);
+
+				std::vector<uint8_t> blobRoy;
+				std::vector<uint8_t> blobSonic;
+				BFG_CHECK(Rollback::EncodeHandshakeSetupKeyBlob(keyRoy, 49u, 1u, setupRoy.matchSeed, nullptr, 0u, blobRoy));
+				BFG_CHECK(Rollback::EncodeHandshakeSetupKeyBlob(keySonic, 49u, 1u, setupSonic.matchSeed, nullptr, 0u, blobSonic));
+
+				wiiunet::AppBlob localApp{};
+				BFG_CHECK(localApp.assign(blobSonic.data(), blobSonic.size()));
+				std::array<wiiunet::AppBlob, wiiunet::kMaxPlayers> peerApps{};
+				BFG_CHECK(peerApps[1].assign(blobRoy.data(), blobRoy.size()));
+
+				int mismatchSlot = -1;
+				const auto err = Rollback::VerifyHandshakeSetupKeyBlobs(0, 2, localApp, peerApps, &mismatchSlot);
+				BFG_CHECK(err.has_value());
+				BFG_CHECK(mismatchSlot == 1);
+				BFG_CHECK(err->find("Match setup mismatch") != std::string::npos);
+			}
+
+			// 4. Bug 1A behavioral proofs (MutualAckTeardownState + ShouldAdvertiseS4cpPeerLockAck + ResolveCssUnselectFighterAction).
+			{
+				using namespace ForGloryOnline::Hygiene;
+				using namespace Smash4Online;
+				using SM = BrawlOnlineCore::SearchMode;
+
+				// (a) Unlocked peer NEVER advertises kS4cpFlagPeerLockAck even after remote peer locks.
+				BFG_CHECK(!ShouldAdvertiseS4cpPeerLockAck(false, 0x00u));
+				BFG_CHECK(!ShouldAdvertiseS4cpPeerLockAck(false, 0x02u));
+				BFG_CHECK(!ShouldAdvertiseS4cpPeerLockAck(true, 0x00u));
+				BFG_CHECK(ShouldAdvertiseS4cpPeerLockAck(true, 0x02u));
+
+				// (b) Exact #618/#619 lock->unlock->relock race:
+				//     Peer 0 locks Roy, Peer 1 locks Bayonetta and sends ackMask=0b11 for Roy,
+				//     Peer 0 unlocks Roy BEFORE Peer 1's packet arrives -> stale ackMask MUST NOT
+				//     pollute Peer 0's peerAckedUsMask, and Peer 0's unlock MUST disarm Peer 1!
+				MutualAckTeardownState td0{};
+				MutualAckTeardownState td1{};
+				td0.Reset(0u, 0x02u);
+				td1.Reset(1u, 0x01u);
+
+				// Peer 0 locks Roy -> Peer 1 receives Roy (ackMask=0 because Peer 1 wasn't locked yet).
+				td1.OnPeerTerminal(0u, 0u, /*acceptAckForLocal=*/false);
+				BFG_CHECK(td1.AllPeersReceived() && !td1.AllPeersAckedUs());
+				// Peer 1 locks Bayonetta -> arms linger timer and sends ackMask=0b11 (ACKing Roy!).
+				td1.Arm(1000ull, 250ull);
+				const uint8_t peer1StaleAckForRoy = td1.LocalAckMask();
+				BFG_CHECK(peer1StaleAckForRoy == 0x03u);
+				BFG_CHECK(!td1.ShouldComplete(1000ull));
+
+				// Peer 0 unlocks Roy locally BEFORE Peer 1's packet arrives.
+				td0.OnLocalUnlocked();
+				// Peer 1's in-flight packet arrives while Peer 0 is UNLOCKED (acceptAckForLocal=false).
+				td0.OnPeerTerminal(1u, peer1StaleAckForRoy, /*acceptAckForLocal=*/false);
+				BFG_CHECK(td0.AllPeersReceived());
+				BFG_CHECK(td0.peerAckedUsMask == 0u);
+				BFG_CHECK(!td0.AllPeersAckedUs());
+				BFG_CHECK(!ShouldAdvertiseS4cpPeerLockAck(false, td0.receivedPeerMask));
+
+				// Peer 0's unlock reaches Peer 1 -> completely disarms Peer 1 (no Roy launch!).
+				td1.OnPeerUnlocked(0u);
+				BFG_CHECK(!td1.AllPeersReceived());
+				BFG_CHECK(!td1.AllPeersAckedUs());
+				BFG_CHECK(!td1.armed && !td1.completed);
+				BFG_CHECK(!td1.ShouldComplete(2000ull));
+
+				// Peer 0 picks Sonic and re-locks -> must wait for Peer 1's fresh post-Sonic ACK.
+				BFG_CHECK(ShouldAdvertiseS4cpPeerLockAck(true, td0.receivedPeerMask));
+				td0.Arm(1200ull, 250ull);
+				BFG_CHECK(!td0.AllPeersAckedUs());
+				BFG_CHECK(!td0.ShouldComplete(1200ull));
+
+				// Peer 1 receives Sonic + Peer 0's ACK -> Peer 1 completes and sends fresh ACK burst.
+				td1.OnPeerTerminal(0u, td0.LocalAckMask(), /*acceptAckForLocal=*/true);
+				td1.Arm(1235ull, 250ull);
+				BFG_CHECK(td1.AllPeersAckedUs());
+				BFG_CHECK(td1.ShouldComplete(1235ull));
+
+				// Peer 0 receives Peer 1's fresh post-Sonic ACK -> both launch with Sonic + Bayonetta!
+				td0.OnPeerTerminal(1u, td1.LocalAckMask(), /*acceptAckForLocal=*/true);
+				BFG_CHECK(td0.AllPeersAckedUs());
+				BFG_CHECK(td0.ShouldComplete(1270ull));
+
+				// (c) Dropped unlock packet (pickChangedWhileLocked): invalidates stale ACK and disarms.
+				MutualAckTeardownState tdDrop{};
+				tdDrop.Reset(1u, 0x01u);
+				tdDrop.OnPeerTerminal(0u, 0x03u, true);
+				tdDrop.Arm(3000ull, 250ull);
+				BFG_CHECK(tdDrop.AllPeersAckedUs());
+				tdDrop.OnPeerUnlocked(0u);
+				tdDrop.OnPeerTerminal(0u, 0x03u, /*acceptAckForLocal=*/false);
+				BFG_CHECK(tdDrop.AllPeersReceived());
+				BFG_CHECK(!tdDrop.AllPeersAckedUs());
+				BFG_CHECK(!tdDrop.armed && !tdDrop.completed);
+
+				// (d) Locked nametag/KeyConfig resync invalidates stale peerAckedUsMask.
+				MutualAckTeardownState tdResync{};
+				tdResync.Reset(0u, 0x02u);
+				tdResync.OnPeerTerminal(1u, 0x03u, true);
+				tdResync.Arm(4000ull, 250ull);
+				BFG_CHECK(tdResync.AllPeersAckedUs());
+				tdResync.OnLocalPayloadChanged();
+				BFG_CHECK(tdResync.AllPeersReceived());
+				BFG_CHECK(!tdResync.AllPeersAckedUs());
+				BFG_CHECK(!tdResync.armed && !tdResync.completed);
+
+				// (e) 4P Room S4CP partial unlock clears only the unlocking peer's bits.
+				MutualAckTeardownState td4p{};
+				td4p.Reset(0u, 0x0Eu); // Peers 1, 2, 3
+				td4p.OnPeerTerminal(1u, 0x0Fu, true);
+				td4p.OnPeerTerminal(2u, 0x0Fu, true);
+				td4p.OnPeerTerminal(3u, 0x0Fu, true);
+				td4p.Arm(5000ull, 250ull);
+				BFG_CHECK(td4p.AllPeersReceived() && td4p.AllPeersAckedUs());
+				td4p.OnPeerUnlocked(2u);
+				BFG_CHECK(td4p.receivedPeerMask == 0x0Au);
+				BFG_CHECK(td4p.peerAckedUsMask == 0x0Au);
+				BFG_CHECK(!td4p.AllPeersReceived() && !td4p.AllPeersAckedUs());
+				BFG_CHECK(!td4p.armed && !td4p.completed);
+
+				// (f) Post-commit unlock lockout once ALL peers + local are locked.
+				BFG_CHECK(ResolveCssUnselectFighterAction(true, true, State::LocalCssIdle, SM::Unranked, false, true, true, false) ==
+					CssUnselectFighterAction::UnreadyAndAllowUnselect);
+				BFG_CHECK(ResolveCssUnselectFighterAction(true, true, State::LocalCssIdle, SM::Unranked, false, true, true, true) ==
+					CssUnselectFighterAction::BlockWithError);
+				BFG_CHECK(ResolveCssUnselectFighterAction(true, true, State::LocalCssIdle, SM::Direct, false, true, true, true) ==
+					CssUnselectFighterAction::BlockWithError);
+				BFG_CHECK(ResolveCssUnselectFighterAction(true, true, State::LocalCssIdle, SM::Teams, true, false, true, false) ==
+					CssUnselectFighterAction::UnreadyAndAllowUnselect);
+				BFG_CHECK(ResolveCssUnselectFighterAction(true, true, State::LocalCssIdle, SM::Teams, true, false, true, true) ==
+					CssUnselectFighterAction::BlockWithError);
+			}
+
+			// 5. Bug 1B behavioral proof: 4P KeyConfig CRC divergence & Mii S4SK envelope unwrap.
+			{
+				using namespace Smash4Online;
+				MatchSetup s4pA{};
+				s4pA.stageId = 29u;
+				s4pA.stageForm = 0u;
+				s4pA.teamBattle = true;
+				s4pA.matchSeed = 0x39a5724751ab64cfULL;
+				for (int i = 0; i < 4; ++i)
+				{
+					s4pA.players[static_cast<size_t>(i)].active = true;
+					s4pA.players[static_cast<size_t>(i)].fighterId = static_cast<uint8_t>(10 + i);
+					s4pA.players[static_cast<size_t>(i)].padSlot = static_cast<int8_t>(i);
+					s4pA.players[static_cast<size_t>(i)].teamId = static_cast<uint8_t>(i % 2);
+					s4pA.players[static_cast<size_t>(i)].hasKeyConfig = true;
+					s4pA.players[static_cast<size_t>(i)].keyConfig[0] = static_cast<uint8_t>(i + 1);
+				}
+				MatchSetup s4pB = s4pA;
+				s4pB.players[2].keyConfig[12] = 0x09u; // KeyConfig drift on Slot 2
+				const std::array<uint8_t, 32> manifest{};
+				const EffectiveHandicapPolicy hcPol{};
+				const uint64_t kA = ComputeMatchSetupKeyPure(s4pA, 0x01u, manifest, 1u, 10u, 0u, false, true, false, hcPol);
+				const uint64_t kB = ComputeMatchSetupKeyPure(s4pB, 0x01u, manifest, 1u, 10u, 0u, false, true, false, hcPol);
+				BFG_CHECK(kA != kB);
+
+				// Inner Mii S4AB bytes preserved through S4SK envelope unwrap.
+				const std::array<uint8_t, 6> fakeInner{ 'S', '4', 'A', 'B', 1u, 2u };
+				std::vector<uint8_t> envBlob;
+				BFG_CHECK(Rollback::EncodeHandshakeSetupKeyBlob(kA, 29u, 0u, s4pA.matchSeed, fakeInner.data(), fakeInner.size(), envBlob));
+				const uint8_t* unwrappedPtr = nullptr;
+				size_t unwrappedLen = 0u;
+				Rollback::UnwrapHandshakeSetupKeyBlob(envBlob.data(), envBlob.size(), unwrappedPtr, unwrappedLen);
+				BFG_CHECK(unwrappedPtr != nullptr && unwrappedLen == fakeInner.size());
+				BFG_CHECK(std::memcmp(unwrappedPtr, fakeInner.data(), fakeInner.size()) == 0);
+			}
+
+			// 6. DesyncReportWriter setup forensics wiring & serialization (additive, backward-compatible, zero PII).
+			BFG_CHECK(sessSrc.find("payload.hasSetupKey = true;") != std::string::npos);
+			BFG_CHECK(sessSrc.find("payload.hasGcSlotMask = true;") != std::string::npos);
+			BFG_CHECK(sessSrc.find("payload.hasRulesSummary = true;") != std::string::npos);
+			BFG_CHECK(sessSrc.find("pv.keyConfigCrc32 =") != std::string::npos);
+			{
+				ForGloryOnline::DesyncReport::DesyncReportPayload baseP{};
+				baseP.matchId = "620225557_g1";
+				baseP.desyncFrame = 240;
+				const std::string baseJson = ForGloryOnline::DesyncReport::SerializeDesyncReportJson(baseP);
+				BFG_CHECK(baseJson.find("\"setupKey\"") == std::string::npos);
+				BFG_CHECK(baseJson.find("\"gcSlotMask\"") == std::string::npos);
+				BFG_CHECK(baseJson.find("\"rules\"") == std::string::npos);
+
+				ForGloryOnline::DesyncReport::DesyncReportPayload richP = baseP;
+				richP.hasSetupKey = true;
+				richP.setupKey = 0x1122334455667788ULL;
+				richP.hasGcSlotMask = true;
+				richP.gcSlotMask = 0x01u;
+				richP.hasRulesSummary = true;
+				richP.rulesSummary.style = 1u;
+				richP.rulesSummary.damageRatio = 10u;
+				richP.rulesSummary.itemFrequency = 0u;
+				richP.rulesSummary.handicapMode = 2u;
+				richP.rulesSummary.teamAttack = true;
+				richP.rulesSummary.pauseEnabled = false;
+				richP.rulesSummary.customSpecialsEnabled = false;
+				ForGloryOnline::DesyncReport::PlayerSidecarView pv0{};
+				pv0.slot = 0;
+				pv0.isLocal = true;
+				pv0.fighterId = 53u;
+				pv0.handicapIdx = 3u;
+				pv0.hasPadInfo = true;
+				pv0.padSlot = 9;
+				pv0.padType = 0u;
+				pv0.hasKeyConfig = true;
+				pv0.keyConfigCrc32 = 0xdeadbeefu;
+				richP.players.push_back(pv0);
+
+				const std::string richJson = ForGloryOnline::DesyncReport::SerializeDesyncReportJson(richP);
+				BFG_CHECK(!richJson.empty() && richJson.size() < ForGloryOnline::DesyncReport::kMaxReportBytes);
+				BFG_CHECK(richJson.find("\"setupKey\":\"0x1122334455667788\"") != std::string::npos);
+				BFG_CHECK(richJson.find("\"gcSlotMask\":1") != std::string::npos);
+				BFG_CHECK(richJson.find("\"handicapMode\":2") != std::string::npos);
+				BFG_CHECK(richJson.find("\"padSlot\":9") != std::string::npos);
+				BFG_CHECK(richJson.find("\"hasKeyConfig\":true") != std::string::npos);
+				BFG_CHECK(richJson.find("\"keyConfigCrc32\":\"0xdeadbeef\"") != std::string::npos);
+			}
+
+			std::printf("  [PASS] Suite 121: #618/#619 S4CP Teardown Race, Pre-Connect S4SK Ordering & DesyncReport Setup Forensics\n");
+		}
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 121 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

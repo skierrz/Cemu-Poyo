@@ -73,10 +73,26 @@ namespace ForGloryOnline::DesyncReport
 		uint8_t costumeId = 0u;
 		uint8_t teamId = 0u;
 		uint8_t handicapIdx = 0u;
+		bool hasPadInfo = false;
+		int8_t padSlot = -1;
+		uint8_t padType = 0u;
+		bool hasKeyConfig = false;
+		uint32_t keyConfigCrc32 = 0u;
 		bool hasStocks = false;
 		int32_t stocks = 0;
 		bool hasPercent = false;
 		double percent = 0.0;
+	};
+
+	struct RulesSummarySidecarView
+	{
+		uint8_t style = 1u;
+		uint8_t damageRatio = 10u;
+		uint8_t itemFrequency = 0u;
+		uint8_t handicapMode = 0u;
+		bool teamAttack = true;
+		bool pauseEnabled = false;
+		bool customSpecialsEnabled = false;
 	};
 
 	struct RollbackStatsView
@@ -154,6 +170,12 @@ namespace ForGloryOnline::DesyncReport
 		uint16_t stageId = 0u;
 		uint8_t stageForm = 0u;
 		uint64_t seed = 0u;
+		bool hasSetupKey = false;
+		uint64_t setupKey = 0u;
+		bool hasGcSlotMask = false;
+		uint8_t gcSlotMask = 0u;
+		bool hasRulesSummary = false;
+		RulesSummarySidecarView rulesSummary{};
 
 		bool hasDigestMismatchMask = false;
 		uint32_t digestMismatchMask = 0u;
@@ -537,6 +559,35 @@ namespace ForGloryOnline::DesyncReport
 			out.append(std::to_string(static_cast<unsigned>(std::min<uint8_t>(payload.stageForm, 1u))));
 			out.append(",\"seed\":");
 			AppendJsonString(out, HexU64(payload.seed));
+			if (payload.hasSetupKey)
+			{
+				out.append(",\"setupKey\":");
+				AppendJsonString(out, HexU64(payload.setupKey));
+			}
+			if (payload.hasGcSlotMask)
+			{
+				out.append(",\"gcSlotMask\":");
+				out.append(std::to_string(static_cast<unsigned>(payload.gcSlotMask)));
+			}
+			if (payload.hasRulesSummary)
+			{
+				const auto& r = payload.rulesSummary;
+				out.append(",\"rules\":{\"style\":");
+				out.append(std::to_string(static_cast<unsigned>(r.style)));
+				out.append(",\"damageRatio\":");
+				out.append(std::to_string(static_cast<unsigned>(r.damageRatio)));
+				out.append(",\"itemFrequency\":");
+				out.append(std::to_string(static_cast<unsigned>(r.itemFrequency)));
+				out.append(",\"handicapMode\":");
+				out.append(std::to_string(static_cast<unsigned>(r.handicapMode)));
+				out.append(",\"teamAttack\":");
+				out.append(r.teamAttack ? "true" : "false");
+				out.append(",\"pauseEnabled\":");
+				out.append(r.pauseEnabled ? "true" : "false");
+				out.append(",\"customSpecialsEnabled\":");
+				out.append(r.customSpecialsEnabled ? "true" : "false");
+				out.push_back('}');
+			}
 
 			out.append(",\"digestMismatchMask\":");
 			if (payload.hasDigestMismatchMask)
@@ -612,6 +663,20 @@ namespace ForGloryOnline::DesyncReport
 				out.append(std::to_string(static_cast<unsigned>(p.teamId)));
 				out.append(",\"handicapIdx\":");
 				out.append(std::to_string(static_cast<unsigned>(p.handicapIdx)));
+				if (p.hasPadInfo)
+				{
+					out.append(",\"padSlot\":");
+					out.append(std::to_string(static_cast<int>(p.padSlot)));
+					out.append(",\"padType\":");
+					out.append(std::to_string(static_cast<unsigned>(p.padType)));
+					out.append(",\"hasKeyConfig\":");
+					out.append(p.hasKeyConfig ? "true" : "false");
+					if (p.hasKeyConfig)
+					{
+						out.append(",\"keyConfigCrc32\":");
+						AppendJsonString(out, HexU32(p.keyConfigCrc32));
+					}
+				}
 				out.append(",\"stocks\":");
 				if (p.hasStocks && p.stocks >= 0 && p.stocks <= 99)
 					out.append(std::to_string(p.stocks));

@@ -4185,6 +4185,7 @@ namespace Smash4Online::Detail
 		bool locked = false;
 		bool pairedRematchActive = false;
 		bool charPickMyLocked = false;
+		bool charPickPeerLocked = false;
 		bool pairedCssLocalReady = false;
 		BrawlOnlineCore::SearchMode mode = BrawlOnlineCore::SearchMode::Unranked;
 		const State curState = g_state.load(std::memory_order_acquire);
@@ -4196,6 +4197,7 @@ namespace Smash4Online::Detail
 			locked = g_onlineCssLock || g_roomLocalReady || g_pairedCssLocalReady || g_charPickMyLocked;
 			pairedRematchActive = (g_pairedRematchState == PairedRematchState::ActiveOnCss);
 			charPickMyLocked = g_charPickMyLocked;
+			charPickPeerLocked = g_charPickPeerLocked;
 			pairedCssLocalReady = g_pairedCssLocalReady;
 			mode = g_activeSearchMode;
 		}
@@ -4206,7 +4208,7 @@ namespace Smash4Online::Detail
 				return PoyoBridge::GuestHookAction::Return;
 		}
 		const CssUnselectFighterAction action = ResolveCssUnselectFighterAction(
-			isOnline && onCss, locked, curState, mode, inRoom, pairedRematchActive, charPickMyLocked);
+			isOnline && onCss, locked, curState, mode, inRoom, pairedRematchActive, charPickMyLocked, charPickPeerLocked);
 		if (action == CssUnselectFighterAction::BlockWithError)
 		{
 			g_pendingCssSfx.store(3u, std::memory_order_release);
@@ -4226,6 +4228,7 @@ namespace Smash4Online::Detail
 					g_onlineCssLock = false;
 					g_cssMsbtRefreshPending = true;
 				}
+				NotifyS4cpLocalUnlocked();
 				SendS4cpPacket();
 				BumpFilterSnapEpoch();
 				UpdateOnlineCssMsbtOverrides();
@@ -6945,7 +6948,10 @@ namespace Smash4Online::Detail
 							}
 						}
 						if (sendNow)
+						{
+							NotifyS4cpLocalPayloadChanged();
 							SendS4cpPacket();
+						}
 					}
 				}
 			}

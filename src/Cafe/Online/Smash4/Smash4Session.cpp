@@ -258,6 +258,7 @@ namespace Smash4Online::Detail
 			bool alreadyWritten = false;
 			bool alreadyHasRemote = false;
 			ForGloryOnline::DesyncReport::PreFrame0ForensicsView preFrame0ForensicsSnap{};
+			MatchSetup setupSnap{};
 			ForGloryOnline::DesyncReport::DesyncReportPayload payload{};
 			{
 				std::lock_guard lk(g_mtx);
@@ -269,6 +270,7 @@ namespace Smash4Online::Detail
 				if (alreadyWritten)
 					payload = g_desyncTrack.cachedSidecar;
 				preFrame0ForensicsSnap = g_preFrame0Forensics;
+				setupSnap = g_activeSetup;
 				baseMatchId = g_activeHandover.matchId;
 				gameNum = std::max<uint32_t>(1u, g_activeGameNumber);
 				matchSeed = g_activeSetup.matchSeed;
@@ -368,6 +370,29 @@ namespace Smash4Online::Detail
 				payload.stageId = stageIdNow;
 				payload.stageForm = stageFormNow;
 				payload.seed = matchSeed;
+				const uint8_t gcMaskSnap = g_gcSlotMask.load(std::memory_order_acquire);
+				payload.hasSetupKey = true;
+				payload.setupKey = ComputeMatchSetupKey(setupSnap, gcMaskSnap);
+				payload.hasGcSlotMask = true;
+				payload.gcSlotMask = gcMaskSnap;
+				{
+					uint8_t rStyle = 1u;
+					uint8_t rDmgRatio = 10u;
+					uint8_t rItemFreq = 0u;
+					bool rScoreDisp = false;
+					bool rDmgGauge = true;
+					bool rPause = setupSnap.pauseEnabled;
+					(void)GetRoomRuleOverridesForMatch(rStyle, rDmgRatio, rItemFreq, rScoreDisp, rDmgGauge, rPause);
+					const EffectiveHandicapPolicy rHcPol = GetActiveOnlineHandicapPolicy();
+					payload.hasRulesSummary = true;
+					payload.rulesSummary.style = rStyle;
+					payload.rulesSummary.damageRatio = rDmgRatio;
+					payload.rulesSummary.itemFrequency = rItemFreq;
+					payload.rulesSummary.handicapMode = rHcPol.handicapMode;
+					payload.rulesSummary.teamAttack = setupSnap.teamAttack;
+					payload.rulesSummary.pauseEnabled = rPause;
+					payload.rulesSummary.customSpecialsEnabled = setupSnap.customSpecialsEnabled;
+				}
 
 				const int effLocalSlot = hasSnap ? snap.localSlot : localSlot;
 				const int effNumPlayers = hasSnap ? snap.numPlayers : activePlayers;
@@ -385,6 +410,11 @@ namespace Smash4Online::Detail
 					pv.costumeId = ps.costumeId;
 					pv.teamId = ps.teamId;
 					pv.handicapIdx = ps.handicapIdx;
+					pv.hasPadInfo = true;
+					pv.padSlot = ps.padSlot;
+					pv.padType = ps.padType;
+					pv.hasKeyConfig = ps.hasKeyConfig;
+					pv.keyConfigCrc32 = ps.hasKeyConfig ? Crc32Bytes(ps.keyConfig.data(), ps.keyConfig.size()) : 0u;
 					// Safe read-only stocks & percent using the verified CrossplayDigestV2 USA v304 layout.
 					if (inMelee)
 					{
@@ -7238,6 +7268,9 @@ namespace Smash4Online
 					PublishRollbackSlotPadTypesFromSetup(setup);
 					const auto slotPadTypes = ExtractSlotPadTypesFromSetup(setup);
 					const uint8_t gcMask = g_gcSlotMask.load(std::memory_order_acquire);
+#if defined(ENABLE_4GLORY_PLUGIN)
+					(void)StampLocalHandshakeSetupKeyBlobForLaunch(setup, replayHo.localSlot, gcMask);
+#endif
 					if (auto err = ConfigureGameplayNetForActiveEngine(replayHo, gcMask, &slotPadTypes))
 					{
 						cemuLog_log(LogType::Force, "[Smash4Online] Desync replay netplay configure failed: {}", *err);
@@ -8698,14 +8731,12 @@ namespace Smash4Online
 #if defined(ENABLE_4GLORY_PLUGIN)
 				ResetLocalCrossplayDigestCache();
 				Rollback::ResetLastWiiuNetDesyncDiagnostics();
-				// P0-3: Stamp final post-S4CP / post-S4SS / DesyncReplay ComputeMatchSetupKey
-				// into WiiuNet local_app_blob so any stage/form/setup mismatch aborts in handshake!
+				// P0-3: Defense-in-depth stamp of final post-S4CP / post-S4SS / SaltyRunback / DesyncReplay
+				// ComputeMatchSetupKey into WiiuNet local_app_blob so any mismatch aborts in handshake!
 				if (IsForGloryMode() && nextSetup.startNetSession)
 				{
 					const uint8_t gcMaskNow = g_gcSlotMask.load(std::memory_order_acquire);
-					std::vector<uint8_t> s4skBlob;
-					if (BuildLocalHandshakeSetupKeyBlob(nextSetup, launchLocalSlot, gcMaskNow, s4skBlob))
-						ForGloryOnline::CoreBackend::SetLocalHandshakeAppBlob(s4skBlob.data(), s4skBlob.size());
+					(void)StampLocalHandshakeSetupKeyBlobForLaunch(nextSetup, launchLocalSlot, gcMaskNow);
 				}
 #endif
 				g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
