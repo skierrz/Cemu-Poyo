@@ -1358,6 +1358,7 @@ if(CEMU_BUILD_TESTS)
 	add_executable(CemuRplUnloadEarlyShutdownTest
 		tests/rpl_unload_early_shutdown_test.cpp
 		src/Cafe/OS/RPL/rpl.cpp
+		src/Cafe/OS/libs/coreinit/coreinit_Alarm.cpp
 		src/util/crypto/crc32.cpp
 	)
 	if(MSVC)

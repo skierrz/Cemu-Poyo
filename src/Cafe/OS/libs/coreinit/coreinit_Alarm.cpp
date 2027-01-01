@@ -347,6 +347,8 @@ namespace coreinit
 
 	bool OSCancelAlarm(OSAlarm_t* alarm)
 	{
+		if (!alarm)
+			return false;
 		__OSLockScheduler();
 		bool alarmWasActive = false;
 		auto itr = g_activeAlarms.find(alarm);
