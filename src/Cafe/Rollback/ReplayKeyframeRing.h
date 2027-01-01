@@ -605,6 +605,47 @@ namespace Rollback
 				}
 
 				std::vector<int32_t> evicted;
+				auto evictFailedJob = [&]() noexcept {
+					std::function<void(int32_t)> cb;
+					int32_t failedFrame = -1;
+					{
+						std::lock_guard lk(m_mtx);
+						std::vector<uint8_t>().swap(job->rawDelta);
+						std::vector<uint8_t>().swap(job->packedDelta);
+						if (job != m_base)
+						{
+							auto it = m_keys.find(job->frame);
+							if (it != m_keys.end() && it->second == job)
+							{
+								failedFrame = job->frame;
+								cb = m_onEvict;
+							}
+						}
+					}
+					// Invoke eviction callback BEFORE erasing/notifying waiters so Restore() callers
+					// observe a deterministic happens-before ordering after m_doneCv wakes them.
+					if (failedFrame >= 0 && cb)
+					{
+						try
+						{
+							cb(failedFrame);
+						}
+						catch (...)
+						{
+						}
+					}
+					{
+						std::lock_guard lk(m_mtx);
+						if (failedFrame >= 0)
+						{
+							auto it = m_keys.find(failedFrame);
+							if (it != m_keys.end() && it->second == job)
+								m_keys.erase(it);
+						}
+						job->ready = true;
+						m_doneCv.notify_all();
+					}
+				};
 				try
 				{
 					if (m_testOomPhase.load(std::memory_order_acquire) == ReplayKeyframeTestOomPhase::WorkerCompress)
@@ -631,49 +672,13 @@ namespace Rollback
 				{
 					m_workerOomCount.fetch_add(1u, std::memory_order_release);
 					LogError("Keyframe worker compress failed cleanly (evicting keyframe)", e.what());
-					int32_t failedFrame = -1;
-					{
-						std::lock_guard lk(m_mtx);
-						std::vector<uint8_t>().swap(job->rawDelta);
-						std::vector<uint8_t>().swap(job->packedDelta);
-						if (job != m_base)
-						{
-							auto it = m_keys.find(job->frame);
-							if (it != m_keys.end() && it->second == job)
-							{
-								failedFrame = job->frame;
-								m_keys.erase(it);
-							}
-						}
-						job->ready = true;
-						m_doneCv.notify_all();
-					}
-					if (failedFrame >= 0)
-						evicted.push_back(failedFrame);
+					evictFailedJob();
 				}
 				catch (...)
 				{
 					m_workerOomCount.fetch_add(1u, std::memory_order_release);
 					LogError("Keyframe worker compress failed cleanly (evicting keyframe)", "unknown exception");
-					int32_t failedFrame = -1;
-					{
-						std::lock_guard lk(m_mtx);
-						std::vector<uint8_t>().swap(job->rawDelta);
-						std::vector<uint8_t>().swap(job->packedDelta);
-						if (job != m_base)
-						{
-							auto it = m_keys.find(job->frame);
-							if (it != m_keys.end() && it->second == job)
-							{
-								failedFrame = job->frame;
-								m_keys.erase(it);
-							}
-						}
-						job->ready = true;
-						m_doneCv.notify_all();
-					}
-					if (failedFrame >= 0)
-						evicted.push_back(failedFrame);
+					evictFailedJob();
 				}
 				NotifyEvicted(evicted);
 			}
