@@ -2,6 +2,7 @@
 
 #include "input/api/GameCube/GCPadStatus.h"
 #include "Cafe/Rollback/ReplayRenderPolicy.h"
+#include "Cafe/Rollback/ReplaySeekPolicy.h"
 #include "Cafe/Rollback/RollbackPerfTelemetry.h"
 #include <algorithm>
 #include <array>
