@@ -7,6 +7,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/CocoaSurface.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanDeviceConfig.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderProbe.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineLibrary.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineLibraryCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineStableCache.h"
@@ -702,6 +703,7 @@ void VulkanRenderer::GetDeviceFeatures()
 	queried.requestStatelessGpl = requestStatelessGpl;
 	queried.forceStatelessGplEnv = forceStatelessGplEnv;
 	queried.explicitDynamicRendering = explicitDynamicRendering;
+	queried.empiricalProbeActive = true;
 	queried.shaderFloat16Feature = canQueryFloat16Int8 && (float16Int8Feature.shaderFloat16 == VK_TRUE);
 	queried.pipelineCreationCacheControlFeature = canQueryPcc && (pcc.pipelineCreationCacheControl == VK_TRUE);
 	queried.customBorderColorsFeature = extAvail.custom_border_color && (bcf.customBorderColors == VK_TRUE);
@@ -755,6 +757,36 @@ void VulkanRenderer::GetDeviceFeatures()
 	m_featureControl.graphicsPipelineLibrary.independentInterpolationDecoration = resolved.gplCap.independentInterpolationDecoration;
 	m_featureControl.graphicsPipelineLibrary.ltoEnabled = resolved.UseLto();
 	m_featureControl.shaderFloatControls.shaderRoundingModeRTEFloat32 = resolved.shader_rounding_mode_rte_float32;
+
+	m_featureControl.shaderProbe.hwCanStatelessGpl = resolved.hw_can_stateless_gpl;
+	m_featureControl.shaderProbe.hwCanLegacyGpl = resolved.hw_can_legacy_gpl;
+	m_featureControl.shaderProbe.brokenMesaRadv = resolved.broken_mesa_radv;
+	m_featureControl.shaderProbe.explicitDynamicRendering = explicitDynamicRendering;
+	if (resolved.gplCap.envToggle == VulkanGpl::EnvToggle::ForceOff)
+	{
+		m_featureControl.shaderProbe.userOverride = true;
+		m_featureControl.shaderProbe.requestedMode = "classic";
+	}
+	else if (forceStatelessGplEnv)
+	{
+		m_featureControl.shaderProbe.userOverride = true;
+		m_featureControl.shaderProbe.requestedMode = "force_stateless_gpl";
+	}
+	else if (resolved.gplCap.envToggle == VulkanGpl::EnvToggle::ForceOn)
+	{
+		m_featureControl.shaderProbe.userOverride = true;
+		m_featureControl.shaderProbe.requestedMode = "force_gpl";
+	}
+	else if (statelessOnlyDisabledByEnv)
+	{
+		m_featureControl.shaderProbe.userOverride = true;
+		m_featureControl.shaderProbe.requestedMode = "force_legacy_gpl";
+	}
+	else
+	{
+		m_featureControl.shaderProbe.userOverride = false;
+		m_featureControl.shaderProbe.requestedMode = "auto";
+	}
 
 	if (resolved.present_wait)
 	{
@@ -1251,12 +1283,77 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 	if (!supportedCoreFeatures.geometryShader)
 		cemuLog_log(LogType::Force, "Geometry shaders are not supported by the driver. Games which use geometry shaders will not render correctly");
 
+	// Phase A (pre-vkCreateDevice): load empirical shader probe cache, apply warm
+	// cached verdict or crash-safe monotonic demotion from any unfinished in_progress
+	// breadcrumb BEFORE creating the logical device.
+	const auto probeEnvOpt = ReadProcessEnvVar("CEMU_VK_PROBE");
+	const auto injectFailEnvOpt = ReadProcessEnvVar("CEMU_VK_PROBE_INJECT_FAIL");
+	const bool forceShaderReprobe = VulkanShaderProbe::IsForceProbeEnvEnabled(
+		probeEnvOpt ? probeEnvOpt->c_str() : nullptr);
+	const VulkanShaderProbe::FaultInjectionSpec faultInjection = VulkanShaderProbe::ParseFaultInjectionSpec(
+		injectFailEnvOpt ? injectFailEnvOpt->c_str() : nullptr);
+	const std::filesystem::path probeCachePath = VulkanShaderProbe::ResolveProbeCachePath();
+
+	VulkanShaderProbe::ProbeCache probeCache{};
+	VulkanShaderProbe::DeviceFingerprint probeFingerprint{};
+	std::string probeFingerprintKey;
+	VulkanShaderProbe::PreDeviceDecision preProbeDecision{};
+
+	auto applyPhaseAShaderProbePolicy = [&](VulkanDeviceConfig::ResolvedDeviceConfig& cfg) {
+		probeFingerprint = {};
+		probeFingerprint.vendorId = m_featureControl.vendorId;
+		probeFingerprint.deviceId = m_featureControl.deviceId;
+		probeFingerprint.driverId = static_cast<uint32_t>(m_featureControl.driverId);
+		probeFingerprint.driverVersion = m_featureControl.driverVersion;
+		probeFingerprint.deviceApiVersion = m_featureControl.deviceApiVersion;
+		probeFingerprint.runningUnderWine = m_featureControl.runningUnderWine;
+		probeFingerprint.probeSchemaVersion = VulkanShaderProbe::kShaderProbeSchemaVersion;
+		probeFingerprintKey = VulkanShaderProbe::BuildFingerprintKey(probeFingerprint);
+		m_featureControl.shaderProbe.fingerprintKey = probeFingerprintKey;
+
+		probeCache = VulkanShaderProbe::LoadProbeCacheFromDisk(probeCachePath);
+		VulkanShaderProbe::PreDevicePolicyInput preIn{};
+		preIn.resolvedConfig = cfg;
+		preIn.hwCanStatelessGpl = m_featureControl.shaderProbe.hwCanStatelessGpl;
+		preIn.hwCanLegacyGpl = m_featureControl.shaderProbe.hwCanLegacyGpl;
+		preIn.isBrokenMesaRadv = m_featureControl.shaderProbe.brokenMesaRadv;
+		preIn.userOverride = m_featureControl.shaderProbe.userOverride;
+		preIn.forceReprobe = forceShaderReprobe;
+		if (const auto* cached = probeCache.Find(probeFingerprintKey); cached != nullptr)
+			preIn.cachedEntry = *cached;
+
+		preProbeDecision = VulkanShaderProbe::EvaluatePreDevicePolicy(preIn);
+		VulkanShaderProbe::ApplyPreDeviceTierToConfig(
+			preProbeDecision.targetTier,
+			m_featureControl.shaderProbe.explicitDynamicRendering,
+			cfg);
+		applyResolvedConfig(cfg, m_featureControl);
+
+		if (preProbeDecision.priorCrashRecovered)
+		{
+			cemuLog_log(LogType::Force,
+				"Vulkan: Shader probe Phase A recovered from previous in_progress crash breadcrumb (fingerprint={}, demotedTier={})",
+				probeFingerprintKey, VulkanShaderProbe::ProbeTierToString(preProbeDecision.targetTier));
+		}
+		else if (!preProbeDecision.runLiveProbe && preIn.cachedEntry.has_value() && !preIn.userOverride && !preIn.forceReprobe)
+		{
+			cemuLog_log(LogType::Force,
+				"Vulkan: Shader probe Phase A warm cache hit (fingerprint={}, tier={}, result={}, reason={})",
+				probeFingerprintKey,
+				VulkanShaderProbe::ProbeTierToString(preProbeDecision.targetTier),
+				VulkanShaderProbe::ProbeResultToString(preProbeDecision.finalResult),
+				VulkanShaderProbe::FallbackReasonToString(preProbeDecision.fallbackReason));
+		}
+	};
+
 	// Staged logical device creation:
 	//   Stage1_Full                    -> spec-compliant full optional feature set
 	//   Stage2_MinimalExtensions       -> required extensions only, pNext=nullptr
 	//   Stage3a_NoImplicitLayers_Full  -> clean VkInstance (VK_LOADER_LAYERS_DISABLE=~implicit~, api<=1.3), full extensions
 	//   Stage3b_NoImplicitLayers_Minimal -> clean VkInstance, required extensions only
 	auto currentFullConfig = extractResolvedConfig(m_featureControl);
+	applyPhaseAShaderProbePolicy(currentFullConfig);
+	auto activeDeviceConfig = currentFullConfig;
 	auto stage = VulkanDeviceConfig::DeviceCreationStage::Stage1_Full;
 	bool implicitLayersIsolated = false;
 	VkResult result = VK_ERROR_INITIALIZATION_FAILED;
@@ -1266,6 +1363,7 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		const auto attemptConfig = VulkanDeviceConfig::IsMinimalStage(stage)
 			? VulkanDeviceConfig::StripOptionalFeaturesForSafeFallback(currentFullConfig)
 			: currentFullConfig;
+		activeDeviceConfig = attemptConfig;
 		applyResolvedConfig(attemptConfig, m_featureControl);
 
 		const VkPhysicalDeviceFeatures deviceFeatures =
@@ -1375,6 +1473,7 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 			{
 				initInstanceAndPhysicalDevice(safeApiVersion, selectedDeviceUuid, /*allowLinuxBotwWorkaround=*/false);
 				currentFullConfig = extractResolvedConfig(m_featureControl);
+				applyPhaseAShaderProbePolicy(currentFullConfig);
 			}
 			catch (const std::exception& ex)
 			{
@@ -1392,6 +1491,127 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		throw std::runtime_error(fmt::format("Unable to create a logical device: {}", result));
 	}
 
+	InitializeDeviceVulkan(m_logicalDevice);
+
+	vkGetDeviceQueue(m_logicalDevice, m_indices.graphicsFamily, 0, &m_graphicsQueue);
+	vkGetDeviceQueue(m_logicalDevice, m_indices.graphicsFamily, 0, &m_presentQueue);
+
+	// Phase B (immediately after vkCreateDevice + InitializeDeviceVulkan + vkGetDeviceQueue,
+	// BEFORE CreateCommandPool / m_gplCache / CreatePipelineCache): run the empirical
+	// 16x16 offscreen shader probe when cold/forced, flush crash breadcrumbs, demote
+	// monotonically (recreating m_logicalDevice in-place on DEVICE_LOST / fence timeout),
+	// and write gpu-shader-fallback.json sidecars.
+	{
+		VulkanShaderProbe::PhaseBExecutionInput phaseBIn{};
+		phaseBIn.device.physicalDevice = m_physicalDevice;
+		phaseBIn.device.logicalDevice = m_logicalDevice;
+		phaseBIn.device.graphicsQueue = m_graphicsQueue;
+		phaseBIn.device.graphicsQueueFamilyIndex = static_cast<uint32_t>(m_indices.graphicsFamily);
+		phaseBIn.device.minUniformBufferOffsetAlignment = m_featureControl.limits.minUniformBufferOffsetAlignment;
+		phaseBIn.device.nonCoherentAtomSize = m_featureControl.limits.nonCoherentAtomSize;
+		phaseBIn.device.hasShaderRoundingModeRte32 = m_featureControl.shaderFloatControls.shaderRoundingModeRTEFloat32;
+		phaseBIn.device.legacyGplLtoEnabled = activeDeviceConfig.UseLto();
+		phaseBIn.preDecision = preProbeDecision;
+		phaseBIn.fingerprint = probeFingerprint;
+		phaseBIn.fingerprintKey = probeFingerprintKey;
+		phaseBIn.gpuName = m_selectedDeviceName;
+		phaseBIn.driverVersion = m_featureControl.formattedDriverVersion;
+		phaseBIn.requestedMode = m_featureControl.shaderProbe.requestedMode;
+		phaseBIn.userOverride = m_featureControl.shaderProbe.userOverride;
+		phaseBIn.hwCanStatelessGpl = m_featureControl.shaderProbe.hwCanStatelessGpl;
+		phaseBIn.hwCanLegacyGpl = m_featureControl.shaderProbe.hwCanLegacyGpl;
+		phaseBIn.explicitDynamicRendering = m_featureControl.shaderProbe.explicitDynamicRendering;
+		phaseBIn.minimalDeviceFallback = VulkanDeviceConfig::IsMinimalStage(stage);
+		phaseBIn.directSpirvConfigEnabled = LatteShader_IsDirectSpirvConfigEnabled();
+		phaseBIn.faultInjection = faultInjection;
+		phaseBIn.cache = std::move(probeCache);
+		phaseBIn.cacheFilePath = probeCachePath;
+		phaseBIn.userDataSidecarPath = VulkanShaderProbe::ResolveUserSidecarPath();
+		phaseBIn.onlineDirSidecarPath = VulkanShaderProbe::ResolveOnlineDirSidecarPath();
+
+		auto onProbeDemote = [&](
+			VulkanShaderProbe::ProbeTier nextTier,
+			bool recreateLogicalDevice,
+			VulkanShaderProbe::ProbeDeviceContext& inOutDevice) -> bool
+		{
+			VulkanShaderProbe::ApplyPreDeviceTierToConfig(
+				nextTier,
+				m_featureControl.shaderProbe.explicitDynamicRendering,
+				activeDeviceConfig);
+			applyResolvedConfig(activeDeviceConfig, m_featureControl);
+			inOutDevice.legacyGplLtoEnabled = activeDeviceConfig.UseLto();
+
+			if (!recreateLogicalDevice)
+				return true;
+
+			cemuLog_log(LogType::Force,
+				"Vulkan: Shader probe recreating logical device in-place after device-lost/timeout (nextTier={})",
+				VulkanShaderProbe::ProbeTierToString(nextTier));
+
+			if (m_logicalDevice != VK_NULL_HANDLE)
+			{
+				vkDestroyDevice(m_logicalDevice, nullptr);
+				m_logicalDevice = VK_NULL_HANDLE;
+			}
+			m_graphicsQueue = VK_NULL_HANDLE;
+			m_presentQueue = VK_NULL_HANDLE;
+
+			const VkPhysicalDeviceFeatures recreateFeatures =
+				VulkanDeviceConfig::BuildCoreDeviceFeatures(supportedCoreFeatures, activeDeviceConfig.pipeline_robustness);
+			m_featureControl.geometryShader = recreateFeatures.geometryShader == VK_TRUE;
+			m_featureControl.imageCubeArray = recreateFeatures.imageCubeArray == VK_TRUE;
+			m_graphicsShaderStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+			if (m_featureControl.geometryShader)
+				m_graphicsShaderStageMask |= VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
+
+			VulkanDeviceConfig::DeviceFeatureChain recreateChain;
+			const void* recreatePNext = recreateChain.Build(activeDeviceConfig);
+			std::vector<const char*> recreateExts;
+			VkDeviceCreateInfo recreateCi = CreateDeviceCreateInfo(
+				queueCreateInfos, recreateFeatures, recreatePNext, recreateExts);
+			const VkResult recreateRes = vkCreateDevice(m_physicalDevice, &recreateCi, nullptr, &m_logicalDevice);
+			if (recreateRes != VK_SUCCESS || m_logicalDevice == VK_NULL_HANDLE)
+			{
+				cemuLog_log(LogType::Force,
+					"Vulkan: In-place logical device recreate failed for tier={} (error={})",
+					VulkanShaderProbe::ProbeTierToString(nextTier),
+					static_cast<sint32>(recreateRes));
+				m_logicalDevice = VK_NULL_HANDLE;
+				return false;
+			}
+
+			InitializeDeviceVulkan(m_logicalDevice);
+			vkGetDeviceQueue(m_logicalDevice, m_indices.graphicsFamily, 0, &m_graphicsQueue);
+			vkGetDeviceQueue(m_logicalDevice, m_indices.graphicsFamily, 0, &m_presentQueue);
+			inOutDevice.logicalDevice = m_logicalDevice;
+			inOutDevice.graphicsQueue = m_graphicsQueue;
+			return true;
+		};
+
+		const VulkanShaderProbe::PhaseBExecutionResult probeRes =
+			VulkanShaderProbe::ExecutePhaseB(phaseBIn, onProbeDemote);
+
+		if (m_logicalDevice == VK_NULL_HANDLE)
+			throw std::runtime_error("Unable to recreate Vulkan logical device after shader probe failure.");
+
+		m_featureControl.shaderProbe.result = VulkanShaderProbe::ProbeResultToString(probeRes.probeResult);
+		m_featureControl.shaderProbe.timeUs = probeRes.probeTimeUs;
+		m_featureControl.shaderProbe.fallbackReason = VulkanShaderProbe::FallbackReasonToString(probeRes.fallbackReason);
+		m_featureControl.shaderProbe.schemaVersion = VulkanShaderProbe::kShaderProbeSchemaVersion;
+		m_featureControl.shaderProbe.fallbackActive = probeRes.fallbackActive;
+
+		cemuLog_log(LogType::Force,
+			"Vulkan: Shader compatibility probe: result={} mode={} reason={} timeUs={} fallbackActive={} schemaVer={} fingerprint={} detail={}",
+			m_featureControl.shaderProbe.result,
+			probeRes.activeModeTelemetry,
+			m_featureControl.shaderProbe.fallbackReason.empty() ? "none" : m_featureControl.shaderProbe.fallbackReason,
+			probeRes.probeTimeUs,
+			probeRes.fallbackActive ? 1 : 0,
+			VulkanShaderProbe::kShaderProbeSchemaVersion,
+			probeFingerprintKey,
+			probeRes.detail.empty() ? "none" : probeRes.detail);
+	}
+
 	{
 		const bool statelessGplEnabled = m_featureControl.deviceExtensions.graphics_pipeline_library;
 		const auto shaderMode = VulkanDeviceConfig::ClassifyShaderPipelineMode(
@@ -1400,7 +1620,7 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 			m_featureControl.deviceExtensions.legacy_graphics_pipeline_library);
 		m_featureControl.shaderPipelineModeTelemetry = VulkanDeviceConfig::ShaderPipelineModeTelemetryName(shaderMode);
 		cemuLog_log(LogType::Force,
-			"Vulkan: Init summary: vendorId=0x{:04x} deviceId=0x{:04x} driverId={} driverVersion={} (0x{:08x}) driverName=\"{}\" driverInfo=\"{}\" vkApi={}.{}.{} shaderMode={} dynRend={} eds1={} eds2={} fastLink={} indepInterp={} shaderFloat16={} imageCubeArray={}",
+			"Vulkan: Init summary: vendorId=0x{:04x} deviceId=0x{:04x} driverId={} driverVersion={} (0x{:08x}) driverName=\"{}\" driverInfo=\"{}\" vkApi={}.{}.{} shaderMode={} probeResult={} probeUs={} probeReason={} dynRend={} eds1={} eds2={} fastLink={} indepInterp={} shaderFloat16={} imageCubeArray={}",
 			m_featureControl.vendorId,
 			m_featureControl.deviceId,
 			static_cast<uint32_t>(m_featureControl.driverId),
@@ -1412,6 +1632,9 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 			VK_API_VERSION_MINOR(m_featureControl.deviceApiVersion),
 			VK_API_VERSION_PATCH(m_featureControl.deviceApiVersion),
 			VulkanDeviceConfig::ShaderPipelineModeLogName(shaderMode),
+			m_featureControl.shaderProbe.result,
+			m_featureControl.shaderProbe.timeUs.value_or(0u),
+			m_featureControl.shaderProbe.fallbackReason.empty() ? "none" : m_featureControl.shaderProbe.fallbackReason,
 			m_featureControl.deviceExtensions.dynamic_rendering ? 1 : 0,
 			m_featureControl.deviceExtensions.extended_dynamic_state ? 1 : 0,
 			m_featureControl.deviceExtensions.extended_dynamic_state2 ? 1 : 0,
@@ -1420,11 +1643,6 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 			m_featureControl.shaderFloat16 ? 1 : 0,
 			m_featureControl.imageCubeArray ? 1 : 0);
 	}
-
-	InitializeDeviceVulkan(m_logicalDevice);
-
-	vkGetDeviceQueue(m_logicalDevice, m_indices.graphicsFamily, 0, &m_graphicsQueue);
-	vkGetDeviceQueue(m_logicalDevice, m_indices.graphicsFamily, 0, &m_presentQueue);
 
 	vkDestroySurfaceKHR(m_instance, surface, nullptr);
 	surface = VK_NULL_HANDLE;

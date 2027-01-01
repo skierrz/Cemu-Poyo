@@ -567,6 +567,22 @@ private:
 			bool ltoEnabled{ false };
 		}graphicsPipelineLibrary;
 
+		struct
+		{
+			bool hwCanStatelessGpl{ false };
+			bool hwCanLegacyGpl{ false };
+			bool brokenMesaRadv{ false };
+			bool userOverride{ false };
+			bool explicitDynamicRendering{ false };
+			std::string requestedMode{ "auto" };
+			std::string fingerprintKey;
+			std::string result;
+			std::optional<uint64_t> timeUs;
+			std::string fallbackReason;
+			std::optional<uint32_t> schemaVersion;
+			bool fallbackActive{ false };
+		}shaderProbe;
+
 		VkDriverId driverId{ static_cast<VkDriverId>(0) };
 		uint32_t driverVersion{ 0 };
 		std::string driverName;
@@ -1104,6 +1120,10 @@ public:
 	VulkanGplCache* GetGplCache() const { return m_gplCache.get(); }
 	std::string GetDriverVersionString() const override { return m_featureControl.formattedDriverVersion; }
 	std::string GetShaderPipelineMode() const override { return m_featureControl.shaderPipelineModeTelemetry; }
+	std::string GetShaderProbeResult() const override { return m_featureControl.shaderProbe.result; }
+	std::optional<uint64_t> GetShaderProbeTimeUs() const override { return m_featureControl.shaderProbe.timeUs; }
+	std::string GetShaderProbeFallbackReason() const override { return m_featureControl.shaderProbe.fallbackReason; }
+	std::optional<uint32_t> GetShaderProbeSchemaVersion() const override { return m_featureControl.shaderProbe.schemaVersion; }
 	bool IsGraphicsPipelineLibraryEnabled() const { return m_featureControl.deviceExtensions.legacy_graphics_pipeline_library; }
 	bool IsGraphicsPipelineLibraryLtoEnabled() const { return IsGraphicsPipelineLibraryEnabled() && m_featureControl.graphicsPipelineLibrary.ltoEnabled; }
 	std::shared_ptr<VulkanPipelineLibraryCache> AcquirePipelineLibraryCache() const

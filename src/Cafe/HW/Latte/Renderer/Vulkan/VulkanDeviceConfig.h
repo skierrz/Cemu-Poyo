@@ -248,6 +248,7 @@ namespace VulkanDeviceConfig
 		bool requestStatelessGpl = false;
 		bool forceStatelessGplEnv = false;
 		bool explicitDynamicRendering = false;
+		bool empiricalProbeActive = true;
 
 		bool shaderFloat16Feature = false;
 		bool pipelineCreationCacheControlFeature = false;
@@ -302,6 +303,9 @@ namespace VulkanDeviceConfig
 		bool legacy_gpl = false;
 		bool pre_turing_nvidia = false;
 		bool nvidia_r570_r589_driver = false;
+		bool broken_mesa_radv = false;
+		bool hw_can_stateless_gpl = false;
+		bool hw_can_legacy_gpl = false;
 		VulkanGpl::CapabilityResult gplCap{};
 
 		bool UseLto() const noexcept
@@ -552,11 +556,57 @@ namespace VulkanDeviceConfig
 		out.pre_turing_nvidia = preTuringNvidia;
 		const bool nvidiaR570ToR589Driver = IsBrokenNvidiaR570ToR589Driver(q.driverId, q.driverVersion, q.vendorId);
 		out.nvidia_r570_r589_driver = nvidiaR570ToR589Driver;
+		const bool isBrokenMesaRadv =
+			(q.driverId == VK_DRIVER_ID_MESA_RADV) &&
+			VulkanGpl::IsBrokenMesaRadvVersion(q.driverVersion);
+		out.broken_mesa_radv = isBrokenMesaRadv;
+
+		if (q.empiricalProbeActive)
+		{
+			// When empirical shader probing is active, drop brittle static vendor /
+			// pre-Turing NVIDIA / R570-R589 blocklists and keep only narrow non-rendering
+			// guards: Mesa RADV 25.3.0..26.0.4 mid-match ACO crash window, and disable
+			// background LTO under Wine unless explicitly forced on.
+			out.gplCap.driverAllowed = !isBrokenMesaRadv;
+			if (out.gplCap.envToggle == VulkanGpl::EnvToggle::Auto)
+			{
+				out.gplCap.enabled =
+					gplExtSupported &&
+					q.graphicsPipelineLibraryFeature &&
+					q.graphicsPipelineLibraryFastLinkingProp &&
+					!isBrokenMesaRadv;
+			}
+			out.gplCap.ltoEnabled = VulkanGpl::EvaluateLtoEnabled(out.gplCap.enabled, q.gplLtoEnvValue);
+			if (q.runningUnderWine && out.gplCap.ltoEnvToggle != VulkanGpl::EnvToggle::ForceOn)
+				out.gplCap.ltoEnabled = false;
+		}
 
 		const bool hasVaryingBudget =
 			q.maxVertexOutputComponents >= 128u &&
 			q.maxFragmentInputComponents >= 128u;
-		const bool statelessGplAutoAllowed = out.gplCap.driverAllowed && !preTuringNvidia && !nvidiaR570ToR589Driver;
+		out.hw_can_legacy_gpl =
+			gplExtSupported &&
+			q.graphicsPipelineLibraryFeature &&
+			q.graphicsPipelineLibraryFastLinkingProp &&
+			!isBrokenMesaRadv &&
+			(out.gplCap.envToggle != VulkanGpl::EnvToggle::ForceOff) &&
+			!q.explicitDynamicRendering;
+		out.hw_can_stateless_gpl =
+			q.requestStatelessGpl &&
+			out.dynamic_rendering &&
+			out.extended_dynamic_state &&
+			out.extended_dynamic_state2 &&
+			gplExtSupported &&
+			q.graphicsPipelineLibraryFeature &&
+			q.graphicsPipelineLibraryFastLinkingProp &&
+			q.graphicsPipelineLibraryIndependentInterpProp &&
+			hasVaryingBudget &&
+			!isBrokenMesaRadv &&
+			(out.gplCap.envToggle != VulkanGpl::EnvToggle::ForceOff);
+
+		const bool statelessGplAutoAllowed = q.empiricalProbeActive
+			? !isBrokenMesaRadv
+			: (out.gplCap.driverAllowed && !preTuringNvidia && !nvidiaR570ToR589Driver);
 		const bool statelessGplAllowed =
 			(out.gplCap.envToggle != VulkanGpl::EnvToggle::ForceOff) &&
 			(q.forceStatelessGplEnv || out.gplCap.envToggle == VulkanGpl::EnvToggle::ForceOn || statelessGplAutoAllowed);
@@ -587,6 +637,39 @@ namespace VulkanDeviceConfig
 		out.pipeline_library = out.graphics_pipeline_library;
 
 		return out;
+	}
+
+	// Strictly monotonic demotion from stateless_gpl -> legacy_gpl (strips dynamic_rendering,
+	// EDS1, and EDS2 unless dynamic rendering was explicitly forced).
+	inline void DemoteConfigToLegacyGpl(
+		ResolvedDeviceConfig& cfg,
+		bool explicitDynamicRendering = false) noexcept
+	{
+		cfg.stateless_gpl = false;
+		if (!explicitDynamicRendering)
+			cfg.dynamic_rendering = false;
+		cfg.extended_dynamic_state = false;
+		cfg.extended_dynamic_state2 = false;
+		cfg.legacy_gpl = !cfg.dynamic_rendering && cfg.gplCap.enabled;
+		cfg.graphics_pipeline_library = cfg.legacy_gpl;
+		cfg.pipeline_library = cfg.legacy_gpl;
+	}
+
+	// Strictly monotonic demotion to monolithic pipelines (strips all GPL and EDS state).
+	inline void DemoteConfigToMonolithic(
+		ResolvedDeviceConfig& cfg,
+		bool explicitDynamicRendering = false) noexcept
+	{
+		cfg.stateless_gpl = false;
+		cfg.legacy_gpl = false;
+		cfg.graphics_pipeline_library = false;
+		cfg.pipeline_library = false;
+		if (!explicitDynamicRendering)
+			cfg.dynamic_rendering = false;
+		cfg.extended_dynamic_state = false;
+		cfg.extended_dynamic_state2 = false;
+		cfg.gplCap.enabled = false;
+		cfg.gplCap.ltoEnabled = false;
 	}
 
 	// Returns a minimal safe fallback config with all optional extensions and

@@ -58,6 +58,10 @@ public:
 	const std::string& GetDeviceName() { return m_selectedDeviceName; }
 	virtual std::string GetDriverVersionString() const { return {}; }
 	virtual std::string GetShaderPipelineMode() const { return {}; }
+	virtual std::string GetShaderProbeResult() const { return {}; }
+	virtual std::optional<uint64_t> GetShaderProbeTimeUs() const { return std::nullopt; }
+	virtual std::string GetShaderProbeFallbackReason() const { return {}; }
+	virtual std::optional<uint32_t> GetShaderProbeSchemaVersion() const { return std::nullopt; }
 
 	virtual void Initialize();
 	virtual void Shutdown();

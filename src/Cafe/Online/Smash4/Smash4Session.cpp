@@ -983,6 +983,21 @@ namespace Smash4Online::Detail
 					g_renderer->GetShaderPipelineMode());
 				if (!shaderModeClean.empty())
 					p.shaderPipelineMode = shaderModeClean;
+				const std::string probeResultClean = ForGloryOnline::CoreBackend::NormalizeMatchTelemetryShaderProbeResult(
+					g_renderer->GetShaderProbeResult());
+				if (!probeResultClean.empty())
+					p.shaderProbeResult = probeResultClean;
+				if (const auto probeUs = g_renderer->GetShaderProbeTimeUs(); probeUs.has_value())
+					p.shaderProbeTimeUs = *probeUs;
+				const std::string probeReasonClean = ForGloryOnline::CoreBackend::NormalizeMatchTelemetryShaderProbeFallbackReason(
+					g_renderer->GetShaderProbeFallbackReason());
+				if (!probeReasonClean.empty())
+					p.shaderProbeFallbackReason = probeReasonClean;
+				if (const auto probeSchemaVer = g_renderer->GetShaderProbeSchemaVersion();
+					probeSchemaVer.has_value() && *probeSchemaVer > 0u)
+				{
+					p.shaderProbeSchemaVer = *probeSchemaVer;
+				}
 			}
 			const uint32_t ramGb = QueryTotalSystemRamGbCached();
 			if (ramGb > 0u)

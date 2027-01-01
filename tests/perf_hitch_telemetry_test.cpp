@@ -517,6 +517,10 @@ namespace
 		p.gpuName = "NVIDIA GeForce RTX 5080";
 		p.gpuDriver = "582.78";
 		p.shaderPipelineMode = "stateless_gpl_spirv";
+		p.shaderProbeResult = "demoted_legacy_gpl";
+		p.shaderProbeTimeUs = 2450u;
+		p.shaderProbeFallbackReason = "q0_tex_uv_varyings";
+		p.shaderProbeSchemaVer = 1u;
 		p.ramGb = 64;
 		p.perfMode = "1080P";
 		p.core2Enabled = false;
@@ -551,6 +555,10 @@ namespace
 		CHECK(o.at("gpu_name").get<std::string>() == "NVIDIA GeForce RTX 5080");
 		CHECK(o.at("gpu_driver").get<std::string>() == "582.78");
 		CHECK(o.at("shader_pipeline_mode").get<std::string>() == "stateless_gpl_spirv");
+		CHECK(o.at("shader_probe_result").get<std::string>() == "demoted_legacy_gpl");
+		CHECK(o.at("shader_probe_time_us").get<double>() == 2450.0);
+		CHECK(o.at("shader_probe_fallback_reason").get<std::string>() == "q0_tex_uv_varyings");
+		CHECK(o.at("shader_probe_schema_ver").get<double>() == 1.0);
 		CHECK(o.at("ram_gb").get<double>() == 64.0);
 		CHECK(o.at("perf_mode").get<std::string>() == "1080p");
 		CHECK(o.at("core2_enabled").get<bool>() == false);
@@ -600,6 +608,10 @@ namespace
 		hostile.ramGb = 0;
 		hostile.gpuDriver = "  582.78<script>/../\x01  ";
 		hostile.shaderPipelineMode = "invalid_driver_mode";
+		hostile.shaderProbeResult = "bogus_probe_result";
+		hostile.shaderProbeTimeUs = 999999999ull;
+		hostile.shaderProbeFallbackReason = "bogus_reason";
+		hostile.shaderProbeSchemaVer = 0u;
 		const std::string hJson = BuildMatchTelemetryJson(hostile);
 		picojson::value hv;
 		CHECK(picojson::parse(hv, hJson).empty() && hv.is<picojson::object>());
@@ -618,8 +630,12 @@ namespace
 		CHECK(ho.at("ram_gb").is<picojson::null>());
 		CHECK(ho.at("gpu_driver").get<std::string>() == "582.78script..");
 		CHECK(ho.at("shader_pipeline_mode").get<std::string>() == "unknown");
+		CHECK(ho.at("shader_probe_result").is<picojson::null>());
+		CHECK(ho.at("shader_probe_time_us").get<double>() == 60000000.0);
+		CHECK(ho.at("shader_probe_fallback_reason").is<picojson::null>());
+		CHECK(ho.at("shader_probe_schema_ver").is<picojson::null>());
 
-		// 4b. Legacy-absent presented-frame fields serialize cleanly as null
+		// 4b. Legacy-absent presented-frame & shader-probe fields serialize cleanly as null
 		{
 			MatchTelemetryPayload noPresent = p;
 			noPresent.liveSimFrames.reset();
@@ -629,6 +645,10 @@ namespace
 			noPresent.presentP50Ms.reset();
 			noPresent.presentP95Ms.reset();
 			noPresent.presentP99Ms.reset();
+			noPresent.shaderProbeResult.reset();
+			noPresent.shaderProbeTimeUs.reset();
+			noPresent.shaderProbeFallbackReason.reset();
+			noPresent.shaderProbeSchemaVer.reset();
 			picojson::value npv;
 			CHECK(picojson::parse(npv, BuildMatchTelemetryJson(noPresent)).empty() && npv.is<picojson::object>());
 			const auto& npo = npv.get<picojson::object>();
@@ -639,6 +659,10 @@ namespace
 			CHECK(npo.at("present_p50_ms").is<picojson::null>());
 			CHECK(npo.at("present_p95_ms").is<picojson::null>());
 			CHECK(npo.at("present_p99_ms").is<picojson::null>());
+			CHECK(npo.at("shader_probe_result").is<picojson::null>());
+			CHECK(npo.at("shader_probe_time_us").is<picojson::null>());
+			CHECK(npo.at("shader_probe_fallback_reason").is<picojson::null>());
+			CHECK(npo.at("shader_probe_schema_ver").is<picojson::null>());
 		}
 
 		// 5. JSON escaping round-trip with '"' and '\' in cpuModel and gpuName

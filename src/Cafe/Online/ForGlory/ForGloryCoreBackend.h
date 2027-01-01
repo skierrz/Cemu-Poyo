@@ -461,6 +461,10 @@ namespace ForGloryOnline::CoreBackend
 		std::optional<std::string> gpuName;
 		std::optional<std::string> gpuDriver;
 		std::optional<std::string> shaderPipelineMode;
+		std::optional<std::string> shaderProbeResult;
+		std::optional<uint64_t> shaderProbeTimeUs;
+		std::optional<std::string> shaderProbeFallbackReason;
+		std::optional<uint32_t> shaderProbeSchemaVer;
 		std::optional<uint32_t> ramGb;
 		std::optional<std::string> perfMode;
 		std::optional<bool> core2Enabled;
@@ -479,6 +483,8 @@ namespace ForGloryOnline::CoreBackend
 	std::string SanitizeMatchTelemetryHardwareLabel(std::string_view raw, size_t maxLen = 96u);
 	std::string SanitizeMatchTelemetryGpuDriver(std::string_view raw, size_t maxLen = 48u);
 	std::string NormalizeMatchTelemetryShaderPipelineMode(std::string_view raw);
+	std::string NormalizeMatchTelemetryShaderProbeResult(std::string_view raw);
+	std::string NormalizeMatchTelemetryShaderProbeFallbackReason(std::string_view raw);
 	std::string SanitizeMatchTelemetryPerfMode(std::string_view raw, size_t maxLen = 24u);
 	std::string ResolveMatchTelemetryPerfMode(
 		const char* envOverride,
