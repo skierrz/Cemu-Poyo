@@ -391,6 +391,68 @@ namespace ForGloryOnline::CoreBackend
 				inOutReplayFlags |= smash4_online::kReplayFlagTeams;
 		}
 
+		std::string ResolveCanonicalReplayMatchId(std::string_view rawMatchId,
+		                                          bool isRoom,
+		                                          std::string_view roomCode,
+		                                          bool hasStoredAssignment,
+		                                          uint32_t storedMatchId,
+		                                          uint64_t storedSessionSeed,
+		                                          std::string_view storedCanonicalMatchId)
+		{
+			const std::string trimmed = Detail::TrimAscii(rawMatchId);
+			const std::string cleanRoom = Detail::ToUpperAscii(Detail::TrimAscii(roomCode));
+			std::string canonicalId;
+			std::string streamId;
+			uint32_t parsedNum = 0u;
+			// Preserve an already-canonical `m-<num>-<seed16>` or `r-<CODE>-<num>-<seed16>` verbatim.
+			if (!trimmed.empty() &&
+			    DeriveCanonicalLiveOfferIds(trimmed, 0u, 0ull, {}, canonicalId, streamId, parsedNum))
+			{
+				return canonicalId.substr(0u, 36u);
+			}
+
+			// Check if rawMatchId is empty or a pure unsigned decimal matching storedMatchId.
+			bool rawIsNumericMatch = trimmed.empty();
+			if (!trimmed.empty() &&
+			    std::all_of(trimmed.begin(), trimmed.end(), [](unsigned char c) { return std::isdigit(c) != 0; }))
+			{
+				char* endPtr = nullptr;
+				const unsigned long parsed = std::strtoul(trimmed.c_str(), &endPtr, 10);
+				if (endPtr && *endPtr == '\0' && parsed > 0ul && parsed <= UINT32_MAX &&
+				    std::to_string(parsed) == trimmed &&
+				    hasStoredAssignment && storedMatchId == static_cast<uint32_t>(parsed))
+				{
+					rawIsNumericMatch = true;
+				}
+			}
+
+			if (hasStoredAssignment && rawIsNumericMatch && storedMatchId > 0u)
+			{
+				const std::string cleanStoredCanon = Detail::TrimAscii(storedCanonicalMatchId);
+				if (!cleanStoredCanon.empty() &&
+				    DeriveCanonicalLiveOfferIds(cleanStoredCanon, 0u, 0ull, {}, canonicalId, streamId, parsedNum))
+				{
+					const bool storedIsRoom = canonicalId.size() >= 2u && canonicalId[0] == 'r' && canonicalId[1] == '-';
+					if (storedIsRoom == isRoom)
+						return canonicalId.substr(0u, 36u);
+				}
+				if (storedSessionSeed != 0ull)
+				{
+					const std::string_view effectiveRoom = isRoom ? std::string_view(cleanRoom) : std::string_view{};
+					if (!isRoom || !effectiveRoom.empty())
+					{
+						if (DeriveCanonicalLiveOfferIds(
+						        {}, storedMatchId, storedSessionSeed, effectiveRoom, canonicalId, streamId, parsedNum))
+						{
+							return canonicalId.substr(0u, 36u);
+						}
+					}
+				}
+			}
+
+			return trimmed.substr(0u, 36u);
+		}
+
 		bool ParseReplayEndSummaryJson(const std::string& endgJson,
 		                               uint32_t lastFrame,
 		                               uint8_t numPlayers,
@@ -567,6 +629,7 @@ namespace ForGloryOnline::CoreBackend
 		std::string modeStr;
 		bool infoIsRoom = false;
 		bool infoIsRanked = false;
+		std::string infoRoomCode;
 		std::string rulesetCode;
 		uint16_t handicapPct = 0u;
 		if (!meta.infoJson.empty())
@@ -593,6 +656,7 @@ namespace ForGloryOnline::CoreBackend
 				modeStr = istr("mode");
 				infoIsRoom = ibl("inRoom", false);
 				infoIsRanked = ibl("ranked", false);
+				infoRoomCode = istr("roomCode");
 				rulesetCode = istr("rulesetCode");
 				handicapPct = static_cast<uint16_t>(Detail::SafeJsonInt(inum("handicapPct", 0.0), 0, 300, 0));
 				const int ls = Detail::SafeJsonInt(inum("localSlot", 0.0), 0, static_cast<int>(wiiunet::kMaxPlayers) - 1, 0);
@@ -602,6 +666,23 @@ namespace ForGloryOnline::CoreBackend
 				if (ibl("isRelay", false))
 					rm.flags |= smash4_online::kReplayFlagRelay;
 			}
+		}
+		if (infoRoomCode.empty() && infoIsRoom && Detail::g_room.inRoom && !Detail::g_room.code.empty())
+			infoRoomCode = Detail::g_room.code;
+		{
+			const std::string modeLower = Detail::ToLowerAscii(Detail::TrimAscii(modeStr));
+			const bool effectiveIsRoom =
+				infoIsRoom || modeLower == "room" || modeLower == "rooms" || modeLower == "with_friends";
+			const std::string canonicalReplayMatchId = Detail::ResolveCanonicalReplayMatchId(
+				meta.matchId,
+				effectiveIsRoom,
+				infoRoomCode,
+				Detail::g_hasStoredAssignment,
+				Detail::g_hasStoredAssignment ? Detail::g_storedAssignment.match_id : 0u,
+				Detail::g_hasStoredAssignment ? Detail::g_storedAssignment.effective_session_seed() : 0ull,
+				Detail::g_hasStoredAssignment ? std::string_view(Detail::g_storedAssignment.canonical_match_id) : std::string_view{});
+			if (!canonicalReplayMatchId.empty())
+				rm.match_id_str = canonicalReplayMatchId;
 		}
 		if (rulesetCode.empty() && !Detail::g_room.ruleset.code.empty())
 			rulesetCode = Detail::g_room.ruleset.code;
@@ -890,7 +971,9 @@ namespace ForGloryOnline::CoreBackend
 			rm.start_unix_ms,
 			rm.manifest_sha256);
 
-		Detail::g_replayMatchId = meta.matchId.empty() ? "smash4" : meta.matchId;
+		Detail::g_replayMatchId = !rm.match_id_str.empty()
+			? rm.match_id_str
+			: (meta.matchId.empty() ? "smash4" : meta.matchId);
 		Detail::g_replayGameNum = meta.gameNumber;
 		Detail::g_replayFramesRecorded = 0u;
 		Detail::g_replayLocalDenseSlot = rm.local_slot;

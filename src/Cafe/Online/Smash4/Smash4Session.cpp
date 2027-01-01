@@ -2036,6 +2036,9 @@ namespace Smash4Online
 			g_prePracticeCssPick.Reset();
 			g_hasActiveHandover = false;
 			g_activeHandover = {};
+			g_activeMatchId.clear();
+			g_activeGameNumber = 0u;
+			g_desyncTrack.replayActiveForCurrentLaunch = false;
 			g_hasPendingNetHandover = false;
 			g_pendingNetHandover = {};
 			g_pendingReenterStageSelectAfterCss = false;
@@ -4739,6 +4742,9 @@ namespace Smash4Online
 				z.Reset(false);
 			g_hasActiveHandover = false;
 			g_activeHandover = {};
+			g_activeMatchId.clear();
+			g_activeGameNumber = 0u;
+			g_desyncTrack.replayActiveForCurrentLaunch = false;
 			g_hasPendingNetHandover = false;
 			g_pendingNetHandover = {};
 			g_pendingReenterStageSelectAfterCss = false;
@@ -6633,8 +6639,12 @@ namespace Smash4Online
 					g_awaitingPracticeLaunch.load(std::memory_order_acquire));
 				if (pm == PreMatchOutcome::Mismatch)
 				{
-					if (practiceActiveOrStaged)
-						exitPracticeToCss(coreIndex, /*preserveTransport=*/false);
+					const bool exitedPractice = practiceActiveOrStaged
+						? exitPracticeToCss(coreIndex, /*preserveTransport=*/false)
+						: true;
+					if (ShouldDisengageRollbackOnPreMatchMismatch(practiceActiveOrStaged, exitedPractice))
+						Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
+					ForGloryOnline::TerminateDiagnostics::UpdateMatchId("", 0);
 					{
 						std::lock_guard lk(g_mtx);
 						ClearMatchSessionHandoverStateLocked();
@@ -6662,6 +6672,7 @@ namespace Smash4Online
 						"[Smash4Online] exitPracticeToCss failed before {} handoff (matchId={}, needsCharPick={}, needsStrike={}) - aborting cleanly with beforeStageSelect=true",
 						stageTag, ho.matchId, needsCharPickFlag ? 1 : 0, needsStrikeFlag ? 1 : 0);
 					Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
+					ForGloryOnline::TerminateDiagnostics::UpdateMatchId("", 0);
 					{
 						std::lock_guard lk(g_mtx);
 						ClearMatchSessionHandoverStateLocked();

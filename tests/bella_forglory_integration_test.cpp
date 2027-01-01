@@ -14,6 +14,7 @@ namespace fs = std::filesystem;
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
 #include "Cafe/Online/ForGlory/CoreBackendNatTraversal.h"
+#include "Cafe/Online/ForGlory/CoreBackendReplay.h"
 #include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
 #include "Cafe/Online/ForGlory/DesyncReportWriter.h"
 #include "Cafe/Online/ForGlory/ForGloryChatClient.h"
@@ -26657,7 +26658,7 @@ int main()
 			BFG_CHECK(Smash4Online::NormalizeReplayBgmIdFromJson(std::numeric_limits<double>::quiet_NaN(), true) == 0xFFu);
 			std::printf("  [PASS] Suite 116: S4IM Fail-Closed Item-Sync & Exact Replay BGM Metadata\n");
 		}
-		std::printf("[117/117] TestBug554IpcRoomCreateRetryNeverFallsThroughToJoin...\n");
+		std::printf("[117/119] TestBug554IpcRoomCreateRetryNeverFallsThroughToJoin...\n");
 		std::fflush(stdout);
 		{
 			// Pure RoomLobbySyncState::ResolveRetryOp invariants (#554):
@@ -26803,7 +26804,7 @@ int main()
 			fs::remove_all(tmpDir, ec);
 			std::printf("  [PASS] Suite 117: #554 IPC RoomCreate/RoomJoin Dropped-UDP Retry\n");
 		}
-		std::printf("[118/118] TestBug549S4msPeerAbortUdpEarlyExit...\n");
+		std::printf("[118/119] TestBug549S4msPeerAbortUdpEarlyExit...\n");
 		std::fflush(stdout);
 		{
 			// Loopback UDP test: Peer B waiting in an S4MS 12s wait loop exits in <250ms when
@@ -26875,7 +26876,95 @@ int main()
 			std::printf("  [PASS] Suite 118: #549 S4MS Peer-Abort S4DC Early Exit (%lld ms vs 12000 ms)\n",
 				static_cast<long long>(waitMs));
 		}
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 118 SUITES PASSED\n");
+		std::printf("[119/119] TestCanonicalReplayMatchIdForRoomAndQueue...\n");
+		std::fflush(stdout);
+		{
+			using ForGloryOnline::CoreBackend::Detail::ResolveCanonicalReplayMatchId;
+
+			// 1. Numeric Room matchId + room code + session seed -> canonical `r-<CODE>-<NUM>-<SEED16>`.
+			const std::string roomCanon = ResolveCanonicalReplayMatchId(
+				"834170407", /*isRoom=*/true, "3pqzmq",
+				/*hasStoredAssignment=*/true, 834170407u, 0x01c7afdc2bd55a81ull, "");
+			BFG_CHECK(roomCanon == "r-3PQZMQ-834170407-01c7afdc2bd55a81");
+
+			// 2. Max 10-digit uint32 match_id + 6-char room code fits exact 36-byte `.sm4rep` field.
+			const std::string roomMaxCanon = ResolveCanonicalReplayMatchId(
+				"4294967295", /*isRoom=*/true, "3PQZMQ",
+				/*hasStoredAssignment=*/true, 4294967295u, 0x01c7afdc2bd55a81ull, "");
+			BFG_CHECK(roomMaxCanon == "r-3PQZMQ-4294967295-01c7afdc2bd55a81");
+			BFG_CHECK(roomMaxCanon.size() == 36u);
+
+			// 3. Queue matchId (non-room) -> canonical `m-<NUM>-<SEED16>`.
+			const std::string queueCanon = ResolveCanonicalReplayMatchId(
+				"834170407", /*isRoom=*/false, "",
+				/*hasStoredAssignment=*/true, 834170407u, 0x01c7afdc2bd55a81ull, "");
+			BFG_CHECK(queueCanon == "m-834170407-01c7afdc2bd55a81");
+
+			// 4. Stored canonical match ID with wrong prefix (m- for room) MUST NOT override room r- derivation.
+			const std::string roomOverridesM = ResolveCanonicalReplayMatchId(
+				"834170407", /*isRoom=*/true, "3PQZMQ",
+				/*hasStoredAssignment=*/true, 834170407u, 0x01c7afdc2bd55a81ull,
+				"m-834170407-01c7afdc2bd55a81");
+			BFG_CHECK(roomOverridesM == "r-3PQZMQ-834170407-01c7afdc2bd55a81");
+
+			// 5. Already-canonical and offline/custom IDs are preserved verbatim.
+			BFG_CHECK(ResolveCanonicalReplayMatchId(
+				"r-ABC123-42-0011223344556677", true, "ZZZ999", true, 99u, 0x1234ull, "") ==
+				"r-ABC123-42-0011223344556677");
+			BFG_CHECK(ResolveCanonicalReplayMatchId(
+				"offline-local-1", false, "", true, 834170407u, 0x01c7afdc2bd55a81ull, "") ==
+				"offline-local-1");
+
+			// 6. End-to-end ReplayBeginGame -> .sm4rep v3 -> ReplayLoadParsed preserves full 36-byte Room matchId + kRoom mode.
+			{
+				const auto tmpRoot = std::filesystem::temp_directory_path() / "forglory_room_replay_583_test";
+				std::error_code ec;
+				std::filesystem::remove_all(tmpRoot, ec);
+				std::filesystem::create_directories(tmpRoot, ec);
+				ForGloryOnline::CoreBackend::Init(tmpRoot.string(), "127.0.0.1", 43199u, "http://127.0.0.1:43198");
+				ForGloryOnline::CoreBackend::SetReplayDirOverride(tmpRoot / "replays");
+				ForGloryOnline::CoreBackend::SetReplayRecordingEnabledOverride(true);
+
+				BrawlOnlineCore::ReplaySessionMeta roomMeta{};
+				roomMeta.matchId = "r-3PQZMQ-4294967295-01c7afdc2bd55a81";
+				roomMeta.gameNumber = 1u;
+				roomMeta.listed = false;
+				roomMeta.infoJson =
+					"{\"mode\":\"room\",\"inRoom\":true,\"roomCode\":\"3PQZMQ\",\"ranked\":false,"
+					"\"localSlot\":0,\"stockCount\":4,\"timeMinutes\":8}";
+				roomMeta.setupJson =
+					"{\"stageId\":29,\"stageForm\":0,\"style\":1,\"stockCount\":4,\"timeMinutes\":8,"
+					"\"teamBattle\":false,\"matchSeed\":\"123456789\","
+					"\"players\":["
+					"{\"slot\":0,\"active\":true,\"fighterId\":2,\"costumeId\":0,\"displayName\":\"PlayerA\",\"connectCode\":\"PLA#101\"},"
+					"{\"slot\":1,\"active\":true,\"fighterId\":22,\"costumeId\":7,\"displayName\":\"PlayerB\",\"connectCode\":\"PLB#202\"}"
+					"]}";
+				BFG_CHECK(ForGloryOnline::CoreBackend::ReplayBeginGame(roomMeta));
+				for (uint32_t f = 0u; f < 4u; ++f)
+				{
+					BrawlOnlineCore::ReplayFrameRecord fr{};
+					fr.frame = f;
+					fr.portsMask = 0x03u;
+					ForGloryOnline::CoreBackend::ReplayRecordFrame(fr);
+				}
+				ForGloryOnline::CoreBackend::ReplayEndGame(
+					"{\"aborted\":false,\"lastFrame\":3,\"winnerSlot\":0,\"endMethod\":1,\"stocksRemaining\":[2,0]}",
+					3u);
+
+				const std::string savedPath = ForGloryOnline::CoreBackend::Detail::g_lastReplayPath;
+				BFG_CHECK(!savedPath.empty());
+				smash4_online::ParsedSm4Rep parsed{};
+				std::string parseErr;
+				BFG_CHECK(ForGloryOnline::CoreBackend::ReplayLoadParsed(savedPath, parsed, parseErr));
+				BFG_CHECK(parsed.meta.match_id_str == "r-3PQZMQ-4294967295-01c7afdc2bd55a81");
+				BFG_CHECK(parsed.meta.netplay_mode == smash4_online::ReplayNetplayMode::kRoom);
+
+				ForGloryOnline::CoreBackend::Shutdown();
+				std::filesystem::remove_all(tmpRoot, ec);
+			}
+			std::printf("  [PASS] Suite 119: #583 Canonical Room/Queue Replay Match ID & .sm4rep Round-Trip\n");
+		}
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 119 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
