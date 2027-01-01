@@ -609,8 +609,15 @@ void VulkanRenderer::GetDeviceFeatures()
 		prevStruct = &eds2Feature;
 	}
 
+	// VK_EXT_device_fault is strictly opt-in (CEMU_VK_DEVICE_FAULT=1). Skip chaining
+	// VkPhysicalDeviceFaultFeaturesEXT into vkGetPhysicalDeviceFeatures2 unless explicitly
+	// opted in so default player launches stay bit-for-bit identical to v0.3.42.
+	const auto deviceFaultEnvOpt = ReadProcessEnvVar("CEMU_VK_DEVICE_FAULT");
+	const bool deviceFaultOptIn = VulkanDeviceFault::IsDeviceFaultEnvEnabled(
+		deviceFaultEnvOpt ? deviceFaultEnvOpt->c_str() : nullptr);
+
 	VkPhysicalDeviceFaultFeaturesEXT deviceFaultFeature{};
-	if (extAvail.device_fault)
+	if (extAvail.device_fault && deviceFaultOptIn)
 	{
 		deviceFaultFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
 		deviceFaultFeature.pNext = prevStruct;
@@ -658,7 +665,6 @@ void VulkanRenderer::GetDeviceFeatures()
 
 	const auto gplEnvOpt = ReadProcessEnvVar("CEMU_VK_GPL");
 	const auto gplLtoEnvOpt = ReadProcessEnvVar("CEMU_VK_GPL_LTO");
-	const auto deviceFaultEnvOpt = ReadProcessEnvVar("CEMU_VK_DEVICE_FAULT");
 	const auto statelessGplEnvOpt = ReadProcessEnvVar("CEMU_VK_STATELESS_GPL");
 	const auto pipeLibEnvOpt = ReadProcessEnvVar("CEMU_VK_PIPELINE_LIBRARIES");
 	const auto dynRendEnvOpt = ReadProcessEnvVar("CEMU_VK_DYNAMIC_RENDERING");
@@ -738,7 +744,7 @@ void VulkanRenderer::GetDeviceFeatures()
 	queried.graphicsPipelineLibraryFastLinkingProp = extAvail.graphics_pipeline_library && (gplProperties.graphicsPipelineLibraryFastLinking == VK_TRUE);
 	queried.graphicsPipelineLibraryIndependentInterpProp = extAvail.graphics_pipeline_library && (gplProperties.graphicsPipelineLibraryIndependentInterpolationDecoration == VK_TRUE);
 	queried.shaderRoundingModeRTEFloat32Prop = extAvail.shader_float_controls && (pfcp.shaderRoundingModeRTEFloat32 == VK_TRUE);
-	queried.deviceFaultFeature = extAvail.device_fault && (deviceFaultFeature.deviceFault == VK_TRUE);
+	queried.deviceFaultFeature = extAvail.device_fault && deviceFaultOptIn && (deviceFaultFeature.deviceFault == VK_TRUE);
 
 	const VulkanDeviceConfig::ResolvedDeviceConfig resolved = VulkanDeviceConfig::ResolveDeviceConfig(extAvail, queried);
 
@@ -875,8 +881,9 @@ void VulkanRenderer::GetDeviceFeatures()
 		resolved.gplCap.driverAllowed ? 1 : 0,
 		VulkanGpl::EnvToggleToString(resolved.gplCap.envToggle),
 		VulkanGpl::EnvToggleToString(resolved.gplCap.ltoEnvToggle));
-	cemuLog_log(LogType::Force, "Vulkan: VK_EXT_device_fault: {} (ext={}, feature={})",
+	cemuLog_log(LogType::Force, "Vulkan: VK_EXT_device_fault: {} (optIn={}, ext={}, feature={})",
 		resolved.device_fault ? "enabled" : "disabled",
+		deviceFaultOptIn ? 1 : 0,
 		extAvail.device_fault ? 1 : 0,
 		queried.deviceFaultFeature ? 1 : 0);
 	// get limits
@@ -5104,7 +5111,7 @@ void VulkanRenderer::LogDeviceFaultInfoOnce(const char* context)
 	const char* ctx = (context && context[0] != '\0') ? context : "unknown";
 	if (m_logicalDevice == VK_NULL_HANDLE || !m_featureControl.deviceExtensions.device_fault || !vkGetDeviceFaultInfoEXT)
 	{
-		cemuLog_log(LogType::Force, "[Vulkan] Device fault ({}): VK_EXT_device_fault not enabled on this driver", ctx);
+		cemuLog_log(LogType::Force, "[Vulkan] Device fault ({}): VK_EXT_device_fault not enabled (opt-in via CEMU_VK_DEVICE_FAULT=1)", ctx);
 		return;
 	}
 

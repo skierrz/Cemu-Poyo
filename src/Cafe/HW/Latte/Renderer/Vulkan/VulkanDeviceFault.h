@@ -35,10 +35,13 @@ namespace VulkanDeviceFault
 		return sv;
 	}
 
-	// Returns true when CEMU_VK_DEVICE_FAULT explicitly disables VK_EXT_device_fault
-	// ("0", "false", "off", "no"). Default (unset or any other value) keeps it enabled
-	// whenever the driver advertises both the extension and deviceFault == VK_TRUE.
-	inline bool IsDeviceFaultEnvDisabled(const char* envValue) noexcept
+	// Returns true ONLY when CEMU_VK_DEVICE_FAULT explicitly opts in to VK_EXT_device_fault
+	// ("1", "true", "on", "yes", case-insensitive). Default is strictly OFF across all
+	// drivers: VK_EXT_device_fault is a post-mortem diagnostic extension that can enable
+	// driver/KMD GPUVM page-fault trapping or crash-analysis instrumentation at
+	// vkCreateDevice time (observed causing deterministic VK_ERROR_DEVICE_LOST on boot
+	// on AMD Windows amdvlk64.dll across RDNA 1-4 and iGPUs even in monolithic mode).
+	inline bool IsDeviceFaultEnvEnabled(const char* envValue) noexcept
 	{
 		if (envValue == nullptr)
 			return false;
@@ -56,10 +59,10 @@ namespace VulkanDeviceFault
 			}
 			return true;
 		};
-		return eqIgnoreCase(trimmed, "0") ||
-			eqIgnoreCase(trimmed, "false") ||
-			eqIgnoreCase(trimmed, "off") ||
-			eqIgnoreCase(trimmed, "no");
+		return eqIgnoreCase(trimmed, "1") ||
+			eqIgnoreCase(trimmed, "true") ||
+			eqIgnoreCase(trimmed, "on") ||
+			eqIgnoreCase(trimmed, "yes");
 	}
 
 	inline constexpr const char* AddressTypeName(VkDeviceFaultAddressTypeEXT type) noexcept

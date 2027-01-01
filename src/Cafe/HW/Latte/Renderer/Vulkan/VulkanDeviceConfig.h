@@ -630,7 +630,7 @@ namespace VulkanDeviceConfig
 		out.device_fault =
 			ext.device_fault &&
 			q.deviceFaultFeature &&
-			!VulkanDeviceFault::IsDeviceFaultEnvDisabled(q.deviceFaultEnvValue);
+			VulkanDeviceFault::IsDeviceFaultEnvEnabled(q.deviceFaultEnvValue);
 
 		return out;
 	}

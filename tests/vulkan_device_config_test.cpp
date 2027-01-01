@@ -1119,48 +1119,138 @@ namespace
 
 	void TestDeviceFaultConfigSanitizationAndFormatting()
 	{
-		// 1. Extension + feature gating, env opt-out, and Stage 2 minimal fallback stripping.
+		// 1. Default-OFF invariant: VK_EXT_device_fault is strictly opt-in across all
+		// drivers (on AMD Windows PAL/amdvlk64.dll, default-ON deviceFault=VK_TRUE
+		// activates GPUVM page-fault trapping and triggers VK_ERROR_DEVICE_LOST on boot
+		// even in monolithic mode with shader probe skipped: #650-#680).
+		struct DriverCase
+		{
+			const char* label;
+			uint32_t vendorId;
+			uint32_t deviceId;
+			VkDriverId driverId;
+			uint32_t driverVersion;
+			const char* gplEnv;
+		};
+		const std::array<DriverCase, 6> defaultOffCases = {{
+			{ "AMD RX 6800 26.2.2 auto (#678/#680)", 0x1002u, 0x73bfu, VK_DRIVER_ID_AMD_PROPRIETARY, 0x00800161u, nullptr },
+			{ "AMD RX 6600 26.12.1 classic (#675/#679)", 0x1002u, 0x73ffu, VK_DRIVER_ID_AMD_PROPRIETARY, 0x00800161u, "0" },
+			{ "AMD RX 9070 XT 26.11.2 auto (#655/#670)", 0x1002u, 0x7550u, VK_DRIVER_ID_AMD_PROPRIETARY, 0x008001a0u, nullptr },
+			{ "NVIDIA RTX 4080 auto", 0x10deu, 0x2704u, VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x9b438000u, nullptr },
+			{ "Mesa RADV 26.3.3", 0x1002u, 0x1638u, VK_DRIVER_ID_MESA_RADV, 0x06803003u, nullptr },
+			{ "Intel Arc Windows", 0x8086u, 0xe20bu, VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS, 0x00195fc4u, nullptr },
+		}};
+		for (const auto& tc : defaultOffCases)
+		{
+			VulkanDeviceConfig::ExtensionAvailability ext{};
+			ext.device_fault = true;
+			ext.pipeline_library = true;
+			ext.graphics_pipeline_library = true;
+			ext.dynamic_rendering = true;
+			ext.extended_dynamic_state = true;
+			ext.extended_dynamic_state2 = true;
+
+			VulkanDeviceConfig::QueriedFeatureSupport q{};
+			q.instanceApiVersion = VK_API_VERSION_1_4;
+			q.deviceApiVersion = VK_API_VERSION_1_4;
+			q.vendorId = tc.vendorId;
+			q.deviceId = tc.deviceId;
+			q.driverId = tc.driverId;
+			q.driverVersion = tc.driverVersion;
+			q.gplEnvValue = tc.gplEnv;
+			q.requestStatelessGpl = true;
+			q.dynamicRenderingFeature = true;
+			q.extendedDynamicStateFeature = true;
+			q.extendedDynamicState2Feature = true;
+			q.maxVertexOutputComponents = 128u;
+			q.maxFragmentInputComponents = 128u;
+			q.graphicsPipelineLibraryFeature = true;
+			q.graphicsPipelineLibraryFastLinkingProp = true;
+			q.graphicsPipelineLibraryIndependentInterpProp = true;
+			q.deviceFaultFeature = true;
+			q.deviceFaultEnvValue = nullptr;
+
+			const auto resolved = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_FALSE(resolved.device_fault);
+			VerifyVuidConsistency(resolved, q.instanceApiVersion, q.deviceApiVersion);
+			EXPECT_FALSE(HasExtension(VulkanDeviceConfig::BuildDeviceExtensionNames(resolved), VK_EXT_DEVICE_FAULT_EXTENSION_NAME));
+			{
+				const auto chainNames = VulkanDeviceConfig::DescribeEnabledFeatureChain(resolved);
+				EXPECT_FALSE(std::any_of(chainNames.begin(), chainNames.end(), [](const char* n) {
+					return std::strcmp(n, "deviceFault") == 0;
+				}));
+			}
+			VulkanDeviceConfig::DeviceFeatureChain chain;
+			const auto sTypes = WalkPNextSTypes(chain.Build(resolved));
+			EXPECT_FALSE(HasSType(sTypes, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT));
+
+			if (tc.driverId == VK_DRIVER_ID_AMD_PROPRIETARY)
+			{
+				// AMD Windows auto/classic parity with v0.3.42: strictly monolithic, zero GPL/EDS/device_fault.
+				EXPECT_FALSE(resolved.stateless_gpl);
+				EXPECT_FALSE(resolved.legacy_gpl);
+				EXPECT_FALSE(resolved.graphics_pipeline_library);
+				EXPECT_FALSE(resolved.dynamic_rendering);
+				EXPECT_FALSE(resolved.extended_dynamic_state);
+				EXPECT_FALSE(resolved.extended_dynamic_state2);
+			}
+		}
+
+		// 2. Non-opt-in env values stay disabled; explicit opt-in enables when ext + feature are supported.
 		VulkanDeviceConfig::ExtensionAvailability ext{};
 		ext.device_fault = true;
 		VulkanDeviceConfig::QueriedFeatureSupport q{};
 		q.deviceFaultFeature = true;
 
-		const auto enabled = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
-		EXPECT_TRUE(enabled.device_fault);
-		EXPECT_TRUE(enabled.HasAnyOptionalExtensionsOrFeatures());
-		VerifyVuidConsistency(enabled, q.instanceApiVersion, q.deviceApiVersion);
-		EXPECT_TRUE(HasExtension(VulkanDeviceConfig::BuildDeviceExtensionNames(enabled), VK_EXT_DEVICE_FAULT_EXTENSION_NAME));
+		for (const char* notOptIn : { "", "   ", "0", "false", "OFF", " no ", "auto", "invalid" })
 		{
-			const auto chainNames = VulkanDeviceConfig::DescribeEnabledFeatureChain(enabled);
-			EXPECT_TRUE(std::any_of(chainNames.begin(), chainNames.end(), [](const char* n) {
-				return std::strcmp(n, "deviceFault") == 0;
-			}));
+			q.deviceFaultEnvValue = notOptIn;
+			const auto disabled = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_FALSE(disabled.device_fault);
+			VerifyVuidConsistency(disabled, q.instanceApiVersion, q.deviceApiVersion);
 		}
 
-		// Feature bit false -> disabled even if extension is advertised.
+		for (const char* optIn : { "1", "true", "TRUE", "on", " yes " })
+		{
+			q.deviceFaultEnvValue = optIn;
+			const auto enabled = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_TRUE(enabled.device_fault);
+			EXPECT_TRUE(enabled.HasAnyOptionalExtensionsOrFeatures());
+			VerifyVuidConsistency(enabled, q.instanceApiVersion, q.deviceApiVersion);
+			EXPECT_TRUE(HasExtension(VulkanDeviceConfig::BuildDeviceExtensionNames(enabled), VK_EXT_DEVICE_FAULT_EXTENSION_NAME));
+			{
+				const auto chainNames = VulkanDeviceConfig::DescribeEnabledFeatureChain(enabled);
+				EXPECT_TRUE(std::any_of(chainNames.begin(), chainNames.end(), [](const char* n) {
+					return std::strcmp(n, "deviceFault") == 0;
+				}));
+			}
+		}
+
+		// Feature bit false -> disabled even when explicitly opted in via CEMU_VK_DEVICE_FAULT=1.
+		q.deviceFaultEnvValue = "1";
 		q.deviceFaultFeature = false;
 		const auto noFeat = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
 		EXPECT_FALSE(noFeat.device_fault);
 		VerifyVuidConsistency(noFeat, q.instanceApiVersion, q.deviceApiVersion);
 
-		// CEMU_VK_DEVICE_FAULT=0 / off / false -> disabled.
+		// Extension absent -> disabled even when opted in and feature bit forced.
+		ext.device_fault = false;
 		q.deviceFaultFeature = true;
-		for (const char* optOut : { "0", "false", "OFF", " no " })
-		{
-			q.deviceFaultEnvValue = optOut;
-			const auto disabled = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
-			EXPECT_FALSE(disabled.device_fault);
-			VerifyVuidConsistency(disabled, q.instanceApiVersion, q.deviceApiVersion);
-		}
-		q.deviceFaultEnvValue = "1";
-		EXPECT_TRUE(VulkanDeviceConfig::ResolveDeviceConfig(ext, q).device_fault);
+		const auto noExt = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+		EXPECT_FALSE(noExt.device_fault);
+		VerifyVuidConsistency(noExt, q.instanceApiVersion, q.deviceApiVersion);
 
-		// Stage 2 minimal fallback strips device_fault cleanly.
-		const auto stripped = VulkanDeviceConfig::StripOptionalFeaturesForSafeFallback(enabled);
+		// Stage 2 minimal fallback strips device_fault cleanly from an opted-in config.
+		ext.device_fault = true;
+		q.deviceFaultFeature = true;
+		q.deviceFaultEnvValue = "1";
+		const auto optedIn = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+		EXPECT_TRUE(optedIn.device_fault);
+		const auto stripped = VulkanDeviceConfig::StripOptionalFeaturesForSafeFallback(optedIn);
 		EXPECT_FALSE(stripped.device_fault);
 		VerifyVuidConsistency(stripped, q.instanceApiVersion, q.deviceApiVersion);
 
-		// 2. PII & control-character sanitization in fault descriptions.
+		// 3. PII & control-character sanitization in fault descriptions.
 		const std::array<std::string_view, 2> sensitive = { "AlicePlayer", "WORKSTATION-99" };
 		EXPECT_EQ(
 			VulkanDeviceFault::SanitizeFaultText("GPU page fault in shader\n\x07", sensitive),
