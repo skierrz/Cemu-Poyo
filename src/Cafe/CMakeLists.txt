@@ -810,6 +810,19 @@ if(ENABLE_4GLORY_PLUGIN)
   )
 endif()
 
+if (ENABLE_VULKAN)
+	# PUBLIC because VulkanAPI.h declares platform-specific WSI function pointers
+	# whenever a downstream target (e.g. shader_harness / unit tests) links CemuCafe.
+	if (APPLE)
+		target_compile_definitions(CemuCafe PUBLIC VK_USE_PLATFORM_MACOS_MVK VK_USE_PLATFORM_METAL_EXT)
+	elseif (UNIX)
+		target_compile_definitions(CemuCafe PUBLIC VK_USE_PLATFORM_XLIB_KHR VK_USE_PLATFORM_XCB_KHR)
+		if (ENABLE_WAYLAND)
+			target_compile_definitions(CemuCafe PUBLIC VK_USE_PLATFORM_WAYLAND_KHR)
+		endif()
+	endif()
+endif()
+
 if (ENABLE_WAYLAND)
 	# PUBLIC because wayland-client.h is included in VulkanAPI.h
   target_link_libraries(CemuCafe PUBLIC Wayland::Client)

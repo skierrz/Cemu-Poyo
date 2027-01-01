@@ -17,6 +17,7 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -104,6 +105,15 @@ namespace TestNet
 		if (s != kInvalidSocket)
 			(void)::shutdown(s, SD_BOTH);
 	}
+
+	inline void SetNonBlocking(Socket s) noexcept
+	{
+		if (s != kInvalidSocket)
+		{
+			u_long nb = 1u;
+			(void)::ioctlsocket(s, FIONBIO, &nb);
+		}
+	}
 #else
 	using Socket = int;
 	inline constexpr Socket kInvalidSocket = -1;
@@ -144,6 +154,16 @@ namespace TestNet
 	{
 		if (s >= 0)
 			(void)::shutdown(s, SHUT_RDWR);
+	}
+
+	inline void SetNonBlocking(Socket s) noexcept
+	{
+		if (s >= 0)
+		{
+			const int flags = ::fcntl(s, F_GETFL, 0);
+			if (flags >= 0)
+				(void)::fcntl(s, F_SETFL, flags | O_NONBLOCK);
+		}
 	}
 #endif
 

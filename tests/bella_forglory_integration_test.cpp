@@ -26702,17 +26702,16 @@ int main()
 				uf << R"({"uid":"uid-554","displayName":"DATH","connectCode":"DATH#636","playKey":"pk-554","token":"tok-554"})";
 			}
 
-			SOCKET mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-			BFG_CHECK(mockMm != INVALID_SOCKET);
-			u_long nb = 1;
-			::ioctlsocket(mockMm, FIONBIO, &nb);
+			TestNet::Socket mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(mockMm != TestNet::kInvalidSocket);
+			TestNet::SetNonBlocking(mockMm);
 			sockaddr_in bindAddr{};
 			bindAddr.sin_family = AF_INET;
 			bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 			bindAddr.sin_port = 0;
 			BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
 			sockaddr_in boundAddr{};
-			int boundLen = sizeof(boundAddr);
+			TestNet::SockLen boundLen = sizeof(boundAddr);
 			BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&boundAddr), &boundLen) == 0);
 			const uint16_t mmPort = ntohs(boundAddr.sin_port);
 
@@ -26720,9 +26719,9 @@ int main()
 				for (int i = 0; i < maxPolls; ++i)
 				{
 					uint8_t buf[2048]{};
-					int flen = sizeof(fromAddr);
-					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf), sizeof(buf), 0,
-						reinterpret_cast<sockaddr*>(&fromAddr), &flen);
+					TestNet::SockLen flen = sizeof(fromAddr);
+					const int n = static_cast<int>(::recvfrom(mockMm, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+						reinterpret_cast<sockaddr*>(&fromAddr), &flen));
 					if (n > 0)
 					{
 						smash4_online::MmPacket p{};
@@ -26819,7 +26818,7 @@ int main()
 			BFG_CHECK(rxJoinRetry.room_code == "7KP8WN");
 
 			BrawlOnlineCore::Shutdown();
-			::closesocket(mockMm);
+			TestNet::CloseSocket(mockMm);
 			fs::remove_all(tmpDir, ec);
 			std::printf("  [PASS] Suite 117: #554 IPC RoomCreate/RoomJoin Dropped-UDP Retry\n");
 		}
@@ -26828,12 +26827,11 @@ int main()
 		{
 			// Loopback UDP test: Peer B waiting in an S4MS 12s wait loop exits in <250ms when
 			// Peer A aborts and transmits an S4DC kS4dcReasonPreMatchAbort burst (#549).
-			SOCKET sockA = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-			SOCKET sockB = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-			BFG_CHECK(sockA != INVALID_SOCKET && sockB != INVALID_SOCKET);
-			u_long nb = 1;
-			::ioctlsocket(sockA, FIONBIO, &nb);
-			::ioctlsocket(sockB, FIONBIO, &nb);
+			TestNet::Socket sockA = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			TestNet::Socket sockB = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(sockA != TestNet::kInvalidSocket && sockB != TestNet::kInvalidSocket);
+			TestNet::SetNonBlocking(sockA);
+			TestNet::SetNonBlocking(sockB);
 			sockaddr_in addrA{}, addrB{};
 			addrA.sin_family = AF_INET;
 			addrA.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -26841,7 +26839,7 @@ int main()
 			addrB = addrA;
 			BFG_CHECK(::bind(sockA, reinterpret_cast<const sockaddr*>(&addrA), sizeof(addrA)) == 0);
 			BFG_CHECK(::bind(sockB, reinterpret_cast<const sockaddr*>(&addrB), sizeof(addrB)) == 0);
-			int lenB = sizeof(addrB);
+			TestNet::SockLen lenB = sizeof(addrB);
 			BFG_CHECK(::getsockname(sockB, reinterpret_cast<sockaddr*>(&addrB), &lenB) == 0);
 
 			constexpr uint32_t kMatchHash = 0x83416967u;
@@ -26872,9 +26870,9 @@ int main()
 
 				uint8_t rxRaw[128]{};
 				sockaddr_in from{};
-				int flen = sizeof(from);
-				const int n = ::recvfrom(sockB, reinterpret_cast<char*>(rxRaw), sizeof(rxRaw), 0,
-					reinterpret_cast<sockaddr*>(&from), &flen);
+				TestNet::SockLen flen = sizeof(from);
+				const int n = static_cast<int>(::recvfrom(sockB, reinterpret_cast<char*>(rxRaw), sizeof(rxRaw), 0,
+					reinterpret_cast<sockaddr*>(&from), &flen));
 				if (Smash4Online::TryParseS4msAbortPacket(rxRaw, n, 1u, kMatchHash, abortSlot, abortReason))
 				{
 					exitedOnPeerAbort = true;
@@ -26885,8 +26883,8 @@ int main()
 			const auto waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
 				std::chrono::steady_clock::now() - t0).count();
 			peerAAbort.join();
-			::closesocket(sockA);
-			::closesocket(sockB);
+			TestNet::CloseSocket(sockA);
+			TestNet::CloseSocket(sockB);
 
 			BFG_CHECK(exitedOnPeerAbort);
 			BFG_CHECK(abortSlot == 0u);
@@ -26997,27 +26995,26 @@ int main()
 				u << R"({"uid":"516c15f5-3675-427f-87cf-4266c5959045","playKey":"test_play_key_585_0123456789abcdef","displayName":"Nova","connectCode":"NOVA#170"})";
 			}
 
-			SOCKET mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-			BFG_CHECK(mockMm != INVALID_SOCKET);
-			u_long nonBlock = 1u;
-			(void)::ioctlsocket(mockMm, FIONBIO, &nonBlock);
+			TestNet::Socket mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(mockMm != TestNet::kInvalidSocket);
+			TestNet::SetNonBlocking(mockMm);
 			sockaddr_in bindAddr{};
 			bindAddr.sin_family = AF_INET;
-			bindAddr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+			bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 			bindAddr.sin_port = 0u;
 			BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
-			int addrLen = sizeof(bindAddr);
+			TestNet::SockLen addrLen = sizeof(bindAddr);
 			BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&bindAddr), &addrLen) == 0);
-			const uint16_t mmPort = ::ntohs(bindAddr.sin_port);
+			const uint16_t mmPort = ntohs(bindAddr.sin_port);
 
 			auto recvRaw = [&](std::vector<uint8_t>& outRaw, sockaddr_in& outFrom, int timeoutMs) -> bool {
 				std::array<uint8_t, 2048> buf{};
 				const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
 				while (std::chrono::steady_clock::now() < deadline)
 				{
-					int flen = sizeof(outFrom);
-					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()),
-						static_cast<int>(buf.size()), 0, reinterpret_cast<sockaddr*>(&outFrom), &flen);
+					TestNet::SockLen flen = sizeof(outFrom);
+					const int n = static_cast<int>(::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()),
+						static_cast<int>(buf.size()), 0, reinterpret_cast<sockaddr*>(&outFrom), &flen));
 					if (n > 0)
 					{
 						outRaw.assign(buf.data(), buf.data() + n);
@@ -27236,7 +27233,7 @@ int main()
 
 			BrawlOnlineCore::Shutdown();
 			ForGloryOnline::CoreBackend::SetActive(false);
-			::closesocket(mockMm);
+			TestNet::CloseSocket(mockMm);
 			fs::remove_all(tmpDir, ec);
 
 			// 5. Pure CSS reconciliation & banner proofs for brief disconnect / server un-ready.
