@@ -4015,7 +4015,7 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 		const bool inputDispReplayOrSpectate =
 			Rollback::IsReplayPlaybackActive() || Smash4Spectate::IsEnabled() || s4.roomWatchActive;
 		ForGloryOnline::InputDisplayUi::Render(
-			v.gx, v.gy, v.gw, v.gh, dpiScale, inputDispReplayOrSpectate, v.small);
+			v.gx, v.gy, v.gw, v.gh, dpiScale, inputDispReplayOrSpectate, v.small, s4.localPadIsGc);
 	}
 #endif
 	RenderPracticeQueuePill(v, s4);

@@ -257,6 +257,61 @@ namespace
 			CHECK(status.find("\"type\":\"nunchuk\"") != std::string::npos);
 		}
 
+		// 4. Layout selection by localPadIsGc and explicit style overrides
+		{
+			// 4a. Non-GC local VPAD pad with localPadIsGc == false selects Standard/Pro layout.
+			ForGloryOnline::InputDisplayUi::Reset();
+			InputDisplayConfig cfg{};
+			cfg.enabled = true;
+			cfg.style = LayoutStyle::Auto;
+			ForGloryOnline::InputDisplayUi::ApplyConfig(cfg);
+			ForGloryOnline::InputDisplayUi::ObserveLocalVpad(0, 0x8020u, 0.5f, -0.5f, 0.0f, 0.0f);
+
+			io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+			ImGui::NewFrame();
+			ImDrawList* dl = ImGui::GetBackgroundDrawList();
+			const size_t drawnPro = ForGloryOnline::InputDisplayUi::RenderToDrawList(
+				dl, io.Fonts->Fonts[0], 0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f, false, false);
+			CHECK(drawnPro == 1u);
+			VerifyDrawListVerticesInRect(dl, 0.0f, 0.0f, 1920.0f, 1080.0f);
+			ImGui::EndFrame();
+			CHECK(ForGloryOnline::InputDisplayUi::GetStatusJson().find("\"type\":\"pro\"") != std::string::npos);
+
+			// 4b. Same VPAD stream with localPadIsGc == true (e.g. GC-profile pad) auto-selects P+TMM GameCube layout.
+			ImGui::NewFrame();
+			dl = ImGui::GetBackgroundDrawList();
+			const size_t drawnGcAuto = ForGloryOnline::InputDisplayUi::RenderToDrawList(
+				dl, io.Fonts->Fonts[0], 0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f, false, true);
+			CHECK(drawnGcAuto == 1u);
+			VerifyDrawListVerticesInRect(dl, 0.0f, 0.0f, 1920.0f, 1080.0f);
+			ImGui::EndFrame();
+			CHECK(ForGloryOnline::InputDisplayUi::GetStatusJson().find("\"type\":\"gc\"") != std::string::npos);
+
+			// 4c. Explicit Standard override renders Pro layout even when localPadIsGc == true.
+			cfg.style = LayoutStyle::Standard;
+			ForGloryOnline::InputDisplayUi::ApplyConfig(cfg);
+			ImGui::NewFrame();
+			dl = ImGui::GetBackgroundDrawList();
+			const size_t drawnStdOverride = ForGloryOnline::InputDisplayUi::RenderToDrawList(
+				dl, io.Fonts->Fonts[0], 0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f, false, true);
+			CHECK(drawnStdOverride == 1u);
+			VerifyDrawListVerticesInRect(dl, 0.0f, 0.0f, 1920.0f, 1080.0f);
+			ImGui::EndFrame();
+			CHECK(ForGloryOnline::InputDisplayUi::GetStatusJson().find("\"type\":\"pro\"") != std::string::npos);
+
+			// 4d. Explicit GameCube override renders P+TMM GameCube layout even when localPadIsGc == false.
+			cfg.style = LayoutStyle::GameCube;
+			ForGloryOnline::InputDisplayUi::ApplyConfig(cfg);
+			ImGui::NewFrame();
+			dl = ImGui::GetBackgroundDrawList();
+			const size_t drawnGcOverride = ForGloryOnline::InputDisplayUi::RenderToDrawList(
+				dl, io.Fonts->Fonts[0], 0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f, false, false);
+			CHECK(drawnGcOverride == 1u);
+			VerifyDrawListVerticesInRect(dl, 0.0f, 0.0f, 1920.0f, 1080.0f);
+			ImGui::EndFrame();
+			CHECK(ForGloryOnline::InputDisplayUi::GetStatusJson().find("\"type\":\"gc\"") != std::string::npos);
+		}
+
 		ImGui::DestroyContext(ctx);
 	}
 } // namespace

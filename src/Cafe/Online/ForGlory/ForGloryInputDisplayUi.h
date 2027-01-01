@@ -59,6 +59,8 @@ namespace ForGloryOnline::InputDisplayUi
 
 	// Renders the active controller input display directly onto `dl` inside the 16:9
 	// game picture rect [presentX, presentX+presentW] x [presentY, presentY+presentH].
+	// `localPadIsGc` selects the P+TMM GameCube controller layout automatically in Auto
+	// style when the active local controller is a GameCube pad (e.g. WUP-028 HPAD or GC profile).
 	// Returns the number of controller boxes drawn (0..4).
 	size_t RenderToDrawList(ImDrawList* dl,
 	                        ImFont* font,
@@ -67,7 +69,8 @@ namespace ForGloryOnline::InputDisplayUi
 	                        float presentW,
 	                        float presentH,
 	                        float dpiScale,
-	                        bool isReplayOrSpectate);
+	                        bool isReplayOrSpectate,
+	                        bool localPadIsGc = false);
 
 	// Convenience entry point for Smash4OverlayUi (draws on ImGui::GetBackgroundDrawList()).
 	size_t Render(float presentX,
@@ -76,7 +79,8 @@ namespace ForGloryOnline::InputDisplayUi
 	              float presentH,
 	              float dpiScale,
 	              bool isReplayOrSpectate,
-	              ImFont* font = nullptr);
+	              ImFont* font = nullptr,
+	              bool localPadIsGc = false);
 
 	// Diagnostic JSON snapshot of the last rendered frame (for tests & self-test harness).
 	std::string GetStatusJson();
