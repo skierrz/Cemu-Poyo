@@ -6787,6 +6787,136 @@ namespace Smash4Online
 		outCid = 0u;
 	}
 
+	struct OnlineCssOtherSlotSeed
+	{
+		uint8_t kind = 1u;
+		uint8_t fighterId = 0xFFu;
+		uint8_t costumeId = 0u;
+		uint8_t team = 0u;
+	};
+
+	// Resolve how a non-local CSS slot (0..7) should be seeded during HookPushCss and
+	// ApplyOnlineCssRulesAndAutoJoin(true). In an active Room, active occupied remote
+	// slots (0..3) preserve their authoritative fighter/costume/team via
+	// ResolveRoomPostMatchOtherSlotSeed so Match -> CSS returns do not flash opponents
+	// blank/Empty before cssF == 18; empty, sitting-out, watching, out-of-range (4..7),
+	// or non-room (1v1/2v2) slots clear cleanly to Empty (kind=1, 0xFF, 0).
+	inline constexpr OnlineCssOtherSlotSeed ResolveOnlineCssOtherSlotSeed(
+		bool isRoom,
+		bool inRoom,
+		uint32_t slot,
+		bool slotPresent,
+		bool occupied,
+		bool sittingOut,
+		bool watching,
+		uint8_t roomFid,
+		uint8_t roomCid,
+		bool wantTeams,
+		uint8_t roomTeam,
+		uint32_t gameNumber,
+		uint8_t roomStatus) noexcept
+	{
+		OnlineCssOtherSlotSeed out{};
+		if (!isRoom || !inRoom || slot >= 4u || !slotPresent)
+			return out;
+		ResolveRoomPostMatchOtherSlotSeed(
+			true, occupied, sittingOut, watching,
+			roomFid, roomCid, gameNumber, roomStatus,
+			out.kind, out.fighterId, out.costumeId);
+		out.team = (wantTeams && occupied) ? roomTeam : 0u;
+		return out;
+	}
+
+	struct CssEntryCoinState
+	{
+		bool coinPlaced = false;
+		uint8_t fighterId = 0xFFu;
+		uint8_t costumeId = 0u;
+	};
+
+	// Resolve the local coin placement state observed on CSS entry (firstFrame) so
+	// HookCssUpdate can publish g_onCssLive = true and g_localCoinPlaced atomically
+	// under g_mtx with zero cross-thread window showing stale coinPlaced=false.
+	inline constexpr CssEntryCoinState ResolveOnlineCssEntryCoinState(
+		int localSlot,
+		bool localSittingOutOrWatching,
+		uint8_t slotKind,
+		uint8_t slotFid,
+		uint8_t slotHolder,
+		uint8_t slotCid) noexcept
+	{
+		CssEntryCoinState out{};
+		if (localSlot >= 0 && localSlot < 4 && !localSittingOutOrWatching &&
+		    IsCssSlotRememberedPlaced(slotKind, slotFid, slotHolder))
+		{
+			out.coinPlaced = true;
+			out.fighterId = slotFid;
+			out.costumeId = slotCid;
+		}
+		return out;
+	}
+
+	struct RoomCssLockBroadcastDecision
+	{
+		bool shouldSend = false;
+		uint8_t reportFid = 0xFFu;
+		uint8_t reportCid = 0u;
+		uint32_t lockSig = 0u;
+	};
+
+	inline constexpr uint32_t ComputeRoomCssLocalLockSignature(
+		bool localReady,
+		uint32_t gameNumber,
+		uint8_t reportFid,
+		uint8_t reportCid,
+		uint8_t stocks) noexcept
+	{
+		const uint32_t sig =
+			(localReady ? 0x80000000u : 0u) ^
+			((gameNumber & 0xFFu) << 20) ^
+			(static_cast<uint32_t>(reportFid) << 12) ^
+			(static_cast<uint32_t>(reportCid) << 4) ^
+			static_cast<uint32_t>(stocks & 0x0Fu);
+		// Reserve 0u as the explicit uninitialized / force-resync sentinel.
+		return (sig == 0u) ? 1u : sig;
+	}
+
+	// Single-source decision for Room CSS local fighter/costume/ready broadcast in
+	// HookCssUpdate. Eliminates the cross-thread swap-loop vs HookCssUpdate race where
+	// OnSwap could observe g_onCssLive=true with stale g_localCoinPlaced=false and emit
+	// a spurious 0xFF/0 wipe to mm.
+	inline constexpr RoomCssLockBroadcastDecision ResolveRoomCssLockBroadcast(
+		bool inRoom,
+		int localRoomSlot,
+		bool mockActive,
+		bool coinPlaced,
+		uint8_t liveFid,
+		uint8_t canonicalLiveCid,
+		bool localReady,
+		uint32_t gameNumber,
+		uint8_t stocks,
+		bool lastReportedCoinPlaced,
+		uint8_t lastReportedFid,
+		uint8_t lastReportedCid,
+		bool lastReportedReady,
+		uint32_t lastLockSig) noexcept
+	{
+		RoomCssLockBroadcastDecision out{};
+		if (!inRoom || localRoomSlot < 0 || localRoomSlot >= 4 || mockActive)
+			return out;
+		out.reportFid = coinPlaced ? liveFid : 0xFFu;
+		out.reportCid = coinPlaced ? canonicalLiveCid : 0u;
+		out.lockSig = ComputeRoomCssLocalLockSignature(
+			localReady, gameNumber, out.reportFid, out.reportCid, stocks);
+		out.shouldSend =
+			(out.lockSig != lastLockSig) ||
+			(coinPlaced != lastReportedCoinPlaced) ||
+			(out.reportFid != lastReportedFid) ||
+			(out.reportCid != lastReportedCid) ||
+			(localReady != lastReportedReady);
+		return out;
+	}
+
 	// Remote occupied Room players' picked fighters render in their respective Room slots
 	// on Game 1+ whenever they are not sitting out or watching (no blind-pick blank cards).
 	inline constexpr bool ShouldRenderRemoteRoomSlotFighter(

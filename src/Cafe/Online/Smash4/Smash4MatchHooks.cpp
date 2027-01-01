@@ -3301,31 +3301,33 @@ namespace Smash4Online::Detail
 				{
 					if (s == retSlot)
 						continue;
-					uint8_t oKind = 1u;
-					uint8_t oFid = 0xFFu;
-					uint8_t oCid = 0u;
-					uint8_t oTeam = 0u;
-					if (rmRet.inRoom && s < static_cast<int>(rmRet.slots.size()))
-					{
-						const auto& sl = rmRet.slots[s];
-						ResolveRoomPostMatchOtherSlotSeed(
-							true, sl.occupied, sl.sittingOut, sl.watching,
-							sl.fighterId, sl.costumeId, rmRet.set.game, rmRet.roomStatus,
-							oKind, oFid, oCid);
-						oTeam = wantTeamsRet ? sl.team : 0u;
-					}
+					const bool slotPresent = rmRet.inRoom && s < static_cast<int>(rmRet.slots.size());
+					const auto seed = ResolveOnlineCssOtherSlotSeed(
+						true,
+						rmRet.inRoom,
+						static_cast<uint32_t>(s),
+						slotPresent,
+						slotPresent ? rmRet.slots[s].occupied : false,
+						slotPresent ? rmRet.slots[s].sittingOut : false,
+						slotPresent ? rmRet.slots[s].watching : false,
+						slotPresent ? rmRet.slots[s].fighterId : 0xFFu,
+						slotPresent ? rmRet.slots[s].costumeId : 0u,
+						wantTeamsRet,
+						slotPresent ? rmRet.slots[s].team : 0u,
+						rmRet.set.game,
+						rmRet.roomStatus);
 					const uint32_t sbOther = kVaCssSelectionBlock + static_cast<uint32_t>(s) * kCssSlotStride;
 					if (IsGuestWritable(sbOther + 0x18u, 0x44u))
 					{
-						WriteU8(sbOther + 0x18u + 0x02u, oFid);
+						WriteU8(sbOther + 0x18u + 0x02u, seed.fighterId);
 						WriteU8(sbOther + 0x18u + 0x03u, 0xFFu);
-						WriteU8(sbOther + 0x18u + 0x04u, oCid);
-						WriteU8(sbOther + 0x18u + 0x05u, oTeam);
-						WriteU8(sbOther + 0x18u + 0x06u, oKind);
-						WriteU8(sbOther + 0x18u + 0x07u, oFid);
-						WriteU8(sbOther + 0x18u + 0x08u, oCid);
+						WriteU8(sbOther + 0x18u + 0x04u, seed.costumeId);
+						WriteU8(sbOther + 0x18u + 0x05u, seed.team);
+						WriteU8(sbOther + 0x18u + 0x06u, seed.kind);
+						WriteU8(sbOther + 0x18u + 0x07u, seed.fighterId);
+						WriteU8(sbOther + 0x18u + 0x08u, seed.costumeId);
 						WriteU8(sbOther + 0x18u + 0x09u, static_cast<uint8_t>(s));
-						ClearNonMiiCssSlotCustomMoveFields(sbOther, oKind, oFid, roomCustomFightersRet);
+						ClearNonMiiCssSlotCustomMoveFields(sbOther, seed.kind, seed.fighterId, roomCustomFightersRet);
 					}
 					WriteLocalCssSlotNameTagUtf16Be(s, {});
 				}
@@ -3430,6 +3432,7 @@ namespace Smash4Online::Detail
 				g_lastReportedRoomCoinPlaced = false;
 				g_lastReportedRoomCoinFid = 0xFFu;
 				g_lastReportedRoomCoinCid = 0u;
+				g_cssLastRoomLockSig = 0u;
 				g_finalizeWinnerSeen = false;
 				g_matchEndedSeen = false;
 				ResetMatchEndGateLocked();

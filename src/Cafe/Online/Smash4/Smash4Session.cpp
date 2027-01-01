@@ -6771,41 +6771,10 @@ namespace Smash4Online
 					if (Rollback::HasPeerDisconnected())
 						DisconnectPairedPeerStayOnCss(/*remoteInitiated=*/true);
 				}
-				if (room.inRoom && !g_mockRoomActive && room.localSlot >= 0 && room.localSlot < 4)
-				{
-					// Report placed coin (ready=false -> "Choosing...") and locked-in ready (ready=true -> "Ready"),
-					// strictly change-driven to avoid 60 Hz mutex/lock spam on Room CSS.
-					bool coinPlacedSnap = false;
-					bool localReadySnap = false;
-					uint8_t remFidSnap = 0xFFu;
-					uint8_t remCidSnap = 0u;
-					uint8_t stocksSnap = 2u;
-					{
-						std::lock_guard lk(g_mtx);
-						coinPlacedSnap = g_localCoinPlaced;
-						localReadySnap = g_roomLocalReady;
-						remFidSnap = g_rememberedFighterId;
-						remCidSnap = g_rememberedCostumeId;
-						stocksSnap = g_roomRules.stocks;
-					}
-					uint8_t coinFid = 0xFF, coinCid = 0;
-					const bool hasCoin = ReadLocalCssPick(coinFid, coinCid);
-					const uint8_t reportFid = (coinPlacedSnap && hasCoin) ? coinFid : 0xFFu;
-					const uint8_t reportCid = (coinPlacedSnap && hasCoin)
-						? CanonicalizeLocalWireCostumeId(reportFid, coinCid, GetLocalRandomWireByte())
-						: 0u;
-					const uint32_t lockSig =
-						(localReadySnap ? 0x80000000u : 0u) ^
-						((room.gameNumber & 0xFFu) << 20) ^
-						(static_cast<uint32_t>(reportFid) << 12) ^
-						(static_cast<uint32_t>(reportCid) << 4) ^
-						static_cast<uint32_t>(stocksSnap & 0x0Fu);
-					if (lockSig != g_cssLastRoomLockSig)
-					{
-						g_cssLastRoomLockSig = lockSig;
-						BrawlOnlineCore::RoomSetLocalLock(localReadySnap, room.gameNumber, reportFid, reportCid, stocksSnap);
-					}
-				}
+				// Room CSS local fighter/costume/ready RoomSetLocalLock broadcasts are emitted
+				// strictly single-source from HookCssUpdate (Smash4Css.cpp) after publishing
+				// g_onCssLive + g_localCoinPlaced atomically, preventing cross-thread races
+				// that could send stale 0xFF/0 wipes on Room CSS return.
 			}
 
 			// StageSelectScene "S4SS" fallback pump if update hook hasn't ticked yet (no blind hover-submitting!)

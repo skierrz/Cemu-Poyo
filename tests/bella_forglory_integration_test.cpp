@@ -28317,7 +28317,238 @@ int main()
 
 			std::printf("  [PASS] Suite 125: LOTM#276 RoomWatch Exit / Sit-Out CssCoin Visibility & Attachment Invariant\n");
 		}
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 125 SUITES PASSED\n");
+		// =========================================================================
+		// Suite 126: Room CSS Post-Match Return Slot Preservation & Atomic Coin/Lock
+		//            Broadcast Gating (Zero Blank Flash / Zero Spurious 0xFF Wipe)
+		// =========================================================================
+		{
+			using namespace Smash4Online;
+
+			// 1. ResolveOnlineCssOtherSlotSeed: active occupied Room remote slots preserve
+			//    authoritative fid/cid/team across HookPushCss, HookCssNormalSetupLayout,
+			//    and HookCssUpdate firstFrame; empty/sittingOut/watching/bench/1v1 clear.
+			{
+				// Active occupied remote Room slot in FFA preserves fighter + costume, team=0.
+				const auto activeFfa = ResolveOnlineCssOtherSlotSeed(
+					/*isRoom=*/true, /*inRoom=*/true, /*slot=*/1u, /*slotPresent=*/true,
+					/*occupied=*/true, /*sittingOut=*/false, /*watching=*/false,
+					/*roomFid=*/35u, /*roomCid=*/3u, /*wantTeams=*/false, /*roomTeam=*/2u,
+					/*gameNumber=*/2u, /*roomStatus=*/0u);
+				BFG_CHECK(activeFfa.kind == 2u);
+				BFG_CHECK(activeFfa.fighterId == 35u);
+				BFG_CHECK(activeFfa.costumeId == 3u);
+				BFG_CHECK(activeFfa.team == 0u);
+
+				// Active occupied remote Room slot in Teams preserves fighter + costume + team.
+				const auto activeTeam = ResolveOnlineCssOtherSlotSeed(
+					true, true, 0u, true, true, false, false,
+					13u, 7u, true, 1u, 3u, 0u);
+				BFG_CHECK(activeTeam.kind == 2u);
+				BFG_CHECK(activeTeam.fighterId == 13u);
+				BFG_CHECK(activeTeam.costumeId == 7u);
+				BFG_CHECK(activeTeam.team == 1u);
+
+				// Occupied remote Room slot with fid=0xFF (not yet picked) clears to Empty.
+				const auto unpicked = ResolveOnlineCssOtherSlotSeed(
+					true, true, 2u, true, true, false, false,
+					0xFFu, 0u, true, 1u, 1u, 0u);
+				BFG_CHECK(unpicked.kind == 1u && unpicked.fighterId == 0xFFu && unpicked.costumeId == 0u);
+
+				// Sitting-out remote Room slot clears to Empty even if stale fid is present.
+				const auto sittingOut = ResolveOnlineCssOtherSlotSeed(
+					true, true, 2u, true, true, /*sittingOut=*/true, false,
+					35u, 4u, true, 2u, 2u, 0u);
+				BFG_CHECK(sittingOut.kind == 1u && sittingOut.fighterId == 0xFFu && sittingOut.costumeId == 0u);
+
+				// Watching/spectating remote Room slot clears to Empty.
+				const auto watching = ResolveOnlineCssOtherSlotSeed(
+					true, true, 3u, true, true, false, /*watching=*/true,
+					24u, 4u, false, 0u, 2u, 0u);
+				BFG_CHECK(watching.kind == 1u && watching.fighterId == 0xFFu && watching.costumeId == 0u);
+
+				// Empty/unoccupied Room slot clears cleanly including team=0.
+				const auto emptySlot = ResolveOnlineCssOtherSlotSeed(
+					true, true, 2u, true, /*occupied=*/false, false, false,
+					4u, 1u, true, 2u, 2u, 0u);
+				BFG_CHECK(emptySlot.kind == 1u && emptySlot.fighterId == 0xFFu &&
+				          emptySlot.costumeId == 0u && emptySlot.team == 0u);
+
+				// Out-of-range bench slots 4..7 ALWAYS clear cleanly to Empty.
+				for (uint32_t s = 4u; s < 8u; ++s)
+				{
+					const auto bench = ResolveOnlineCssOtherSlotSeed(
+						true, true, s, true, true, false, false,
+						35u, 3u, true, 1u, 2u, 0u);
+					BFG_CHECK(bench.kind == 1u && bench.fighterId == 0xFFu &&
+					          bench.costumeId == 0u && bench.team == 0u);
+				}
+
+				// Joining / not yet inRoom clears cleanly.
+				const auto notInRoom = ResolveOnlineCssOtherSlotSeed(
+					true, /*inRoom=*/false, 0u, true, true, false, false,
+					35u, 3u, true, 1u, 2u, 0u);
+				BFG_CHECK(notInRoom.kind == 1u && notInRoom.fighterId == 0xFFu &&
+				          notInRoom.costumeId == 0u && notInRoom.team == 0u);
+
+				// Non-room 1v1 / 2v2 ALWAYS clears remote slots cleanly.
+				const auto nonRoom = ResolveOnlineCssOtherSlotSeed(
+					/*isRoom=*/false, true, 1u, true, true, false, false,
+					35u, 3u, true, 1u, 2u, 0u);
+				BFG_CHECK(nonRoom.kind == 1u && nonRoom.fighterId == 0xFFu &&
+				          nonRoom.costumeId == 0u && nonRoom.team == 0u);
+			}
+
+			// 2. ResolveOnlineCssEntryCoinState: atomic entry-frame coin state resolution.
+			{
+				// Returning from match with placed fighter (kind=2, fid=13, holder=0xFF, cid=7).
+				const auto placed = ResolveOnlineCssEntryCoinState(
+					/*localSlot=*/0, /*localSittingOutOrWatching=*/false,
+					/*slotKind=*/2u, /*slotFid=*/13u, /*slotHolder=*/0xFFu, /*slotCid=*/7u);
+				BFG_CHECK(placed.coinPlaced && placed.fighterId == 13u && placed.costumeId == 7u);
+
+				// Guest returning in slot 1 with placed fighter.
+				const auto guestPlaced = ResolveOnlineCssEntryCoinState(
+					1, false, 2u, 35u, 0xFFu, 3u);
+				BFG_CHECK(guestPlaced.coinPlaced && guestPlaced.fighterId == 35u && guestPlaced.costumeId == 3u);
+
+				// Fresh CSS entry with coin held in hand (holder != 0xFF) -> coinPlaced=false.
+				const auto held = ResolveOnlineCssEntryCoinState(
+					0, false, 2u, 13u, /*slotHolder=*/0u, 7u);
+				BFG_CHECK(!held.coinPlaced && held.fighterId == 0xFFu && held.costumeId == 0u);
+
+				// Empty / unpicked slot (kind=1 or fid=0xFF) -> coinPlaced=false.
+				const auto unpicked = ResolveOnlineCssEntryCoinState(
+					0, false, 2u, 0xFFu, 0xFFu, 0u);
+				BFG_CHECK(!unpicked.coinPlaced && unpicked.fighterId == 0xFFu);
+				const auto emptyKind = ResolveOnlineCssEntryCoinState(
+					0, false, 1u, 13u, 0xFFu, 0u);
+				BFG_CHECK(!emptyKind.coinPlaced && emptyKind.fighterId == 0xFFu);
+
+				// Sitting-out / watching or bench slot -> coinPlaced=false even if slot memory had a fighter.
+				const auto sitOut = ResolveOnlineCssEntryCoinState(
+					1, /*localSittingOutOrWatching=*/true, 2u, 35u, 0xFFu, 3u);
+				BFG_CHECK(!sitOut.coinPlaced && sitOut.fighterId == 0xFFu);
+				const auto benchSlot = ResolveOnlineCssEntryCoinState(
+					4, false, 2u, 35u, 0xFFu, 3u);
+				BFG_CHECK(!benchSlot.coinPlaced && benchSlot.fighterId == 0xFFu);
+			}
+
+			// 3. ResolveRoomCssLockBroadcast & ComputeRoomCssLocalLockSignature: single-source
+			//    change-driven broadcast without spurious 0xFF/0 wipe or 60 Hz spam.
+			{
+				// Signature never returns 0u sentinel even for all-zero inputs.
+				BFG_CHECK(ComputeRoomCssLocalLockSignature(false, 0u, 0u, 0u, 0u) != 0u);
+
+				// Post-match return frame 1: coin already placed -> emits real (fid, cid), never 0xFF/0.
+				const auto d1 = ResolveRoomCssLockBroadcast(
+					/*inRoom=*/true, /*localRoomSlot=*/0, /*mockActive=*/false,
+					/*coinPlaced=*/true, /*liveFid=*/24u, /*canonicalLiveCid=*/4u,
+					/*localReady=*/false, /*gameNumber=*/3u, /*stocks=*/3u,
+					/*lastReportedCoinPlaced=*/false, /*lastReportedFid=*/0xFFu,
+					/*lastReportedCid=*/0u, /*lastReportedReady=*/false, /*lastLockSig=*/0u);
+				BFG_CHECK(d1.shouldSend && d1.reportFid == 24u && d1.reportCid == 4u && d1.lockSig != 0u);
+
+				// Identical next frame: zero spam.
+				const auto d2 = ResolveRoomCssLockBroadcast(
+					true, 0, false, true, 24u, 4u, false, 3u, 3u,
+					true, d1.reportFid, d1.reportCid, false, d1.lockSig);
+				BFG_CHECK(!d2.shouldSend);
+
+				// Costume alt change (c4 -> c5): emits immediately.
+				const auto d3 = ResolveRoomCssLockBroadcast(
+					true, 0, false, true, 24u, 5u, false, 3u, 3u,
+					true, d1.reportFid, d1.reportCid, false, d1.lockSig);
+				BFG_CHECK(d3.shouldSend && d3.reportFid == 24u && d3.reportCid == 5u);
+
+				// Coin pickup (coinPlaced=false): emits 0xFF/0 once; hovering another fighter while unplaced does NOT re-send.
+				const auto d4 = ResolveRoomCssLockBroadcast(
+					true, 0, false, false, 24u, 5u, false, 3u, 3u,
+					true, d3.reportFid, d3.reportCid, false, d3.lockSig);
+				BFG_CHECK(d4.shouldSend && d4.reportFid == 0xFFu && d4.reportCid == 0u);
+				const auto d5 = ResolveRoomCssLockBroadcast(
+					true, 0, false, false, 35u, 3u, false, 3u, 3u,
+					false, d4.reportFid, d4.reportCid, false, d4.lockSig);
+				BFG_CHECK(!d5.shouldSend);
+
+				// Game number increment or stocks change or reset sentinel (0u) triggers clean re-sync.
+				const auto dGame = ResolveRoomCssLockBroadcast(
+					true, 0, false, true, 24u, 5u, false, 4u, 3u,
+					true, d3.reportFid, d3.reportCid, false, d3.lockSig);
+				BFG_CHECK(dGame.shouldSend && dGame.reportFid == 24u && dGame.reportCid == 5u);
+				const auto dStocks = ResolveRoomCssLockBroadcast(
+					true, 0, false, true, 24u, 5u, false, 3u, 2u,
+					true, d3.reportFid, d3.reportCid, false, d3.lockSig);
+				BFG_CHECK(dStocks.shouldSend);
+				const auto dReset = ResolveRoomCssLockBroadcast(
+					true, 0, false, true, 24u, 5u, false, 3u, 3u,
+					true, d3.reportFid, d3.reportCid, false, 0u);
+				BFG_CHECK(dReset.shouldSend);
+
+				// Bench / invalid slot, !inRoom, or mockActive never broadcast.
+				BFG_CHECK(!ResolveRoomCssLockBroadcast(
+					true, 4, false, true, 24u, 5u, false, 3u, 3u, false, 0xFFu, 0u, false, 0u).shouldSend);
+				BFG_CHECK(!ResolveRoomCssLockBroadcast(
+					false, 0, false, true, 24u, 5u, false, 3u, 3u, false, 0xFFu, 0u, false, 0u).shouldSend);
+				BFG_CHECK(!ResolveRoomCssLockBroadcast(
+					true, 0, true, true, 24u, 5u, false, 3u, 3u, false, 0xFFu, 0u, false, 0u).shouldSend);
+			}
+
+			// 4. Source-wiring proof:
+			//    (a) ApplyOnlineCssRulesAndAutoJoin and HookPushCss both seed non-local Room
+			//        slots via ResolveOnlineCssOtherSlotSeed (never blindly wiping them to kind=1).
+			//    (b) HookCssUpdate probes ResolveOnlineCssEntryCoinState BEFORE setting g_onCssLive=true
+			//        and publishes g_localCoinPlaced atomically in the same lock as g_onCssLive=true.
+			//    (c) HookCssUpdate is the single CSS broadcaster via ResolveRoomCssLockBroadcast,
+			//        and Smash4Session.cpp no longer emits RoomSetLocalLock from the swap thread.
+			{
+				auto readSrc = [](const char* rel) {
+					std::ifstream ifs(fs::path(CEMU_REPO_ROOT_DIR) / rel, std::ios::binary);
+					BFG_CHECK(ifs.is_open());
+					std::ostringstream oss;
+					oss << ifs.rdbuf();
+					return oss.str();
+				};
+				const std::string cssSrc = readSrc("src/Cafe/Online/Smash4/Smash4Css.cpp");
+				const std::string hooksSrc = readSrc("src/Cafe/Online/Smash4/Smash4MatchHooks.cpp");
+				const std::string sessSrc = readSrc("src/Cafe/Online/Smash4/Smash4Session.cpp");
+
+				// (a) ApplyOnlineCssRulesAndAutoJoin uses ResolveOnlineCssOtherSlotSeed.
+				const size_t applyPos = cssSrc.find("void ApplyOnlineCssRulesAndAutoJoin(bool clearRemoteSlots)");
+				const size_t msbtPos = cssSrc.find("void UpdateOnlineCssMsbtOverrides()");
+				BFG_CHECK(applyPos != std::string::npos && msbtPos != std::string::npos && applyPos < msbtPos);
+				const std::string applySlice = cssSrc.substr(applyPos, msbtPos - applyPos);
+				BFG_CHECK(applySlice.find("ResolveOnlineCssOtherSlotSeed(") != std::string::npos);
+
+				// HookPushCss uses ResolveOnlineCssOtherSlotSeed and resets g_cssLastRoomLockSig.
+				BFG_CHECK(hooksSrc.find("ResolveOnlineCssOtherSlotSeed(") != std::string::npos);
+				const size_t retResetPos = hooksSrc.find("g_lastReportedRoomCoinPlaced = false;");
+				BFG_CHECK(retResetPos != std::string::npos);
+				BFG_CHECK(hooksSrc.substr(retResetPos, 260u).find("g_cssLastRoomLockSig = 0u;") != std::string::npos);
+
+				// (b) HookCssUpdate probes ResolveOnlineCssEntryCoinState BEFORE g_onCssLive = true
+				//     and writes g_localCoinPlaced = entryCoin.coinPlaced inside the same lock block.
+				const size_t hookUpdPos = cssSrc.find("HookCssUpdate(");
+				BFG_CHECK(hookUpdPos != std::string::npos);
+				const size_t entryProbePos = cssSrc.find("ResolveOnlineCssEntryCoinState(", hookUpdPos);
+				const size_t liveTruePos = cssSrc.find("g_onCssLive = true;", hookUpdPos);
+				const size_t atomicCoinPos = cssSrc.find("g_localCoinPlaced = entryCoin.coinPlaced;", hookUpdPos);
+				BFG_CHECK(entryProbePos != std::string::npos);
+				BFG_CHECK(liveTruePos != std::string::npos);
+				BFG_CHECK(atomicCoinPos != std::string::npos);
+				BFG_CHECK(entryProbePos < liveTruePos);
+				BFG_CHECK(liveTruePos < atomicCoinPos);
+				BFG_CHECK((atomicCoinPos - liveTruePos) < 600u);
+
+				// (c) HookCssUpdate uses ResolveRoomCssLockBroadcast; Smash4Session.cpp swap thread
+				//     no longer races with RoomSetLocalLock(localReadySnap, ...).
+				BFG_CHECK(cssSrc.find("ResolveRoomCssLockBroadcast(") != std::string::npos);
+				BFG_CHECK(sessSrc.find("BrawlOnlineCore::RoomSetLocalLock(localReadySnap") == std::string::npos);
+				BFG_CHECK(sessSrc.find("BrawlOnlineCore::RoomSetLocalLock(ready, snap.gameNumber") != std::string::npos);
+			}
+
+			std::printf("  [PASS] Suite 126: Room CSS Post-Match Return Slot Preservation & Atomic Coin/Lock Broadcast\n");
+		}
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 126 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
