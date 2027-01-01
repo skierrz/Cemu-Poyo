@@ -250,6 +250,9 @@ namespace Smash4Online::Addresses
 		// Online-only native Team-Ditto brightened overlay (sub_color) activation & live table bounds clamp
 		{ 0x02FF5F80u, { 0x9421FFD0u, 0xBEE1000Cu, 0x7C0802A6u, 0x90010034u }, "BattleApp::ComputeDuplicateCostumeSubColors", false },
 		{ 0x02FF141Cu, { 0x9421FF38u, 0xBDC10060u, 0xDBC100A8u, 0xDBE100B8u }, "BattleScene::spawnFightersFromMatchPlayerSetup", false },
+		// BattleResourceManager async MultitaskEngine drain before teardown (#586)
+		{ 0x030C2958u, { 0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x93A1000Cu }, "BattleResourceManager::DestroyAllSlots", false },
+		{ 0x033FCBBCu, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }, "OSSleepMsWrapper", false },
 	};
 
 	// Verified USA v304 guest RAM addresses & function VAs
@@ -258,6 +261,24 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaSceneManagerPushScene = 0x033BA034u;
 	constexpr uint32_t kVaSceneManagerPopScene = 0x033BA150u;
 	constexpr uint32_t kVaSceneManagerResetAndReplaceScene = 0x033BA394u;
+	// Verified USA v304 SceneManager transition-in-flight fields (0x033B91D8 / 0x033B9BF8..0x033B9C48)
+	constexpr uint32_t kSceneManagerPendingReqCountOff = 0x28u;
+	constexpr uint32_t kSceneManagerEnterDelayOff = 0x124u;
+	constexpr uint32_t kSceneManagerExitDelayOff = 0x128u;
+	constexpr uint32_t kSceneManagerTransitionOpOff = 0x12Cu;
+	constexpr uint32_t kSceneManagerReplacePendingOff = 0x159u;
+	constexpr uint32_t kSceneManagerPopPendingOff = 0x15Au;
+	constexpr uint32_t kSceneManagerResetReplacePendingOff = 0x15Bu;
+	// Verified USA v304 BattleResourceManager (*[0x102F9028]) & embedded MultitaskEngine (+0x80)
+	// (0x030C283C..0x030C29D4, 0x033FC540..0x033FC9A8, 0x033FCBBC)
+	constexpr uint32_t kVaBattleResourceMgrPtr = 0x102F9028u;
+	constexpr uint32_t kBattleResourceMgrMultitaskOff = 0x80u;
+	constexpr uint32_t kMultitaskQueuedCountOff = 0x00u;
+	constexpr uint32_t kMultitaskRunningCountOff = 0x4Cu;
+	constexpr uint32_t kMultitaskCurrentTaskOff = 0x50u;
+	constexpr uint32_t kVaBattleResourceMgrDestroyAllSlots = 0x030C2958u;
+	constexpr uint32_t kVaOsSleepMsWrapper = 0x033FCBBCu;
+	constexpr uint32_t kBattleResMultitaskDrainMaxTicks = 200u;
 	constexpr uint32_t kVaSceneRequestSetName = 0x033FD92Cu;
 	constexpr uint32_t kVaStateQueueClear = 0x030CB384u;
 	constexpr uint32_t kVaStateQueuePush = 0x030CB3D0u;

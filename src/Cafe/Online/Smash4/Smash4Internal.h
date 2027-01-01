@@ -441,6 +441,7 @@ namespace Smash4Online::Detail
 	extern bool g_hasHomeButtonSetLock;
 	extern bool g_hasPopupManagerForceClose;
 	extern bool g_hasBattleHudClosePause;
+	extern bool g_hasOsSleepMsWrapper;
 	extern std::atomic<bool> g_bootToOnlinePending;
 	extern std::atomic<bool> g_bootToOnlineWantWifiView;
 	extern std::atomic<bool> g_returnToOnlineMenuOnExit;

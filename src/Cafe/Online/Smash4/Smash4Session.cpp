@@ -5483,18 +5483,20 @@ namespace Smash4Online
 			}
 			bool onCssLiveFlag = false;
 			bool cssExitingFlag = false;
+			bool onlineCssAtRoomCheck = false;
 			{
 				std::lock_guard lk(g_mtx);
 				onCssLiveFlag = g_onCssLive;
 				cssExitingFlag = g_cssExitingToMenu;
+				onlineCssAtRoomCheck = g_onlineCssSession;
 			}
 			const bool onCss = !inPractice &&
 			                   !cssExitingFlag &&
 			                   (curState == State::LocalCssIdle || curState == State::Searching || curState == State::RankedCharPick) &&
 			                   (curScene == "CharacterSelectNormalScene" || onCssLiveFlag);
 			const auto room = BrawlOnlineCore::GetRoomSnapshot();
-			// Guard against ghost 4-panel Room CSS when SM4M rejects Create/Join (e.g. status=auth_required):
-			// never leave the player editing a non-existent room; surface a clear error and exit Room mode.
+			// Guard against ghost 4-panel Room CSS when SM4M rejects Create/Join (e.g. room_not_found / auth_required):
+			// never leave the player editing a non-existent room and never force-replace mid-transition (#586).
 			{
 				bool ghostRoomRejected = false;
 				std::string rejectMsg;
@@ -5522,12 +5524,38 @@ namespace Smash4Online
 				}
 				if (ghostRoomRejected)
 				{
-					cemuLog_log(LogType::Force, "[Smash4OnlineUI] Room rejected by server ('{}') - aborting ghost Room CSS cleanly", rejectMsg);
+					const GhostRoomRejectAction rejectAction = ResolveGhostRoomRejectAction(
+						curScene,
+						onCss,
+						onlineCssAtRoomCheck,
+						g_pendingReplaceSceneNameVa.load(std::memory_order_acquire),
+						g_pendingMenuSeqToCss.load(std::memory_order_acquire));
+					cemuLog_log(LogType::Force,
+						"[Smash4OnlineUI] Room rejected by server ('{}') - aborting ghost Room CSS cleanly (scene='{}', action={})",
+						rejectMsg, curScene, static_cast<int>(rejectAction));
 					ClearBootJoinCurtain();
 					g_sceneReplaceFadeState.roomRejectFadeClear.store(true, std::memory_order_release);
+					const MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
+					if (curPhase == MatchLifecyclePhase::Searching || curPhase == MatchLifecyclePhase::CharPick)
+					{
+						TransitionPhase(
+							Rollback::HasBaseSnapshot() ? MatchLifecyclePhase::CssInteractive : MatchLifecyclePhase::Booting);
+					}
 					if (!MaybePromptMaintenanceIfBlocked(false) && !MaybePromptUpdateRequiredIfBlocked(false))
 						QueueNativePopup(0u, rejectMsg, 0u, NativePopupPurpose::OnlineMenuNotice);
-					if (onCss)
+					if (rejectAction == GhostRoomRejectAction::CancelPendingCssEntry)
+					{
+						uint32_t expectedCssVa = kVaMeleeLocalSeqSceneName;
+						(void)g_pendingReplaceSceneNameVa.compare_exchange_strong(
+							expectedCssVa, 0u, std::memory_order_acq_rel);
+						g_pendingMenuSeqToCss.store(false, std::memory_order_release);
+						{
+							std::lock_guard lk(g_mtx);
+							g_onlineCssSession = false;
+							g_cssEntryLifecycle.Reset();
+						}
+					}
+					else if (rejectAction == GhostRoomRejectAction::ExitToOnlineMenu)
 					{
 						g_returnToOnlineMenuOnExit.store(true, std::memory_order_release);
 						g_pendingReplaceSceneNameVa.store(kVaMenuSequenceSceneName, std::memory_order_release);
@@ -5960,6 +5988,8 @@ namespace Smash4Online
 					pendingMenuSeqToCssNow,
 					pendingMenuViewExitNow);
 			}
+			const bool sssSceneLiveNow =
+				(g_sssLifecycle.load(std::memory_order_acquire) == SssSceneLifecycle::Live);
 			const bool fgReadyForLauncherTransition =
 				!cssEntryTransitionGuarded &&
 				IsSceneReadyForLauncherTransition(
@@ -5977,7 +6007,8 @@ namespace Smash4Online
 					inMeleeSceneNow,
 					inPractice,
 					inOnlineStageStrikeNow,
-					inNativeRules);
+					inNativeRules,
+					sssSceneLiveNow);
 			if (!g_launcherSeqInitialized)
 			{
 				g_launcherSeqInitialized = true;
@@ -5998,11 +6029,18 @@ namespace Smash4Online
 			// Arm muted dark transition curtain ONLY during genuine cold-boot progression
 			// (Boot/Title -> MenuSequence -> MenuButtonSequence -> MeleeLocalSequence -> CSS)
 			// or when fgReadyForLauncherTransition is ready to consume the IPC. Never arm over
-			// active gameplay and never re-arm the same unconsumed IPC after a 12s timeout (#346).
-			const bool pendingLauncherBootIpc =
+			// active gameplay, never arm for an already-rejected room IPC (#586), and never
+			// re-arm the same unconsumed IPC after a 12s timeout (#346).
+			const bool pendingLauncherRoomIpc =
 				(room.launcherJoinSeq != g_lastLauncherJoinSeq) ||
-				(room.launcherCreateSeq != g_lastLauncherCreateSeq) ||
+				(room.launcherCreateSeq != g_lastLauncherCreateSeq);
+			const bool pendingLauncherDirectIpc =
 				(room.launcherDirectSeq != g_lastLauncherDirectSeq);
+			const LauncherRoomIpcAction launcherRoomIpcAction = EvaluatePendingLauncherRoomIpc(
+				pendingLauncherRoomIpc, g_mockRoomActive, room.error, room.inRoom, room.joining);
+			const bool pendingLauncherBootIpc =
+				(launcherRoomIpcAction == LauncherRoomIpcAction::EnterRoomCss) ||
+				pendingLauncherDirectIpc;
 			if (!pendingLauncherBootIpc)
 				g_lastBootCurtainArmedIpcSig.valid = false;
 			bool pendingBetweenGameIpc = false;
@@ -6078,7 +6116,31 @@ namespace Smash4Online
 			}
 			if (fgReadyForLauncherTransition && canAcceptLauncherIpcNow)
 			{
-				if (room.launcherJoinSeq != g_lastLauncherJoinSeq || room.launcherCreateSeq != g_lastLauncherCreateSeq)
+				if (launcherRoomIpcAction == LauncherRoomIpcAction::RejectAlreadyFailed)
+				{
+					g_lastLauncherJoinSeq = room.launcherJoinSeq;
+					g_lastLauncherCreateSeq = room.launcherCreateSeq;
+					g_lastBootCurtainArmedIpcSig.valid = false;
+					ClearBootJoinCurtain();
+					const bool isAuthErr =
+						room.statusText.find("auth") != std::string::npos ||
+						room.statusText.find("Auth") != std::string::npos ||
+						room.statusText.find("sign in") != std::string::npos ||
+						room.statusText.find("Sign in") != std::string::npos;
+					const std::string rejectMsg = isAuthErr
+						? "Sign in via the 4Glory launcher to play online."
+						: (room.statusText.empty() ? "Could not join room." : room.statusText);
+					cemuLog_log(LogType::Force,
+						"[Smash4OnlineUI] Room IPC already rejected by server ('{}') before transition - skipping ghost Room CSS (scene='{}')",
+						rejectMsg, curScene);
+					{
+						std::lock_guard lk(g_mtx);
+						SetTransientCssErrorLocked(rejectMsg, 6);
+					}
+					if (!MaybePromptMaintenanceIfBlocked(false) && !MaybePromptUpdateRequiredIfBlocked(false))
+						QueueNativePopup(0u, rejectMsg, 0u, NativePopupPurpose::OnlineMenuNotice);
+				}
+				else if (launcherRoomIpcAction == LauncherRoomIpcAction::EnterRoomCss)
 				{
 					const bool isJoinReq = (room.launcherJoinSeq != g_lastLauncherJoinSeq);
 					g_lastLauncherJoinSeq = room.launcherJoinSeq;

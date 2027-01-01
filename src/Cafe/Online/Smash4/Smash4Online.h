@@ -2030,6 +2030,65 @@ namespace Smash4Online
 		       ((stackEnd - stackBegin) & 3u) == 0u;
 	}
 
+	// Mirrors retail USA v304 SceneManager::isTransitioning (0x033B91D8) plus queued request
+	// count (mgr+0x28) and pending replace/pop/resetAndReplace latches (mgr+0x159..0x15B).
+	// Never enqueue a host SceneReplace while SceneManager is already mid-push/pop/replace (#586).
+	inline constexpr bool IsSceneManagerTransitionInFlight(
+		uint32_t pendingReqCount,
+		uint32_t enterDelayFrames,
+		uint32_t exitDelayFrames,
+		uint32_t transitionOp,
+		uint8_t replacePending,
+		uint8_t popPending,
+		uint8_t resetReplacePending) noexcept
+	{
+		return pendingReqCount != 0u ||
+		       enterDelayFrames != 0u ||
+		       exitDelayFrames != 0u ||
+		       transitionOp != 0u ||
+		       replacePending != 0u ||
+		       popPending != 0u ||
+		       resetReplacePending != 0u;
+	}
+
+	// Mirrors retail USA v304 BattleResourceManager (*[0x102F9028]) embedded MultitaskEngine (+0x80)
+	// state (0x033FC540..0x033FC9A8). Worker thread increments runningCount (+0x4C) before
+	// decrementing queuedCount (+0x00) under mutex +0x1C, so all three are zero iff idle (#586).
+	inline constexpr bool IsBattleResourceMultitaskBusy(
+		uint32_t queuedCount,
+		uint32_t runningCount,
+		uint32_t currentTaskVa) noexcept
+	{
+		return queuedCount != 0u || runningCount != 0u || currentTaskVa != 0u;
+	}
+
+	// Unified scene-replace quiescence gate:
+	// - NEVER replace while MeleeLocalSequenceScene is mid-loading (even on room rejection).
+	// - NEVER replace while SceneManager has an in-flight push/pop/replace transition (#586).
+	// - NEVER replace while BattleResourceManager's MultitaskEngine has queued/running tasks,
+	//   because MeleeLocalSequenceScene::OnExit (0x02176A04 -> 0x02A4C788 -> 0x030C2958) destroys
+	//   FighterResource std::map nodes out from under Core 2 (0x030C0828 -> 0x0289A004) (#586).
+	// - For non-reject replaces on live Online CSS, also wait for the 25-frame CSS settle window.
+	//   (Room-reject aborts pause HookCssUpdate via CanRunLiveOnlineCssUpdate once armed, so they
+	//   rely on the real retail SceneManager + MultitaskEngine + curSceneObj invariants above.)
+	inline bool ShouldDeferSceneReplaceForQuiescence(
+		std::string_view curScene,
+		bool onCssLive,
+		uint32_t cssUpdateFrame,
+		bool roomRejectAbort,
+		bool sceneMgrTransitionInFlight,
+		bool battleResMultitaskBusy) noexcept
+	{
+		if (curScene == "MeleeLocalSequenceScene")
+			return true;
+		if (sceneMgrTransitionInFlight || battleResMultitaskBusy)
+			return true;
+		if (!roomRejectAbort && curScene == "CharacterSelectNormalScene" &&
+		    onCssLive && cssUpdateFrame < 25u) // INVARIANT-TIMING(CSS entry settle)
+			return true;
+		return false;
+	}
+
 	inline bool NeedsStackUnwindForRootSceneReplace(
 		std::string_view curScene,
 		uint32_t nextSceneVa,
@@ -8701,6 +8760,65 @@ namespace Smash4Online
 	}
 
 	// Pure readiness gate for consuming a launcher room/queue transition IPC (#346).
+	enum class LauncherRoomIpcAction : uint8_t
+	{
+		None = 0,
+		EnterRoomCss = 1,
+		RejectAlreadyFailed = 2
+	};
+
+	// Never enter a ghost Room CSS for a deferred launcher create_room/join_room IPC whose
+	// backend room request already failed with a terminal server error (e.g. room_not_found
+	// while the player was in an offline match or transition) (#586).
+	inline constexpr LauncherRoomIpcAction EvaluatePendingLauncherRoomIpc(
+		bool hasPendingRoomIpc,
+		bool mockRoomActive,
+		bool roomError,
+		bool roomInRoom,
+		bool roomJoining) noexcept
+	{
+		if (!hasPendingRoomIpc)
+			return LauncherRoomIpcAction::None;
+		if (!mockRoomActive && roomError && !roomInRoom && !roomJoining)
+			return LauncherRoomIpcAction::RejectAlreadyFailed;
+		return LauncherRoomIpcAction::EnterRoomCss;
+	}
+
+	enum class GhostRoomRejectAction : uint8_t
+	{
+		ClearOnly = 0,
+		CancelPendingCssEntry = 1,
+		ExitToOnlineMenu = 2
+	};
+
+	// Route server room rejection cleanly based on where the scene transition actually is:
+	// - Mid-load inside MeleeLocalSequenceScene -> arm MenuSequenceScene exit (which waits for
+	//   MeleeLocalSequenceScene + SceneManager + BattleResourceManager quiescence before exit).
+	// - Unconsumed pending MeleeLocalSequenceScene / MenuSequence -> CSS while NOT yet on CSS ->
+	//   cancel the pending transition in place with zero scene swap.
+	// - Live on CSS (including cold-boot State::Booting Online CSS) -> exit cleanly to Online Menu.
+	// - Already on Online Menu / offline scene with no pending CSS entry -> clear room flags only.
+	inline GhostRoomRejectAction ResolveGhostRoomRejectAction(
+		std::string_view curScene,
+		bool onCss,
+		bool onlineCssSession,
+		uint32_t pendingReplaceSceneNameVa,
+		bool pendingMenuSeqToCss) noexcept
+	{
+		if (curScene == "MeleeLocalSequenceScene")
+			return GhostRoomRejectAction::ExitToOnlineMenu;
+		const bool onOnlineCss = onCss || (onlineCssSession && curScene == "CharacterSelectNormalScene");
+		if (pendingReplaceSceneNameVa == kVaMeleeLocalSeqSceneNameConst || pendingMenuSeqToCss)
+		{
+			return onOnlineCss
+				? GhostRoomRejectAction::ExitToOnlineMenu
+				: GhostRoomRejectAction::CancelPendingCssEntry;
+		}
+		if (onOnlineCss)
+			return GhostRoomRejectAction::ExitToOnlineMenu;
+		return GhostRoomRejectAction::ClearOnly;
+	}
+
 	// Permits MenuButtonSequenceScene, settled Online CSS, and an explicit allowlist of
 	// verified menu-heap-only offline CSS / Stage Select / Options / offline Rules scenes,
 	// while strictly excluding boot/title scenes, in-flight sequence/controller transitions,
@@ -8721,7 +8839,8 @@ namespace Smash4Online
 		bool inMeleeScene,
 		bool inPracticeQueue,
 		bool inOnlineStageStrike,
-		bool inNativeRuleFlow) noexcept
+		bool inNativeRuleFlow,
+		bool sssSceneLive = true) noexcept
 	{
 		if (!hasSceneMgr || cssEntryTransitionGuarded || inMeleeScene || inPracticeQueue || curScene.empty())
 			return false;
@@ -8787,7 +8906,7 @@ namespace Smash4Online
 			return true;
 
 		if (curScene == "StageSelectScene")
-			return !inOnlineStageStrike;
+			return !inOnlineStageStrike && sssSceneLive;
 
 		// Explicit allowlist of verified menu-heap-only Options scenes
 		// (OptionViewButtonScene & OptionViewButtonTryScene run under SystemIngameCallScene 3D heap).
