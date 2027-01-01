@@ -39,6 +39,7 @@
 #include "Cafe/Online/ForGlory/CoreBackendRoomWatch.h"
 #include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#include "Cafe/Online/ForGlory/ForGloryInputDisplayUi.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include <wiiunet/smash4/crossplay_digest.h>
@@ -1387,6 +1388,8 @@ namespace Smash4Online::Detail
 		    g_quickChatOpenCached.load(std::memory_order_acquire)
 #if defined(ENABLE_4GLORY_PLUGIN)
 		    || g_offlineCssMiiHasVisibleBadge.load(std::memory_order_acquire)
+		    || ForGloryOnline::InputDisplayUi::ShouldRender(
+		           Rollback::IsReplayPlaybackActive() || Smash4Spectate::IsEnabled())
 #endif
 		)
 		{
@@ -5043,6 +5046,80 @@ namespace Smash4Online
 			return;
 
 		UpdateOutputShaderStageFlagsFromGuest();
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (!Rollback::IsResimulating())
+		{
+			const bool isReplay = Rollback::IsReplayPlaybackActive();
+			const bool isSpectate = Smash4Spectate::IsActiveMatchPlayback();
+			const bool isNetMatch = Rollback::IsNetConnected() && Rollback::IsSessionRunning();
+			if (isReplay || isSpectate || isNetMatch)
+			{
+				std::array<Rollback::PadInput, 8> vpPads{};
+				std::array<GameCube::PadStatus, 8> gcPads{};
+				uint8_t activeMask = 0u;
+				uint8_t gcMask = 0u;
+				for (int slot = 0; slot < 8; ++slot)
+				{
+					const uint8_t bit = static_cast<uint8_t>(1u << slot);
+					if (Rollback::TryGetRollbackGCInput(slot, gcPads[static_cast<size_t>(slot)]))
+					{
+						activeMask |= bit;
+						gcMask |= bit;
+					}
+					else if (Rollback::TryGetRollbackInput(slot, vpPads[static_cast<size_t>(slot)]))
+					{
+						activeMask |= bit;
+					}
+				}
+				const auto idCfg = ForGloryOnline::InputDisplayUi::GetConfig();
+				if (isReplay || isSpectate || idCfg.show_everyone)
+				{
+					ForGloryOnline::InputDisplayUi::ObserveSessionFrame(
+						activeMask, gcMask, vpPads.data(), gcPads.data(), isReplay || isSpectate);
+				}
+				else
+				{
+					ForGloryOnline::InputDisplayUi::ClearSessionPads();
+					const int localSlot = Rollback::GetLocalPlayerSlot();
+					if (localSlot >= 0 && localSlot < 8)
+					{
+						const uint8_t bit = static_cast<uint8_t>(1u << localSlot);
+						if ((gcMask & bit) != 0u)
+						{
+							ForGloryOnline::InputDisplayUi::ObserveLocalGcPad(
+								static_cast<uint32_t>(localSlot), gcPads[static_cast<size_t>(localSlot)]);
+						}
+						else if ((activeMask & bit) != 0u)
+						{
+							const auto& vp = vpPads[static_cast<size_t>(localSlot)];
+							if (vp.hasRawGC && vp.rawGC.IsConnected())
+							{
+								ForGloryOnline::InputDisplayUi::ObserveLocalGcPad(
+									static_cast<uint32_t>(localSlot), vp.rawGC);
+							}
+							else if (vp.hasRawKpad)
+							{
+								ForGloryOnline::InputDisplayUi::ObserveLocalKpad(
+									localSlot, vp.kpadDevType, vp.kpadHold,
+									vp.kpadFsStickX, vp.kpadFsStickY, 0.0f, 0.0f);
+							}
+							else
+							{
+								const uint32_t btns =
+									(vp.rawMappedVpadButtons != 0u) ? vp.rawMappedVpadButtons : vp.buttons;
+								ForGloryOnline::InputDisplayUi::ObserveLocalVpad(
+									0, btns, vp.lx, vp.ly, vp.rx, vp.ry);
+							}
+						}
+					}
+				}
+			}
+			else
+			{
+				ForGloryOnline::InputDisplayUi::ClearSessionPads();
+			}
+		}
+#endif
 		const uint64_t bootFrame = Rollback::GetBootSwapCount();
 
 		// 1. Capture BaseSnapshot once after CSS settles and guest scene/portrait/layout managers are quiesced.

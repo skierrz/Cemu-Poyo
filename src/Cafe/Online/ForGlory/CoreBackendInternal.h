@@ -1008,6 +1008,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern std::optional<int> g_lastOnlineDelayFrames;
 	extern OfflineDelayChangedFn g_offlineDelayChangedCb;
 	extern MuteMusicChangedFn g_muteMusicChangedCb;
+	extern InputDisplayChangedFn g_inputDisplayChangedCb;
 
 	extern LocalStageSetupState g_stage;
 	extern uint64_t g_chatSerial;

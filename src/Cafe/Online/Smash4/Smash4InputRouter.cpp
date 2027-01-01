@@ -12,6 +12,7 @@
 #include "input/emulated/VPADController.h"
 #include "input/emulated/WPADController.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGloryInputDisplayUi.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #endif
 
@@ -2933,6 +2934,8 @@ namespace Smash4Online
 			if (ForGloryOnline::Extensions::ApplyOfflineVpadDelay(channel, hold, trig, release, lx, ly, rx, ry))
 				menuModified = true;
 		}
+		if (!Rollback::IsResimulating())
+			ForGloryOnline::InputDisplayUi::ObserveLocalVpad(channel, hold, lx, ly, rx, ry);
 #endif
 		return menuModified;
 	}
@@ -3053,6 +3056,8 @@ namespace Smash4Online
 			if (ForGloryOnline::Extensions::ApplyOfflineKpadDelay(channel, hold, trig, release, lx, ly, rx, ry))
 				modified = true;
 		}
+		if (!Rollback::IsResimulating())
+			ForGloryOnline::InputDisplayUi::ObserveLocalKpad(channel, devType, hold, lx, ly, rx, ry);
 #endif
 		return modified;
 	}
@@ -3115,6 +3120,18 @@ namespace Smash4Online
 				: ObserveGcPadActivity(globalPort, pad);
 			const bool activeDeltaNow = connected && gcAct.activeDelta;
 			UpdatePerBitGcMasks(globalPort, connected, activeNow, activeDeltaNow);
+#if defined(ENABLE_4GLORY_PLUGIN)
+			struct ScopedGcInputDisplayObserver
+			{
+				uint32_t port;
+				const GameCube::PadStatus& ref;
+				~ScopedGcInputDisplayObserver() noexcept
+				{
+					if (!Rollback::IsResimulating())
+						ForGloryOnline::InputDisplayUi::ObserveLocalGcPad(port, ref);
+				}
+			} gcInputDisplayObserver{ globalPort, pad };
+#endif
 			const uint64_t frameNow = Rollback::GetBootSwapCount();
 			if (activeDeltaNow)
 				g_localOnlinePadState.gcPortLastActiveFrame[globalPort].store(frameNow, std::memory_order_release);
