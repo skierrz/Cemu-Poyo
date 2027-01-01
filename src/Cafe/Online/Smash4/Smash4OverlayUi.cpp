@@ -4111,17 +4111,29 @@ namespace
 		tabs.push_back({ 2u, "PRESETS" });
 
 		const float pad = std::round(5.0f * v.sc);
-		const float tabBarH = std::round(22.0f * v.sc);
+		const float tabBarH = std::round(21.0f * v.sc);
 		float bodyY0 = py0 + pad;
 		if (tabs.size() > 1u)
 		{
-			const float tGap = std::round(4.0f * v.sc);
-			const float tw = (px1 - px0 - pad * 2.0f - tGap * static_cast<float>(tabs.size() - 1u)) / static_cast<float>(tabs.size());
-			const float tSz = std::clamp(10.5f * v.sc, 9.0f, 20.0f);
+			const float lrSz = std::clamp(10.0f * v.sc, 8.5f, 18.0f);
+			const float lW = CalcButtonBadgeWidth(v.small, v.icons, lrSz, "L", s4.localPadIsGc);
+			const float rW = CalcButtonBadgeWidth(v.small, v.icons, lrSz, "R", s4.localPadIsGc);
+			const float lrH = std::ceil(lrSz * 1.32f);
+			const float lrY = std::round(bodyY0 + (tabBarH - lrH) * 0.5f);
+			DrawButtonBadge(v.dl, v.small, v.icons, lrSz, ImVec2(px0 + pad, lrY),
+				"L", IM_COL32(52, 56, 68, 240), IM_COL32(242, 246, 252, 255), s4.localPadIsGc);
+			DrawButtonBadge(v.dl, v.small, v.icons, lrSz, ImVec2(px1 - pad - rW, lrY),
+				"R", IM_COL32(52, 56, 68, 240), IM_COL32(242, 246, 252, 255), s4.localPadIsGc);
+
+			const float tGap = std::round(3.5f * v.sc);
+			const float tabsX0 = px0 + pad + lW + std::round(4.0f * v.sc);
+			const float tabsX1 = px1 - pad - rW - std::round(4.0f * v.sc);
+			const float tw = std::max(36.0f, (tabsX1 - tabsX0 - tGap * static_cast<float>(tabs.size() - 1u)) / static_cast<float>(tabs.size()));
+			const float tSz = std::clamp(10.0f * v.sc, 8.5f, 19.0f);
 			ImFont* const tFont = v.pickFolk(tSz);
 			for (size_t i = 0u; i < tabs.size(); ++i)
 			{
-				const float tx0 = std::round(px0 + pad + static_cast<float>(i) * (tw + tGap));
+				const float tx0 = std::round(tabsX0 + static_cast<float>(i) * (tw + tGap));
 				const float tx1 = std::round(tx0 + tw);
 				const bool sel = (s4.cssLoadoutActiveTab == tabs[i].id);
 				const bool hov = allowMouse && (mp.x >= tx0 && mp.x <= tx1 && mp.y >= bodyY0 && mp.y <= bodyY0 + tabBarH);
@@ -4134,12 +4146,14 @@ namespace
 				const ImVec2 lsz = tFont->CalcTextSizeA(tSz, FLT_MAX, 0.0f, tabs[i].lbl);
 				AddShadowText(v.dl, tFont, tSz,
 					ImVec2(std::round(tx0 + (tw - lsz.x) * 0.5f), std::round(bodyY0 + (tabBarH - lsz.y) * 0.5f)),
-					sel ? kSmashGold : IM_COL32(192, 198, 212, 238), tabs[i].lbl, nullptr, 200);
+					sel ? kSmashGold : IM_COL32(198, 204, 218, 242), tabs[i].lbl, nullptr, 200);
 			}
-			bodyY0 += tabBarH + std::round(4.0f * v.sc);
+			bodyY0 += tabBarH + std::round(3.5f * v.sc);
 		}
 
-		const float bodyY1 = py1 - pad;
+		const float hintBarH = std::round(19.0f * v.sc);
+		const float hintY0 = py1 - hintBarH;
+		const float bodyY1 = hintY0 - std::round(3.0f * v.sc);
 		const float bodyH = std::max(40.0f, bodyY1 - bodyY0);
 		const float innerX0 = px0 + pad;
 		const float innerX1 = px1 - pad;
@@ -4148,12 +4162,12 @@ namespace
 
 		if (s4.cssLoadoutActiveTab == 0u) // SPECIALS
 		{
-			const float gapY = std::round(3.5f * v.sc);
+			const float gapY = std::round(3.0f * v.sc);
 			const float rowH = std::floor((bodyH - gapY * 3.0f) / 4.0f);
-			const float digSz = std::clamp(rowH * 0.54f, 11.0f, 24.0f);
-			const float nmSz = std::clamp(rowH * 0.44f, 9.5f, 20.0f);
+			const float digSz = std::clamp(rowH * 0.52f, 10.5f, 22.0f);
+			const float nmSz = std::clamp(rowH * 0.46f, 9.5f, 19.0f);
 			ImFont* const digFont = v.pickFolk(digSz);
-			ImFont* const bFont = v.pickFolk(std::clamp(rowH * 0.40f, 9.0f, 18.0f));
+			ImFont* const bFont = v.pickFolk(std::clamp(rowH * 0.40f, 9.0f, 17.0f));
 			ImFont* const nmFont = v.pickGothic(nmSz);
 			for (uint8_t r = 0u; r < 4u; ++r)
 			{
@@ -4163,7 +4177,7 @@ namespace
 				const bool isFoc = (s4.cssLoadoutFocusedRow == r);
 				const bool hov = allowMouse && (mp.x >= innerX0 && mp.x <= innerX1 && mp.y >= ry0 && mp.y <= ry1);
 				if (hov && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
-					enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::CycleRow, r, (mp.x < innerX0 + innerW * 0.42f) ? -1 : +1);
+					enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::CycleRow, r, (mp.x < innerX0 + innerW * 0.56f) ? -1 : +1);
 				else if (hov && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
 					enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::CycleRow, r, -1);
 
@@ -4171,23 +4185,42 @@ namespace
 					isFoc ? IM_COL32(48, 52, 66, 255) : (hov ? IM_COL32(38, 41, 52, 248) : IM_COL32(30, 33, 42, 244)), std::round(4.0f * v.sc));
 				v.dl->AddRect(ImVec2(innerX0, ry0), ImVec2(innerX1, ry1),
 					isFoc ? kSmashGold : kInkBlack, std::round(4.0f * v.sc), 0, isFoc ? 1.8f : 1.1f);
-				DrawDirectionalBSymbol(v.dl, bFont, v.sc, innerX0 + 2.5f * v.sc, rCy, r, isFoc);
+				DrawDirectionalBSymbol(v.dl, bFont, v.sc, innerX0 + 3.0f * v.sc, rCy, r, isFoc);
+
 				const uint8_t moveIdx = std::min<uint8_t>(s4.cssMiiSpecials[r], 2u);
-				char digBuf[2] = { static_cast<char>('1' + moveIdx), '\0' };
-				const ImVec2 dsz = digFont->CalcTextSizeA(digSz, FLT_MAX, 0.0f, digBuf);
-				const float dx = std::round(innerX0 + 34.0f * v.sc);
-				AddShadowText(v.dl, digFont, digSz, ImVec2(dx, std::round(rCy - dsz.y * 0.5f)),
-					isFoc ? kSmashGold : IM_COL32(236, 239, 245, 248), digBuf, nullptr, 220);
-				std::string moveTxt;
+				const float triH = std::max(3.5f, rowH * 0.20f);
+				const float triW = std::max(4.0f, rowH * 0.22f);
+				const ImU32 arrCol = isFoc ? kSmashGold : (hov ? IM_COL32(215, 222, 236, 220) : IM_COL32(142, 148, 164, 160));
+				const float leftArrX = std::round(innerX0 + 38.0f * v.sc);
+				const float rightArrX = std::round(innerX1 - 10.0f * v.sc);
+				v.dl->AddTriangleFilled(ImVec2(leftArrX - triW * 0.5f, rCy), ImVec2(leftArrX + triW * 0.5f, rCy - triH), ImVec2(leftArrX + triW * 0.5f, rCy + triH), arrCol);
+				v.dl->AddTriangleFilled(ImVec2(rightArrX + triW * 0.5f, rCy), ImVec2(rightArrX - triW * 0.5f, rCy + triH), ImVec2(rightArrX - triW * 0.5f, rCy - triH), arrCol);
+
+				const float valX0 = leftArrX + triW * 0.5f + 5.0f * v.sc;
+				const float valX1 = rightArrX - triW * 0.5f - 5.0f * v.sc;
 				if (isMii)
-					moveTxt = Smash4Online::CssMiiSpecialMoveName(s4.cssMiiSpecialsClass, r, moveIdx);
+				{
+					char digBuf[2] = { static_cast<char>('1' + moveIdx), '\0' };
+					const ImVec2 dsz = digFont->CalcTextSizeA(digSz, FLT_MAX, 0.0f, digBuf);
+					AddShadowText(v.dl, digFont, digSz, ImVec2(std::round(valX0), std::round(rCy - dsz.y * 0.5f)),
+						isFoc ? kSmashGold : IM_COL32(236, 239, 245, 248), digBuf, nullptr, 220);
+					const std::string moveTxt = Smash4Online::CssMiiSpecialMoveName(s4.cssMiiSpecialsClass, r, moveIdx);
+					const ImVec2 nsz = nmFont->CalcTextSizeA(nmSz, FLT_MAX, 0.0f, moveTxt.c_str());
+					v.dl->PushClipRect(ImVec2(valX0 + dsz.x + 6.0f * v.sc, ry0), ImVec2(valX1, ry1), true);
+					AddShadowText(v.dl, nmFont, nmSz, ImVec2(std::round(valX0 + dsz.x + 7.0f * v.sc), std::round(rCy - nsz.y * 0.5f)),
+						isFoc ? IM_COL32(255, 255, 255, 255) : IM_COL32(206, 212, 224, 244), moveTxt.c_str(), nullptr, 215);
+					v.dl->PopClipRect();
+				}
 				else
-					moveTxt = "Custom " + std::to_string(static_cast<unsigned>(moveIdx) + 1u);
-				const ImVec2 nsz = nmFont->CalcTextSizeA(nmSz, FLT_MAX, 0.0f, moveTxt.c_str());
-				v.dl->PushClipRect(ImVec2(dx + 16.0f * v.sc, ry0), ImVec2(innerX1 - 6.0f * v.sc, ry1), true);
-				AddShadowText(v.dl, nmFont, nmSz, ImVec2(dx + 18.0f * v.sc, std::round(rCy - nsz.y * 0.5f)),
-					isFoc ? IM_COL32(255, 255, 255, 255) : IM_COL32(206, 212, 224, 244), moveTxt.c_str(), nullptr, 215);
-				v.dl->PopClipRect();
+				{
+					const std::string moveTxt = "Custom " + std::to_string(static_cast<unsigned>(moveIdx) + 1u);
+					const ImVec2 nsz = nmFont->CalcTextSizeA(nmSz, FLT_MAX, 0.0f, moveTxt.c_str());
+					const float cxTxt = std::round((valX0 + valX1 - nsz.x) * 0.5f);
+					v.dl->PushClipRect(ImVec2(valX0, ry0), ImVec2(valX1, ry1), true);
+					AddShadowText(v.dl, nmFont, nmSz, ImVec2(std::max(valX0, cxTxt), std::round(rCy - nsz.y * 0.5f)),
+						isFoc ? kSmashGold : IM_COL32(234, 238, 246, 248), moveTxt.c_str(), nullptr, 215);
+					v.dl->PopClipRect();
+				}
 			}
 		}
 		else if (s4.cssLoadoutActiveTab == 1u) // EQUIPMENT
@@ -4207,7 +4240,7 @@ namespace
 			};
 			const float gapY = std::round(2.5f * v.sc);
 			const float rowH = std::floor((bodyH - gapY * 5.0f) / 6.0f);
-			const float fSz = std::clamp(rowH * 0.54f, 9.5f, 18.0f);
+			const float fSz = std::clamp(rowH * 0.56f, 9.0f, 17.0f);
 			ImFont* const lFont = v.pickFolk(fSz);
 			ImFont* const vFont = v.pickGothic(fSz);
 			for (uint8_t r = 0u; r < 6u; ++r)
@@ -4236,12 +4269,26 @@ namespace
 				const ImVec2 lsz = lFont->CalcTextSizeA(fSz, FLT_MAX, 0.0f, labels[r]);
 				AddShadowText(v.dl, lFont, fSz, ImVec2(innerX0 + 6.0f * v.sc, std::round(rCy - lsz.y * 0.5f)),
 					isFoc ? kSmashGold : IM_COL32(180, 186, 200, 238), labels[r], nullptr, 200);
+
+				float vx0 = innerX0 + 44.0f * v.sc;
+				float vx1 = innerX1 - 8.0f * v.sc;
+				if (!s4.cssLoadoutEquipReadOnly && (isFoc || hov))
+				{
+					const float triH = std::max(3.0f, rowH * 0.22f);
+					const float triW = std::max(3.5f, rowH * 0.24f);
+					const ImU32 arrCol = isFoc ? kSmashGold : IM_COL32(215, 222, 236, 220);
+					const float laX = vx0 + triW * 0.5f;
+					const float raX = innerX1 - 8.0f * v.sc;
+					v.dl->AddTriangleFilled(ImVec2(laX - triW * 0.5f, rCy), ImVec2(laX + triW * 0.5f, rCy - triH), ImVec2(laX + triW * 0.5f, rCy + triH), arrCol);
+					v.dl->AddTriangleFilled(ImVec2(raX + triW * 0.5f, rCy), ImVec2(raX - triW * 0.5f, rCy + triH), ImVec2(raX - triW * 0.5f, rCy - triH), arrCol);
+					vx0 = laX + triW * 0.5f + 4.0f * v.sc;
+					vx1 = raX - triW * 0.5f - 4.0f * v.sc;
+				}
 				const ImVec2 vsz = vFont->CalcTextSizeA(fSz, FLT_MAX, 0.0f, vals[r].c_str());
-				const float vx0 = innerX0 + 44.0f * v.sc;
-				v.dl->PushClipRect(ImVec2(vx0, ry0), ImVec2(innerX1 - 6.0f * v.sc, ry1), true);
+				v.dl->PushClipRect(ImVec2(vx0, ry0), ImVec2(vx1, ry1), true);
 				AddShadowText(v.dl, vFont, fSz,
-					ImVec2(std::max(vx0, std::round(innerX1 - 8.0f * v.sc - vsz.x)), std::round(rCy - vsz.y * 0.5f)),
-					s4.cssLoadoutEquipReadOnly ? IM_COL32(255, 220, 118, 245) : IM_COL32(246, 248, 252, 255),
+					ImVec2(std::max(vx0, std::round(vx1 - vsz.x)), std::round(rCy - vsz.y * 0.5f)),
+					s4.cssLoadoutEquipReadOnly ? IM_COL32(255, 220, 118, 245) : (isFoc ? kSmashGold : IM_COL32(246, 248, 252, 255)),
 					vals[r].c_str(), nullptr, 210);
 				v.dl->PopClipRect();
 			}
@@ -4286,6 +4333,63 @@ namespace
 				}
 			}
 		}
+
+		// Compact bottom legend inside card-bound drawer: < > Change   (B) Close
+		v.dl->AddRectFilled(ImVec2(px0 + 1.5f, hintY0), ImVec2(px1 - 1.5f, py1 - 1.5f),
+			IM_COL32(16, 18, 25, 250), pRad, ImDrawFlags_RoundCornersBottom);
+		v.dl->AddLine(ImVec2(px0 + 1.5f, hintY0), ImVec2(px1 - 1.5f, hintY0), IM_COL32(72, 78, 94, 128), 1.0f);
+		const float hSz = std::clamp(9.8f * v.sc, 8.5f, 17.0f);
+		ImFont* const hFont = v.pickGothic(hSz);
+		const float hCy = (hintY0 + py1) * 0.5f;
+		const float hbH = std::ceil(hSz * 1.32f);
+		float hx = innerX0 + 2.0f * v.sc;
+		if (s4.cssLoadoutActiveTab == 2u)
+		{
+			hx += DrawButtonBadge(v.dl, v.small, v.icons, hSz, ImVec2(hx, std::round(hCy - hbH * 0.5f)),
+				"A", IM_COL32(44, 128, 72, 240), IM_COL32(255, 255, 255, 255), s4.localPadIsGc) + 4.0f * v.sc;
+			const char* selTxt = "Select";
+			const ImVec2 ssz = hFont->CalcTextSizeA(hSz, FLT_MAX, 0.0f, selTxt);
+			AddShadowText(v.dl, hFont, hSz, ImVec2(hx, std::round(hCy - ssz.y * 0.5f)),
+				IM_COL32(198, 204, 218, 238), selTxt, nullptr, 190);
+		}
+		else if (s4.cssLoadoutActiveTab == 1u && s4.cssLoadoutEquipReadOnly)
+		{
+			const char* roTxt = "Host Preset (Locked)";
+			const ImVec2 rsz = hFont->CalcTextSizeA(hSz, FLT_MAX, 0.0f, roTxt);
+			AddShadowText(v.dl, hFont, hSz, ImVec2(hx, std::round(hCy - rsz.y * 0.5f)),
+				IM_COL32(255, 220, 118, 240), roTxt, nullptr, 190);
+		}
+		else
+		{
+			const float lrPillW = std::round(hbH * 1.50f);
+			const float lrPillY0 = std::round(hCy - hbH * 0.5f);
+			const float lrPillRad = hbH * 0.5f;
+			v.dl->AddRectFilled(ImVec2(hx, lrPillY0), ImVec2(hx + lrPillW, lrPillY0 + hbH), IM_COL32(52, 56, 68, 240), lrPillRad);
+			v.dl->AddRect(ImVec2(hx, lrPillY0), ImVec2(hx + lrPillW, lrPillY0 + hbH), kInkBlack, lrPillRad, 0, 1.1f);
+			const float aH = std::max(2.6f, hbH * 0.24f);
+			const float aW = std::max(3.0f, hbH * 0.26f);
+			const float lCx = hx + lrPillW * 0.30f;
+			const float rCx = hx + lrPillW * 0.70f;
+			v.dl->AddTriangleFilled(ImVec2(lCx - aW * 0.5f, hCy), ImVec2(lCx + aW * 0.5f, hCy - aH), ImVec2(lCx + aW * 0.5f, hCy + aH), IM_COL32(242, 246, 252, 255));
+			v.dl->AddTriangleFilled(ImVec2(rCx + aW * 0.5f, hCy), ImVec2(rCx - aW * 0.5f, hCy + aH), ImVec2(rCx - aW * 0.5f, hCy - aH), IM_COL32(242, 246, 252, 255));
+			hx += lrPillW + 4.5f * v.sc;
+			const char* chgTxt = "Change";
+			const ImVec2 csz = hFont->CalcTextSizeA(hSz, FLT_MAX, 0.0f, chgTxt);
+			AddShadowText(v.dl, hFont, hSz, ImVec2(hx, std::round(hCy - csz.y * 0.5f)),
+				IM_COL32(198, 204, 218, 238), chgTxt, nullptr, 190);
+		}
+		const char* closeTxt = "Close";
+		const ImVec2 clSz = hFont->CalcTextSizeA(hSz, FLT_MAX, 0.0f, closeTxt);
+		const float bDiscW = CalcButtonBadgeWidth(v.small, v.icons, hSz, "B", s4.localPadIsGc);
+		const float closeX0 = innerX1 - 2.0f * v.sc - bDiscW - 4.0f * v.sc - clSz.x;
+		const bool closeHov = allowMouse && (mp.x >= closeX0 - 4.0f && mp.x <= innerX1 && mp.y >= hintY0 && mp.y <= py1);
+		if (closeHov && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+			enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::Close);
+		float cxB = closeX0;
+		cxB += DrawButtonBadge(v.dl, v.small, v.icons, hSz, ImVec2(cxB, std::round(hCy - hbH * 0.5f)),
+			"B", IM_COL32(148, 44, 44, 240), IM_COL32(255, 255, 255, 255), s4.localPadIsGc) + 4.0f * v.sc;
+		AddShadowText(v.dl, hFont, hSz, ImVec2(cxB, std::round(hCy - clSz.y * 0.5f)),
+			closeHov ? kSmashGold : IM_COL32(226, 232, 244, 245), closeTxt, nullptr, 190);
 	}
 
 	void RenderCssMiiSpecialsPill(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
