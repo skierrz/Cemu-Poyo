@@ -1482,14 +1482,6 @@ VulkanRenderer::~VulkanRenderer()
 
 	try
 	{
-		ShutdownClipReadbackRing();
-	}
-	catch (...)
-	{
-	}
-
-	try
-	{
 		ShutdownDecoupledPresent();
 	}
 	catch (const std::exception& ex)
@@ -1559,6 +1551,16 @@ VulkanRenderer::~VulkanRenderer()
 		// waiting on unsignaled fences.
 		VKRBackbufferBlit::ForceAdvanceFinishedCommandBufferCounter(
 			m_numSubmittedCmdBuffers, m_countCommandBufferFinished);
+	}
+
+	// Tear down clip readback staging/blit resources strictly AFTER SubmitCommandBuffer() +
+	// WaitDeviceIdle() so no pending command buffer references destroyed images or buffers.
+	try
+	{
+		ShutdownClipReadbackRing();
+	}
+	catch (...)
+	{
 	}
 
 	// Stop preload threads and background compile workers BEFORE flushing and joining
@@ -2374,6 +2376,15 @@ void VulkanRenderer::HandleClipReadback(LatteTextureView* texView, bool padView)
 				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
 				slot.stagingBuffer,
 				slot.stagingMemory);
+			if (slot.stagingBuffer == VK_NULL_HANDLE)
+			{
+				memoryManager->CreateBuffer(
+					byteSize,
+					VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+					VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+					slot.stagingBuffer,
+					slot.stagingMemory);
+			}
 			if (slot.stagingBuffer == VK_NULL_HANDLE ||
 			    vkMapMemory(m_logicalDevice, slot.stagingMemory, 0, VK_WHOLE_SIZE, 0, &slot.mappedPtr) != VK_SUCCESS)
 			{
@@ -4268,14 +4279,6 @@ void VulkanRenderer::Initialize()
 
 void VulkanRenderer::Shutdown()
 {
-	try
-	{
-		ShutdownClipReadbackRing();
-	}
-	catch (...)
-	{
-	}
-
 	try
 	{
 		ShutdownDecoupledPresent();

@@ -33,4 +33,8 @@ void LatteAsyncCommands_requestOverlayRepaint() noexcept;
 // Clears the cached TV scanbuffer descriptor on the Latte GPU thread (title stop / replay disengage).
 void LatteAsyncCommands_requestResetLastTvFrame() noexcept;
 
+// Synchronously drains VulkanClipReadbackRing on the Latte GPU thread so all in-flight clip
+// readback frames complete GPU fence waits and submit to ClipRecorder before segment close.
+bool LatteAsyncCommands_flushClipReadbackSync(uint32_t timeoutMs = 2000u);
+
 void LatteAsyncCommands_checkAndExecute();

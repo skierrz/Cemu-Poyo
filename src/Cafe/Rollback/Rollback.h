@@ -1,6 +1,7 @@
 #pragma once
 
 #include "input/api/GameCube/GCPadStatus.h"
+#include "Cafe/Rollback/ReplayRenderPolicy.h"
 #include "Cafe/Rollback/RollbackPerfTelemetry.h"
 #include <algorithm>
 #include <array>
@@ -535,7 +536,6 @@ namespace Rollback
 
 	inline constexpr uint64_t kClipRenderTicksPerSecond = 60'000'000ULL;
 	inline constexpr uint64_t kClipRenderFrameTicks = 1'000'000ULL;
-	inline constexpr int32_t kReplayRenderWarmupFrames = 4;
 
 	struct ReplaySeekPresentDecision
 	{
@@ -698,6 +698,8 @@ namespace Rollback
 	void ReplayControlSetPlaybackStop(int32_t stopFrame);
 	void ReplayControlStartRenderSegment(int32_t startFrame, int32_t endFrame);
 	void ReplayControlRequestExit();
+	void RequestReplayMatchSwitch() noexcept;
+	bool IsReplayMatchSwitchPending() noexcept;
 	void RegisterReplayHostTickCallback(void (*fn)()) noexcept;
 	uint64_t ConsumeReplayRenderVideoTick() noexcept;
 	uint64_t GetCurrentReplayRenderAudioTick() noexcept;

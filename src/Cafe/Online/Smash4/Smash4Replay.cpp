@@ -1591,6 +1591,7 @@ namespace Smash4Online
 			PublishRollbackSlotPadTypesFromSetup(setup);
 			const uint32_t totalFrames = static_cast<uint32_t>(playFrames.size());
 			const size_t digestCount = opts.syncDigests.size();
+			const bool wasAlreadyInReplay = Rollback::IsReplayPlaybackActive();
 			Rollback::RegisterReplayHostTickCallback(&TickReplayHostBridge);
 			Rollback::SetReplayPlayback(true, portsMask, gcMask, std::move(playFrames), std::move(opts));
 			cemuLog_log(LogType::Force,
@@ -1609,6 +1610,8 @@ namespace Smash4Online
 					errOut = "Failed to queue replay match launch";
 				return false;
 			}
+			if (wasAlreadyInReplay)
+				Rollback::RequestReplayMatchSwitch();
 			s_cliReplay.currentReplayPath = path;
 			if (isCliReplay)
 			{
