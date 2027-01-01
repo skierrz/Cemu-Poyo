@@ -203,6 +203,10 @@ namespace ForGloryOnline::CoreBackend::Detail
 		~MmUdpSocket();
 
 		bool ConfigureEndpoint(const std::string& host, uint16_t port);
+		void SetPreferredManualPort(uint16_t port) noexcept { m_preferredManualPort = port; }
+		uint16_t PreferredManualPort() const noexcept { return m_preferredManualPort; }
+		bool LastBindFellBackFromManualPort() const noexcept { return m_lastBindFellBack; }
+		int LastManualBindError() const noexcept { return m_lastManualBindError; }
 		bool EnsureOpen();
 		bool EnsureOpenWithLocalPort(uint16_t preferredLocalPort);
 		void Close() noexcept;
@@ -254,6 +258,9 @@ namespace ForGloryOnline::CoreBackend::Detail
 		bool m_lastPeerValid = false;
 		std::string m_host;
 		uint16_t m_port = 0u;
+		uint16_t m_preferredManualPort = 0u;
+		bool m_lastBindFellBack = false;
+		int m_lastManualBindError = 0;
 		uint32_t m_localIpv4Be = 0u;
 		std::atomic<uint64_t> m_txCount{ 0u };
 		std::atomic<uint64_t> m_rxCount{ 0u };
@@ -265,14 +272,16 @@ namespace ForGloryOnline::CoreBackend::Detail
 		GameplayPortReservation() = default;
 		~GameplayPortReservation();
 
-		uint16_t EnsureReserved() noexcept;
+		uint16_t EnsureReserved(uint16_t preferredPort = 0u) noexcept;
 		uint16_t ReleaseForBind() noexcept;
 		void Release() noexcept;
 		uint16_t Port() const noexcept { return m_port; }
+		bool LastBindFellBackFromManualPort() const noexcept { return m_fellBackToEphemeral; }
 
 	private:
 		wiiunet::udp::UdpSock m_sock = wiiunet::udp::kBadSock;
 		uint16_t m_port = 0u;
+		bool m_fellBackToEphemeral = false;
 	};
 
 	// Resolves the active local physical WUP-028 GameCube port (0..7 across Adapter #0/#1).
@@ -410,8 +419,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 		bool StartSession(uint64_t localRamHash, uint64_t localThrHash, uint64_t timeoutMs) override;
 		bool StartPreMatchAsync(uint64_t timeoutMs) override;
 		Rollback::PreMatchConnectState PollPreMatchAsync(uint64_t* elapsedMsOut = nullptr) const override;
-		void CancelPreMatchAsync() noexcept override;
-		void StopSession(bool preserveTransport) override;
+		void CancelPreMatchAsync(bool sendDisconnectBurst = true) noexcept override;
+		void StopSession(bool preserveTransport, bool sendDisconnectBurst = true) override;
 		void PollNetwork() override;
 		bool StepSession(
 			const Rollback::PadInput& localInput,
@@ -915,6 +924,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern std::vector<wiiunet::RelayRegionEndpoint> g_knownRelays;
 	extern bool g_relaysFetchInFlight;
 	extern std::string g_netplayNetworkCidr;
+	extern uint16_t g_manualPort;
 
 	extern bool g_roomMatchStartRequested;
 	extern RoomLobbySyncState g_roomLobbySync;
@@ -928,6 +938,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern bool g_hasRoomRosterSnapshot;
 	extern uint32_t g_lastRoomRosterSeq;
 	extern std::string g_lastRoomRosterCode;
+	extern int g_roomRosterMatchedLocalSlot;
+	extern bool g_roomOptimisticSlotMutationPending;
 	extern bool g_roomReplyCountNewerThanRoster;
 	extern uint64_t g_lastRoomRosterCatchupReqMs;
 	extern uint8_t g_hostDesiredRoomMaxPlayers;
@@ -1155,6 +1167,31 @@ namespace ForGloryOnline::CoreBackend::Detail
 	void ClosePersistentPreMatchRelay(bool sendDisconnectBurst = false,
 	                                  uint32_t matchId = 0u,
 	                                  int localSlot = 0) noexcept;
+
+	// ---- Persistent on-disk DNS fallback (<onlineDir>/server-address.json, BrawlOnline #1047) ----
+	// Always asks DNS first; caches last resolved IPv4/IPv6 atomically per host and falls back
+	// cleanly whenever local DNS resolution fails (with sensible staleness logging).
+	void SetServerAddressCacheDir(const std::filesystem::path& onlineDir);
+	void RecordResolvedServerAddress(std::string_view host, int family, const sockaddr_storage& addr);
+	bool LookupCachedServerAddress(std::string_view host,
+	                               int preferredFamily,
+	                               sockaddr_storage& outAddr,
+	                               wiiunet::udp::SockLen& outAddrLen,
+	                               int& outFamily,
+	                               uint64_t* outAgeSecs = nullptr);
+	bool LookupCachedServerIpv6(std::string_view host,
+	                            uint16_t port,
+	                            wiiunet::Ipv6Endpoint& outEp,
+	                            uint64_t* outAgeSecs = nullptr);
+
+	using MmDnsResolverFn = std::function<bool(
+		const std::string& host,
+		sockaddr_storage& outAddr,
+		wiiunet::udp::SockLen& outLen,
+		int& outFamily)>;
+	void SetMmDnsResolverForTesting(MmDnsResolverFn fn);
+	void SetServerAddressCachePathForTesting(const std::filesystem::path& path);
+	void ResetMmDnsAndServerAddressCacheForTesting();
 	void SetLocalGcPortResolver(LocalGcPortResolverFn resolver) noexcept;
 	void SetLocalGcPort(uint32_t port) noexcept;
 	// Direct 1v1 rematches enter Stage Select cleanly; only Unranked skips Stage Strike on paired rematch.

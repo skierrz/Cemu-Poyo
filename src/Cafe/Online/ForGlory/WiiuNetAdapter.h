@@ -1135,11 +1135,9 @@ namespace Rollback
 		{
 			return 0ull;
 		}
-		if (followingPeer)
+		if (followingPeer && std::isfinite(speedScale) && speedScale > 0.0 && speedScale < 0.999)
 		{
-			const double safeScale = (std::isfinite(speedScale) && speedScale > 0.0)
-				? std::clamp(speedScale, 0.50, 1.0)
-				: 1.0;
+			const double safeScale = std::clamp(speedScale, 0.50, 1.0);
 			const double scaled = static_cast<double>(clampedBase) / safeScale;
 			return std::clamp<uint64_t>(static_cast<uint64_t>(std::llround(scaled)),
 			                            clampedBase,
@@ -1901,8 +1899,11 @@ namespace Rollback
 			       m_sessionReady.load(std::memory_order_acquire);
 		}
 		bool IsDisconnected() const noexcept { return m_disconnected.load(std::memory_order_acquire); }
+		bool IsPostMatchFastDetachTimedOut() const noexcept { return m_postMatchFastDetachTimedOut.load(std::memory_order_acquire); }
 		uint64_t CurrentStallMs() const noexcept;
 		uint16_t BoundPort() const noexcept { return m_transport.bound_port(); }
+		uint16_t RequestedListenPort() const noexcept { return m_requestedListenPort; }
+		bool ListenPortFellBackToEphemeral() const noexcept { return m_listenPortFellBackToEphemeral; }
 		bool RelayActive() const noexcept { return m_relayActive.load(std::memory_order_acquire); }
 		bool EffectivePeerFirstHoldback() const noexcept { return !m_cfg.relayOnly && (m_cfg.carrierChangedPortDslite || m_cfg.peerFirstHoldback); }
 		uint16_t ExternalBoundPort() const noexcept;
@@ -2202,6 +2203,7 @@ namespace Rollback
 		std::atomic<bool> m_connected{false};
 		std::atomic<bool> m_sessionReady{false};
 		std::atomic<bool> m_disconnected{false};
+		std::atomic<bool> m_postMatchFastDetachTimedOut{false};
 		std::atomic<bool> m_stopRequested{false};
 		std::atomic<bool> m_earlyHookArmed{false};
 		std::atomic<int32_t> m_cachedCurrentFrame{0};
@@ -2290,5 +2292,7 @@ namespace Rollback
 		size_t m_cachedBarrierAckLen = 0u;
 		std::string m_effectiveBindHost;
 		std::string m_lastError;
+		uint16_t m_requestedListenPort = 0u;
+		bool m_listenPortFellBackToEphemeral = false;
 	};
 }

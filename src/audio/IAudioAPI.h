@@ -6,6 +6,8 @@
 
 #include "AudioLatencyRing.h"
 #include "config/CemuConfig.h"
+#include <atomic>
+#include <optional>
 
 class IAudioAPI
 {
@@ -79,6 +81,10 @@ public:
 	static void PrintLogging();
 	static void InitializeStatic();
 	static bool IsAudioAPIAvailable(AudioAPI api);
+	static void SetWindowFocused(bool focused);
+	static bool IsWindowFocused();
+	static bool IsBackgroundAudioEnabled();
+	static void SetBackgroundAudioOverrideForTest(std::optional<bool> overrideEnabled);
 
 	static std::unique_ptr<IAudioAPI> CreateDeviceFromConfig(AudioType type, sint32 rate, sint32 samples_per_block, sint32 bits_per_sample);
 	static std::unique_ptr<IAudioAPI> CreateDeviceFromConfig(AudioType type, sint32 rate, sint32 channels, sint32 samples_per_block, sint32 bits_per_sample);
@@ -101,6 +107,8 @@ protected:
 
 private:
 	static uint32 s_audioDelay;
+	static std::atomic_bool s_windowFocused;
+	static std::atomic_int s_backgroundAudioTestOverride;
 	void InitWFX(sint32 samplerate, sint32 channels, sint32 bits_per_sample);
 	static AudioChannels AudioTypeToChannels(AudioType type);
 	static std::wstring GetDeviceFromType(AudioType type);

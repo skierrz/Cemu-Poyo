@@ -1,8 +1,10 @@
 #include "input/api/SDL/SDLController.h"
 
+#include "input/api/SDL/SDLButtonPolicy.h"
 #include "input/api/SDL/SDLControllerProvider.h"
 
 #include <cstdlib>
+#include <vector>
 
 namespace
 {
@@ -54,6 +56,8 @@ bool SDLController::is_connected()
 	{
 		SDL_CloseGamepad(m_controller);
 		m_controller = nullptr;
+		m_unmapped_joystick_button_mask = 0ull;
+		m_num_joystick_buttons = 0;
 		m_rumbleActive.store(false, std::memory_order_release);
 		return false;
 	}
@@ -96,6 +100,31 @@ bool SDLController::connect()
 		m_buttons[i] = SDL_GamepadHasButton(m_controller, (SDL_GamepadButton)i);
 	for (size_t i = 0; i < SDL_GAMEPAD_AXIS_COUNT; ++i)
 		m_axis[i] = SDL_GamepadHasAxis(m_controller, (SDL_GamepadAxis)i);
+
+	// Discover raw joystick buttons left unmapped by SDL's gamepad DB (e.g. DIY B0XX /
+	// Rectangle / GP2040-CE extra buttons) so they can be bound and read as "Button N".
+	m_unmapped_joystick_button_mask = 0ull;
+	m_num_joystick_buttons = 0;
+	if (SDL_Joystick* joystick = SDL_GetGamepadJoystick(m_controller))
+	{
+		m_num_joystick_buttons = SDL_GetNumJoystickButtons(joystick);
+		std::vector<int> mappedButtons;
+		int bindingCount = 0;
+		if (SDL_GamepadBinding** bindings = SDL_GetGamepadBindings(m_controller, &bindingCount))
+		{
+			mappedButtons.reserve(static_cast<size_t>(std::max(bindingCount, 0)));
+			for (int i = 0; i < bindingCount; ++i)
+			{
+				if (bindings[i] && bindings[i]->input_type == SDL_GAMEPAD_BINDTYPE_BUTTON)
+					mappedButtons.push_back(bindings[i]->input.button);
+			}
+			SDL_free(bindings);
+		}
+		m_unmapped_joystick_button_mask = SDLButtonPolicy::ComputeUnmappedJoystickButtonMask(
+			m_num_joystick_buttons,
+			mappedButtons.data(),
+			mappedButtons.size());
+	}
 	if (SDL_GamepadHasSensor(m_controller, SDL_SENSOR_ACCEL))
 		m_has_accel = SDL_SetGamepadSensorEnabled(m_controller, SDL_SENSOR_ACCEL, true);
 	if (SDL_GamepadHasSensor(m_controller, SDL_SENSOR_GYRO))
@@ -142,8 +171,13 @@ MotionSample SDLController::get_motion_sample()
 
 std::string SDLController::get_button_name(uint64 button) const
 {
-	if (const char* name = SDL_GetGamepadStringForButton((SDL_GamepadButton)button))
-		return name;
+	if (SDLButtonPolicy::IsRawJoystickButton(button))
+		return SDLButtonPolicy::FormatRawJoystickButtonName(button);
+	if (button < static_cast<uint64>(SDL_GAMEPAD_BUTTON_COUNT))
+	{
+		if (const char* name = SDL_GetGamepadStringForButton((SDL_GamepadButton)button))
+			return name;
+	}
 	return base_type::get_button_name(button);
 }
 
@@ -157,6 +191,18 @@ ControllerState SDLController::raw_state()
 	{
 		if (m_buttons[i] && SDL_GetGamepadButton(m_controller, (SDL_GamepadButton)i))
 			result.buttons.SetButtonState(i, true);
+	}
+	if (m_unmapped_joystick_button_mask != 0ull)
+	{
+		if (SDL_Joystick* joystick = SDL_GetGamepadJoystick(m_controller))
+		{
+			uint64_t pending = m_unmapped_joystick_button_mask;
+			for (uint32_t btn = 0; pending != 0ull && btn < SDLButtonPolicy::kMaxRawJoystickButtons; ++btn, pending >>= 1u)
+			{
+				if ((pending & 1ull) != 0ull && SDL_GetJoystickButton(joystick, static_cast<int>(btn)))
+					result.buttons.SetButtonState(SDLButtonPolicy::EncodeRawJoystickButton(btn), true);
+			}
+		}
 	}
 
 	if (m_axis[SDL_GAMEPAD_AXIS_LEFTX])

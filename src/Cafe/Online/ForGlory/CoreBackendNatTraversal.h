@@ -121,6 +121,66 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 	                               const std::atomic<bool>& cancelFlag,
 	                               bool allowLoopbackForTest = false) noexcept;
 
+	// ---- Manual Port Forwarding & Live SM4P UDP Reachability Check (BrawlOnline PortCheck parity) ----
+
+	inline constexpr uint16_t kManualPortMin = 1024u;
+	inline constexpr uint16_t kManualPortMax = 65535u;
+	inline constexpr char kPortCheckMagic[4] = { 'S', 'M', '4', 'P' };
+	inline constexpr uint8_t kPortCheckVersion = 1u;
+	inline constexpr uint8_t kPortCheckAnswerKind = 0x81u;
+	inline constexpr uint8_t kPortCheckProbeKind = 0x82u;
+	inline constexpr size_t kPortCheckRequestLen = 128u;
+	inline constexpr size_t kPortCheckTokenMin = 16u;
+	inline constexpr size_t kPortCheckTokenMax = 32u;
+	inline constexpr size_t kPortCheckAnswerTokenLen = 16u;
+	inline constexpr uint32_t kPortCheckAnswerWaitMs = 2000u;
+	inline constexpr uint32_t kPortCheckProbeWaitMs = 900u;
+	inline constexpr uint32_t kPortCheckInUseWaitMs = 500u;
+
+	enum class PortCheckResult : uint8_t
+	{
+		Open = 0,
+		Closed = 1,
+		InUse = 2,
+		Unknown = 3,
+	};
+
+	const char* PortCheckResultName(PortCheckResult result) noexcept;
+
+	// Validates a manual UDP port: 0 = automatic ephemeral, 1024..65535 = pinned UDP port.
+	// Any invalid or privileged port (< 1024) normalizes to 0.
+	uint16_t NormalizeManualPort(int64_t rawPort) noexcept;
+	uint16_t ParseManualPort(std::string_view raw) noexcept;
+	// Reads FORGLORY_MANUAL_PORT / FOURGLORY_MANUAL_PORT / SM4SHNET_MANUAL_PORT.
+	uint16_t ResolveManualPortFromEnv() noexcept;
+
+	// Exclusively probes whether `port` on `bindHost` ("" / "0.0.0.0" / "127.0.0.1" / "::" / "::1")
+	// is currently free to bind (using SO_EXCLUSIVEADDRUSE on Windows and no SO_REUSEADDR on POSIX).
+	// Returns false if another socket or process already holds the port (sets optional outOsError).
+	bool IsLocalUdpPortAvailable(std::string_view bindHost,
+	                             uint16_t port,
+	                             int* outOsError = nullptr) noexcept;
+
+	// Wire-identical SM4P v1 codecs matching server/crates/common/src/port_check.rs.
+	bool IsValidPortCheckToken(std::string_view token) noexcept;
+	bool EncodePortCheckRequest(uint16_t port, std::string_view token, std::vector<uint8_t>& out);
+	bool ParsePortCheckRequest(const uint8_t* data, size_t len, uint16_t& outPort, std::string& outToken);
+	std::vector<uint8_t> BuildPortCheckAnswer(std::string_view token);
+	std::vector<uint8_t> BuildPortCheckProbe(std::string_view token);
+
+	// Live SM4P UDP reachability check against `mmHost:mmPort` (IPv4 or IPv6):
+	// Binds `port` silently without sending from it, asks `mm` from a separate ephemeral socket,
+	// and waits for the nonce-matched unsolicited probe from `mm`'s dedicated prober port.
+	PortCheckResult CheckManualPortReachability(
+		uint16_t port,
+		std::string_view mmHost,
+		uint16_t mmPort,
+		const std::atomic<bool>& cancelFlag,
+		const std::optional<wiiunet::NetworkAdapterInfo>& chosenAdapter = std::nullopt,
+		uint32_t answerWaitMs = kPortCheckAnswerWaitMs,
+		uint32_t probeWaitMs = kPortCheckProbeWaitMs,
+		uint32_t inUseWaitMs = kPortCheckInUseWaitMs) noexcept;
+
 	// Formats canonical client-bound SM46 token matching server/crates/common/src/probe6.rs
 	// ("cid_<16 lowercase hex>"), or returns empty string when clientId == 0.
 	std::string FormatProbe6ClientToken(uint64_t clientId);

@@ -449,7 +449,11 @@ public:
 
     // Downgrades all active QoS flows to BestEffort and clears DSCP markings (BrawlOnline #770).
     void downgrade_qos();
+    // Temporarily toggles bulk-data mode (BestEffort while true, restores Voice when false
+    // unless permanently downgraded by silence/policing unmark; BrawlOnline MatchQoS::SetBulk).
+    void set_qos_bulk(bool bulk);
     bool qos_is_active() const;
+    bool qos_is_bulk() const;
     uint32_t qos_tracked_dest_count() const;
     uint32_t qos_qwave_flow_count() const;
 

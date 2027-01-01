@@ -2447,6 +2447,28 @@ namespace
 
 		std::printf("[PASS] TestStringBufDynamicGrowthAndShrink (peak=%zu B)\n", expected.size());
 	}
+
+	void TestChatKeyHotkeysAndFunctionKeys()
+	{
+		ForGloryOnline::OnlineChatUi::SetChatKey("`T`");
+		CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetChatKeyWxCode() == 'T');
+		ForGloryOnline::OnlineChatUi::SetChatKey("`RETURN`");
+		CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetChatKeyWxCode() == 13);
+		ForGloryOnline::OnlineChatUi::SetChatKey("`TAB`");
+		CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetChatKeyWxCode() == 9);
+		ForGloryOnline::OnlineChatUi::SetChatKey("`SPACE`");
+		CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetChatKeyWxCode() == 32);
+		ForGloryOnline::OnlineChatUi::SetChatKey("`SLASH`");
+		CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetChatKeyWxCode() == '/');
+		ForGloryOnline::OnlineChatUi::SetChatKey("`F1`");
+		CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetChatKeyWxCode() == 340);
+		ForGloryOnline::OnlineChatUi::SetChatKey("`F5`");
+		CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetChatKeyWxCode() == 344);
+		ForGloryOnline::OnlineChatUi::SetChatKey("`F12`");
+		CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetChatKeyWxCode() == 351);
+		ForGloryOnline::OnlineChatUi::SetChatKey("`T`");
+		std::printf("[PASS] TestChatKeyHotkeysAndFunctionKeys\n");
+	}
 } // namespace
 
 int main()
@@ -2472,6 +2494,7 @@ int main()
 	TestPersistentToggleSpectateLeakPeekAndDoubleClick();
 	TestExhaustiveCollapseStateMachineInvariants();
 	TestStringBufDynamicGrowthAndShrink();
-	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (21/21)\n");
+	TestChatKeyHotkeysAndFunctionKeys();
+	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (22/22)\n");
 	return 0;
 }

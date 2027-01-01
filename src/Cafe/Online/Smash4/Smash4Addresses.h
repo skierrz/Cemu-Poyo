@@ -394,6 +394,15 @@ namespace Smash4Online::Addresses
 	constexpr std::array<uint32_t, 4> kSig4BattleSceneState6APostMiiHudBust = {
 		0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u
 	};
+	// Verified USA v304 ModelDeferredDestroyQueue::Update (0x03306830) and deferred-destroy list globals
+	// (size at 0x10573F10, created-this-frame skip flag at 0x10573F28). Hooked strictly in offline
+	// --training-modpack launches to prevent 2.0 MiB ExpHeap (0x10575A3C) GC starvation (#500/#502).
+	constexpr uint32_t kVaModelDeferredDestroyQueueUpdate = 0x03306830u;
+	constexpr std::array<uint32_t, 4> kSig4ModelDeferredDestroyQueueUpdate = {
+		0x9421FFE0u, 0xBF410008u, 0x7C0802A6u, 0x90010024u
+	};
+	constexpr uint32_t kVaModelDeferredDestroyCount = 0x10573F10u;
+	constexpr uint32_t kVaModelDeferredDestroyCreatedFlag = 0x10573F28u;
 	constexpr uint32_t kStageManagerPausedFlagOff = 0xD0u;
 	constexpr uint32_t kBattleSceneFrameCounterOff = 0x0Cu;
 	constexpr uint32_t kMiiHudBustMotionKindBrawler = 0x25Au;

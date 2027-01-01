@@ -232,6 +232,7 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 	audio_api = audio.get("api", 0);
 #endif
 	audio_delay = std::clamp<sint32>(audio.get("delay", 2), 0, 23);
+	background_audio = audio.get("BackgroundAudio", true);
 	tv_channels = audio.get("TVChannels", kStereo);
 	pad_channels = audio.get("PadChannels", kStereo);
 	input_channels = audio.get("InputChannels", kMono);
@@ -454,6 +455,7 @@ XMLConfigParser CemuConfig::Save(XMLConfigParser& parser)
 	auto audio = config.set("Audio");
 	audio.set("api", audio_api);
 	audio.set("delay", audio_delay);
+	audio.set("BackgroundAudio", background_audio);
 	audio.set("TVChannels", tv_channels);
 	audio.set("PadChannels", pad_channels);
 	audio.set("InputChannels", input_channels);

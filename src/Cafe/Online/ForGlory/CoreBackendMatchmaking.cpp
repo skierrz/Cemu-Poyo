@@ -135,6 +135,7 @@ namespace ForGloryOnline::CoreBackend
 		std::vector<wiiunet::RelayRegionEndpoint> g_knownRelays;
 		bool g_relaysFetchInFlight = false;
 		std::string g_netplayNetworkCidr;
+		uint16_t g_manualPort = 0u;
 		namespace
 		{
 			// Leaf synchronization primitives (NEVER nest g_mtx or m_mtx inside g_natMetaMtx).
@@ -502,6 +503,8 @@ namespace ForGloryOnline::CoreBackend
 		uint32_t g_lastRoomRosterSeq = 0u;
 		std::string g_lastRoomRosterCode;
 		bool g_hasRoomRosterSnapshot = false;
+		int g_roomRosterMatchedLocalSlot = -1;
+		bool g_roomOptimisticSlotMutationPending = false;
 		bool g_roomReplyCountNewerThanRoster = false;
 		uint64_t g_lastRoomRosterCatchupReqMs = 0u;
 		uint8_t g_hostDesiredRoomMaxPlayers = 0u;
@@ -636,6 +639,8 @@ namespace ForGloryOnline::CoreBackend
 			g_lastRoomRosterSeq = 0u;
 			g_lastRoomRosterCode.clear();
 			g_hasRoomRosterSnapshot = false;
+			g_roomRosterMatchedLocalSlot = -1;
+			g_roomOptimisticSlotMutationPending = false;
 			g_roomReplyCountNewerThanRoster = false;
 			g_lastRoomRosterCatchupReqMs = 0u;
 			g_hostDesiredRoomMaxPlayers = 0u;
@@ -862,6 +867,11 @@ namespace ForGloryOnline::CoreBackend
 			{
 				flags |= smash4_online::kMmFlagTeams;
 			}
+			if (cfg.no_dlc ||
+			    !ResolveEffectiveQueueGatePolicy(manifest, nullptr, GetLocalUnownedDlcStageMask()).has_full_ranked_dlc)
+			{
+				flags |= smash4_online::kMmFlagQueueNoDlc;
+			}
 			pkt.flags = flags;
 			pkt.team_id = cfg.preferred_team_id;
 			pkt.region = cfg.region;
@@ -872,6 +882,37 @@ namespace ForGloryOnline::CoreBackend
 			pkt.local_ipv6 = cfg.local_ipv6;
 			pkt.netcode_version = cfg.netcode_version;
 			pkt.client_release = cfg.client_release;
+			if (!cfg.paired_requeue &&
+			    (g_activeSearchQueueMode == smash4_online::MatchQueueMode::kForGlory1v1 ||
+			     g_activeSearchQueueMode == smash4_online::MatchQueueMode::kRanked1v1) &&
+			    !cfg.alt_manifests.empty())
+			{
+				pkt.alt_manifests.reserve(std::min(cfg.alt_manifests.size(), smash4_online::kMaxAltManifests));
+				for (const auto& alt : cfg.alt_manifests)
+				{
+					if (pkt.alt_manifests.size() >= smash4_online::kMaxAltManifests)
+						break;
+					bool altNonZero = false;
+					for (uint8_t b : alt)
+					{
+						if (b != 0u)
+						{
+							altNonZero = true;
+							break;
+						}
+					}
+					if (!altNonZero || alt == manifest)
+						continue;
+					if (g_activeSearchQueueMode == smash4_online::MatchQueueMode::kRanked1v1 &&
+					    smash4_online::is_canonical_no_dlc_manifest(alt))
+					{
+						continue;
+					}
+					if (std::find(pkt.alt_manifests.begin(), pkt.alt_manifests.end(), alt) != pkt.alt_manifests.end())
+						continue;
+					pkt.alt_manifests.push_back(alt);
+				}
+			}
 			if (hasAccount)
 			{
 				pkt.account_uid = cfg.identity.uuid;
@@ -1064,10 +1105,15 @@ namespace ForGloryOnline::CoreBackend
 				return false;
 			if (!g_room.code.empty() && ToUpperAscii(g_room.code) != normRosterCode)
 				return false;
-			if (g_hasRoomRosterSnapshot && g_lastRoomRosterCode == normRosterCode &&
-			    roster.rosterSeq <= g_lastRoomRosterSeq)
+			const bool sameRosterRoom = (g_lastRoomRosterCode == normRosterCode);
+			if (!ForGloryOnline::Hygiene::ShouldAcceptRoomRosterPacket(
+				    g_hasRoomRosterSnapshot,
+				    sameRosterRoom,
+				    roster.rosterSeq,
+				    g_lastRoomRosterSeq,
+				    g_roomOptimisticSlotMutationPending))
 			{
-				if (roster.rosterSeq == g_lastRoomRosterSeq)
+				if (sameRosterRoom && roster.rosterSeq == g_lastRoomRosterSeq)
 					g_roomReplyCountNewerThanRoster = false;
 				return false;
 			}
@@ -1086,6 +1132,7 @@ namespace ForGloryOnline::CoreBackend
 			g_lastRoomRosterSeq = roster.rosterSeq;
 			g_lastRoomRosterCode = normRosterCode;
 			g_hasRoomRosterSnapshot = true;
+			g_roomOptimisticSlotMutationPending = false;
 			g_roomReplyCountNewerThanRoster = false;
 			g_lastRoomRosterCatchupReqMs = 0u;
 			g_room.joining = false;
@@ -1108,13 +1155,18 @@ namespace ForGloryOnline::CoreBackend
 
 			const std::string localTag = g_userIdentity.effective_player_tag();
 			const std::string localCode = g_userIdentity.connect_code;
-			if (!localCode.empty())
+			const std::string normLocalCode = ToUpperAscii(localCode);
+			g_roomRosterMatchedLocalSlot = -1;
+			if (!normLocalCode.empty())
 			{
 				for (const auto& m : roster.members)
 				{
-					if ((m.flags & kMmRosterFlagOccupied) != 0u && m.connectCode == localCode)
+					if ((m.flags & kMmRosterFlagOccupied) != 0u &&
+					    ToUpperAscii(m.connectCode) == normLocalCode)
 					{
+						g_roomRosterMatchedLocalSlot = static_cast<int>(m.slot);
 						g_room.localSlot = static_cast<int>(m.slot);
+						(void)g_mmClient.sync_room_local_slot_from_roster(m.slot);
 						break;
 					}
 				}
@@ -1180,7 +1232,7 @@ namespace ForGloryOnline::CoreBackend
 					// Defensive anti-self-clone guard: once localSlot is known, a remote slot never
 					// displays the local identity.
 					if (g_room.localSlot >= 0 && !localTag.empty() && sl.name == localTag &&
-					    (localCode.empty() || sl.code == localCode))
+					    (normLocalCode.empty() || ToUpperAscii(sl.code) == normLocalCode))
 					{
 						sl.name.clear();
 						sl.code.clear();
@@ -2064,6 +2116,22 @@ namespace ForGloryOnline::CoreBackend
 					netCidr = ReadLauncherSettingsNetplayNetwork(g_onlineDir);
 				g_netplayNetworkCidr = std::move(netCidr);
 				PublishNetplayNetworkLeaf(g_netplayNetworkCidr);
+
+				uint16_t nextManualPort = NatTraversal::ResolveManualPortFromEnv();
+				if (nextManualPort == 0u)
+				{
+					if (auto itMp = obj.find("manualPort"); itMp != obj.end() && itMp->second.is<double>())
+					{
+						const double d = itMp->second.get<double>();
+						if (d >= static_cast<double>(NatTraversal::kManualPortMin) &&
+						    d <= static_cast<double>(NatTraversal::kManualPortMax))
+						{
+							nextManualPort = static_cast<uint16_t>(d);
+						}
+					}
+				}
+				g_manualPort = nextManualPort;
+				g_mmSock.SetPreferredManualPort(g_relayOnly ? 0u : g_manualPort);
 			}
 
 			if (g_userIdentity.uid_str != prevUid)
@@ -2204,6 +2272,8 @@ namespace ForGloryOnline::CoreBackend
 			cfg.netcode_version = smash4_online::kCurrentNetcodeVersion;
 			cfg.client_release = smash4_online::pack_client_release_from_string(
 				ResolveMatchTelemetryClientVersion());
+			cfg.no_dlc = !ResolveEffectiveQueueGatePolicy(
+				g_activeManifestSha256, nullptr, GetLocalUnownedDlcStageMask()).has_full_ranked_dlc;
 			cfg.identity = g_userIdentity;
 			if (!g_handoverConsumed)
 			{
@@ -2215,7 +2285,9 @@ namespace ForGloryOnline::CoreBackend
 			}
 			const uint16_t effectiveLocalPort = g_relayOnly
 				? 0u
-				: (g_sharedMmGameplayPort != 0u ? g_sharedMmGameplayPort : g_portRes.EnsureReserved());
+				: (g_sharedMmGameplayPort != 0u
+					? g_sharedMmGameplayPort
+					: g_portRes.EnsureReserved(g_manualPort));
 			if (!g_relayOnly)
 			{
 				auto& nat = NatTraversal::GlobalNatTraversal();
@@ -3386,9 +3458,17 @@ namespace ForGloryOnline::CoreBackend
 						g_room.inRoom = true;
 						g_room.joining = false;
 						g_room.error = false;
-						const int newLocalSlot = static_cast<int>(g_mmClient.room_local_slot());
+						const int newLocalSlot = ForGloryOnline::Hygiene::ResolveAuthoritativeRoomLocalSlot(
+							true,
+							g_roomRosterMatchedLocalSlot,
+							static_cast<int>(g_mmClient.room_local_slot()),
+							static_cast<int>(wiiunet::kMaxPlayers));
 						if (newLocalSlot >= 0 && newLocalSlot < static_cast<int>(wiiunet::kMaxPlayers))
+						{
 							g_room.localSlot = newLocalSlot;
+							if (g_roomRosterMatchedLocalSlot == newLocalSlot)
+								(void)g_mmClient.sync_room_local_slot_from_roster(static_cast<uint8_t>(newLocalSlot));
+						}
 						g_room.isHost = (g_room.localSlot >= 0 && g_room.localSlot == g_room.hostSlot);
 						const size_t slotCount = std::max<size_t>({ 4u, g_room.slots.size(), static_cast<size_t>(maxP) });
 						if (g_room.slots.size() < slotCount)
@@ -3986,6 +4066,8 @@ namespace ForGloryOnline::CoreBackend
 					g_lastRoomRosterSeq = 0u;
 					g_lastRoomRosterCode.clear();
 					g_hasRoomRosterSnapshot = false;
+					g_roomRosterMatchedLocalSlot = -1;
+					g_roomOptimisticSlotMutationPending = false;
 					const std::string targetCode = g_roomRejoin.rejoinRoomCode;
 					g_mmClient.reset();
 					ConfigureMmClientLocked();
@@ -4372,6 +4454,7 @@ namespace ForGloryOnline::CoreBackend
 				Detail::g_activeManifestSha256 = envManifest;
 		}
 		Detail::g_onlineDir = onlineDir.empty() ? std::filesystem::path{} : std::filesystem::path(onlineDir);
+		Detail::SetServerAddressCacheDir(Detail::g_onlineDir);
 		Detail::g_mmHost = Detail::kDefaultMmHost;
 		Detail::g_mmPort = Detail::kDefaultMmPort;
 		Detail::g_mmHostExplicit = false;
@@ -4537,6 +4620,9 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_offlineOnlyLaunch = offlineOnlyLaunch;
 		if (!offlineOnlyLaunch)
 		{
+			if (Detail::g_manualPort == 0u)
+				Detail::g_manualPort = NatTraversal::ResolveManualPortFromEnv();
+			Detail::g_mmSock.SetPreferredManualPort(Detail::g_relayOnly ? 0u : Detail::g_manualPort);
 			(void)Detail::g_mmSock.ConfigureEndpoint(Detail::g_mmHost, Detail::g_mmPort);
 			(void)Detail::g_mmSock.EnsureOpen();
 			{
@@ -5497,6 +5583,7 @@ namespace ForGloryOnline::CoreBackend
 		if (slot0to7 == Detail::g_room.localSlot)
 		{
 			sl.sittingOut = sitOut;
+			Detail::g_roomOptimisticSlotMutationPending = true;
 			if (sitOut)
 			{
 				sl.ready = false;
@@ -5511,6 +5598,7 @@ namespace ForGloryOnline::CoreBackend
 		if (!Detail::g_room.isHost)
 			return false;
 		sl.sittingOut = sitOut;
+		Detail::g_roomOptimisticSlotMutationPending = true;
 		if (sitOut)
 			sl.ready = false;
 		const auto action = sitOut

@@ -375,15 +375,20 @@ namespace ForGloryOnline::CoreBackend
 			m_asyncConnectStartMs.store(0ull, std::memory_order_release);
 		}
 
-		void WiiuNetCoreTransport::CancelPreMatchAsync() noexcept
+		void WiiuNetCoreTransport::CancelPreMatchAsync(bool sendDisconnectBurst) noexcept
 		{
-			if (m_asyncConnectState.load(std::memory_order_acquire) == Rollback::PreMatchConnectState::Connecting)
+			const auto curState = m_asyncConnectState.load(std::memory_order_acquire);
+			if (curState == Rollback::PreMatchConnectState::Connecting ||
+			    curState == Rollback::PreMatchConnectState::Succeeded ||
+			    m_adapter.IsConnected() ||
+			    m_adapter.RelayActive())
 			{
-				(void)m_adapter.SendDisconnectBurst(3u);
+				if (sendDisconnectBurst)
+					(void)m_adapter.SendDisconnectBurst(3u);
 				m_adapter.RequestStop();
 			}
 			JoinAsyncConnectThread();
-			ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/true);
+			ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/sendDisconnectBurst);
 			// Transition explicitly to Canceled (NOT Idle!) so Smash4Session's pre-match wait loop
 			// can never treat a canceled async connect as preMatchReady=true and engage rollback (#280).
 			m_asyncConnectState.store(Rollback::PreMatchConnectState::Canceled, std::memory_order_release);
@@ -905,10 +910,19 @@ namespace ForGloryOnline::CoreBackend
 			}
 			if (!opened && rcfg.external_port != 0u)
 			{
+				const uint16_t failedPort = rcfg.external_port;
+				const std::string failedReason = err;
 				rcfg.external_port = 0u;
 				rcfg.external_port6 = 0u;
 				err.clear();
 				opened = relay->open(rcfg, err);
+				if (opened)
+				{
+					EmitLog("[4GloryNet] Manual/pinned UDP port " + std::to_string(failedPort) +
+						" is busy/unavailable (" + failedReason +
+						"); falling back to automatic ephemeral port " +
+						std::to_string(relay->external_bound_port()));
+				}
 			}
 			if (!opened || !relay->start(err))
 			{
@@ -2034,10 +2048,10 @@ namespace ForGloryOnline::CoreBackend
 			return true;
 		}
 
-		void WiiuNetCoreTransport::StopSession(bool preserveTransport)
+		void WiiuNetCoreTransport::StopSession(bool preserveTransport, bool sendDisconnectBurst)
 		{
 			if (!preserveTransport)
-				CancelPreMatchAsync();
+				CancelPreMatchAsync(sendDisconnectBurst);
 			std::lock_guard lk(m_mtx);
 			m_savedFrame0 = false;
 			ResetChecksumRing();
@@ -2053,7 +2067,7 @@ namespace ForGloryOnline::CoreBackend
 				m_matchSteadyJitterMs = 0.0f;
 				m_healthyMatchSamples = 0u;
 				m_configured.store(false, std::memory_order_release);
-				m_adapter.Shutdown();
+				m_adapter.Shutdown(sendDisconnectBurst);
 			}
 			else
 			{
@@ -2415,6 +2429,7 @@ namespace ForGloryOnline::CoreBackend
 				Rollback::NetHudMetrics m{};
 				m.connected = false;
 				m.peerDisconnected = m_adapter.IsDisconnected();
+				m.postMatchFastDetach = m_adapter.IsPostMatchFastDetachTimedOut();
 				m.localSlot = m_cfg.localSlot;
 				m.remoteName = m_remoteName;
 				m.remoteCode = m_remoteCode;
@@ -2435,6 +2450,7 @@ namespace ForGloryOnline::CoreBackend
 			const auto st = m_adapter.AdapterStats();
 			m.connected = m_adapter.IsConnected();
 			m.peerDisconnected = m_adapter.IsDisconnected();
+			m.postMatchFastDetach = m_adapter.IsPostMatchFastDetachTimedOut();
 			m.localSlot = m_cfg.localSlot;
 			m.remoteName = m_remoteName;
 			m.remoteCode = m_remoteCode;
@@ -2948,7 +2964,7 @@ namespace ForGloryOnline::CoreBackend
 			const int32_t framesSimulated = std::max<int32_t>(
 				m_adapter.CurrentFrame(),
 				static_cast<int32_t>(m_adapter.AdapterStats().framesSimulated));
-			const bool peerDisconnected = m_adapter.IsDisconnected();
+			const bool peerDisconnected = m_adapter.IsDisconnected() && !m_adapter.IsPostMatchFastDetachTimedOut();
 			const uint32_t desyncCount = m_adapter.Desync().detected ? 1u : 0u;
 			for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
 			{

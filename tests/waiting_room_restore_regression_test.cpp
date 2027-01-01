@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -324,6 +326,171 @@ namespace
 		// Non-Ranked room/direct CharPick is never masked by Ranked pre-commit gate.
 		WR_CHECK(!ShouldMaskRankedCharPickPeerName(true, false, false));
 	}
+
+	// 5. Bug #492: RoomWatch exit must disengage gameplay rollback AFTER BaseSnapshot restore
+	//    (and on every early-error / skipped-restore path so menus never stay at g_active == true
+	//    and run at 2-4x speed), and must trigger a Room 4-panel CSS rebuild whenever BaseSnapshot
+	//    was captured in a different CSS mode (e.g. 2-panel Direct 1v1 before joining a 3P-8P Room).
+	void TestRoomWatchExitRollbackDisengageAndCssRebuild()
+	{
+		using namespace Smash4Online;
+
+		// 5a. RoomWatch exit after BaseSnapshot restore with 1v1 BaseSnapshot into active Room:
+		//     BaseSnapshot restore unconditionally leaves rollback active=true; post-restore
+		//     plan MUST disengage rollback AFTER restore AND trigger Room 4-panel CSS rebuild.
+		{
+			std::atomic<bool> rollbackActive{ true };
+			{
+				Rollback::ScopedBaseRestoreActiveFreeze guard(rollbackActive, true, []() noexcept {});
+				guard.Commit();
+			}
+			// BaseSnapshot restore leaves rollbackActive == true!
+			WR_CHECK(rollbackActive.load(std::memory_order_seq_cst));
+
+			const RoomWatchExitPostRestorePlan plan = ResolveRoomWatchExitPostRestorePlan(
+				/*hadLeftCss=*/true,
+				/*restoreAttempted=*/true,
+				/*restoreSucceeded=*/true,
+				/*rollbackActiveNow=*/rollbackActive.load(std::memory_order_acquire),
+				/*inRoomSessionMode=*/true,
+				/*baseSnapshotCssBuiltForRoom=*/false);
+			WR_CHECK(plan.disengageRollbackAfterRestore);
+			WR_CHECK(plan.stopMatchDriveKeepAwake);
+			WR_CHECK(plan.needCssModeRebuild);
+			WR_CHECK(!plan.onCssLiveAfterRestore);
+			WR_CHECK(!plan.markCssEntryLive);
+			WR_CHECK(!plan.restoreNameTagNow);
+			WR_CHECK(plan.armCssSceneReplace);
+
+			if (plan.disengageRollbackAfterRestore)
+				rollbackActive.store(false, std::memory_order_seq_cst);
+			WR_CHECK(!rollbackActive.load(std::memory_order_seq_cst));
+		}
+
+		// 5b. RoomWatch exit after BaseSnapshot restore when BaseSnapshot ALREADY matches Room CSS:
+		//     Must still disengage rollback AFTER restore, and stays live on Room CSS without rebuild.
+		{
+			const RoomWatchExitPostRestorePlan plan = ResolveRoomWatchExitPostRestorePlan(
+				/*hadLeftCss=*/true,
+				/*restoreAttempted=*/true,
+				/*restoreSucceeded=*/true,
+				/*rollbackActiveNow=*/true,
+				/*inRoomSessionMode=*/true,
+				/*baseSnapshotCssBuiltForRoom=*/true);
+			WR_CHECK(plan.disengageRollbackAfterRestore);
+			WR_CHECK(plan.stopMatchDriveKeepAwake);
+			WR_CHECK(!plan.needCssModeRebuild);
+			WR_CHECK(plan.onCssLiveAfterRestore);
+			WR_CHECK(plan.markCssEntryLive);
+			WR_CHECK(plan.restoreNameTagNow);
+			WR_CHECK(!plan.armCssSceneReplace);
+		}
+
+		// 5c. RoomWatch exit when player left room while watching and BaseSnapshot was Room CSS:
+		//     Must rebuild 1v1 CSS cleanly instead of keeping stale Room CSS.
+		{
+			const RoomWatchExitPostRestorePlan plan = ResolveRoomWatchExitPostRestorePlan(
+				/*hadLeftCss=*/true,
+				/*restoreAttempted=*/true,
+				/*restoreSucceeded=*/true,
+				/*rollbackActiveNow=*/true,
+				/*inRoomSessionMode=*/false,
+				/*baseSnapshotCssBuiltForRoom=*/true);
+			WR_CHECK(plan.disengageRollbackAfterRestore);
+			WR_CHECK(plan.needCssModeRebuild);
+			WR_CHECK(!plan.onCssLiveAfterRestore);
+			WR_CHECK(plan.armCssSceneReplace);
+		}
+
+		// 5d. Early-error path: RestoreBaseSnapshot fails while rollbackActive was already true.
+		//     ScopedBaseRestoreActiveFreeze preserves active=true on failure when wasActive=true;
+		//     post-restore plan MUST STILL disengage rollback so menus never remain stuck at 2-4x speed,
+		//     and arm a scene replace back to CSS.
+		{
+			std::atomic<bool> rollbackActive{ true };
+			{
+				Rollback::ScopedBaseRestoreActiveFreeze guard(rollbackActive, true, []() noexcept {});
+				// Simulate restore failure (no Commit())
+			}
+			WR_CHECK(rollbackActive.load(std::memory_order_seq_cst));
+
+			const RoomWatchExitPostRestorePlan plan = ResolveRoomWatchExitPostRestorePlan(
+				/*hadLeftCss=*/true,
+				/*restoreAttempted=*/true,
+				/*restoreSucceeded=*/false,
+				/*rollbackActiveNow=*/rollbackActive.load(std::memory_order_acquire),
+				/*inRoomSessionMode=*/true,
+				/*baseSnapshotCssBuiltForRoom=*/false);
+			WR_CHECK(plan.disengageRollbackAfterRestore);
+			WR_CHECK(plan.stopMatchDriveKeepAwake);
+			WR_CHECK(plan.armCssSceneReplace);
+			if (plan.disengageRollbackAfterRestore)
+				rollbackActive.store(false, std::memory_order_seq_cst);
+			WR_CHECK(!rollbackActive.load(std::memory_order_seq_cst));
+		}
+
+		// 5e. Missing BaseSnapshot while off CSS, or still on CSS with/without active rollback:
+		{
+			const RoomWatchExitPostRestorePlan noBasePlan = ResolveRoomWatchExitPostRestorePlan(
+				true, false, false, true, true, false);
+			WR_CHECK(noBasePlan.disengageRollbackAfterRestore);
+			WR_CHECK(noBasePlan.stopMatchDriveKeepAwake);
+			WR_CHECK(noBasePlan.armCssSceneReplace);
+
+			const RoomWatchExitPostRestorePlan onCssActivePlan = ResolveRoomWatchExitPostRestorePlan(
+				false, false, false, true, true, false);
+			WR_CHECK(onCssActivePlan.disengageRollbackAfterRestore);
+			WR_CHECK(onCssActivePlan.stopMatchDriveKeepAwake);
+			WR_CHECK(!onCssActivePlan.armCssSceneReplace);
+
+			const RoomWatchExitPostRestorePlan onCssIdlePlan = ResolveRoomWatchExitPostRestorePlan(
+				false, false, false, false, true, false);
+			WR_CHECK(!onCssIdlePlan.disengageRollbackAfterRestore);
+			WR_CHECK(!onCssIdlePlan.stopMatchDriveKeepAwake);
+			WR_CHECK(!onCssIdlePlan.armCssSceneReplace);
+		}
+
+		// 5f. Structural wiring regression on Smash4Session.cpp RoomWatch exit block:
+		//     - DisengageGameplayMatchRollback MUST run AFTER RestoreBaseSnapshotPreservingSaveData
+		//       (never only before it, which caused RestoreBaseSnapshot to leave g_active == true).
+		//     - ResolveRoomWatchExitPostRestorePlan and ArmPendingOnlineCssReplace MUST be wired
+		//       so stale 2-panel 1v1 BaseSnapshots trigger a Room 4-panel CSS rebuild.
+		{
+			const std::string sessionPath =
+				std::string(CEMU_REPO_ROOT_DIR) + "/src/Cafe/Online/Smash4/Smash4Session.cpp";
+			std::ifstream ifs(sessionPath);
+			WR_CHECK(ifs.good());
+			if (ifs.good())
+			{
+				std::ostringstream oss;
+				oss << ifs.rdbuf();
+				const std::string src = oss.str();
+				const size_t startPos = src.find("Smash4Spectate::ConsumePendingRoomWatchExit");
+				WR_CHECK(startPos != std::string::npos);
+				if (startPos != std::string::npos)
+				{
+					const size_t endPos = src.find("// 3. Process pending Match Launch", startPos);
+					WR_CHECK(endPos != std::string::npos && endPos > startPos);
+					if (endPos != std::string::npos && endPos > startPos)
+					{
+						const std::string block = src.substr(startPos, endPos - startPos);
+						const size_t restorePos = block.find("RestoreBaseSnapshotPreservingSaveData");
+						const size_t firstDisengagePos = block.find("DisengageGameplayMatchRollback");
+						const size_t lastDisengagePos = block.rfind("DisengageGameplayMatchRollback");
+						WR_CHECK(restorePos != std::string::npos);
+						WR_CHECK(firstDisengagePos != std::string::npos);
+						WR_CHECK(lastDisengagePos != std::string::npos);
+						// Rollback disengage must occur strictly AFTER BaseSnapshot restore.
+						WR_CHECK(firstDisengagePos > restorePos);
+						WR_CHECK(lastDisengagePos > restorePos);
+						// RoomWatch exit must consult the shared post-restore plan and arm CSS rebuild.
+						WR_CHECK(block.find("ResolveRoomWatchExitPostRestorePlan") != std::string::npos);
+						WR_CHECK(block.find("ArmPendingOnlineCssReplace") != std::string::npos);
+					}
+				}
+			}
+		}
+	}
 }
 
 int main()
@@ -332,6 +499,7 @@ int main()
 	TestConcurrentVsyncAndMatch2CpIdleDrain();
 	TestWaitingRoomStateMachineHardening();
 	TestHonestBeforeStageSelectAndZeroDodgeNameMask();
+	TestRoomWatchExitRollbackDisengageAndCssRebuild();
 
 	if (g_failures != 0)
 	{

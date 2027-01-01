@@ -1,4 +1,6 @@
 #include "IAudioAPI.h"
+#include "BackgroundAudioPolicy.h"
+#include <cstdlib>
 
 #if BOOST_OS_WINDOWS
 #include "XAudio2API.h"
@@ -18,6 +20,8 @@ AudioAPIPtr g_portalAudio;
 std::atomic_int32_t g_padVolume = 0;
 
 uint32 IAudioAPI::s_audioDelay = 2;
+std::atomic_bool IAudioAPI::s_windowFocused{ true };
+std::atomic_int IAudioAPI::s_backgroundAudioTestOverride{ -1 };
 std::array<bool, IAudioAPI::AudioAPIEnd> IAudioAPI::s_availableApis{};
 
 IAudioAPI::IAudioAPI(uint32 samplerate, uint32 channels, uint32 samples_per_block, uint32 bits_per_sample)
@@ -280,15 +284,51 @@ std::wstring IAudioAPI::GetDeviceFromType(AudioType type)
 sint32 IAudioAPI::GetVolumeFromType(AudioType type)
 {
 	auto& config = GetConfig();
+	const bool focused = IsWindowFocused();
+	const bool bgAudio = IsBackgroundAudioEnabled();
 	switch (type)
 	{
 	case TV:
-		return config.tv_volume;
+		return AudioPolicy::ComputeEffectiveVolume(config.tv_volume, focused, bgAudio);
 	case Gamepad:
-		return config.pad_volume;
+		return AudioPolicy::ComputeEffectiveVolume(config.pad_volume, focused, bgAudio);
 	case Portal:
 		return config.portal_volume;
 	default:
 		return 0;
 	}
+}
+
+bool IAudioAPI::IsWindowFocused()
+{
+	return s_windowFocused.load(std::memory_order_acquire);
+}
+
+void IAudioAPI::SetBackgroundAudioOverrideForTest(std::optional<bool> overrideEnabled)
+{
+	s_backgroundAudioTestOverride.store(
+		overrideEnabled.has_value() ? (*overrideEnabled ? 1 : 0) : -1,
+		std::memory_order_release);
+}
+
+bool IAudioAPI::IsBackgroundAudioEnabled()
+{
+	const int ov = s_backgroundAudioTestOverride.load(std::memory_order_acquire);
+	const std::optional<bool> testOverride = (ov < 0) ? std::nullopt : std::optional<bool>(ov != 0);
+	const char* envRaw = std::getenv("FORGLORY_BACKGROUND_AUDIO");
+	return AudioPolicy::ResolveBackgroundAudioEnabled(GetConfig().background_audio, testOverride, envRaw);
+}
+
+void IAudioAPI::SetWindowFocused(bool focused)
+{
+	const bool prev = s_windowFocused.exchange(focused, std::memory_order_acq_rel);
+	if (prev == focused)
+		return;
+	if (IsBackgroundAudioEnabled())
+		return;
+	std::shared_lock lock(g_audioMutex);
+	if (g_tvAudio)
+		g_tvAudio->SetVolume(GetVolumeFromType(TV));
+	if (g_padAudio)
+		g_padAudio->SetVolume(GetVolumeFromType(Gamepad));
 }

@@ -655,6 +655,24 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
+	// ModelDeferredDestroyQueue::Update (USA v304 0x03306830, leaf=false): strictly active ONLY in
+	// offline --training-modpack launches (#500/#502). Retail Smash 4 skips draining the deferred-model
+	// destroy queue whenever a 3D model was created on the same frame (*(uint8_t*)0x10573F28 != 0),
+	// starving the fixed 2.0 MiB ExpHeap (0x10575A3C) under per-frame training-modpack 3D effect spawns.
+	PoyoBridge::GuestHookAction HookModelDeferredDestroyQueueUpdate(PoyoBridge::GuestHookContext&, void*) noexcept
+	{
+		if (!LaunchSettings::IsTrainingModpackLaunch())
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		if (memory_isAddressRangeAccessible(kVaModelDeferredDestroyCount, 4u) &&
+		    memory_isAddressRangeAccessible(kVaModelDeferredDestroyCreatedFlag, 1u))
+		{
+			const uint32_t pendingDestroyCount = ReadBE32(kVaModelDeferredDestroyCount);
+			if (ShouldUnstarveTrainingModelGc(true, pendingDestroyCount))
+				WriteU8(kVaModelDeferredDestroyCreatedFlag, 0u);
+		}
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
 	PoyoBridge::GuestHookAction HookEnterState(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		const uint32_t thisPtr = ctx.gpr[3];
@@ -1188,6 +1206,7 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookMainLoopSeam(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
+		CheckAndLogModGraphicPackActivationOnce();
 		HookMainLoopSeamPre(ctx);
 		return RunMainLoopSeamOriginalWithStepPin(ctx);
 	}
@@ -3839,6 +3858,14 @@ namespace Smash4Online
 			PoyoBridge::RegisterGuestHook(kVaOlvMgrStartDownloadMiiverseStagePosts, &HookOlvMgrStartDownloadMiiverseStagePosts, nullptr, false);
 		if (PoyoBridge::VerifyGuestSig4(kVaBattleSpawnFighters, kSig4BattleSpawnFighters))
 			PoyoBridge::RegisterGuestHook(kVaBattleSpawnFighters, &HookBattleSpawnFighters, nullptr, true);
+		if (LaunchSettings::IsTrainingModpackLaunch() &&
+		    PoyoBridge::VerifyGuestSig4(kVaModelDeferredDestroyQueueUpdate, kSig4ModelDeferredDestroyQueueUpdate))
+		{
+			PoyoBridge::RegisterGuestHook(kVaModelDeferredDestroyQueueUpdate, &HookModelDeferredDestroyQueueUpdate, nullptr, false);
+			cemuLog_log(LogType::Force,
+				"[Smash4Online] Installed training-modpack ModelDeferredDestroyQueue::Update GC un-starvation guard (0x{:08x})",
+				kVaModelDeferredDestroyQueueUpdate);
+		}
 		if (PoyoBridge::VerifyGuestSig4(kVaStageManagerInitPostLoad, { 0x7C0802A6u, 0x9421FFE0u, 0xDBE10010u, 0x13FFFCA0u }))
 			PoyoBridge::RegisterGuestHook(kVaStageManagerInitPostLoad, &HookStageManagerInitPostLoad, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(kVaStageManagerUpdateMainStage, { 0x9421FFA8u, 0x93810008u, 0x7C0802A6u, 0xDBA10028u }))
@@ -4343,6 +4370,7 @@ namespace Smash4Online
 		g_baseSnapshotBootFrame.store(0u, std::memory_order_release);
 		g_visitedOffline3dBeforeBaseSnapshot.store(false, std::memory_order_release);
 		ResetActiveReplaySimVersion();
+		ResetModGraphicPackActivationDiagnostic();
 		{
 			std::lock_guard lk(g_mtx);
 			g_preFrame0Forensics = {};

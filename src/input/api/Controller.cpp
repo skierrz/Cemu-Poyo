@@ -159,7 +159,7 @@ bool ControllerBase::is_button_down(uint64 button) const
 float ControllerBase::get_axis_value(uint64 button) const
 {
 	std::scoped_lock state_lock(m_state_mutex);
-	if (button <= kButtonNoneAxisMAX || !has_axis())
+	if (button <= kButtonNoneAxisMAX || button >= kButtonMAX || !has_axis())
 		return m_last_state.buttons.GetButtonState(static_cast<uint32>(button)) ? 1.0f : 0.0f;
 
 	switch (button)

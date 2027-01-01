@@ -4632,6 +4632,9 @@ namespace Smash4Online
 		case 56: return "Cloud";
 		case 57: return "Bayonetta";
 		case 58: return "Corrin";
+		case 219: return "Giga Bowser";
+		case 220: return "Wario-Man";
+		case 221: return "Giga Mac";
 		default: return "Fighter";
 		}
 	}
@@ -6173,6 +6176,111 @@ namespace Smash4Online
 		return roomLocalSlot >= 0 && roomLocalSlot < 4 &&
 		       !localSittingOut &&
 		       requestedCursorIdx == static_cast<uint32_t>(roomLocalSlot);
+	}
+
+	// Guard CursorManager::tryJoinPad / CursorManager::activateCursor across the entire
+	// online Room CSS scene lifecycle, including CharacterSelectNormalScene::onEnter /
+	// CursorManager::Init before frame 1 sets g_onCssLive (g_cssSceneThis != 0).
+	inline constexpr bool ShouldGuardRoomCssCursorActivation(
+		bool inRoomSessionMode,
+		bool onlineCssSession,
+		bool onCssLive,
+		uint32_t cssSceneThis) noexcept
+	{
+		return inRoomSessionMode && onlineCssSession && (onCssLive || cssSceneThis != 0u);
+	}
+
+	struct RoomCharPickPanelResolution
+	{
+		bool inCharPickMatch = false;
+		bool locked = false;
+		uint8_t fighterId = 0xFFu;
+		uint8_t costumeId = 0u;
+		int matchSlot = -1;
+	};
+
+	// Resolve a remote Room CSS panel's CharPick state strictly from its own participant entry
+	// in MatchHandover + per-match-slot peer picks (g_charPickPeerSlots), preventing P2's pick
+	// from ever bleeding onto P3/P4 in 3P+ rooms or onto non-participating room members.
+	inline RoomCharPickPanelResolution ResolveRoomCharPickPanelState(
+		const BrawlOnlineCore::RoomSlotInfo& roomSlot,
+		const BrawlOnlineCore::MatchHandover& handover,
+		const std::array<bool, 8>& peerLocked,
+		const std::array<uint8_t, 8>& peerFighter,
+		const std::array<uint8_t, 8>& peerCostume,
+		int roomActiveRemoteCount) noexcept
+	{
+		RoomCharPickPanelResolution out{};
+		auto eqAsciiCaseInsensitive = [](const std::string& a, const std::string& b) -> bool {
+			if (a.size() != b.size() || a.empty())
+				return false;
+			for (size_t i = 0; i < a.size(); ++i)
+			{
+				const unsigned char ca = static_cast<unsigned char>(a[i]);
+				const unsigned char cb = static_cast<unsigned char>(b[i]);
+				const unsigned char la = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + 32u) : ca;
+				const unsigned char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + 32u) : cb;
+				if (la != lb)
+					return false;
+			}
+			return true;
+		};
+
+		int matchedSlot = -1;
+		// 1. Exact case-insensitive connectCode match (unambiguous across all room sizes).
+		if (!roomSlot.code.empty())
+		{
+			for (const auto& p : handover.players)
+			{
+				if (p.isLocal || p.slot < 0 || p.slot >= 8)
+					continue;
+				if (eqAsciiCaseInsensitive(p.connectCode, roomSlot.code))
+				{
+					matchedSlot = p.slot;
+					break;
+				}
+			}
+		}
+		// 2. Unique displayName fallback when connectCode is absent (guest accounts).
+		if (matchedSlot < 0 && !roomSlot.name.empty())
+		{
+			int nameMatches = 0;
+			int candidateSlot = -1;
+			for (const auto& p : handover.players)
+			{
+				if (p.isLocal || p.slot < 0 || p.slot >= 8)
+					continue;
+				if (p.displayName == roomSlot.name)
+				{
+					++nameMatches;
+					candidateSlot = p.slot;
+				}
+			}
+			if (nameMatches == 1)
+				matchedSlot = candidateSlot;
+		}
+		// 3. Strictly-2P anonymous fallback ONLY when there is exactly 1 remote participant
+		//    in the handover AND exactly 1 active non-sitting-out remote slot in the room.
+		if (matchedSlot < 0 && handover.players.size() == 2u && roomActiveRemoteCount == 1)
+		{
+			for (const auto& p : handover.players)
+			{
+				if (!p.isLocal && p.slot >= 0 && p.slot < 8)
+				{
+					matchedSlot = p.slot;
+					break;
+				}
+			}
+		}
+
+		if (matchedSlot < 0 || matchedSlot >= 8)
+			return out;
+		out.inCharPickMatch = true;
+		out.matchSlot = matchedSlot;
+		out.locked = peerLocked[static_cast<size_t>(matchedSlot)];
+		out.fighterId = peerFighter[static_cast<size_t>(matchedSlot)];
+		out.costumeId = peerCostume[static_cast<size_t>(matchedSlot)];
+		return out;
 	}
 
 	// Gate CSS fighter click / unselect handlers so a Room player can ONLY mutate their own
@@ -8376,6 +8484,53 @@ namespace Smash4Online
 		return inRoomSessionMode != baseSnapshotCssBuiltForRoom;
 	}
 
+	struct RoomWatchExitPostRestorePlan
+	{
+		bool disengageRollbackAfterRestore = false;
+		bool stopMatchDriveKeepAwake = false;
+		bool needCssModeRebuild = false;
+		bool onCssLiveAfterRestore = false;
+		bool markCssEntryLive = false;
+		bool restoreNameTagNow = false;
+		bool armCssSceneReplace = false;
+	};
+
+	// Pure decision helper for RoomWatch -> Room CSS exit after the optional BaseSnapshot
+	// restore step completes. Rollback::RestoreBaseSnapshot() unconditionally sets
+	// g_active = true + SetSingleThreadSchedulerBypass, so gameplay rollback MUST be
+	// disengaged AFTER RestoreBaseSnapshotPreservingSaveData() (and on any failed/skipped
+	// restore path when leaving gameplay or when rollback is active) so menus never run
+	// uncapped at 2-4x speed. Likewise, if BaseSnapshot was captured in a different CSS
+	// mode (e.g. 2-panel Direct/Ranked 1v1 before joining a 3P-8P Room), arm a clean
+	// Room 4-panel CSS rebuild instead of staying live on a stale 2-panel CSS.
+	inline constexpr RoomWatchExitPostRestorePlan ResolveRoomWatchExitPostRestorePlan(
+		bool hadLeftCss,
+		bool restoreAttempted,
+		bool restoreSucceeded,
+		bool rollbackActiveNow,
+		bool inRoomSessionMode,
+		bool baseSnapshotCssBuiltForRoom) noexcept
+	{
+		RoomWatchExitPostRestorePlan plan{};
+		plan.disengageRollbackAfterRestore =
+			hadLeftCss || restoreAttempted || restoreSucceeded || rollbackActiveNow;
+		plan.stopMatchDriveKeepAwake = hadLeftCss || rollbackActiveNow;
+		if (restoreSucceeded)
+		{
+			plan.needCssModeRebuild = ShouldRebuildCssAfterPracticeBaseRestore(
+				inRoomSessionMode, baseSnapshotCssBuiltForRoom);
+			plan.onCssLiveAfterRestore = !plan.needCssModeRebuild;
+			plan.markCssEntryLive = !plan.needCssModeRebuild;
+			plan.restoreNameTagNow = !plan.needCssModeRebuild;
+			plan.armCssSceneReplace = plan.needCssModeRebuild;
+		}
+		else if (hadLeftCss)
+		{
+			plan.armCssSceneReplace = true;
+		}
+		return plan;
+	}
+
 	// Determine whether RoomLeave() should arm an async BaseSnapshot restore back to CSS.
 	// Only arm when the game has actually left CSS into PracticeScene (or popped CSS awaiting
 	// PracticeScene launch), AND the caller is NOT already exiting to menus or synchronously
@@ -9606,13 +9761,52 @@ namespace Smash4Online
 		}
 	}
 
-	// Never carry StayAfterGameEnd into paired CSS if the peer disconnected during Results / match end.
+	// Suppress outbound rollback kDisconnect bursts when disengaging cleanly after MatchResult
+	// into a paired rematch (Unranked/Direct stayPaired) or Bo3/Bo5/Bo7 next game (bo3Next).
+	// Emitting kDisconnect while a peer is 5-15 frames behind finishing Slot 0x71 GAME!/TIME!
+	// falsely trips peerDisconnected=true on the lagging peer and drops stayPaired (#495).
+	// Keep kDisconnect bursts active for genuine aborts, exits, cancels, and non-paired endings.
+	inline constexpr bool ShouldSendDisconnectBurstOnRollbackDisengage(
+		bool preserveTransport,
+		bool cleanMatchResultDetach,
+		bool bo3Next,
+		bool stayPaired) noexcept
+	{
+		if (preserveTransport)
+			return false;
+		if (cleanMatchResultDetach && (bo3Next || stayPaired))
+			return false;
+		return true;
+	}
+
+	// Distinguish a genuine opponent disconnect (mid-match latch or explicit post-MatchResult
+	// peer kDisconnect) from a clean post-MatchResult rollback fast-detach timeout triggered
+	// when the peer already finished Slot 0x71 and closed gameplay rollback silently (#495).
+	inline constexpr bool ResolveResultsDetachPeerDisconnect(
+		bool midMatchPeerDisconnectedLatched,
+		bool transportPeerDisconnected,
+		bool postMatchFastDetach) noexcept
+	{
+		if (midMatchPeerDisconnectedLatched)
+			return true;
+		return transportPeerDisconnected && !postMatchFastDetach;
+	}
+
+	// Never carry StayAfterGameEnd into paired CSS if the peer genuinely disconnected during
+	// the match or Results (mid-match latch or explicit peer kDisconnect). A post-MatchResult
+	// rollback fast-detach timeout without peer disconnect keeps stayPaired so both peers meet
+	// on Paired CSS via S4CP (which still enforces liveness timeout if the peer vanished) (#495).
 	inline constexpr bool ShouldStayPairedAfterResultsDetach(
 		bool bo3Next,
 		bool stayAfterGameEnd,
-		bool peerDisconnected) noexcept
+		bool peerDisconnected,
+		bool postMatchFastDetachOnly = false) noexcept
 	{
-		return !bo3Next && stayAfterGameEnd && !peerDisconnected;
+		if (bo3Next || !stayAfterGameEnd)
+			return false;
+		if (peerDisconnected && !postMatchFastDetachOnly)
+			return false;
+		return true;
 	}
 
 	inline constexpr bool IsRandomFighterUiOrInternalId(uint8_t fid) noexcept
@@ -14537,7 +14731,8 @@ namespace Smash4Online
 	// - When a peer explicitly advertised S4MP (advertisedMiiMissing), do NOT prematurely drop their
 	//   Mii on 450ms miiGraceExpired (which forces hasMii=0 vs 1 S4SK mismatch); keep 450ms grace
 	//   strictly for legacy Mii peers that did not advertise S4MP.
-	// - An expired Mii grace never short-circuits an active S4IM wait or skips the all-ON fallback (#174).
+	// - An expired Mii grace never short-circuits an active S4IM wait or skips the fail-closed
+	//   items-OFF fallback (#174).
 	inline constexpr S4msPreMatchBarrierDecision EvaluateS4msPreMatchBarrierDecision(
 		bool isHostSlot0,
 		bool allGotBase,
@@ -14576,6 +14771,35 @@ namespace Smash4Online
 			out.applyItemMaskFallback = needItemMask && itemMaskGraceExpired;
 		}
 		return out;
+	}
+
+	// Fail-closed S4IM timeout fallback: never silently fabricate all-items-ON (0xFFFFFFFF)
+	// when Host's 96-bit item switch mask fails to arrive within 2500ms; force items OFF
+	// (competitive default) so mismatched item states cannot slip into gameplay silently.
+	inline constexpr void ResolveS4imTimeoutFallback(
+		bool /*inRoomMode*/,
+		uint8_t& ioItemFrequency,
+		std::array<uint32_t, 3>& outItemSwitchMask) noexcept
+	{
+		ioItemFrequency = 0u;
+		outItemSwitchMask = { 0u, 0u, 0u };
+	}
+
+	// Exact replay BGM resolution (backward-compatible: 0xFF means stage default / legacy replay).
+	inline constexpr uint8_t ResolveReplayBgmId(
+		uint8_t setupBgmId,
+		uint8_t observedBgmId = 0xFFu) noexcept
+	{
+		if (setupBgmId != 0xFFu)
+			return setupBgmId;
+		return (observedBgmId != 0xFFu) ? observedBgmId : 0xFFu;
+	}
+
+	inline uint8_t NormalizeReplayBgmIdFromJson(double raw, bool present) noexcept
+	{
+		if (!present || !std::isfinite(raw) || raw < 0.0 || raw > 255.0)
+			return 0xFFu;
+		return static_cast<uint8_t>(raw);
 	}
 
 	using ForGloryOnline::Hygiene::TryParseGameCubeControllerUuid;
@@ -14714,6 +14938,20 @@ namespace Smash4Online
 		return kFlagContextValid |
 		       (inLiveBattle ? kFlagLiveBattle : 0u) |
 		       (isFinalDestination ? kFlagFinalDestination : 0u);
+	}
+
+	// Pure guard for offline --training-modpack deferred-model GC un-starvation (#500/#502).
+	// Retail Smash 4 skips ModelDeferredDestroyQueue::Update (0x03306830) whenever a 3D model
+	// was created on the same frame (*(uint8_t*)0x10573F28 != 0), starving the 2.0 MiB ExpHeap
+	// (0x10575A3C) under continuous training-modpack 3D effect spawns. Strictly gated to
+	// --training-modpack launches so online/rollback/Vanilla/4xM/replays are completely untouched.
+	inline constexpr uint32_t kTrainingModelGcUnstarveThreshold = 32u;
+
+	inline constexpr bool ShouldUnstarveTrainingModelGc(
+		bool trainingModpackLaunch,
+		uint32_t pendingDestroyCount) noexcept
+	{
+		return trainingModpackLaunch && pendingDestroyCount > kTrainingModelGcUnstarveThreshold;
 	}
 
 	// Lock-free GPU render-thread read of current stage flags (zero mutexes, zero guest RAM reads).

@@ -1738,6 +1738,22 @@ namespace
 		if (label == "Enter") return 13; // WXK_RETURN
 		if (label == "Tab") return 9;    // WXK_TAB
 		if (label == "Space") return 32; // WXK_SPACE
+		if (label.size() >= 2 && label.size() <= 3 && (label[0] == 'F' || label[0] == 'f'))
+		{
+			int fnNum = 0;
+			bool valid = true;
+			for (size_t i = 1; i < label.size(); ++i)
+			{
+				if (label[i] < '0' || label[i] > '9')
+				{
+					valid = false;
+					break;
+				}
+				fnNum = fnNum * 10 + (label[i] - '0');
+			}
+			if (valid && fnNum >= 1 && fnNum <= 12)
+				return 340 + (fnNum - 1); // WXK_F1 (340) .. WXK_F12 (351)
+		}
 		return 'T';
 	}
 } // namespace

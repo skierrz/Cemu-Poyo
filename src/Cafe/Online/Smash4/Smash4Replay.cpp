@@ -285,7 +285,10 @@ namespace Smash4Online
 			out.stageId = static_cast<uint8_t>(safeInt(num("stageId", 1.0), 0, 255, 1));
 			out.stageForm = static_cast<uint8_t>(safeInt(num("stageForm", 0.0), 0, 3, 0));
 			out.substageVariant = static_cast<int8_t>(safeInt(num("substageVariant", 0.0), 0, 2, 0));
-			out.bgmId = 0xFFu;
+			if (auto bit = o.find("bgmId"); bit != o.end() && bit->second.is<double>())
+				out.bgmId = NormalizeReplayBgmIdFromJson(bit->second.get<double>(), true);
+			else
+				out.bgmId = 0xFFu;
 			out.stockCount = static_cast<uint8_t>(safeInt(num("stockCount", 2.0), 1, 99, 2));
 			out.timeMinutes = static_cast<uint8_t>(safeInt(num("timeMinutes", 6.0), 0, 99, 6));
 			out.teamBattle = bl("teamBattle", false);
@@ -458,6 +461,8 @@ namespace Smash4Online
 			o["stageId"] = picojson::value(static_cast<double>(s.stageId));
 			o["stageForm"] = picojson::value(static_cast<double>(s.stageForm));
 			o["substageVariant"] = picojson::value(static_cast<double>(std::clamp<int8_t>(s.substageVariant, 0, 2)));
+			if (s.bgmId != 0xFFu)
+				o["bgmId"] = picojson::value(static_cast<double>(s.bgmId));
 			o["style"] = picojson::value(static_cast<double>(roomRules ? roomRules->style : 1u));
 			o["damageRatio"] = picojson::value(static_cast<double>(roomRules ? std::clamp<uint8_t>(roomRules->damageRatio, 5u, 20u) : 10u));
 			o["itemFrequency"] = picojson::value(static_cast<double>(roomRules ? std::min<uint8_t>(roomRules->itemFrequency, 3u) : 0u));
@@ -640,6 +645,8 @@ namespace Smash4Online
 		info["inRoom"] = picojson::value(g_inRoomSessionMode);
 		info["ranked"] = picojson::value(curSetup.rankedMode);
 		info["stageId"] = picojson::value(static_cast<double>(curSetup.stageId));
+		if (curSetup.bgmId != 0xFFu)
+			info["bgmId"] = picojson::value(static_cast<double>(curSetup.bgmId));
 		info["stockCount"] = picojson::value(static_cast<double>(curSetup.stockCount));
 		info["timeMinutes"] = picojson::value(static_cast<double>(curSetup.timeMinutes));
 		info["handicapPct"] = picojson::value(static_cast<double>(handicapPct));

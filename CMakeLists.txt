@@ -484,7 +484,10 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		src/Cafe/Online/Smash4/Smash4Persistence.cpp
 		$<TARGET_OBJECTS:CemuTestCoreBackendObj>
 	)
-	target_compile_definitions(CemuBellaForGloryIntegrationTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_compile_definitions(CemuBellaForGloryIntegrationTest PRIVATE
+		ENABLE_4GLORY_PLUGIN=1
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
 	target_include_directories(CemuBellaForGloryIntegrationTest PRIVATE
 		${CMAKE_CURRENT_SOURCE_DIR}/src
 	)
@@ -686,6 +689,7 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 	)
 	target_compile_definitions(CemuWaitingRoomRestoreRegressionTest PRIVATE
 		ENABLE_4GLORY_PLUGIN=1
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
 	)
 	target_include_directories(CemuWaitingRoomRestoreRegressionTest PRIVATE
 		${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -995,6 +999,37 @@ if(CEMU_BUILD_TESTS)
 		set_property(TARGET CemuAudioLatencyTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuAudioLatency COMMAND CemuAudioLatencyTest)
+
+	if(TARGET CemuTestCoreBackendObj)
+		add_executable(CemuBackgroundAudioTest
+			tests/background_audio_test.cpp
+			$<TARGET_OBJECTS:CemuTestCoreBackendObj>
+		)
+		target_compile_definitions(CemuBackgroundAudioTest PRIVATE
+			ENABLE_4GLORY_PLUGIN=1
+			CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+		)
+		target_include_directories(CemuBackgroundAudioTest PRIVATE
+			${CMAKE_CURRENT_SOURCE_DIR}/src
+		)
+		target_link_libraries(CemuBackgroundAudioTest PRIVATE
+			smash4_online::all
+			wiiunet::rollback_core
+			wiiunet::transport
+			wiiunet::smash4_compat
+			brawlonline::picojson
+			brawlonline::monocypher
+			ws2_32
+			winhttp
+			bcrypt
+			advapi32
+		)
+		if(MSVC)
+			set_property(TARGET CemuBackgroundAudioTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+		endif()
+		add_test(NAME CemuBackgroundAudio COMMAND CemuBackgroundAudioTest)
+		set_tests_properties(CemuBackgroundAudio PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
+	endif()
 
 	add_executable(CemuRollbackIpcQuiesceTest
 		tests/rollback_ipc_quiesce_test.cpp
@@ -1365,6 +1400,27 @@ if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 	endif()
 	add_test(NAME CemuInputPacingUx COMMAND CemuInputPacingUxTest)
 	set_tests_properties(CemuInputPacingUx PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
+
+	add_executable(CemuLiveTriageAndCorpusBugsTest
+		tests/live_triage_and_corpus_bugs_test.cpp
+	)
+	target_compile_definitions(CemuLiveTriageAndCorpusBugsTest PRIVATE
+		ENABLE_4GLORY_PLUGIN=1
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
+	target_include_directories(CemuLiveTriageAndCorpusBugsTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuLiveTriageAndCorpusBugsTest PRIVATE
+		smash4_online::core
+	)
+	if(WIN32)
+		target_link_libraries(CemuLiveTriageAndCorpusBugsTest PRIVATE ole32)
+	endif()
+	if(MSVC)
+		set_property(TARGET CemuLiveTriageAndCorpusBugsTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuLiveTriageAndCorpusBugs COMMAND CemuLiveTriageAndCorpusBugsTest)
 endif()
 
 if(CEMU_BUILD_TESTS AND ENABLE_SDL)

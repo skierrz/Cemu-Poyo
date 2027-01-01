@@ -3551,14 +3551,13 @@ namespace Smash4Online::Detail
 		// CursorManager::tryJoinPad(r3=cursorMgr, r4=padSlot, r5=padObj) at 0x0289EF8C.
 		// In Room mode, route controller join strictly to cursors[localSlot] (P1..P4) and NEVER
 		// let an idle controller or premature press activate Slot 0 or another player's cursor.
-		bool inRoom = false;
-		bool onCss = false;
+		bool guardRoomCursor = false;
 		{
 			std::lock_guard lk(g_mtx);
-			inRoom = g_inRoomSessionMode && g_onlineCssSession;
-			onCss = g_onCssLive;
+			guardRoomCursor = ShouldGuardRoomCssCursorActivation(
+				g_inRoomSessionMode, g_onlineCssSession, g_onCssLive, g_cssSceneThis);
 		}
-		if (!inRoom || !onCss)
+		if (!guardRoomCursor)
 			return PoyoBridge::GuestHookAction::RunOriginal;
 		const auto rm = GetEffectiveRoomSnapshot();
 		const int targetSlot = ResolveLocalCssCursorIdx(true, rm.localSlot);
@@ -3594,14 +3593,13 @@ namespace Smash4Online::Detail
 	{
 		// CursorManager::activateCursor(r3=cursorMgr, r4=cursorIdx, r5=padSlot, r6=padObj) at 0x0289EC94.
 		// Belt-and-suspenders guard: in Room mode, reject activation of any cursorIdx != localSlot.
-		bool inRoom = false;
-		bool onCss = false;
+		bool guardRoomCursor = false;
 		{
 			std::lock_guard lk(g_mtx);
-			inRoom = g_inRoomSessionMode && g_onlineCssSession;
-			onCss = g_onCssLive;
+			guardRoomCursor = ShouldGuardRoomCssCursorActivation(
+				g_inRoomSessionMode, g_onlineCssSession, g_onCssLive, g_cssSceneThis);
 		}
-		if (!inRoom || !onCss)
+		if (!guardRoomCursor)
 			return PoyoBridge::GuestHookAction::RunOriginal;
 		const auto rm = GetEffectiveRoomSnapshot();
 		const bool localSittingOut =
@@ -6505,6 +6503,25 @@ namespace Smash4Online::Detail
 			(inRoom && localSlotIdx >= 0 && localSlotIdx < static_cast<int>(rmSlotProbe.slots.size()) &&
 			 (rmSlotProbe.slots[localSlotIdx].sittingOut || rmSlotProbe.slots[localSlotIdx].watching));
 
+		bool anyNonLocalCursorActive = false;
+		if (inRoom && !mockActiveTop && cssF >= kRoomCssCursorReadyFrame)
+		{
+			for (int s = 0; s < 4; ++s)
+			{
+				if (s != localSlotIdx && IsLocalCursorActiveForSlot(s))
+				{
+					anyNonLocalCursorActive = true;
+					break;
+				}
+			}
+		}
+		if (anyNonLocalCursorActive)
+		{
+			int32_t unusedPad = -1;
+			uint32_t unusedObj = 0u;
+			DeactivateNonLocalRoomCursors(ctx, localSlotIdx, unusedPad, unusedObj);
+		}
+
 		// INVARIANT-OWNERSHIP(room-guest-cursor): Room slots 1..3 have no native tryJoinAllPads
 		// binding on late RoomReply, Sit-Out return, or controller reconnect; re-bind if inactive.
 		// Never overwrite an already-selected fighter (liveFid != 0xFF) with CommitSlotEntry(0xFF)!
@@ -6772,9 +6789,11 @@ namespace Smash4Online::Detail
 			bool localReadyCopy = false;
 			bool roomCpActive = false;
 			int roomCpWinSlot = -1;
-			bool roomCpPeerLocked = false;
-			uint8_t roomCpPeerFid = 0xFFu;
-			uint8_t roomCpPeerCid = 0u;
+			BrawlOnlineCore::MatchHandover roomCpHandover{};
+			std::array<bool, 8> roomCpPeerLockedArr{};
+			std::array<uint8_t, 8> roomCpPeerFidArr{};
+			roomCpPeerFidArr.fill(0xFFu);
+			std::array<uint8_t, 8> roomCpPeerCidArr{};
 			uint32_t panelDoc = 0u;
 			std::array<uint32_t, 4> panelObjs{};
 			std::array<bool, 4> prevOcc{};
@@ -6791,9 +6810,16 @@ namespace Smash4Online::Detail
 				localReadyCopy = g_roomLocalReady;
 				roomCpActive = g_charPickActive;
 				roomCpWinSlot = g_charPickWinnerSlot;
-				roomCpPeerLocked = g_charPickPeerLocked;
-				roomCpPeerFid = g_charPickPeerFighter;
-				roomCpPeerCid = g_charPickPeerCostume;
+				if (roomCpActive && roomCpWinSlot >= 0)
+				{
+					roomCpHandover = g_charPickHandover;
+					for (size_t i = 0; i < 8u; ++i)
+					{
+						roomCpPeerLockedArr[i] = g_charPickPeerSlots[i].locked;
+						roomCpPeerFidArr[i] = g_charPickPeerSlots[i].fighterId;
+						roomCpPeerCidArr[i] = g_charPickPeerSlots[i].costumeId;
+					}
+				}
 				panelDoc = g_panelLumenDoc;
 				panelObjs = g_panelNametagObj;
 				prevOcc = g_prevRoomOccupied;
@@ -6878,6 +6904,12 @@ namespace Smash4Online::Detail
 
 			if (cssF >= 18u)
 			{
+				int roomActiveRemoteCount = 0;
+				for (int s = 0; s < 4 && s < static_cast<int>(room.slots.size()); ++s)
+				{
+					if (s != localRoomSlot && room.slots[s].occupied && !room.slots[s].sittingOut && !room.slots[s].watching)
+						++roomActiveRemoteCount;
+				}
 				for (int slotIdx = 0; slotIdx < 4; ++slotIdx)
 				{
 					if (slotIdx >= static_cast<int>(room.slots.size()))
@@ -6958,21 +6990,35 @@ namespace Smash4Online::Detail
 							}
 						}
 					}
-					else if (roomCpActive && roomCpWinSlot >= 0 && sl.occupied && !sl.sittingOut && !sl.watching)
-					{
-						if (roomCpPeerLocked && roomCpPeerFid != 0xFFu)
-							commitRoomPanel(slotIdx, 2u, roomCpPeerFid, roomCpPeerCid, t);
-						else
-							commitRoomPanel(slotIdx, 1u, 0xFFu, 0u, t);
-					}
-					else if (ShouldRenderRemoteRoomSlotFighter(
-						         sl.occupied, sl.sittingOut, sl.watching, sl.fighterId, room.gameNumber, room.roomStatus))
-					{
-						commitRoomPanel(slotIdx, 2u, sl.fighterId, sl.costumeId, t);
-					}
 					else
 					{
-						commitRoomPanel(slotIdx, 1u, 0xFFu, 0u, t);
+						RoomCharPickPanelResolution cpRes{};
+						if (roomCpActive && roomCpWinSlot >= 0 && sl.occupied && !sl.sittingOut && !sl.watching)
+						{
+							cpRes = ResolveRoomCharPickPanelState(
+								sl,
+								roomCpHandover,
+								roomCpPeerLockedArr,
+								roomCpPeerFidArr,
+								roomCpPeerCidArr,
+								roomActiveRemoteCount);
+						}
+						if (cpRes.inCharPickMatch)
+						{
+							if (cpRes.locked && cpRes.fighterId != 0xFFu)
+								commitRoomPanel(slotIdx, 2u, cpRes.fighterId, cpRes.costumeId, t);
+							else
+								commitRoomPanel(slotIdx, 1u, 0xFFu, 0u, t);
+						}
+						else if (ShouldRenderRemoteRoomSlotFighter(
+							         sl.occupied, sl.sittingOut, sl.watching, sl.fighterId, room.gameNumber, room.roomStatus))
+						{
+							commitRoomPanel(slotIdx, 2u, sl.fighterId, sl.costumeId, t);
+						}
+						else
+						{
+							commitRoomPanel(slotIdx, 1u, 0xFFu, 0u, t);
+						}
 					}
 				}
 			}

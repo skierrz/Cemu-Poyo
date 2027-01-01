@@ -1,10 +1,66 @@
 #pragma once
 
+#include <cwctype>
 #include <filesystem>
 #include <string>
 
 namespace CemuConfigGraphicPackXml
 {
+	inline std::wstring NormalizeGraphicPackPathKeyLower(const std::filesystem::path& p)
+	{
+		std::wstring generic = p.lexically_normal().generic_wstring();
+		for (wchar_t& ch : generic)
+		{
+			ch = static_cast<wchar_t>(std::towlower(static_cast<wint_t>(ch)));
+		}
+		return generic;
+	}
+
+#if defined(_WIN32)
+	inline constexpr bool kDefaultCaseInsensitiveGraphicPackLookup = true;
+#else
+	inline constexpr bool kDefaultCaseInsensitiveGraphicPackLookup = false;
+#endif
+
+	// Resolves a graphic pack config entry from CemuConfig::graphic_pack_entries.
+	// Tries exact normalized absolute path first (legacy compatibility), then exact
+	// normalized relative path, and on Windows (or when caseInsensitiveFallback=true)
+	// falls back to a case-insensitive normalized path comparison so NTFS directory
+	// casing mismatches never silently leave a mod graphic pack disabled (#527).
+	template <typename EntryMap>
+	typename EntryMap::const_iterator FindGraphicPackEntry(
+		const EntryMap& config_entries,
+		const std::filesystem::path& absRulesPath,
+		const std::filesystem::path& relRulesPath,
+		bool caseInsensitiveFallback = kDefaultCaseInsensitiveGraphicPackLookup)
+	{
+		const std::filesystem::path absNorm = absRulesPath.lexically_normal();
+		auto it = config_entries.find(absNorm);
+		if (it != config_entries.cend())
+			return it;
+
+		const std::filesystem::path relNorm = relRulesPath.lexically_normal();
+		it = config_entries.find(relNorm);
+		if (it != config_entries.cend())
+			return it;
+
+		if (!caseInsensitiveFallback)
+			return config_entries.cend();
+
+		const std::wstring relLower = NormalizeGraphicPackPathKeyLower(relNorm);
+		const std::wstring absLower = NormalizeGraphicPackPathKeyLower(absNorm);
+		auto absMatch = config_entries.cend();
+		for (auto cur = config_entries.cbegin(); cur != config_entries.cend(); ++cur)
+		{
+			const std::wstring keyLower = NormalizeGraphicPackPathKeyLower(cur->first);
+			if (!relLower.empty() && keyLower == relLower)
+				return cur;
+			if (absMatch == config_entries.cend() && !absLower.empty() && keyLower == absLower)
+				absMatch = cur;
+		}
+		return absMatch;
+	}
+
 	// Parses <GraphicPack><Entry ...> elements from either XMLConfigParser or a
 	// lightweight test adapter into CemuConfig::graphic_pack_entries.
 	// Honors disabled="true" (attribute or legacy child element) on BOTH modern

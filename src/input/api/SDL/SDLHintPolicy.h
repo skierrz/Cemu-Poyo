@@ -39,6 +39,8 @@ namespace SDLHintPolicy
 		}
 		hints.push_back({ "SDL_JOYSTICK_DIRECTINPUT", "0", true });
 		hints.push_back({ "SDL_JOYSTICK_THREAD", "1", true });
+		// Keep fullscreen windows visible when another monitor/app takes focus on Windows & Linux.
+		hints.push_back({ "SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0", true });
 		hints.push_back({ "SDL_JOYSTICK_HIDAPI_SWITCH", "1", false });
 		hints.push_back({ "SDL_JOYSTICK_HIDAPI_SWITCH2", "1", false });
 		hints.push_back({ "SDL_JOYSTICK_HIDAPI_JOY_CONS", "1", false });

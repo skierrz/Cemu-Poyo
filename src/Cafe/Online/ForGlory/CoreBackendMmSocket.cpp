@@ -11,7 +11,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fstream>
 #include <mutex>
+#include <picojson.h>
 #include <thread>
 #include <unordered_map>
 
@@ -815,7 +817,8 @@ namespace ForGloryOnline::CoreBackend
 			return true;
 		}
 
-		// ---- Non-blocking async DNS cache + exponential backoff (1s -> 2s -> 5s -> 15s) ----
+		// ---- Persistent on-disk DNS fallback (<onlineDir>/server-address.json, BrawlOnline #1047) ----
+		// ---- + Non-blocking async DNS cache + exponential backoff (1s -> 2s -> 5s -> 15s) ----
 		// Guarantees MmUdpSocket::EnsureOpen() NEVER blocks on ::getaddrinfo() while callers
 		// hold CoreBackend::Detail::g_mtx (prevents 2-5s emulation/overlay freezes on Wi-Fi drop).
 		namespace
@@ -829,10 +832,317 @@ namespace ForGloryOnline::CoreBackend
 				return kBackoffMs[idx];
 			}
 
+			uint64_t WallNowEpochSecs() noexcept
+			{
+				const auto secs = std::chrono::duration_cast<std::chrono::seconds>(
+					std::chrono::system_clock::now().time_since_epoch()).count();
+				return (secs > 0) ? static_cast<uint64_t>(secs) : 0ull;
+			}
+
+			std::string FormatDnsFallbackAge(uint64_t ageSecs)
+			{
+				if (ageSecs < 60ull)
+					return std::to_string(ageSecs) + "s";
+				if (ageSecs < 3600ull)
+					return std::to_string(ageSecs / 60ull) + "m";
+				if (ageSecs < 172800ull)
+					return std::to_string(ageSecs / 3600ull) + "h";
+				return std::to_string(ageSecs / 86400ull) + "d";
+			}
+
+			bool IsRawIpLiteralOrLoopbackHost(std::string_view rawHost) noexcept
+			{
+				std::string clean = ToLowerAscii(rawHost);
+				if (clean.size() >= 2u && clean.front() == '[' && clean.back() == ']')
+					clean = clean.substr(1u, clean.size() - 2u);
+				if (clean.empty() || clean.size() > 255u || wiiunet::udp::host_has_unsafe_chars(clean))
+					return true;
+				if (wiiunet::udp::is_localhost_name(clean))
+					return true;
+				in_addr a4{};
+				if (::inet_pton(AF_INET, clean.c_str(), &a4) == 1)
+					return true;
+				in6_addr a6{};
+				if (::inet_pton(AF_INET6, clean.c_str(), &a6) == 1)
+					return true;
+				return false;
+			}
+
+			bool IsCacheableServerIpv4Text(std::string_view text, sockaddr_storage* outAddr = nullptr) noexcept
+			{
+				if (text.empty() || text.size() > 45u)
+					return false;
+				std::string s(text);
+				in_addr a{};
+				if (::inet_pton(AF_INET, s.c_str(), &a) != 1)
+					return false;
+				const uint32_t host = ntohl(a.s_addr);
+				const uint32_t firstOctet = (host >> 24) & 0xFFu;
+				if (a.s_addr == 0u || firstOctet == 0u || firstOctet == 127u || firstOctet >= 224u)
+					return false;
+				if (outAddr)
+				{
+					std::memset(outAddr, 0, sizeof(*outAddr));
+					auto* sin4 = reinterpret_cast<sockaddr_in*>(outAddr);
+					sin4->sin_family = AF_INET;
+					sin4->sin_addr = a;
+					sin4->sin_port = 0;
+				}
+				return true;
+			}
+
+			bool IsCacheableServerIpv6Text(std::string_view text, sockaddr_storage* outAddr = nullptr) noexcept
+			{
+				if (text.empty() || text.size() > 64u)
+					return false;
+				std::string s(text);
+				if (s.size() >= 2u && s.front() == '[' && s.back() == ']')
+					s = s.substr(1u, s.size() - 2u);
+				in6_addr a{};
+				if (::inet_pton(AF_INET6, s.c_str(), &a) != 1)
+					return false;
+				const auto* b = reinterpret_cast<const uint8_t*>(&a);
+				bool allZero = true;
+				bool isLo = true;
+				for (size_t i = 0u; i < 16u; ++i)
+				{
+					if (b[i] != 0u) allZero = false;
+					if (i < 15u ? (b[i] != 0u) : (b[i] != 1u)) isLo = false;
+				}
+				if (allZero || isLo || b[0] == 0xFFu)
+					return false;
+				if (outAddr)
+				{
+					std::memset(outAddr, 0, sizeof(*outAddr));
+					auto* sin6 = reinterpret_cast<sockaddr_in6*>(outAddr);
+					sin6->sin6_family = AF_INET6;
+					sin6->sin6_addr = a;
+					sin6->sin6_port = 0;
+				}
+				return true;
+			}
+
+			std::string FormatSockAddrIpText(const sockaddr_storage& addr, int family)
+			{
+				char buf[INET6_ADDRSTRLEN]{};
+				if (family == AF_INET)
+				{
+					const auto* sin4 = reinterpret_cast<const sockaddr_in*>(&addr);
+					if (::inet_ntop(AF_INET, &sin4->sin_addr, buf, sizeof(buf)))
+						return std::string(buf);
+				}
+				else if (family == AF_INET6)
+				{
+					const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&addr);
+					if (::inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf)))
+						return std::string(buf);
+				}
+				return {};
+			}
+
+			bool WriteFileAtomicBytes(const std::filesystem::path& dst, const std::string& content) noexcept
+			{
+				if (dst.empty())
+					return false;
+				try
+				{
+					std::error_code ec;
+					if (dst.has_parent_path())
+						std::filesystem::create_directories(dst.parent_path(), ec);
+					static std::atomic<uint64_t> s_tmpSeq{ 0ull };
+					const uint64_t seq = s_tmpSeq.fetch_add(1ull, std::memory_order_relaxed);
+#if defined(_WIN32)
+					const unsigned long pid = static_cast<unsigned long>(_getpid());
+					std::filesystem::path tmp = dst;
+					tmp += L".tmp." + std::to_wstring(pid) + L"." + std::to_wstring(seq);
+#else
+					const unsigned long pid = static_cast<unsigned long>(::getpid());
+					std::filesystem::path tmp = dst;
+					tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
+#endif
+					{
+						std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+						if (!ofs.is_open())
+							return false;
+						ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+						ofs.flush();
+						if (!ofs.good())
+						{
+							ofs.close();
+							std::filesystem::remove(tmp, ec);
+							return false;
+						}
+					}
+#if defined(_WIN32)
+					if (!::MoveFileExW(tmp.c_str(), dst.c_str(),
+					                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+					{
+						std::filesystem::remove(tmp, ec);
+						return false;
+					}
+					return true;
+#else
+					if (::rename(tmp.c_str(), dst.c_str()) != 0)
+					{
+						std::filesystem::remove(tmp, ec);
+						return false;
+					}
+					return true;
+#endif
+				}
+				catch (...)
+				{
+					return false;
+				}
+			}
+
+			struct PersistedHostAddresses
+			{
+				std::string address4;
+				std::string address6;
+				uint64_t updatedAt = 0ull;
+			};
+
+			struct ServerAddressDiskState
+			{
+				static constexpr size_t kMaxFileBytes = 16384u;
+				static constexpr size_t kMaxPersistedHosts = 16u;
+				static constexpr uint64_t kStaleWarnAgeSecs = 7ull * 86400ull;
+
+				std::mutex mtx;
+				std::filesystem::path filePath;
+				bool loaded = false;
+				std::string primaryHost;
+				std::unordered_map<std::string, PersistedHostAddresses> hosts;
+
+				void LoadLocked()
+				{
+					if (loaded)
+						return;
+					loaded = true;
+					if (filePath.empty())
+						return;
+					std::error_code ec;
+					if (!std::filesystem::is_regular_file(filePath, ec) || ec)
+						return;
+					const auto sz = std::filesystem::file_size(filePath, ec);
+					if (ec || sz == 0u || sz > kMaxFileBytes)
+						return;
+					std::ifstream ifs(filePath, std::ios::binary);
+					if (!ifs.is_open())
+						return;
+					std::string text(static_cast<size_t>(sz), '\0');
+					ifs.read(text.data(), static_cast<std::streamsize>(text.size()));
+					if (!ifs.good() && !ifs.eof())
+						return;
+					if (!Hygiene::ValidateJsonNestingDepth(text))
+						return;
+					picojson::value root;
+					if (!picojson::parse(root, text).empty() || !root.is<picojson::object>())
+						return;
+					const auto& obj = root.get<picojson::object>();
+
+					auto ingestHostEntry = [&](const std::string& rawHost, const picojson::object& o) {
+						if (hosts.size() >= kMaxPersistedHosts)
+							return;
+						const std::string h = ToLowerAscii(rawHost);
+						if (IsRawIpLiteralOrLoopbackHost(h))
+							return;
+						PersistedHostAddresses entry{};
+						if (auto it4 = o.find("address"); it4 != o.end() && it4->second.is<std::string>())
+						{
+							const std::string& a4 = it4->second.get<std::string>();
+							if (IsCacheableServerIpv4Text(a4))
+								entry.address4 = a4;
+						}
+						if (auto it6 = o.find("address6"); it6 != o.end() && it6->second.is<std::string>())
+						{
+							const std::string& a6 = it6->second.get<std::string>();
+							if (IsCacheableServerIpv6Text(a6))
+								entry.address6 = a6;
+						}
+						if (auto itTs = o.find("updatedAt"); itTs != o.end() && itTs->second.is<double>())
+						{
+							const double d = itTs->second.get<double>();
+							if (d > 0.0 && d < 4102444800.0)
+								entry.updatedAt = static_cast<uint64_t>(d);
+						}
+						if (entry.address4.empty() && entry.address6.empty())
+							return;
+						auto& dst = hosts[h];
+						if (!entry.address4.empty())
+							dst.address4 = entry.address4;
+						if (!entry.address6.empty())
+							dst.address6 = entry.address6;
+						if (entry.updatedAt > dst.updatedAt)
+							dst.updatedAt = entry.updatedAt;
+					};
+
+					// Top-level BrawlOnline-compatible fields ("host", "address", optional "address6", "updatedAt").
+					if (auto itH = obj.find("host"); itH != obj.end() && itH->second.is<std::string>())
+					{
+						const std::string topHost = ToLowerAscii(itH->second.get<std::string>());
+						ingestHostEntry(topHost, obj);
+						if (hosts.find(topHost) != hosts.end())
+							primaryHost = topHost;
+					}
+					// Multi-host map ("hosts": { "mm.4glory.gg": {...}, "mm6.4glory.gg": {...} }).
+					if (auto itM = obj.find("hosts"); itM != obj.end() && itM->second.is<picojson::object>())
+					{
+						for (const auto& [k, v] : itM->second.get<picojson::object>())
+						{
+							if (v.is<picojson::object>())
+								ingestHostEntry(k, v.get<picojson::object>());
+						}
+					}
+				}
+
+				void SaveLocked() const
+				{
+					if (filePath.empty() || hosts.empty())
+						return;
+					picojson::object root;
+					std::string topKey = primaryHost;
+					if (topKey.empty() || hosts.find(topKey) == hosts.end())
+						topKey = hosts.begin()->first;
+					if (auto itTop = hosts.find(topKey); itTop != hosts.end())
+					{
+						root["host"] = picojson::value(itTop->first);
+						if (!itTop->second.address4.empty())
+							root["address"] = picojson::value(itTop->second.address4);
+						if (!itTop->second.address6.empty())
+							root["address6"] = picojson::value(itTop->second.address6);
+						if (itTop->second.updatedAt != 0ull)
+							root["updatedAt"] = picojson::value(static_cast<double>(itTop->second.updatedAt));
+					}
+					picojson::object hostsObj;
+					for (const auto& [h, e] : hosts)
+					{
+						picojson::object ho;
+						if (!e.address4.empty())
+							ho["address"] = picojson::value(e.address4);
+						if (!e.address6.empty())
+							ho["address6"] = picojson::value(e.address6);
+						if (e.updatedAt != 0ull)
+							ho["updatedAt"] = picojson::value(static_cast<double>(e.updatedAt));
+						hostsObj[h] = picojson::value(ho);
+					}
+					root["hosts"] = picojson::value(hostsObj);
+					(void)WriteFileAtomicBytes(filePath, picojson::value(root).serialize());
+				}
+			};
+
+			ServerAddressDiskState& GlobalServerAddressDisk()
+			{
+				static auto* const s = new ServerAddressDiskState();
+				return *s;
+			}
+
 			struct MmAsyncDnsEntry
 			{
 				bool inFlight = false;
 				bool hasResolved = false;
+				bool usingFallback = false;
 				int family = AF_INET;
 				sockaddr_storage addr{};
 				wiiunet::udp::SockLen addrLen = 0;
@@ -850,6 +1160,7 @@ namespace ForGloryOnline::CoreBackend
 				std::mutex mtx;
 				std::unordered_map<std::string, MmAsyncDnsEntry> entries;
 				std::atomic<uint32_t> activeWorkers{ 0u };
+				MmDnsResolverFn testResolver;
 
 				bool TryAcquireWorkerSlot() noexcept
 				{
@@ -897,8 +1208,12 @@ namespace ForGloryOnline::CoreBackend
 				MmAsyncDnsState& dns = GlobalMmAsyncDns();
 
 				bool shouldSpawn = false;
+				bool tryDiskFallback = false;
+				bool logFallbackTransition = false;
+				MmDnsResolverFn resolverHook;
 				{
 					std::lock_guard lk(dns.mtx);
+					resolverHook = dns.testResolver;
 					auto it = dns.entries.find(key);
 					if (it != dns.entries.end())
 					{
@@ -914,94 +1229,144 @@ namespace ForGloryOnline::CoreBackend
 								reinterpret_cast<sockaddr_in6*>(&outAddr)->sin6_port = htons(port);
 							return true;
 						}
-						if (e.inFlight || nowMs < e.nextRetryMs)
-							return false;
-					}
-					else if (dns.entries.size() >= MmAsyncDnsState::kMaxCachedHosts)
-					{
-						for (auto ev = dns.entries.begin(); ev != dns.entries.end(); ++ev)
+						if (e.consecutiveFailures > 0u)
 						{
-							if (!ev->second.inFlight)
-							{
-								dns.entries.erase(ev);
-								break;
-							}
+							tryDiskFallback = true;
+							logFallbackTransition = !e.usingFallback;
+						}
+						if (!e.inFlight && nowMs >= e.nextRetryMs && dns.TryAcquireWorkerSlot())
+						{
+							it->second.inFlight = true;
+							shouldSpawn = true;
 						}
 					}
-
-					if (!dns.TryAcquireWorkerSlot())
-						return false;
-					dns.entries[key].inFlight = true;
-					shouldSpawn = true;
+					else
+					{
+						if (dns.entries.size() >= MmAsyncDnsState::kMaxCachedHosts)
+						{
+							for (auto ev = dns.entries.begin(); ev != dns.entries.end(); ++ev)
+							{
+								if (!ev->second.inFlight)
+								{
+									dns.entries.erase(ev);
+									break;
+								}
+							}
+						}
+						if (dns.TryAcquireWorkerSlot())
+						{
+							dns.entries[key].inFlight = true;
+							shouldSpawn = true;
+						}
+					}
 				}
 
 				if (shouldSpawn)
 				{
 					try
 					{
-						std::thread([hostCopy = host, keyCopy = key]() {
+						std::thread([hostCopy = host, keyCopy = key, resolverCopy = std::move(resolverHook)]() {
 							struct SlotRelease
 							{
 								~SlotRelease() noexcept { GlobalMmAsyncDns().ReleaseWorkerSlot(); }
 							} releaseGuard;
 
 							wiiunet::udp::ensure_wsa();
-							addrinfo hints{};
-							hints.ai_family = AF_UNSPEC;
-							hints.ai_socktype = SOCK_DGRAM;
-							hints.ai_protocol = IPPROTO_UDP;
-							addrinfo* res = nullptr;
 							bool ok = false;
 							sockaddr_storage resolved{};
 							wiiunet::udp::SockLen resolvedLen = 0;
 							int resolvedFamily = AF_INET;
-							if (::getaddrinfo(hostCopy.c_str(), nullptr, &hints, &res) == 0 && res)
+							bool hasExtraV6 = false;
+							sockaddr_storage extraV6{};
+							if (resolverCopy)
 							{
-								addrinfo* chosen = nullptr;
-								for (addrinfo* p = res; p; p = p->ai_next)
+								ok = resolverCopy(hostCopy, resolved, resolvedLen, resolvedFamily);
+								if (ok)
 								{
-									if (p->ai_family == AF_INET)
-									{
-										chosen = p;
-										break;
-									}
-								}
-								if (!chosen)
-									chosen = res;
-								if (chosen->ai_addr && chosen->ai_addrlen <= sizeof(resolved))
-								{
-									std::memcpy(&resolved, chosen->ai_addr, chosen->ai_addrlen);
-									resolvedLen = static_cast<wiiunet::udp::SockLen>(chosen->ai_addrlen);
-									resolvedFamily = chosen->ai_family;
 									if (resolvedFamily == AF_INET)
 										reinterpret_cast<sockaddr_in*>(&resolved)->sin_port = 0;
 									else if (resolvedFamily == AF_INET6)
 										reinterpret_cast<sockaddr_in6*>(&resolved)->sin6_port = 0;
-									ok = true;
 								}
-								::freeaddrinfo(res);
-							}
-
-							const uint64_t doneMs = MonotonicNowMs();
-							MmAsyncDnsState& state = GlobalMmAsyncDns();
-							std::lock_guard lk(state.mtx);
-							MmAsyncDnsEntry& entry = state.entries[keyCopy];
-							entry.inFlight = false;
-							if (ok)
-							{
-								entry.hasResolved = true;
-								entry.addr = resolved;
-								entry.addrLen = resolvedLen;
-								entry.family = resolvedFamily;
-								entry.cacheExpiresMs = doneMs + MmAsyncDnsState::kPositiveTtlMs;
-								entry.consecutiveFailures = 0u;
-								entry.nextRetryMs = 0ull;
 							}
 							else
 							{
-								entry.hasResolved = false;
-								++entry.consecutiveFailures;
-								entry.nextRetryMs = doneMs + ComputeMmDnsBackoffMs(entry.consecutiveFailures);
+								addrinfo hints{};
+								hints.ai_family = AF_UNSPEC;
+								hints.ai_socktype = SOCK_DGRAM;
+								hints.ai_protocol = IPPROTO_UDP;
+								addrinfo* res = nullptr;
+								if (::getaddrinfo(hostCopy.c_str(), nullptr, &hints, &res) == 0 && res)
+								{
+									addrinfo* chosen4 = nullptr;
+									addrinfo* chosen6 = nullptr;
+									for (addrinfo* p = res; p; p = p->ai_next)
+									{
+										if (p->ai_family == AF_INET && !chosen4)
+											chosen4 = p;
+										else if (p->ai_family == AF_INET6 && !chosen6)
+											chosen6 = p;
+									}
+									addrinfo* chosen = chosen4 ? chosen4 : (chosen6 ? chosen6 : res);
+									if (chosen->ai_addr && chosen->ai_addrlen <= sizeof(resolved))
+									{
+										std::memcpy(&resolved, chosen->ai_addr, chosen->ai_addrlen);
+										resolvedLen = static_cast<wiiunet::udp::SockLen>(chosen->ai_addrlen);
+										resolvedFamily = chosen->ai_family;
+										if (resolvedFamily == AF_INET)
+											reinterpret_cast<sockaddr_in*>(&resolved)->sin_port = 0;
+										else if (resolvedFamily == AF_INET6)
+											reinterpret_cast<sockaddr_in6*>(&resolved)->sin6_port = 0;
+										ok = true;
+									}
+									if (chosen4 && chosen6 && chosen6->ai_addr && chosen6->ai_addrlen <= sizeof(extraV6))
+									{
+										std::memcpy(&extraV6, chosen6->ai_addr, chosen6->ai_addrlen);
+										reinterpret_cast<sockaddr_in6*>(&extraV6)->sin6_port = 0;
+										hasExtraV6 = true;
+									}
+									::freeaddrinfo(res);
+								}
+							}
+
+							if (ok)
+							{
+								RecordResolvedServerAddress(hostCopy, resolvedFamily, resolved);
+								if (hasExtraV6)
+									RecordResolvedServerAddress(hostCopy, AF_INET6, extraV6);
+							}
+
+							const uint64_t doneMs = MonotonicNowMs();
+							bool emitRecovery = false;
+							{
+								MmAsyncDnsState& state = GlobalMmAsyncDns();
+								std::lock_guard lk(state.mtx);
+								MmAsyncDnsEntry& entry = state.entries[keyCopy];
+								entry.inFlight = false;
+								if (ok)
+								{
+									emitRecovery = entry.usingFallback;
+									entry.usingFallback = false;
+									entry.hasResolved = true;
+									entry.addr = resolved;
+									entry.addrLen = resolvedLen;
+									entry.family = resolvedFamily;
+									entry.cacheExpiresMs = doneMs + MmAsyncDnsState::kPositiveTtlMs;
+									entry.consecutiveFailures = 0u;
+									entry.nextRetryMs = 0ull;
+								}
+								else
+								{
+									entry.hasResolved = false;
+									++entry.consecutiveFailures;
+									entry.nextRetryMs = doneMs + ComputeMmDnsBackoffMs(entry.consecutiveFailures);
+								}
+							}
+							if (emitRecovery)
+							{
+								const std::string addrText = FormatSockAddrIpText(resolved, resolvedFamily);
+								EmitLog("[4GloryNet] DNS lookup for " + hostCopy + " recovered" +
+									(!addrText.empty() ? (": " + addrText) : ""));
 							}
 						}).detach();
 					}
@@ -1018,9 +1383,226 @@ namespace ForGloryOnline::CoreBackend
 						}
 					}
 				}
+
+				if (tryDiskFallback)
+				{
+					uint64_t ageSecs = 0ull;
+					if (LookupCachedServerAddress(host, AF_UNSPEC, outAddr, outAddrLen, outFamily, &ageSecs))
+					{
+						if (outFamily == AF_INET)
+							reinterpret_cast<sockaddr_in*>(&outAddr)->sin_port = htons(port);
+						else if (outFamily == AF_INET6)
+							reinterpret_cast<sockaddr_in6*>(&outAddr)->sin6_port = htons(port);
+						bool shouldLog = false;
+						{
+							std::lock_guard lk(dns.mtx);
+							auto it = dns.entries.find(key);
+							if (it != dns.entries.end() && !it->second.usingFallback)
+							{
+								it->second.usingFallback = true;
+								shouldLog = true;
+							}
+							else if (logFallbackTransition)
+							{
+								shouldLog = true;
+							}
+						}
+						if (shouldLog)
+						{
+							const std::string addrText = FormatSockAddrIpText(outAddr, outFamily);
+							std::string msg = "[4GloryNet] DNS lookup for " + host +
+								" failed; using cached server address " + addrText +
+								" (saved " + FormatDnsFallbackAge(ageSecs) + " ago)";
+							if (ageSecs >= ServerAddressDiskState::kStaleWarnAgeSecs)
+								msg += " - cached address is stale";
+							EmitLog(msg);
+						}
+						return true;
+					}
+				}
 				return false;
 			}
 		} // namespace
+
+		void SetServerAddressCacheDir(const std::filesystem::path& onlineDir)
+		{
+			auto& disk = GlobalServerAddressDisk();
+			std::lock_guard lk(disk.mtx);
+			const std::filesystem::path nextPath = onlineDir.empty()
+				? std::filesystem::path{}
+				: (onlineDir / "server-address.json");
+			if (disk.filePath != nextPath)
+			{
+				disk.filePath = nextPath;
+				disk.loaded = false;
+				disk.primaryHost.clear();
+				disk.hosts.clear();
+			}
+		}
+
+		void RecordResolvedServerAddress(std::string_view host, int family, const sockaddr_storage& addr)
+		{
+			const std::string key = ToLowerAscii(host);
+			if (IsRawIpLiteralOrLoopbackHost(key))
+				return;
+			const std::string text = FormatSockAddrIpText(addr, family);
+			if (family == AF_INET)
+			{
+				if (!IsCacheableServerIpv4Text(text))
+					return;
+			}
+			else if (family == AF_INET6)
+			{
+				if (!IsCacheableServerIpv6Text(text))
+					return;
+			}
+			else
+			{
+				return;
+			}
+
+			auto& disk = GlobalServerAddressDisk();
+			std::lock_guard lk(disk.mtx);
+			disk.LoadLocked();
+			auto it = disk.hosts.find(key);
+			if (it == disk.hosts.end() && disk.hosts.size() >= ServerAddressDiskState::kMaxPersistedHosts)
+				return;
+			PersistedHostAddresses& entry = disk.hosts[key];
+			bool changed = false;
+			if (family == AF_INET && entry.address4 != text)
+			{
+				entry.address4 = text;
+				changed = true;
+			}
+			else if (family == AF_INET6 && entry.address6 != text)
+			{
+				entry.address6 = text;
+				changed = true;
+			}
+			if (disk.primaryHost.empty() || key == kDefaultMmHost)
+			{
+				if (disk.primaryHost != key)
+				{
+					disk.primaryHost = key;
+					changed = true;
+				}
+			}
+			if (changed)
+			{
+				entry.updatedAt = WallNowEpochSecs();
+				disk.SaveLocked();
+			}
+		}
+
+		bool LookupCachedServerAddress(std::string_view host,
+		                               int preferredFamily,
+		                               sockaddr_storage& outAddr,
+		                               wiiunet::udp::SockLen& outAddrLen,
+		                               int& outFamily,
+		                               uint64_t* outAgeSecs)
+		{
+			if (outAgeSecs)
+				*outAgeSecs = 0ull;
+			const std::string key = ToLowerAscii(host);
+			if (IsRawIpLiteralOrLoopbackHost(key))
+				return false;
+
+			auto& disk = GlobalServerAddressDisk();
+			std::lock_guard lk(disk.mtx);
+			disk.LoadLocked();
+			const auto it = disk.hosts.find(key);
+			if (it == disk.hosts.end())
+				return false;
+			const PersistedHostAddresses& e = it->second;
+
+			auto tryV4 = [&]() -> bool {
+				if (e.address4.empty() || !IsCacheableServerIpv4Text(e.address4, &outAddr))
+					return false;
+				outAddrLen = static_cast<wiiunet::udp::SockLen>(sizeof(sockaddr_in));
+				outFamily = AF_INET;
+				return true;
+			};
+			auto tryV6 = [&]() -> bool {
+				if (e.address6.empty() || !IsCacheableServerIpv6Text(e.address6, &outAddr))
+					return false;
+				outAddrLen = static_cast<wiiunet::udp::SockLen>(sizeof(sockaddr_in6));
+				outFamily = AF_INET6;
+				return true;
+			};
+
+			bool found = false;
+			if (preferredFamily == AF_INET)
+				found = tryV4();
+			else if (preferredFamily == AF_INET6)
+				found = tryV6();
+			else
+				found = tryV4() || tryV6();
+
+			if (!found)
+				return false;
+			if (outAgeSecs && e.updatedAt != 0ull)
+			{
+				const uint64_t nowSecs = WallNowEpochSecs();
+				*outAgeSecs = (nowSecs >= e.updatedAt) ? (nowSecs - e.updatedAt) : 0ull;
+			}
+			return true;
+		}
+
+		bool LookupCachedServerIpv6(std::string_view host,
+		                            uint16_t port,
+		                            wiiunet::Ipv6Endpoint& outEp,
+		                            uint64_t* outAgeSecs)
+		{
+			outEp = {};
+			if (port == 0u)
+				return false;
+			sockaddr_storage ss{};
+			wiiunet::udp::SockLen ssLen = 0;
+			int fam = 0;
+			if (!LookupCachedServerAddress(host, AF_INET6, ss, ssLen, fam, outAgeSecs) || fam != AF_INET6)
+				return false;
+			const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+			std::memcpy(outEp.addr.data(), &sin6->sin6_addr, 16u);
+			outEp.port = port;
+			outEp.valid = true;
+			return true;
+		}
+
+		void SetMmDnsResolverForTesting(MmDnsResolverFn fn)
+		{
+			auto& dns = GlobalMmAsyncDns();
+			std::lock_guard lk(dns.mtx);
+			dns.testResolver = std::move(fn);
+			dns.entries.clear();
+		}
+
+		void SetServerAddressCachePathForTesting(const std::filesystem::path& path)
+		{
+			auto& disk = GlobalServerAddressDisk();
+			std::lock_guard lk(disk.mtx);
+			disk.filePath = path;
+			disk.loaded = false;
+			disk.primaryHost.clear();
+			disk.hosts.clear();
+		}
+
+		void ResetMmDnsAndServerAddressCacheForTesting()
+		{
+			{
+				auto& dns = GlobalMmAsyncDns();
+				std::lock_guard lk(dns.mtx);
+				dns.testResolver = nullptr;
+				dns.entries.clear();
+			}
+			{
+				auto& disk = GlobalServerAddressDisk();
+				std::lock_guard lk(disk.mtx);
+				disk.filePath.clear();
+				disk.loaded = false;
+				disk.primaryHost.clear();
+				disk.hosts.clear();
+			}
+		}
 
 		// ---- MmUdpSocket ----
 		MmUdpSocket::~MmUdpSocket()
@@ -1045,7 +1627,7 @@ namespace ForGloryOnline::CoreBackend
 
 		bool MmUdpSocket::EnsureOpen()
 		{
-			return EnsureOpenWithLocalPort(0u);
+			return EnsureOpenWithLocalPort(m_preferredManualPort);
 		}
 
 		bool MmUdpSocket::EnsureOpenWithLocalPort(uint16_t preferredLocalPort)
@@ -1056,6 +1638,8 @@ namespace ForGloryOnline::CoreBackend
 					return true;
 				Close();
 			}
+			m_lastBindFellBack = false;
+			m_lastManualBindError = 0;
 			if (m_host.empty() || m_port == 0u)
 				return false;
 
@@ -1143,8 +1727,18 @@ namespace ForGloryOnline::CoreBackend
 				if (::bind(m_sock, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0 &&
 				    preferredLocalPort != 0u)
 				{
+#if defined(_WIN32)
+					const int bindErr = ::WSAGetLastError();
+#else
+					const int bindErr = errno;
+#endif
+					m_lastBindFellBack = true;
+					m_lastManualBindError = bindErr;
 					bindAddr.sin_port = 0;
 					(void)::bind(m_sock, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr));
+					EmitLog("[4GloryNet] Manual UDP port " + std::to_string(preferredLocalPort) +
+						" is busy/unavailable (err=" + std::to_string(bindErr) +
+						"); falling back to automatic ephemeral port " + std::to_string(LocalPort()));
 				}
 			}
 			else if (m_family == AF_INET6)
@@ -1158,8 +1752,18 @@ namespace ForGloryOnline::CoreBackend
 				if (::bind(m_sock, reinterpret_cast<const sockaddr*>(&bindAddr6), sizeof(bindAddr6)) != 0 &&
 				    preferredLocalPort != 0u)
 				{
+#if defined(_WIN32)
+					const int bindErr = ::WSAGetLastError();
+#else
+					const int bindErr = errno;
+#endif
+					m_lastBindFellBack = true;
+					m_lastManualBindError = bindErr;
 					bindAddr6.sin6_port = 0;
 					(void)::bind(m_sock, reinterpret_cast<const sockaddr*>(&bindAddr6), sizeof(bindAddr6));
+					EmitLog("[4GloryNet] Manual UDP port " + std::to_string(preferredLocalPort) +
+						" (IPv6) is busy/unavailable (err=" + std::to_string(bindErr) +
+						"); falling back to automatic ephemeral port " + std::to_string(LocalPort()));
 				}
 			}
 
@@ -1336,10 +1940,15 @@ namespace ForGloryOnline::CoreBackend
 			Release();
 		}
 
-		uint16_t GameplayPortReservation::EnsureReserved() noexcept
+		uint16_t GameplayPortReservation::EnsureReserved(uint16_t preferredPort) noexcept
 		{
 			if (m_sock != wiiunet::udp::kBadSock && m_port != 0u)
-				return m_port;
+			{
+				if (preferredPort == 0u || m_port == preferredPort)
+					return m_port;
+				Release();
+			}
+			m_fellBackToEphemeral = false;
 			wiiunet::udp::ensure_wsa();
 			wiiunet::udp::UdpSock s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 			if (s == wiiunet::udp::kBadSock)
@@ -1357,14 +1966,41 @@ namespace ForGloryOnline::CoreBackend
 						useLoopbackBind = IsLoopbackHost(parsedHost);
 				}
 			}
+			const uint16_t validPreferred = NatTraversal::NormalizeManualPort(preferredPort);
 			sockaddr_in addr{};
 			addr.sin_family = AF_INET;
 			addr.sin_addr.s_addr = htonl(useLoopbackBind ? INADDR_LOOPBACK : INADDR_ANY);
-			addr.sin_port = 0;
+			addr.sin_port = htons(validPreferred);
 			if (::bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0)
 			{
-				wiiunet::udp::close_sock(s);
-				return 0u;
+				if (validPreferred != 0u)
+				{
+#if defined(_WIN32)
+					const int bindErr = ::WSAGetLastError();
+#else
+					const int bindErr = errno;
+#endif
+					m_fellBackToEphemeral = true;
+					addr.sin_port = 0;
+					if (::bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0)
+					{
+						wiiunet::udp::close_sock(s);
+						return 0u;
+					}
+					sockaddr_in boundFb{};
+					wiiunet::udp::SockLen fbLen = static_cast<wiiunet::udp::SockLen>(sizeof(boundFb));
+					uint16_t fbPort = 0u;
+					if (::getsockname(s, reinterpret_cast<sockaddr*>(&boundFb), &fbLen) == 0)
+						fbPort = ntohs(boundFb.sin_port);
+					EmitLog("[4GloryNet] Manual UDP port " + std::to_string(validPreferred) +
+						" is busy/unavailable for gameplay reservation (err=" + std::to_string(bindErr) +
+						"); falling back to automatic ephemeral port " + std::to_string(fbPort));
+				}
+				else
+				{
+					wiiunet::udp::close_sock(s);
+					return 0u;
+				}
 			}
 			wiiunet::udp::SockLen len = static_cast<wiiunet::udp::SockLen>(sizeof(addr));
 			if (::getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) != 0)

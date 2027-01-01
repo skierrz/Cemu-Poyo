@@ -1,6 +1,7 @@
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/BrawlOnlineBridge.h"
 #include "Cafe/Rollback/ReplayKeyframeRing.h"
+#include "Cafe/Rollback/RollbackAudioCycleGuard.h"
 #include "Cafe/Rollback/RollbackBaseRestorePolicy.h"
 #include "Cafe/Rollback/RollbackCow.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
@@ -459,6 +460,26 @@ namespace Rollback
 		uint64_t g_nextAxCycle = 0;
 		uint64_t g_lastAllowedAxCycle = 0;
 		RollbackAudioClockPacer g_audioClockPacer;
+		ExcludedAudioThreadGuard g_excludedAudioThreadGuard;
+
+		void SyncExcludedAudioThreadsCache()
+		{
+			if (!OnlinePlugin::IsRollbackFreeAudioActive())
+			{
+				g_excludedAudioThreadGuard.Clear();
+				return;
+			}
+			std::vector<uint32_t> vas;
+			OnlinePlugin::CollectRollbackExcludedAudioThreads(vas);
+			if (const uint32_t axVa = GetAxIstThreadGuestVa(); axVa != 0u)
+				vas.push_back(axVa);
+			g_excludedAudioThreadGuard.SetExcludedThreads(vas);
+		}
+
+		void ClearExcludedAudioThreadsCache() noexcept
+		{
+			g_excludedAudioThreadGuard.Clear();
+		}
 		uint64_t g_resimFrameStartCycle = 0;
 		bool g_resimAxFallbackLoggedThisFrame = false;
 		uint64_t g_resimAxFallbackCount = 0;
@@ -1803,6 +1824,31 @@ namespace Rollback
 		g_virtualCycles.fetch_add(coreCycles, std::memory_order_relaxed);
 	}
 
+	bool IsExcludedAudioThread(uint32_t threadGuestVa) noexcept
+	{
+		return g_excludedAudioThreadGuard.IsExcluded(threadGuestVa);
+	}
+
+	bool ShouldAdvanceVirtualCyclesForThread(uint32_t threadGuestVa, bool parallelCore2, uint32_t assignedCoreIndex) noexcept
+	{
+		return ShouldAdvanceVirtualCyclesForTimeslice(
+			g_active.load(std::memory_order_relaxed),
+			parallelCore2,
+			assignedCoreIndex,
+			threadGuestVa,
+			g_excludedAudioThreadGuard);
+	}
+
+	bool ShouldUseAudioTimesliceLcg(uint32_t threadGuestVa, bool parallelCore2, uint32_t assignedCoreIndex) noexcept
+	{
+		return ShouldUseAudioTimesliceLcgForTimeslice(
+			g_active.load(std::memory_order_relaxed),
+			parallelCore2,
+			assignedCoreIndex,
+			threadGuestVa,
+			g_excludedAudioThreadGuard);
+	}
+
 	namespace
 	{
 		inline bool WantsSkipAxOnResim()
@@ -2131,6 +2177,7 @@ namespace Rollback
 		g_net.CancelPreMatchAsync();
 		if (g_audioClockPacer.IsInitialized())
 			g_audioClockPacer.Disarm();
+		ClearExcludedAudioThreadsCache();
 		SyncHostAudioOnlineRollbackMode(false);
 		SyncHostAudioSlowPaceRate(1.0);
 		nsyshid::GameCubeAdapterDevice::StopAllHostRumble();
@@ -2376,6 +2423,7 @@ namespace Rollback
 			});
 
 		g_audioClockPacer.Disarm();
+		ClearExcludedAudioThreadsCache();
 		SyncHostAudioOnlineRollbackMode(false);
 		SyncHostAudioSlowPaceRate(1.0);
 		ResetReplayHostAudioMute();
@@ -2547,10 +2595,12 @@ namespace Rollback
 		{
 			g_audioClockPacer.Reset(NowNs());
 			g_lastAllowedAxCycle = g_virtualCycles.load(std::memory_order_relaxed);
+			SyncExcludedAudioThreadsCache();
 		}
 		else
 		{
 			g_audioClockPacer.Disarm();
+			ClearExcludedAudioThreadsCache();
 		}
 
 		if (!isReplayStart && !isSpectateStart)
@@ -2760,17 +2810,17 @@ namespace Rollback
 		return g_net.PollPreMatchAsync(elapsedMsOut);
 	}
 
-	void CancelPreMatchAsync()
+	void CancelPreMatchAsync(bool sendDisconnectBurst)
 	{
-		g_net.CancelPreMatchAsync();
+		g_net.CancelPreMatchAsync(sendDisconnectBurst);
 	}
 
-	void DisengageGameplayMatchRollback(bool preserveTransport)
+	void DisengageGameplayMatchRollback(bool preserveTransport, bool sendDisconnectBurst)
 	{
 		coreinit::ScopedParallelCore2Pause pauseCore2;
 		g_net.SetPostMatchStallTimeoutMs(0u);
 		if (!preserveTransport)
-			g_net.CancelPreMatchAsync();
+			g_net.CancelPreMatchAsync(sendDisconnectBurst);
 		if (g_audioClockPacer.IsInitialized())
 		{
 			cemuLog_log(LogType::Force,
@@ -2780,6 +2830,7 @@ namespace Rollback
 				g_audioClockPacer.FenceOverrides());
 			g_audioClockPacer.Disarm();
 		}
+		ClearExcludedAudioThreadsCache();
 		SyncHostAudioOnlineRollbackMode(false);
 		SyncHostAudioSlowPaceRate(1.0);
 		ResetReplayHostAudioMute();
@@ -2804,7 +2855,7 @@ namespace Rollback
 		(void)SnapshotAndResetMatchPerfTelemetry();
 		OnlinePlugin::OnRollbackMatchEnd();
 		FlushActiveNetSummaryIfNeeded();
-		g_net.StopSession(preserveTransport);
+		g_net.StopSession(preserveTransport, sendDisconnectBurst);
 		ResetNonGcPadMonotonicHistory();
 		SetCurrentFrameDueNs(0LL);
 		ResetPresentedFrameTimings();
