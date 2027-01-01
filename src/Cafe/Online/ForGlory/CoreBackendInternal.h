@@ -1240,7 +1240,15 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern uint64_t g_playInSwitchSeq;
 	void ClearPlayInSwitchLocked() noexcept;
 
-	void WriteGameStatusLocked(bool force);
+	bool IsActiveMatchForNonBlockingIpcLocked() noexcept;
+	void StartIpcDiskWorker(const std::filesystem::path& onlineDir);
+	void StopIpcDiskWorker() noexcept;
+	void SetIpcDiskWorkerActiveMatch(bool activeMatch) noexcept;
+	bool IsIpcDiskWorkerRunning() noexcept;
+	void FlushIpcDiskWorkerForTest() noexcept;
+	using AtomicWriteHookFn = std::function<bool(const std::filesystem::path&, std::string_view)>;
+	void SetAtomicWriteHookForTest(AtomicWriteHookFn hook);
+	void WriteGameStatusLocked(bool force, bool forceSync = false);
 	void WriteActiveRankedSidecarLocked();
 	void UnlinkActiveRankedSidecarLocked();
 	bool IsLaunchedViaLauncherLocked() noexcept;

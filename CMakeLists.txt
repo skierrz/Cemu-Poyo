@@ -750,6 +750,34 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 	add_test(NAME CemuPerfHitchTelemetry COMMAND CemuPerfHitchTelemetryTest)
 	set_tests_properties(CemuPerfHitchTelemetry PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
 
+	add_executable(CemuMidMatchDiskStallTest
+		tests/midmatch_disk_stall_test.cpp
+		$<TARGET_OBJECTS:CemuTestCoreBackendObj>
+	)
+	target_compile_definitions(CemuMidMatchDiskStallTest PRIVATE
+		ENABLE_4GLORY_PLUGIN=1
+	)
+	target_include_directories(CemuMidMatchDiskStallTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuMidMatchDiskStallTest PRIVATE
+		smash4_online::all
+		wiiunet::rollback_core
+		wiiunet::transport
+		wiiunet::smash4_compat
+		brawlonline::picojson
+		brawlonline::monocypher
+		ws2_32
+		winhttp
+		bcrypt
+		advapi32
+	)
+	if(MSVC)
+		set_property(TARGET CemuMidMatchDiskStallTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuMidMatchDiskStall COMMAND CemuMidMatchDiskStallTest)
+	set_tests_properties(CemuMidMatchDiskStall PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
+
 	add_executable(CemuSubframeW1ParityTest
 		tests/subframe_w1_parity_test.cpp
 		$<TARGET_OBJECTS:CemuTestCoreBackendObj>

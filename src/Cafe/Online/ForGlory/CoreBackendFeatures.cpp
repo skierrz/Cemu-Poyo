@@ -3610,7 +3610,8 @@ namespace ForGloryOnline::CoreBackend
 		BrawlOnlineCore::QuickChatView v{};
 		{
 			std::lock_guard lk(Detail::g_mtx);
-			QuickChatEnsureLoadedLocked(false);
+			if (Detail::g_qcOnCss && !Detail::IsActiveMatchForNonBlockingIpcLocked())
+				QuickChatEnsureLoadedLocked(false);
 			const uint64_t nowMs = QuickChatNowMs();
 			if (g_qcState.open && (nowMs - g_qcState.lastPressMs) >= kQuickChatOpenMs)
 				g_qcState.open = false;

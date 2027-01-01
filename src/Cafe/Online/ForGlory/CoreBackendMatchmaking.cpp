@@ -2182,6 +2182,8 @@ namespace ForGloryOnline::CoreBackend
 		{
 			if (g_onlineDir.empty())
 				return;
+			if (!force && g_userJsonLoaded && IsActiveMatchForNonBlockingIpcLocked())
+				return;
 			const uint64_t now = MonotonicNowMs();
 			if (!force && g_userJsonLoaded && (now - g_lastUserCheckMs) < 1000u)
 				return;
@@ -4720,6 +4722,7 @@ namespace ForGloryOnline::CoreBackend
 	void Init(const std::string& onlineDir, const std::string& mmHost, uint16_t mmPort,
 	          const std::string& accountsUrl, BrawlOnlineCore::HostCallbacks callbacks)
 	{
+		Detail::StopIpcDiskWorker();
 		{
 			std::lock_guard cbLk(Detail::g_cbMtx);
 			Detail::g_callbacks = std::move(callbacks);
@@ -4944,7 +4947,8 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_initialized = true;
 		if (!offlineOnlyLaunch)
 			Detail::TickPresenceHeartbeatLocked(true);
-		Detail::WriteGameStatusLocked(true);
+		Detail::WriteGameStatusLocked(true, /*forceSync=*/true);
+		const std::filesystem::path ipcWorkerDir = Detail::g_onlineDir;
 
 		// Configure invisible E2EE chat client (loads/creates chat-identity.key + chat-hidden.json,
 		// opens persistent WinHTTP NDJSON stream to {base}/v1/chat/stream when online credentials exist).
@@ -4960,6 +4964,7 @@ namespace ForGloryOnline::CoreBackend
 				chatOnlineDir, chatUid, chatPlayKey, chatBaseUrl, clientVer, startChatTransport);
 		}
 		lk.unlock();
+		Detail::StartIpcDiskWorker(ipcWorkerDir);
 		if (!offlineOnlyLaunch)
 		{
 			ForGloryOnline::GlobalChatClient().SetLogCallback(&Detail::EmitLog);
@@ -4987,6 +4992,7 @@ namespace ForGloryOnline::CoreBackend
 		ForGloryOnline::GlobalChatClient().Shutdown();
 		ShutdownRoomWatch();
 		Detail::StopHttpWorker();
+		Detail::StopIpcDiskWorker();
 		std::lock_guard lk(Detail::g_mtx);
 		if (Detail::g_initialized)
 		{
