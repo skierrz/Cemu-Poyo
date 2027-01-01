@@ -14802,6 +14802,20 @@ namespace Smash4Online
 		       (isFinalDestination ? kFlagFinalDestination : 0u);
 	}
 
+	// Pure guard for offline --training-modpack deferred-model GC un-starvation (#500/#502).
+	// Retail Smash 4 skips ModelDeferredDestroyQueue::Update (0x03306830) whenever a 3D model
+	// was created on the same frame (*(uint8_t*)0x10573F28 != 0), starving the 2.0 MiB ExpHeap
+	// (0x10575A3C) under continuous training-modpack 3D effect spawns. Strictly gated to
+	// --training-modpack launches so online/rollback/Vanilla/4xM/replays are completely untouched.
+	inline constexpr uint32_t kTrainingModelGcUnstarveThreshold = 32u;
+
+	inline constexpr bool ShouldUnstarveTrainingModelGc(
+		bool trainingModpackLaunch,
+		uint32_t pendingDestroyCount) noexcept
+	{
+		return trainingModpackLaunch && pendingDestroyCount > kTrainingModelGcUnstarveThreshold;
+	}
+
 	// Lock-free GPU render-thread read of current stage flags (zero mutexes, zero guest RAM reads).
 	uint32_t GetOutputShaderStageFlags() noexcept;
 

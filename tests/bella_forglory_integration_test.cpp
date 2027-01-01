@@ -26558,7 +26558,68 @@ int main()
 
 			std::printf("  [PASS] Suite 114: #495 Unranked Rematch Clean Rollback Detach & stayPaired Preservation\n");
 		}
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 114 SUITES PASSED\n");
+		// Suite 115 (#500/#502): Offline --training-modpack ExpHeap deferred-model GC un-starvation guard
+		{
+			using namespace Smash4Online;
+			using namespace Smash4Online::Addresses;
+
+			static_assert(kVaModelDeferredDestroyQueueUpdate == 0x03306830u);
+			static_assert(kSig4ModelDeferredDestroyQueueUpdate ==
+				std::array<uint32_t, 4>{ 0x9421FFE0u, 0xBF410008u, 0x7C0802A6u, 0x90010024u });
+			static_assert(kVaModelDeferredDestroyCount == 0x10573F10u);
+			static_assert(kVaModelDeferredDestroyCreatedFlag == 0x10573F28u);
+			static_assert(kTrainingModelGcUnstarveThreshold == 32u);
+
+			// Pure policy: returns true ONLY when trainingModpackLaunch && pendingDestroyCount > 32u.
+			BFG_CHECK(!ShouldUnstarveTrainingModelGc(false, 0u));
+			BFG_CHECK(!ShouldUnstarveTrainingModelGc(false, 32u));
+			BFG_CHECK(!ShouldUnstarveTrainingModelGc(false, 33u));
+			BFG_CHECK(!ShouldUnstarveTrainingModelGc(false, 600u));
+			BFG_CHECK(!ShouldUnstarveTrainingModelGc(false, (std::numeric_limits<uint32_t>::max)()));
+
+			BFG_CHECK(!ShouldUnstarveTrainingModelGc(true, 0u));
+			BFG_CHECK(!ShouldUnstarveTrainingModelGc(true, 1u));
+			BFG_CHECK(!ShouldUnstarveTrainingModelGc(true, 31u));
+			BFG_CHECK(!ShouldUnstarveTrainingModelGc(true, 32u));
+			BFG_CHECK(ShouldUnstarveTrainingModelGc(true, 33u));
+			BFG_CHECK(ShouldUnstarveTrainingModelGc(true, 600u));
+			BFG_CHECK(ShouldUnstarveTrainingModelGc(true, (std::numeric_limits<uint32_t>::max)()));
+
+			// Structural wiring verification: hook registration in Smash4MatchHooks.cpp must be
+			// sig4-verified, non-leaf (leaf=false), and strictly gated behind IsTrainingModpackLaunch().
+			const fs::path hooksPath =
+				fs::path(CEMU_REPO_ROOT_DIR) / "src" / "Cafe" / "Online" / "Smash4" / "Smash4MatchHooks.cpp";
+			std::ifstream ifs(hooksPath, std::ios::binary);
+			BFG_CHECK(ifs.is_open());
+			std::ostringstream oss;
+			oss << ifs.rdbuf();
+			const std::string src = oss.str();
+
+			const size_t regPos = src.find("RegisterGuestHook(kVaModelDeferredDestroyQueueUpdate");
+			BFG_CHECK(regPos != std::string::npos);
+			if (regPos != std::string::npos)
+			{
+				const size_t windowStart = (regPos > 320u) ? (regPos - 320u) : 0u;
+				const std::string regWindow = src.substr(windowStart, (regPos - windowStart) + 180u);
+				BFG_CHECK(regWindow.find("LaunchSettings::IsTrainingModpackLaunch()") != std::string::npos);
+				BFG_CHECK(regWindow.find("VerifyGuestSig4(kVaModelDeferredDestroyQueueUpdate, kSig4ModelDeferredDestroyQueueUpdate)") != std::string::npos);
+				BFG_CHECK(regWindow.find("&HookModelDeferredDestroyQueueUpdate, nullptr, false") != std::string::npos);
+			}
+			const size_t fnPos = src.find("HookModelDeferredDestroyQueueUpdate(");
+			BFG_CHECK(fnPos != std::string::npos);
+			if (fnPos != std::string::npos)
+			{
+				const std::string fnWindow = src.substr(fnPos, 700u);
+				BFG_CHECK(fnWindow.find("LaunchSettings::IsTrainingModpackLaunch()") != std::string::npos);
+				BFG_CHECK(fnWindow.find("ReadBE32(kVaModelDeferredDestroyCount)") != std::string::npos);
+				BFG_CHECK(fnWindow.find("ShouldUnstarveTrainingModelGc(") != std::string::npos);
+				BFG_CHECK(fnWindow.find("WriteU8(kVaModelDeferredDestroyCreatedFlag, 0u)") != std::string::npos);
+				BFG_CHECK(fnWindow.find("GuestHookAction::RunOriginal") != std::string::npos);
+			}
+
+			std::printf("  [PASS] Suite 115: #500/#502 Offline --training-modpack ExpHeap Deferred-Model GC Un-Starvation Guard\n");
+		}
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 115 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)
