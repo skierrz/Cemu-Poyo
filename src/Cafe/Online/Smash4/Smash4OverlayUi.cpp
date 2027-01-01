@@ -2556,7 +2556,7 @@ namespace
 
 		const float lblSz = std::clamp(bh * 0.48f, 11.5f, v.smallSz * 0.96f);
 		ImFont* const lblFont = v.pickFolk(lblSz);
-		const char* titleTxt = "Casual & Special";
+		const char* titleTxt = "More Rules & Special";
 		const ImVec2 tsz = lblFont->CalcTextSizeA(lblSz, FLT_MAX, 0.0f, titleTxt);
 		const float badgeW = CalcButtonBadgeWidth(v.small, v.icons, lblSz * 0.84f, "X", s4.localPadIsGc);
 		const float tagSz = std::clamp(bh * 0.40f, 10.0f, v.tinySz * 0.88f);
@@ -2647,19 +2647,19 @@ namespace
 				"Show the post-match Victory and Results screen after each room match.",
 				cas.show_results, false });
 			rows.push_back({ "SD Penalty", cas.sd_penalty_2 ? "-2" : "-1",
-				"Points deducted for self-destructs in Time and Coin matches.",
+				"Points deducted for self-destructs in Time and Coin battles.",
 				cas.sd_penalty_2, false });
 			rows.push_back({ "Sudden Death", smash4_online::sudden_death_mode_label(cas.sudden_death_mode),
-				"Tiebreaker when time runs out: Competitive %, Classic 300%, or Off.",
+				"Tiebreaker on timeout: Lowest % Wins, On (300%), or Off (Draw).",
 				cas.sudden_death_mode != 0u, false });
 			rows.push_back({ "Custom Fighters", rr.customFighters ? "On" : "Off",
 				"Allow players to choose custom special moves right on Character Select.",
 				rr.customFighters, false });
 			rows.push_back({ "Score Display", rr.scoreDisplay ? "On" : "Off",
-				"Display live KO score counters during Time and Coin battles.",
+				"Show scores during Time and Coin battles.",
 				rr.scoreDisplay, false });
-			rows.push_back({ "Damage Gauge", rr.damageGauge ? "On" : "Off",
-				"Show fighter damage percentages on the HUD during matches.",
+			rows.push_back({ "Damage Display", rr.damageGauge ? "On" : "Off",
+				"Show damage percentages during the battle.",
 				!rr.damageGauge, false });
 		}
 		else if (activeTab == 1)
@@ -2667,32 +2667,32 @@ namespace
 			const bool isCustomCap = (cas.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kPlayerCustom));
 			const bool isHostGlobal = (cas.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal));
 			const auto preset = smash4_online::detect_host_equipment_preset(cas);
-			rows.push_back({ "Equipment Policy", smash4_online::equipment_policy_mode_label(cas.equipment_mode),
-				"Off disables equipment, Player Custom unlocks CSS editor, Host Global syncs one preset.",
+			rows.push_back({ "Equipment", smash4_online::equipment_policy_mode_label(cas.equipment_mode),
+				"Off: none. Each Player: pick on Character Select. Room-Wide: same setup for all.",
 				cas.equipment_mode != 0u, false });
-			rows.push_back({ "Quick Host Preset", smash4_online::host_equipment_preset_label(preset),
-				"One-click room-wide equipment preset (including Smooth Lander + Anchor Jump).",
+			rows.push_back({ "Preset", smash4_online::host_equipment_preset_label(preset),
+				"One-click Room-Wide preset (including Smooth Lander + Anchor Jump).",
 				preset != smash4_online::HostEquipmentPresetKind::kNone, false });
-			rows.push_back({ "Player Stat Cap", cas.equip_stat_cap == 0u ? "0 (Bonuses Only)" : ("+/-" + std::to_string(cas.equip_stat_cap)),
-				"Maximum Attack, Defense, and Speed allowed when Equipment Policy is Player Custom.",
+			rows.push_back({ "Stat Limit", cas.equip_stat_cap == 0u ? "0 (Bonuses Only)" : ("+/-" + std::to_string(cas.equip_stat_cap)),
+				"Max Attack, Defense, and Speed per fighter in Each Player mode.",
 				isCustomCap, !isCustomCap });
-			rows.push_back({ "Global Attack", fmtStat(cas.global_equipment.attack),
-				"Uniform Attack stat applied to every fighter under Host Global equipment.",
+			rows.push_back({ "Attack", fmtStat(cas.global_equipment.attack),
+				"Attack stat applied to every fighter in Room-Wide mode.",
 				isHostGlobal && cas.global_equipment.attack != 0, !isHostGlobal });
-			rows.push_back({ "Global Defense", fmtStat(cas.global_equipment.defense),
-				"Uniform Defense stat applied to every fighter under Host Global equipment.",
+			rows.push_back({ "Defense", fmtStat(cas.global_equipment.defense),
+				"Defense stat applied to every fighter in Room-Wide mode.",
 				isHostGlobal && cas.global_equipment.defense != 0, !isHostGlobal });
-			rows.push_back({ "Global Speed", fmtStat(cas.global_equipment.speed),
-				"Uniform Speed stat applied to every fighter under Host Global equipment.",
+			rows.push_back({ "Speed", fmtStat(cas.global_equipment.speed),
+				"Speed stat applied to every fighter in Room-Wide mode.",
 				isHostGlobal && cas.global_equipment.speed != 0, !isHostGlobal });
-			rows.push_back({ "Global Bonus 1", smash4_online::equipment_bonus_name(cas.global_equipment.bonus_ids[0]),
-				"First uniform equipment bonus effect applied to all fighters in the room.",
+			rows.push_back({ "Bonus Effect 1", smash4_online::equipment_bonus_name(cas.global_equipment.bonus_ids[0]),
+				"First bonus effect applied to every fighter in Room-Wide mode.",
 				isHostGlobal && cas.global_equipment.bonus_ids[0] != smash4_online::kEquipBonusNone, !isHostGlobal });
-			rows.push_back({ "Global Bonus 2", smash4_online::equipment_bonus_name(cas.global_equipment.bonus_ids[1]),
-				"Second uniform equipment bonus effect applied to all fighters in the room.",
+			rows.push_back({ "Bonus Effect 2", smash4_online::equipment_bonus_name(cas.global_equipment.bonus_ids[1]),
+				"Second bonus effect applied to every fighter in Room-Wide mode.",
 				isHostGlobal && cas.global_equipment.bonus_ids[1] != smash4_online::kEquipBonusNone, !isHostGlobal });
-			rows.push_back({ "Global Bonus 3", smash4_online::equipment_bonus_name(cas.global_equipment.bonus_ids[2]),
-				"Third uniform equipment bonus effect applied to all fighters in the room.",
+			rows.push_back({ "Bonus Effect 3", smash4_online::equipment_bonus_name(cas.global_equipment.bonus_ids[2]),
+				"Third bonus effect applied to every fighter in Room-Wide mode.",
 				isHostGlobal && cas.global_equipment.bonus_ids[2] != smash4_online::kEquipBonusNone, !isHostGlobal });
 		}
 		else
@@ -2702,8 +2702,8 @@ namespace
 			rows.push_back({ "Special Smash", sp.enabled ? "On" : "Off",
 				"Toggle Special Smash modifiers across every match played in this room.",
 				sp.is_active(), false });
-			rows.push_back({ "Match Type", smash4_online::special_vital_label(sp.vital),
-				"Choose Normal damage, 300% sudden damage, or Stamina HP battles.",
+			rows.push_back({ "Stamina", smash4_online::special_vital_label(sp.vital),
+				"Choose Normal damage, 300% damage, or Stamina HP battles.",
 				sp.enabled && sp.vital != 0u, !sp.enabled });
 			rows.push_back({ "Stamina HP", std::to_string(sp.stamina_hp) + " HP",
 				"Starting health for every fighter in Stamina battles (10 to 990 HP).",
@@ -2767,7 +2767,7 @@ namespace
 		v.dl->AddLine(ImVec2(cx0, cy0 + hdrH), ImVec2(cx1, cy0 + hdrH), kInkBlack, std::max(2.0f, 2.2f * v.sc));
 		const float titleSz = std::clamp(21.0f * v.sc, 14.5f, 42.0f);
 		ImFont* const titleFont = v.pickFolk(titleSz);
-		const char* hdrTxt = "CASUAL & SPECIAL RULES";
+		const char* hdrTxt = "MORE RULES & SPECIAL SMASH";
 		const ImVec2 hsz = titleFont->CalcTextSizeA(titleSz, FLT_MAX, 0.0f, hdrTxt);
 		AddShadowText(v.dl, titleFont, titleSz,
 			ImVec2(std::round(cx0 + 22.0f * v.sc), std::round(cy0 + (hdrH - hsz.y) * 0.5f)),
@@ -2783,10 +2783,10 @@ namespace
 				pal.textSecondary, roTxt, nullptr, 210);
 		}
 
-		// 3-Tab strip (CASUAL | EQUIPMENT | SPECIAL SMASH) with native L/R circular discs
+		// 3-Tab strip (MORE RULES | EQUIPMENT | SPECIAL SMASH) with native L/R circular discs
 		const float tabY0 = cy0 + hdrH + tabTopPad;
 		const float tabPadX = std::round(22.0f * v.sc);
-		static constexpr const char* kTabLabels[3] = { "CASUAL", "EQUIPMENT", "SPECIAL SMASH" };
+		static constexpr const char* kTabLabels[3] = { "MORE RULES", "EQUIPMENT", "SPECIAL SMASH" };
 		const float lrSz = std::clamp(13.5f * v.sc, 10.5f, 26.0f);
 		const float lW = CalcButtonBadgeWidth(v.small, v.icons, lrSz, "L", s4.localPadIsGc);
 		const float rW = CalcButtonBadgeWidth(v.small, v.icons, lrSz, "R", s4.localPadIsGc);
@@ -4103,11 +4103,11 @@ namespace
 			IM_COL32(224, 228, 238, 84), std::max(1.0f, pRad - 1.5f), 0, 1.0f);
 		v.dl->AddRect(ImVec2(px0, py0), ImVec2(px1, py1), kInkBlack, pRad, 0, std::max(2.4f, 2.8f * v.sc));
 
-		// Compact sub-tabs inside pickerRect (SPECIALS | EQUIP | PRESETS)
+		// Compact sub-tabs inside pickerRect (SPECIALS | EQUIPMENT | PRESETS)
 		struct SubTab { uint8_t id; const char* lbl; };
 		std::vector<SubTab> tabs;
 		if (s4.cssLoadoutSpecialsAllowed) tabs.push_back({ 0u, "SPECIALS" });
-		if (s4.cssLoadoutEquipTabVisible) tabs.push_back({ 1u, "EQUIP" });
+		if (s4.cssLoadoutEquipTabVisible) tabs.push_back({ 1u, "EQUIPMENT" });
 		tabs.push_back({ 2u, "PRESETS" });
 
 		const float pad = std::round(5.0f * v.sc);
@@ -4191,13 +4191,13 @@ namespace
 				const float triH = std::max(3.5f, rowH * 0.20f);
 				const float triW = std::max(4.0f, rowH * 0.22f);
 				const ImU32 arrCol = isFoc ? kSmashGold : (hov ? IM_COL32(215, 222, 236, 220) : IM_COL32(142, 148, 164, 160));
-				const float leftArrX = std::round(innerX0 + 38.0f * v.sc);
-				const float rightArrX = std::round(innerX1 - 10.0f * v.sc);
+				const float leftArrX = std::round(innerX0 + 48.0f * v.sc);
+				const float rightArrX = std::round(innerX1 - 12.0f * v.sc);
 				v.dl->AddTriangleFilled(ImVec2(leftArrX - triW * 0.5f, rCy), ImVec2(leftArrX + triW * 0.5f, rCy - triH), ImVec2(leftArrX + triW * 0.5f, rCy + triH), arrCol);
 				v.dl->AddTriangleFilled(ImVec2(rightArrX + triW * 0.5f, rCy), ImVec2(rightArrX - triW * 0.5f, rCy + triH), ImVec2(rightArrX - triW * 0.5f, rCy - triH), arrCol);
 
-				const float valX0 = leftArrX + triW * 0.5f + 5.0f * v.sc;
-				const float valX1 = rightArrX - triW * 0.5f - 5.0f * v.sc;
+				const float valX0 = leftArrX + triW * 0.5f + 6.0f * v.sc;
+				const float valX1 = rightArrX - triW * 0.5f - 6.0f * v.sc;
 				if (isMii)
 				{
 					char digBuf[2] = { static_cast<char>('1' + moveIdx), '\0' };
@@ -4229,7 +4229,7 @@ namespace
 			const auto fmtStat = [](int16_t val) -> std::string {
 				return (val > 0 ? "+" : "") + std::to_string(val);
 			};
-			const char* labels[6] = { "ATK", "DEF", "SPD", "B1", "B2", "B3" };
+			const char* labels[6] = { "Attack", "Defense", "Speed", "Bonus 1", "Bonus 2", "Bonus 3" };
 			std::string vals[6] = {
 				fmtStat(eq.attack),
 				fmtStat(eq.defense),
@@ -4270,7 +4270,7 @@ namespace
 				AddShadowText(v.dl, lFont, fSz, ImVec2(innerX0 + 6.0f * v.sc, std::round(rCy - lsz.y * 0.5f)),
 					isFoc ? kSmashGold : IM_COL32(180, 186, 200, 238), labels[r], nullptr, 200);
 
-				float vx0 = innerX0 + 44.0f * v.sc;
+				float vx0 = innerX0 + 68.0f * v.sc;
 				float vx1 = innerX1 - 8.0f * v.sc;
 				if (!s4.cssLoadoutEquipReadOnly && (isFoc || hov))
 				{
@@ -4354,7 +4354,7 @@ namespace
 		}
 		else if (s4.cssLoadoutActiveTab == 1u && s4.cssLoadoutEquipReadOnly)
 		{
-			const char* roTxt = "Host Preset (Locked)";
+			const char* roTxt = "Room-Wide Equipment (Locked)";
 			const ImVec2 rsz = hFont->CalcTextSizeA(hSz, FLT_MAX, 0.0f, roTxt);
 			AddShadowText(v.dl, hFont, hSz, ImVec2(hx, std::round(hCy - rsz.y * 0.5f)),
 				IM_COL32(255, 220, 118, 240), roTxt, nullptr, 190);
