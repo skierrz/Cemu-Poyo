@@ -410,8 +410,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 		bool StartSession(uint64_t localRamHash, uint64_t localThrHash, uint64_t timeoutMs) override;
 		bool StartPreMatchAsync(uint64_t timeoutMs) override;
 		Rollback::PreMatchConnectState PollPreMatchAsync(uint64_t* elapsedMsOut = nullptr) const override;
-		void CancelPreMatchAsync() noexcept override;
-		void StopSession(bool preserveTransport) override;
+		void CancelPreMatchAsync(bool sendDisconnectBurst = true) noexcept override;
+		void StopSession(bool preserveTransport, bool sendDisconnectBurst = true) override;
 		void PollNetwork() override;
 		bool StepSession(
 			const Rollback::PadInput& localInput,

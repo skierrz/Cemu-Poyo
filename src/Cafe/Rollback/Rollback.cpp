@@ -2760,17 +2760,17 @@ namespace Rollback
 		return g_net.PollPreMatchAsync(elapsedMsOut);
 	}
 
-	void CancelPreMatchAsync()
+	void CancelPreMatchAsync(bool sendDisconnectBurst)
 	{
-		g_net.CancelPreMatchAsync();
+		g_net.CancelPreMatchAsync(sendDisconnectBurst);
 	}
 
-	void DisengageGameplayMatchRollback(bool preserveTransport)
+	void DisengageGameplayMatchRollback(bool preserveTransport, bool sendDisconnectBurst)
 	{
 		coreinit::ScopedParallelCore2Pause pauseCore2;
 		g_net.SetPostMatchStallTimeoutMs(0u);
 		if (!preserveTransport)
-			g_net.CancelPreMatchAsync();
+			g_net.CancelPreMatchAsync(sendDisconnectBurst);
 		if (g_audioClockPacer.IsInitialized())
 		{
 			cemuLog_log(LogType::Force,
@@ -2804,7 +2804,7 @@ namespace Rollback
 		(void)SnapshotAndResetMatchPerfTelemetry();
 		OnlinePlugin::OnRollbackMatchEnd();
 		FlushActiveNetSummaryIfNeeded();
-		g_net.StopSession(preserveTransport);
+		g_net.StopSession(preserveTransport, sendDisconnectBurst);
 		ResetNonGcPadMonotonicHistory();
 		SetCurrentFrameDueNs(0LL);
 		ResetPresentedFrameTimings();

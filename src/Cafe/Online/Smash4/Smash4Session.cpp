@@ -1668,7 +1668,7 @@ namespace Smash4Online
 			if (IsForGloryMode())
 				ForGloryOnline::CoreBackend::ShutdownPreservedTransportSilently();
 #endif
-			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
+			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false, /*sendDisconnectBurst=*/false);
 			if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 				BrawlOnlineCore::NotifyMatchSessionEnded();
 			BumpFilterSnapEpoch();
@@ -1912,7 +1912,7 @@ namespace Smash4Online
 			if (IsForGloryMode())
 				ForGloryOnline::CoreBackend::ShutdownPreservedTransportSilently();
 #endif
-			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
+			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false, /*sendDisconnectBurst=*/false);
 			if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 			{
 				if (wasSearching)
@@ -6903,8 +6903,11 @@ namespace Smash4Online
 				const bool matchResultLatched =
 					(curPhase == MatchLifecyclePhase::MatchEndedPendingExit) ||
 					IsCurrentGameResultDecided(g_activeGameNumber, g_recordedResultForGame);
-				hostPeerDisc = g_peerDisconnectedLatched || netHudPost.peerDisconnected;
-				hostStallMs = netHudPost.stallMs;
+				hostPeerDisc = ResolveResultsDetachPeerDisconnect(
+					g_peerDisconnectedLatched, netHudPost.peerDisconnected, netHudPost.postMatchFastDetach);
+				hostStallMs = netHudPost.postMatchFastDetach
+					? std::max(netHudPost.stallMs, kMatchEndHostStallDetachMs)
+					: netHudPost.stallMs;
 				hostElapsedMs = (g_matchResultWallMs != 0u && nowMsPost >= g_matchResultWallMs)
 					? (nowMsPost - g_matchResultWallMs)
 					: 0u;
@@ -6947,11 +6950,15 @@ namespace Smash4Online
 				std::lock_guard lk(g_mtx);
 				CommitConfirmedMatchResultIfReadyLocked(/*forceOnExit=*/true);
 				bo3Next = g_pendingBo3NextGame;
-				detachedOnPeerDisc = g_peerDisconnectedLatched || netHudDetach.peerDisconnected;
+				const bool postMatchFastDetachOnly =
+					!g_peerDisconnectedLatched && netHudDetach.postMatchFastDetach;
+				detachedOnPeerDisc = ResolveResultsDetachPeerDisconnect(
+					g_peerDisconnectedLatched, netHudDetach.peerDisconnected, netHudDetach.postMatchFastDetach);
 				stayPaired = ShouldStayPairedAfterResultsDetach(
 					bo3Next,
 					g_pairedRematchState == PairedRematchState::StayAfterGameEnd,
-					detachedOnPeerDisc);
+					g_peerDisconnectedLatched || netHudDetach.peerDisconnected,
+					postMatchFastDetachOnly);
 				g_pendingBo3NextGame = false;
 				g_pendingClearHandoverOnReturn = false;
 				g_roomLocalReady = false;
@@ -6999,10 +7006,16 @@ namespace Smash4Online
 				BrawlOnlineCore::SpectateEndGame();
 			}
 			// Flush a symmetric match-end input tail to all 2P/3P/4P remote peers BEFORE
-			// sending kDisconnect and closing the socket so peers 1-6 frames behind still
-			// confirm anchor + buffer cleanly without stalling (#173).
+			// closing the socket so peers 1-15 frames behind still confirm anchor + buffer
+			// cleanly without stalling (#173). Suppress kDisconnect burst when staying paired
+			// or advancing Bo3/Bo5/Bo7 so a peer still finishing Slot 0x71 never drops pairing (#495).
 			(void)Rollback::FlushMatchEndInputTail(kMatchEndTailFlushFrames);
-			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
+			const bool sendDisconnectBurst = ShouldSendDisconnectBurstOnRollbackDisengage(
+				/*preserveTransport=*/false,
+				/*cleanMatchResultDetach=*/true,
+				bo3Next,
+				stayPaired);
+			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false, sendDisconnectBurst);
 			Rollback::SetPreFrameZeroRollbackIsolationActive(false);
 			StopMatchDriveKeepAwake();
 			bool armPostSetRankedChat = false;
@@ -8693,7 +8706,12 @@ namespace Smash4Online
 			// live RTT & route cleanly before transport shutdown.
 			if (!g_abortingToCss.load(std::memory_order_relaxed))
 				(void)Rollback::FlushMatchEndInputTail(kMatchEndTailFlushFrames);
-			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
+			const bool sendDisconnectBurstRet = ShouldSendDisconnectBurstOnRollbackDisengage(
+				/*preserveTransport=*/false,
+				/*cleanMatchResultDetach=*/!wasAbortedRet,
+				bo3NextGame,
+				stayPairedNext);
+			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false, sendDisconnectBurstRet);
 			Rollback::SetPreFrameZeroRollbackIsolationActive(false);
 			StopMatchDriveKeepAwake();
 			bool keepPostSetRankedChat = false;
