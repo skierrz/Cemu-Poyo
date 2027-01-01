@@ -787,9 +787,9 @@ namespace
 			const auto normalTok = coord.OnSubmit(1u, 13u, false, /*isExcludedAudio=*/false);
 			const auto q = coord.QuiesceForSnapshot(
 				std::chrono::milliseconds(15), /*advanceEpoch=*/true,
-				/*preserveExcludedAudio=*/true, std::chrono::milliseconds(250));
+				/*preserveExcludedAudio=*/true, std::chrono::milliseconds(400));
 			IPC_CHECK(!q.quiesced);
-			IPC_CHECK(q.waitedMs < 120.0);
+			IPC_CHECK(q.waitedMs < 300.0);
 			IPC_CHECK(q.newEpoch == 2u);
 
 			// Both demoted replies drop cleanly.

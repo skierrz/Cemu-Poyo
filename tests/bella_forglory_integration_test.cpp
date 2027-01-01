@@ -4978,6 +4978,8 @@ namespace
 						sawPresenceLeave = true;
 						break;
 					}
+					if (n > 0)
+						continue;
 					std::this_thread::sleep_for(std::chrono::milliseconds(5));
 				}
 			}

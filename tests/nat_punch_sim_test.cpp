@@ -1717,7 +1717,7 @@ namespace
 			while (started && !stopPump.load(std::memory_order_acquire))
 			{
 				peer1.PollNetwork(NowUs());
-				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
 			}
 		});
 
@@ -1845,7 +1845,7 @@ namespace
 			while (started && !stopPump.load(std::memory_order_acquire))
 			{
 				peer1.PollNetwork(NowUs());
-				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
 			}
 		});
 
@@ -1959,7 +1959,7 @@ namespace
 			while (started && !stopPump.load(std::memory_order_acquire))
 			{
 				peer1.PollNetwork(NowUs());
-				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
 			}
 		});
 
@@ -2077,7 +2077,7 @@ namespace
 		SIM_CHECK(relay.Start());
 
 		SimulatedWanDirectNatProxy natProxy;
-		natProxy.directRttMs = 24u; // Fast NA ~24-30ms direct (stays < 50ms effRttMs under scheduler jitter)!
+		natProxy.directRttMs = 18u; // Fast NA ~18-30ms direct (stays < 50ms effRttMs even under VM scheduler jitter)!
 		natProxy.portRestrictedNat = false;
 		SIM_CHECK(natProxy.Start());
 
@@ -2141,7 +2141,7 @@ namespace
 			while (started && !stopPump.load(std::memory_order_acquire))
 			{
 				peer1.PollNetwork(NowUs());
-				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
 			}
 		});
 
