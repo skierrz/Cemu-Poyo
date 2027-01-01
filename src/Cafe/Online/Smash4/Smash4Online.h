@@ -7989,6 +7989,151 @@ namespace Smash4Online
 		return h;
 	}
 
+	// Copy all authoritative RoomCasualRules fields into a CoreBackend RoomRulesSnapshot.
+	template <typename RoomSnapshotRulesT>
+	inline void ApplyRoomCasualRulesToSnapshot(
+		const smash4_online::RoomCasualRules& casual,
+		RoomSnapshotRulesT& wr) noexcept
+	{
+		wr.showResults = casual.show_results;
+		wr.sdPenalty2 = casual.sd_penalty_2;
+		wr.suddenDeathMode = casual.sudden_death_mode;
+		wr.equipmentMode = casual.equipment_mode;
+		wr.equipStatCap = casual.equip_stat_cap;
+		wr.globalEquipAttack = casual.global_equipment.attack;
+		wr.globalEquipDefense = casual.global_equipment.defense;
+		wr.globalEquipSpeed = casual.global_equipment.speed;
+		wr.globalEquipBonuses = casual.global_equipment.bonus_ids;
+		wr.specialSmashEnabled = casual.special_smash.enabled;
+		wr.specialVital = casual.special_smash.vital;
+		wr.specialSize = casual.special_smash.size;
+		wr.specialHead = casual.special_smash.head;
+		wr.specialBody = casual.special_smash.body;
+		wr.specialStatus = casual.special_smash.status;
+		wr.specialWeight = casual.special_smash.weight;
+		wr.specialSpeed = casual.special_smash.speed;
+		wr.specialCamera = casual.special_smash.camera;
+		wr.specialStaminaHp = casual.special_smash.stamina_hp;
+	}
+
+	// Merge legacy S4RM room rules into an existing CoreBackend RoomRulesSnapshot while
+	// preserving authoritative RoomCasualRules so S4RM arriving after S4RC (or on Burst 2+)
+	// never wipes Guest's showResults / equipment / Special Smash settings.
+	template <typename RoomSnapshotRulesT, typename RoomRulesConfigT>
+	inline RoomSnapshotRulesT MergeS4rmLegacyRulesIntoSnapshot(
+		const RoomSnapshotRulesT& currentSnapshot,
+		const RoomRulesConfigT& syncedGuestRules) noexcept
+	{
+		RoomSnapshotRulesT wr = currentSnapshot;
+		wr.valid = true;
+		wr.style = syncedGuestRules.style;
+		wr.stocks = syncedGuestRules.stocks;
+		wr.timeMinutes = syncedGuestRules.timeMinutes;
+		wr.damageRatio = syncedGuestRules.damageRatio;
+		wr.teamAttack = syncedGuestRules.teamAttack;
+		wr.pauseNormal = syncedGuestRules.pauseNormal;
+		wr.itemFrequency = syncedGuestRules.itemFrequency;
+		wr.hazards = syncedGuestRules.hazards;
+		wr.scoreDisplay = syncedGuestRules.scoreDisplay;
+		wr.damageGauge = syncedGuestRules.damageGauge;
+		wr.stockControl = syncedGuestRules.stockControl;
+		wr.customFighters = syncedGuestRules.customFighters;
+		wr.handicap = syncedGuestRules.handicap;
+		wr.handicapMaxPercent = syncedGuestRules.handicapMaxPercent;
+		wr.hasExplicitHandicap = syncedGuestRules.hasHandicapPolicyOverride ||
+		                         syncedGuestRules.hasRulesetHandicapPolicy;
+		wr.hasCustomMiiSizeOverride = syncedGuestRules.hasCustomMiiSizeOverride;
+		wr.customMiiSize = syncedGuestRules.customMiiSize;
+		wr.itemSwitchMask = syncedGuestRules.itemSwitchMask;
+		ApplyRoomCasualRulesToSnapshot(syncedGuestRules.casual, wr);
+		return wr;
+	}
+
+	// Apply a decoded peer S4EQ packet into MatchSetup under the currently active setup.casual policy.
+	inline void ApplyRawS4eqPacketToSlot(
+		MatchSetup& setup,
+		const smash4_online::S4eqLoadoutPacket& eq) noexcept
+	{
+		if (eq.slot >= 8u)
+			return;
+		auto& dst = setup.players[eq.slot];
+		dst.equipment = setup.casual.resolve_slot_equipment(true, eq.equipment);
+		if (setup.customSpecialsEnabled)
+		{
+			for (size_t i = 0u; i < 4u; ++i)
+				dst.customSpecials[i] = (eq.specials[i] <= 2u) ? eq.specials[i] : 0u;
+			dst.hasCustomSpecials = true;
+		}
+	}
+
+	// Apply authoritative Host S4RC casual rules and re-resolve BOTH cached out-of-order peer S4EQ
+	// packets and Guest's own local CSS loadout so S4EQ -> S4RC arrival order never zeroes equipment
+	// or causes S4SK divergence.
+	inline void ApplyS4rcCasualRulesAndReResolveEquipment(
+		MatchSetup& setup,
+		uint8_t localSlot,
+		smash4_online::RoomCasualRules rxCasual,
+		const std::array<smash4_online::S4eqLoadoutPacket, 8>& rawEquipPkts,
+		const std::array<bool, 8>& hasRawEquipPkt,
+		bool hasLocalCssLoadout,
+		const smash4_online::EquipmentLoadout& localCssEquip) noexcept
+	{
+		rxCasual.enforce_competitive_firewall(true);
+		setup.casual = rxCasual;
+		setup.autoSkipResults = !rxCasual.show_results;
+		if (rxCasual.sudden_death_mode != 0u)
+			setup.competitiveTimeoutTiebreak = false;
+
+		for (size_t s = 0u; s < 8u; ++s)
+		{
+			auto& ps = setup.players[s];
+			if (s == localSlot)
+			{
+				const smash4_online::EquipmentLoadout srcEq = hasLocalCssLoadout ? localCssEquip : ps.equipment;
+				ps.equipment = rxCasual.resolve_slot_equipment(true, srcEq);
+			}
+			else if (hasRawEquipPkt[s])
+			{
+				ApplyRawS4eqPacketToSlot(setup, rawEquipPkts[s]);
+			}
+			else if (rxCasual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal))
+			{
+				if (ps.active)
+					ps.equipment = rxCasual.resolve_slot_equipment(true, ps.equipment);
+			}
+			else if (rxCasual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kOff))
+			{
+				ps.equipment = {};
+			}
+			else
+			{
+				ps.equipment.canonicalize(rxCasual.equip_stat_cap);
+			}
+		}
+	}
+
+	// Pick the lowest unused "Set N" preset name so deleting Set 1 and saving never overwrites Set 2.
+	inline std::string PickNextUnusedLoadoutPresetName(
+		const std::vector<smash4_online::FighterSavedLoadoutPreset>& presets)
+	{
+		for (size_t idx = 1u; idx <= smash4_online::kMaxFighterLoadoutPresetsPerFighter; ++idx)
+		{
+			const std::string candidate = "Set " + std::to_string(idx);
+			bool exists = false;
+			for (const auto& existing : presets)
+			{
+				if (existing.name == candidate)
+				{
+					exists = true;
+					break;
+				}
+			}
+			if (!exists)
+				return candidate;
+		}
+		return "Set " + std::to_string(smash4_online::kMaxFighterLoadoutPresetsPerFighter);
+	}
+
 	// 4xM match-wide 3-frame Input Buffer handicap table (verified against retail 0x100B0258,
 	// 4xM 1.8.2 readme, and 4xM dev 12/27/2026):
 	//   Match-wide 3f buffer: 10% (idx 1), 30% (idx 3), 50% (idx 5), 80% (idx 7),

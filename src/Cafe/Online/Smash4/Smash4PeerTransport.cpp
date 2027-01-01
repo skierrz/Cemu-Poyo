@@ -3841,6 +3841,8 @@ namespace Smash4Online::Detail
 		auto casualRulesGraceDeadline = std::chrono::steady_clock::time_point::max();
 		std::array<bool, 8> receivedEquip{};
 		receivedEquip[localPkt.slot] = true;
+		std::array<smash4_online::S4eqLoadoutPacket, 8> rawEquipPkts{};
+		std::array<bool, 8> hasRawEquipPkt{};
 		auto equipGraceDeadline = std::chrono::steady_clock::time_point::max();
 		uint8_t receivedRoomItemFreq = 0u;
 		auto itemMaskGraceDeadline = std::chrono::steady_clock::time_point::max();
@@ -4336,27 +4338,9 @@ namespace Smash4Online::Detail
 					// Room CSS after Game 1+ never reverts rules or fires a false "Host changed the rules" toast.
 					if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 					{
-						BrawlOnlineCore::RoomRulesSnapshot wr{};
-						wr.valid = true;
-						wr.style = syncedGuestRules.style;
-						wr.stocks = syncedGuestRules.stocks;
-						wr.timeMinutes = syncedGuestRules.timeMinutes;
-						wr.damageRatio = syncedGuestRules.damageRatio;
-						wr.teamAttack = syncedGuestRules.teamAttack;
-						wr.pauseNormal = syncedGuestRules.pauseNormal;
-						wr.itemFrequency = syncedGuestRules.itemFrequency;
-						wr.hazards = syncedGuestRules.hazards;
-						wr.scoreDisplay = syncedGuestRules.scoreDisplay;
-						wr.damageGauge = syncedGuestRules.damageGauge;
-						wr.stockControl = syncedGuestRules.stockControl;
-						wr.customFighters = syncedGuestRules.customFighters;
-						wr.handicap = syncedGuestRules.handicap;
-						wr.handicapMaxPercent = syncedGuestRules.handicapMaxPercent;
-						wr.hasExplicitHandicap = syncedGuestRules.hasHandicapPolicyOverride ||
-						                         syncedGuestRules.hasRulesetHandicapPolicy;
-						wr.hasCustomMiiSizeOverride = syncedGuestRules.hasCustomMiiSizeOverride;
-						wr.customMiiSize = syncedGuestRules.customMiiSize;
-						wr.itemSwitchMask = syncedGuestRules.itemSwitchMask;
+						const auto curRm = GetEffectiveRoomSnapshot();
+						const BrawlOnlineCore::RoomRulesSnapshot wr =
+							MergeS4rmLegacyRulesIntoSnapshot(curRm.rules, syncedGuestRules);
 						BrawlOnlineCore::RoomSetRules(wr);
 						BrawlOnlineCore::RoomSetStages(syncedGuestRules.starters, syncedGuestRules.counterpicks,
 							StageChoiceToWire(syncedGuestRules.stageChoice));
@@ -4541,58 +4525,25 @@ namespace Smash4Online::Detail
 				smash4_online::RoomCasualRules rxCasual{};
 				if (smash4_online::decode_s4rc_trailer(rxRaw, static_cast<size_t>(n), rxCasual))
 				{
-					rxCasual.enforce_competitive_firewall(true);
+					notePeerHeard(0u, now);
 					receivedCasualRules = true;
-					setup.casual = rxCasual;
-					setup.autoSkipResults = !rxCasual.show_results;
-					if (rxCasual.sudden_death_mode != 0u)
-						setup.competitiveTimeoutTiebreak = false;
-					if (rxCasual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal))
-					{
-						for (auto& ps : setup.players)
-						{
-							if (ps.active)
-								ps.equipment = rxCasual.resolve_slot_equipment(true, ps.equipment);
-						}
-					}
-					else if (rxCasual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kOff))
-					{
-						for (auto& ps : setup.players)
-							ps.equipment = {};
-					}
-					else
-					{
-						for (auto& ps : setup.players)
-							ps.equipment.canonicalize(rxCasual.equip_stat_cap);
-					}
+					std::array<uint8_t, 4> localCssSp{};
+					smash4_online::EquipmentLoadout localCssEq{};
+					const bool hasLocalCssLoadout = ReadLocalCssFighterLoadout(
+						setup.players[localPkt.slot].fighterId, localCssSp, localCssEq);
+					ApplyS4rcCasualRulesAndReResolveEquipment(
+						setup, localPkt.slot, rxCasual, rawEquipPkts, hasRawEquipPkt,
+						hasLocalCssLoadout, localCssEq);
 					{
 						std::lock_guard lk(g_mtx);
-						g_roomRules.casual = rxCasual;
+						g_roomRules.casual = setup.casual;
 					}
 					if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 					{
 						const auto curRm = GetEffectiveRoomSnapshot();
 						BrawlOnlineCore::RoomRulesSnapshot wr = curRm.rules;
 						wr.valid = true;
-						wr.showResults = rxCasual.show_results;
-						wr.sdPenalty2 = rxCasual.sd_penalty_2;
-						wr.suddenDeathMode = rxCasual.sudden_death_mode;
-						wr.equipmentMode = rxCasual.equipment_mode;
-						wr.equipStatCap = rxCasual.equip_stat_cap;
-						wr.globalEquipAttack = rxCasual.global_equipment.attack;
-						wr.globalEquipDefense = rxCasual.global_equipment.defense;
-						wr.globalEquipSpeed = rxCasual.global_equipment.speed;
-						wr.globalEquipBonuses = rxCasual.global_equipment.bonus_ids;
-						wr.specialSmashEnabled = rxCasual.special_smash.enabled;
-						wr.specialVital = rxCasual.special_smash.vital;
-						wr.specialSize = rxCasual.special_smash.size;
-						wr.specialHead = rxCasual.special_smash.head;
-						wr.specialBody = rxCasual.special_smash.body;
-						wr.specialStatus = rxCasual.special_smash.status;
-						wr.specialWeight = rxCasual.special_smash.weight;
-						wr.specialSpeed = rxCasual.special_smash.speed;
-						wr.specialCamera = rxCasual.special_smash.camera;
-						wr.specialStaminaHp = rxCasual.special_smash.stamina_hp;
+						ApplyRoomCasualRulesToSnapshot(setup.casual, wr);
 						BrawlOnlineCore::RoomSetRules(wr);
 						RefreshSyncedRoomRulesSignatureSilently();
 					}
@@ -4600,10 +4551,10 @@ namespace Smash4Online::Detail
 					nextSend = std::chrono::steady_clock::now();
 					cemuLog_log(LogType::Force,
 						"[Smash4S4RC] Synced Host casual rules (showRes={}, sd2={}, sdMode={}, eqMode={}, spOn={})",
-						rxCasual.show_results ? 1 : 0, rxCasual.sd_penalty_2 ? 1 : 0,
-						static_cast<unsigned>(rxCasual.sudden_death_mode),
-						static_cast<unsigned>(rxCasual.equipment_mode),
-						rxCasual.special_smash.is_active() ? 1 : 0);
+						setup.casual.show_results ? 1 : 0, setup.casual.sd_penalty_2 ? 1 : 0,
+						static_cast<unsigned>(setup.casual.sudden_death_mode),
+						static_cast<unsigned>(setup.casual.equipment_mode),
+						setup.casual.special_smash.is_active() ? 1 : 0);
 				}
 			}
 			else if (n == static_cast<int>(smash4_online::kS4eqWireBytes) &&
@@ -4613,15 +4564,11 @@ namespace Smash4Online::Detail
 				if (smash4_online::decode_s4eq_packet(rxRaw, static_cast<size_t>(n), eq) &&
 				    eq.slot < 8u && eq.slot != localPkt.slot)
 				{
+					notePeerHeard(eq.slot, now);
+					rawEquipPkts[eq.slot] = eq;
+					hasRawEquipPkt[eq.slot] = true;
 					receivedEquip[eq.slot] = true;
-					auto& dst = setup.players[eq.slot];
-					dst.equipment = setup.casual.resolve_slot_equipment(true, eq.equipment);
-					if (setup.customSpecialsEnabled)
-					{
-						for (size_t i = 0u; i < 4u; ++i)
-							dst.customSpecials[i] = (eq.specials[i] <= 2u) ? eq.specials[i] : 0u;
-						dst.hasCustomSpecials = true;
-					}
+					ApplyRawS4eqPacketToSlot(setup, eq);
 				}
 			}
 			else if (n == static_cast<int>(sizeof(PreMatchDlcCapsPacket)) &&

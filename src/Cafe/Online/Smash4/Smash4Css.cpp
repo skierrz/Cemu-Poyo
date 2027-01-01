@@ -506,9 +506,10 @@ namespace Smash4Online::Detail
 				case CssMiiSpecialsUiEventKind::SavePreset:
 				{
 					const auto* curEntry = smash4_online::find_fighter_loadouts_entry(g_fighterLoadoutsStore, localLiveFid);
-					const size_t nextIdx = curEntry ? (curEntry->presets.size() + 1u) : 1u;
 					smash4_online::FighterSavedLoadoutPreset p{};
-					p.name = "Set " + std::to_string(std::min<size_t>(nextIdx, smash4_online::kMaxFighterLoadoutPresetsPerFighter));
+					p.name = curEntry
+						? PickNextUnusedLoadoutPresetName(curEntry->presets)
+						: std::string("Set 1");
 					p.specials = ov.specials;
 					p.equipment = ov.equipment;
 					if (smash4_online::upsert_fighter_saved_preset(g_fighterLoadoutsStore, localLiveFid, p))

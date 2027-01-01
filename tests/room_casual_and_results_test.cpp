@@ -263,6 +263,212 @@ namespace
 			CHECK(FilterCssMiiSpecialsClosedOpenTrigger(deduper, 0u, 102u, 1033334, true, kCssMiiPickerBtnA, 0u, true) == kCssMiiPickerBtnA);
 		}
 	}
+
+	// Regression tests for #1324 P1 #1 (S4RC -> S4RM Guest casual rules preservation),
+	// P1 #2 (S4EQ -> S4RC out-of-order equipment re-resolution & S4SK determinism),
+	// and P2 (bonus cycle order uniqueness + unused preset slot naming).
+	void TestS4rmCasualPreservationAndS4eqOutOfOrderReResolve()
+	{
+		using namespace Smash4Online;
+
+		// P1 #1: Inbound S4RM arriving after S4RC (or on Burst 2+) MUST preserve Guest casual rules.
+		{
+			struct FakeGuestRulesConfig
+			{
+				uint8_t style = 1u;
+				uint8_t stocks = 3u;
+				uint8_t timeMinutes = 8u;
+				uint8_t damageRatio = 10u;
+				bool teamAttack = true;
+				bool pauseNormal = true;
+				uint8_t itemFrequency = 0u;
+				bool hazards = false;
+				bool scoreDisplay = true;
+				bool damageGauge = true;
+				bool stockControl = false;
+				bool customFighters = true;
+				bool handicap = false;
+				uint16_t handicapMaxPercent = 0u;
+				bool hasHandicapPolicyOverride = false;
+				bool hasRulesetHandicapPolicy = false;
+				bool hasCustomMiiSizeOverride = false;
+				bool customMiiSize = false;
+				std::array<uint32_t, 3> itemSwitchMask{ 0u, 0u, 0u };
+				smash4_online::RoomCasualRules casual{};
+			};
+
+			smash4_online::RoomCasualRules rxCasual{};
+			rxCasual.show_results = true;
+			rxCasual.sd_penalty_2 = true;
+			rxCasual.sudden_death_mode = 1u;
+			rxCasual.equipment_mode = static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal);
+			rxCasual.equip_stat_cap = 150u;
+			rxCasual.global_equipment.attack = 40;
+			rxCasual.global_equipment.defense = -10;
+			rxCasual.global_equipment.speed = 25;
+			rxCasual.global_equipment.bonus_ids = { 28u, 12u, smash4_online::kEquipBonusNone };
+			rxCasual.special_smash.enabled = true;
+			rxCasual.special_smash.vital = 2u;
+			rxCasual.special_smash.stamina_hp = 180u;
+			rxCasual.special_smash.weight = 1u;
+			rxCasual.special_smash.speed = 2u;
+
+			// Step 1: S4RC populates CoreBackend RoomRulesSnapshot + g_roomRules.casual.
+			BrawlOnlineCore::RoomRulesSnapshot curSnapshot{};
+			curSnapshot.valid = true;
+			ApplyRoomCasualRulesToSnapshot(rxCasual, curSnapshot);
+
+			FakeGuestRulesConfig syncedGuestRules{};
+			syncedGuestRules.stocks = 4u;
+			syncedGuestRules.timeMinutes = 7u;
+			syncedGuestRules.casual = rxCasual;
+
+			// Step 2: S4RM arrives afterward (reordered or Burst 2+) and merges legacy fields.
+			const BrawlOnlineCore::RoomRulesSnapshot afterS4rm =
+				MergeS4rmLegacyRulesIntoSnapshot(curSnapshot, syncedGuestRules);
+			CHECK(afterS4rm.valid);
+			CHECK(afterS4rm.stocks == 4u);
+			CHECK(afterS4rm.timeMinutes == 7u);
+			CHECK(afterS4rm.showResults == true);
+			CHECK(afterS4rm.sdPenalty2 == true);
+			CHECK(afterS4rm.suddenDeathMode == 1u);
+			CHECK(afterS4rm.equipmentMode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal));
+			CHECK(afterS4rm.equipStatCap == 150u);
+			CHECK(afterS4rm.globalEquipAttack == 40);
+			CHECK(afterS4rm.globalEquipDefense == -10);
+			CHECK(afterS4rm.globalEquipSpeed == 25);
+			CHECK(afterS4rm.globalEquipBonuses[0] == 28u && afterS4rm.globalEquipBonuses[1] == 12u);
+			CHECK(afterS4rm.specialSmashEnabled == true);
+			CHECK(afterS4rm.specialVital == 2u);
+			CHECK(afterS4rm.specialStaminaHp == 180u);
+			CHECK(afterS4rm.specialWeight == 1u);
+			CHECK(afterS4rm.specialSpeed == 2u);
+		}
+
+		// P1 #2: Out-of-order S4EQ -> S4RC re-resolves both Host's cached S4EQ and Guest's local CSS loadout,
+		// yielding bit-identical S4SK between Host and Guest.
+		{
+			std::array<uint8_t, 32> manifest{};
+			manifest[0] = 0x42u;
+			const EffectiveHandicapPolicy noHc{ 0u, 0u };
+			auto isNeutralEq = [](const smash4_online::EquipmentLoadout& e) noexcept {
+				return e.attack == 0 && e.defense == 0 && e.speed == 0 && !e.has_any_bonus();
+			};
+
+			smash4_online::RoomCasualRules hostCasual{};
+			hostCasual.equipment_mode = static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kPlayerCustom);
+			hostCasual.equip_stat_cap = 120u;
+			hostCasual.show_results = true;
+
+			smash4_online::EquipmentLoadout hostEq{};
+			hostEq.attack = 150; // clamped to 120 by equip_stat_cap
+			hostEq.defense = 20;
+			hostEq.speed = 60;
+			hostEq.bonus_ids = { 28u, 6u, smash4_online::kEquipBonusNone };
+
+			smash4_online::EquipmentLoadout guestCssEq{};
+			guestCssEq.attack = 35;
+			guestCssEq.defense = 45;
+			guestCssEq.speed = -15;
+			guestCssEq.bonus_ids = { 12u, smash4_online::kEquipBonusNone, smash4_online::kEquipBonusNone };
+
+			// Build Host authoritative setup (Host already has S4RC and receives Guest's S4EQ).
+			MatchSetup hostSetup{};
+			hostSetup.stageId = 32u;
+			hostSetup.stockCount = 2u;
+			hostSetup.timeMinutes = 6u;
+			hostSetup.casual = hostCasual;
+			hostSetup.players[0].active = true;
+			hostSetup.players[0].fighterId = 4u;
+			hostSetup.players[0].padSlot = 9;
+			hostSetup.players[0].equipment = hostCasual.resolve_slot_equipment(true, hostEq);
+			hostSetup.players[1].active = true;
+			hostSetup.players[1].fighterId = 7u;
+			hostSetup.players[1].padSlot = 10;
+			hostSetup.players[1].equipment = hostCasual.resolve_slot_equipment(true, guestCssEq);
+
+			// Build Guest setup starting with STALE equipment_mode == 0 (Off).
+			MatchSetup guestSetup{};
+			guestSetup.stageId = 32u;
+			guestSetup.stockCount = 2u;
+			guestSetup.timeMinutes = 6u;
+			guestSetup.casual = {}; // stale pre-S4RC: equipment_mode == 0
+			guestSetup.players[0].active = true;
+			guestSetup.players[0].fighterId = 4u;
+			guestSetup.players[0].padSlot = 9;
+			guestSetup.players[1].active = true;
+			guestSetup.players[1].fighterId = 7u;
+			guestSetup.players[1].padSlot = 10;
+
+			// Step 1 (Out-of-order): Host's S4EQ arrives on Guest BEFORE Host's S4RC.
+			smash4_online::S4eqLoadoutPacket hostEqPkt{};
+			hostEqPkt.slot = 0u;
+			hostEqPkt.equipment = hostCasual.resolve_slot_equipment(true, hostEq);
+			std::array<smash4_online::S4eqLoadoutPacket, 8> rawEquipPkts{};
+			std::array<bool, 8> hasRawEquipPkt{};
+			rawEquipPkts[0] = hostEqPkt;
+			hasRawEquipPkt[0] = true;
+			ApplyRawS4eqPacketToSlot(guestSetup, hostEqPkt);
+			// Before S4RC arrives, Guest's slot 0 is neutral (mode 0).
+			CHECK(isNeutralEq(guestSetup.players[0].equipment));
+
+			// Step 2: Host's S4RC arrives -> Guest re-resolves cached rawEquipPkts[0] AND its own localCssEquip.
+			ApplyS4rcCasualRulesAndReResolveEquipment(
+				guestSetup, /*localSlot=*/1u, hostCasual, rawEquipPkts, hasRawEquipPkt,
+				/*hasLocalCssLoadout=*/true, guestCssEq);
+
+			CHECK(guestSetup.players[0].equipment.attack == 120);
+			CHECK(guestSetup.players[0].equipment.bonus_ids[0] == 6u &&
+			      guestSetup.players[0].equipment.bonus_ids[1] == 28u);
+			CHECK(guestSetup.players[1].equipment.attack == 35);
+			CHECK(guestSetup.players[1].equipment.defense == 45);
+			CHECK(guestSetup.players[1].equipment.bonus_ids[0] == 12u);
+
+			const uint64_t hostKey = ComputeMatchSetupKeyPure(
+				hostSetup, 0x03u, manifest, 1u, 10u, 0u, false, true, false, noHc);
+			const uint64_t guestKey = ComputeMatchSetupKeyPure(
+				guestSetup, 0x03u, manifest, 1u, 10u, 0u, false, true, false, noHc);
+			CHECK(hostKey == guestKey);
+
+			// Step 3: S4RC switching to kHostGlobal overrides both slots cleanly; switching to kOff zeroes both.
+			smash4_online::RoomCasualRules globalCasual{};
+			globalCasual.equipment_mode = static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal);
+			globalCasual.global_equipment.bonus_ids = { 28u, smash4_online::kEquipBonusNone, smash4_online::kEquipBonusNone };
+			ApplyS4rcCasualRulesAndReResolveEquipment(
+				guestSetup, 1u, globalCasual, rawEquipPkts, hasRawEquipPkt, true, guestCssEq);
+			CHECK(guestSetup.players[0].equipment.attack == 0 && guestSetup.players[0].equipment.bonus_ids[0] == 28u);
+			CHECK(guestSetup.players[1].equipment.attack == 0 && guestSetup.players[1].equipment.bonus_ids[0] == 28u);
+
+			smash4_online::RoomCasualRules offCasual{};
+			ApplyS4rcCasualRulesAndReResolveEquipment(
+				guestSetup, 1u, offCasual, rawEquipPkts, hasRawEquipPkt, true, guestCssEq);
+			CHECK(isNeutralEq(guestSetup.players[0].equipment));
+			CHECK(isNeutralEq(guestSetup.players[1].equipment));
+		}
+
+		// P2: PickNextUnusedLoadoutPresetName picks lowest unused "Set N" (deleting Set 1 never overwrites Set 2).
+		{
+			std::vector<smash4_online::FighterSavedLoadoutPreset> presets{};
+			CHECK(PickNextUnusedLoadoutPresetName(presets) == "Set 1");
+			smash4_online::FighterSavedLoadoutPreset p2{};
+			p2.name = "Set 2";
+			presets.push_back(p2);
+			CHECK(PickNextUnusedLoadoutPresetName(presets) == "Set 1");
+			smash4_online::FighterSavedLoadoutPreset p1{};
+			p1.name = "Set 1";
+			presets.push_back(p1);
+			CHECK(PickNextUnusedLoadoutPresetName(presets) == "Set 3");
+		}
+
+		// P2: curated_equipment_bonus_order() has exactly one kEquipBonusNone at index 0.
+		{
+			const auto& order = smash4_online::curated_equipment_bonus_order();
+			CHECK(!order.empty());
+			CHECK(order[0] == smash4_online::kEquipBonusNone);
+			for (size_t i = 1u; i < order.size(); ++i)
+				CHECK(order[i] != smash4_online::kEquipBonusNone);
+		}
+	}
 } // namespace
 
 int main()
@@ -272,6 +478,7 @@ int main()
 	TestS4skCasualAndEquipmentDeterminism();
 	TestScratchArenaAndAddressInvariants();
 	TestLiveQaInteractionFixesA1A2A3();
+	TestS4rmCasualPreservationAndS4eqOutOfOrderReResolve();
 	std::printf("CemuRoomCasualAndResultsTest: ALL PASS\n");
 	return 0;
 }

@@ -1052,25 +1052,24 @@ namespace Smash4Online
 			if (slotIdx >= 3u)
 				return;
 			const auto& order = smash4_online::curated_equipment_bonus_order();
-			// Index 0 = None (0xFF), indices 1..order.size() = bonus IDs
-			const size_t total = order.size() + 1u;
+			if (order.empty())
+				return;
+			// curated_equipment_bonus_order() already has kEquipBonusNone (0xFF) at index 0.
+			const size_t total = order.size();
 			size_t curIdx = 0u;
 			const uint8_t curId = cfg.casual.global_equipment.bonus_ids[slotIdx];
-			if (curId != smash4_online::kEquipBonusNone)
+			for (size_t i = 0u; i < total; ++i)
 			{
-				for (size_t i = 0u; i < order.size(); ++i)
+				if (order[i] == curId)
 				{
-					if (order[i] == curId)
-					{
-						curIdx = i + 1u;
-						break;
-					}
+					curIdx = i;
+					break;
 				}
 			}
 			for (size_t step = 0u; step < total; ++step)
 			{
 				curIdx = (curIdx + static_cast<size_t>((dir > 0) ? 1 : (total - 1u))) % total;
-				const uint8_t cand = (curIdx == 0u) ? smash4_online::kEquipBonusNone : order[curIdx - 1u];
+				const uint8_t cand = order[curIdx];
 				bool dup = false;
 				if (cand != smash4_online::kEquipBonusNone)
 				{
