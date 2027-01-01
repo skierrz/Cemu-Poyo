@@ -1215,6 +1215,21 @@ if(CEMU_BUILD_TESTS AND ENABLE_VULKAN)
 		set_property(TARGET CemuVulkanSwapchainAndTeardownTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuVulkanSwapchainAndTeardown COMMAND CemuVulkanSwapchainAndTeardownTest)
+
+	add_executable(CemuVulkanNullTextureSpecTest
+		tests/vulkan_null_texture_spec_test.cpp
+	)
+	target_compile_definitions(CemuVulkanNullTextureSpecTest PRIVATE
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
+	target_include_directories(CemuVulkanNullTextureSpecTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/dependencies/Vulkan-Headers/include
+	)
+	if(MSVC)
+		set_property(TARGET CemuVulkanNullTextureSpecTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuVulkanNullTextureSpec COMMAND CemuVulkanNullTextureSpecTest)
 endif()
 
 if(CEMU_BUILD_TESTS AND WIN32)

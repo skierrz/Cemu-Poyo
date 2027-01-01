@@ -11,6 +11,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineLibraryCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineStableCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCachePolicy.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanNullTextureSpec.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanSwapchainFormatPolicy.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanViewportDepthPolicy.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanFormatFeatures.h"
@@ -1213,6 +1214,7 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		const VkPhysicalDeviceFeatures deviceFeatures =
 			VulkanDeviceConfig::BuildCoreDeviceFeatures(supportedCoreFeatures, attemptConfig.pipeline_robustness);
 		m_featureControl.geometryShader = deviceFeatures.geometryShader == VK_TRUE;
+		m_featureControl.imageCubeArray = deviceFeatures.imageCubeArray == VK_TRUE;
 		m_graphicsShaderStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 		if (m_featureControl.geometryShader)
 			m_graphicsShaderStageMask |= VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
@@ -4082,61 +4084,18 @@ void VulkanRenderer::SetHasDefinedRenderTargetImage(bool mainWindow, bool define
 void VulkanRenderer::CreateNullTexture(NullTexture& nullTex, VkImageType imageType, VkImageViewType viewType)
 {
 	// these are used when the game requests NULL ptr textures or binds a dimension mismatch
-	VkImageCreateInfo imageInfo{};
-	imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-	uint32 arrayLayers = 1;
-	if (imageType == VK_IMAGE_TYPE_1D)
-	{
-		imageInfo.extent.width = 4;
-		imageInfo.extent.height = 1;
-		imageInfo.extent.depth = 1;
-	}
-	else if (imageType == VK_IMAGE_TYPE_2D)
-	{
-		imageInfo.extent.width = 4;
-		imageInfo.extent.height = 4;
-		imageInfo.extent.depth = 1;
-		if (viewType == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY || viewType == VK_IMAGE_VIEW_TYPE_CUBE)
-		{
-			imageInfo.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
-			arrayLayers = 6;
-		}
-	}
-	else if (imageType == VK_IMAGE_TYPE_3D)
-	{
-		imageInfo.extent.width = 4;
-		imageInfo.extent.height = 4;
-		imageInfo.extent.depth = 1;
-	}
-	else
-	{
-		cemu_assert(false);
-	}
-	imageInfo.mipLevels = 1;
-	imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-	imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-	imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
-	imageInfo.arrayLayers = arrayLayers;
-	imageInfo.imageType = imageType;
-	imageInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
-	if (vkCreateImage(m_logicalDevice, &imageInfo, nullptr, &nullTex.image) != VK_SUCCESS)
+	cemu_assert(imageType == VK_IMAGE_TYPE_1D || imageType == VK_IMAGE_TYPE_2D || imageType == VK_IMAGE_TYPE_3D);
+	const auto plan = VulkanNullTextureSpec::BuildNullTexturePlan(imageType, viewType, m_featureControl.imageCubeArray);
+	if (vkCreateImage(m_logicalDevice, &plan.imageInfo, nullptr, &nullTex.image) != VK_SUCCESS)
 		UnrecoverableError("Failed to create nullTex image");
 	nullTex.allocation = memoryManager->imageMemoryAllocate(nullTex.image);
 
 	VkClearColorValue clrColor{};
-	for (uint32 layer = 0; layer < arrayLayers; layer++)
-		ClearColorImageRaw(nullTex.image, 0, layer, clrColor, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+	for (uint32 i = 0; i < plan.clearCount; i++)
+		ClearColorImageRaw(nullTex.image, plan.clearCoords[i].sliceIndex, plan.clearCoords[i].mipIndex, clrColor, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
 	// texture view
-	VkImageViewCreateInfo viewInfo{};
-	viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+	VkImageViewCreateInfo viewInfo = plan.viewInfo;
 	viewInfo.image = nullTex.image;
-	viewInfo.viewType = viewType;
-	viewInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
-	viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	viewInfo.subresourceRange.baseMipLevel = 0;
-	viewInfo.subresourceRange.levelCount = 1;
-	viewInfo.subresourceRange.baseArrayLayer = 0;
-	viewInfo.subresourceRange.layerCount = arrayLayers;
 	if (vkCreateImageView(m_logicalDevice, &viewInfo, nullptr, &nullTex.view) != VK_SUCCESS)
 		UnrecoverableError("Failed to create nullTex image view");
 	// sampler
@@ -6079,12 +6038,8 @@ void VulkanRenderer::ClearColorImageRaw(VkImage image, uint32 sliceIndex, uint32
 {
 	draw_endRenderPass();
 
-	VkImageSubresourceRange subresourceRange{};
-	subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	subresourceRange.baseMipLevel = mipIndex;
-	subresourceRange.levelCount = 1;
-	subresourceRange.baseArrayLayer = sliceIndex;
-	subresourceRange.layerCount = 1;
+	VkImageSubresourceRange subresourceRange =
+		VulkanNullTextureSpec::BuildClearColorSubresourceRange(sliceIndex, mipIndex);
 
 	barrier_image<SYNC_OP::ANY_TRANSFER | SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE, SYNC_OP::ANY_TRANSFER>(image, subresourceRange, inputLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
