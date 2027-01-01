@@ -491,6 +491,38 @@ namespace
 			}
 		}
 	}
+
+	// 6. #582 PreMatchOutcome::Mismatch abort cleanup: when PracticeScene is active/staged and
+	//    exitPracticeToCss() fails, rollback MUST still be disengaged and stale matchId cleared.
+	void TestPreMatchMismatchAbortCleanup()
+	{
+		using namespace Smash4Online;
+
+		WR_CHECK(ShouldDisengageRollbackOnPreMatchMismatch(/*practiceActiveOrStaged=*/true, /*exitPracticeSucceeded=*/false));
+		WR_CHECK(!ShouldDisengageRollbackOnPreMatchMismatch(/*practiceActiveOrStaged=*/true, /*exitPracticeSucceeded=*/true));
+		WR_CHECK(!ShouldDisengageRollbackOnPreMatchMismatch(/*practiceActiveOrStaged=*/false, /*exitPracticeSucceeded=*/false));
+		WR_CHECK(!ShouldDisengageRollbackOnPreMatchMismatch(/*practiceActiveOrStaged=*/false, /*exitPracticeSucceeded=*/true));
+
+		const std::string sessionPath =
+			std::string(CEMU_REPO_ROOT_DIR) + "/src/Cafe/Online/Smash4/Smash4Session.cpp";
+		std::ifstream ifs(sessionPath);
+		WR_CHECK(ifs.good());
+		if (ifs.good())
+		{
+			std::ostringstream oss;
+			oss << ifs.rdbuf();
+			const std::string src = oss.str();
+			const size_t pos = src.find("if (pm == PreMatchOutcome::Mismatch)");
+			WR_CHECK(pos != std::string::npos);
+			if (pos != std::string::npos)
+			{
+				const std::string block = src.substr(pos, std::min<size_t>(1200u, src.size() - pos));
+				WR_CHECK(block.find("ShouldDisengageRollbackOnPreMatchMismatch") != std::string::npos);
+				WR_CHECK(block.find("DisengageGameplayMatchRollback") != std::string::npos);
+				WR_CHECK(block.find("TerminateDiagnostics::UpdateMatchId(\"\", 0)") != std::string::npos);
+			}
+		}
+	}
 }
 
 int main()
@@ -500,6 +532,7 @@ int main()
 	TestWaitingRoomStateMachineHardening();
 	TestHonestBeforeStageSelectAndZeroDodgeNameMask();
 	TestRoomWatchExitRollbackDisengageAndCssRebuild();
+	TestPreMatchMismatchAbortCleanup();
 
 	if (g_failures != 0)
 	{

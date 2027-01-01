@@ -10263,6 +10263,17 @@ namespace Smash4Online
 		return PracticeExitPreMatchAction::StartAfterPreMatch;
 	}
 
+	// On PreMatchOutcome::Mismatch while PracticeScene (Waiting Room) is active or staged,
+	// if exitPracticeToCss() fails (e.g. BaseSnapshot restore error), callers MUST still
+	// disengage gameplay rollback before clearing handover state so rollback never stays
+	// armed across subsequent CSS/Room transitions.
+	inline constexpr bool ShouldDisengageRollbackOnPreMatchMismatch(
+		bool practiceActiveOrStaged,
+		bool exitPracticeSucceeded) noexcept
+	{
+		return practiceActiveOrStaged && !exitPracticeSucceeded;
+	}
+
 	// Decision helper for HookLaunchMelee during PracticeScene staging/cancel races:
 	// when CSS was popped for PracticeScene and the launch is aborted (either because
 	// launchAllowed flipped false or because request_exit_to_css cleared awaitingPracticeLaunch

@@ -36,6 +36,17 @@ namespace ForGloryOnline::CoreBackend::Detail
 	                        uint8_t& outMatchSetupMode,
 	                        uint32_t& inOutReplayFlags) noexcept;
 
+	// Resolves canonical server-aligned `.sm4rep` match_id_str (`r-<ROOM>-<NUM>-<SEED16>`
+	// for rooms, `m-<NUM>-<SEED16>` for queue matches) matching `mm_matches.match_id`
+	// while preserving already-canonical IDs and offline/custom IDs verbatim.
+	std::string ResolveCanonicalReplayMatchId(std::string_view rawMatchId,
+	                                          bool isRoom,
+	                                          std::string_view roomCode,
+	                                          bool hasStoredAssignment,
+	                                          uint32_t storedMatchId,
+	                                          uint64_t storedSessionSeed,
+	                                          std::string_view storedCanonicalMatchId);
+
 	bool ParseReplayEndSummaryJson(const std::string& endgJson,
 	                               uint32_t lastFrame,
 	                               uint8_t numPlayers,
