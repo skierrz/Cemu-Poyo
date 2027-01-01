@@ -10572,21 +10572,44 @@ namespace Smash4Online
 	}
 
 	// Suppress outbound rollback kDisconnect bursts when disengaging cleanly after MatchResult
-	// into a paired rematch (Unranked/Direct stayPaired) or Bo3/Bo5/Bo7 next game (bo3Next).
-	// Emitting kDisconnect while a peer is 5-15 frames behind finishing Slot 0x71 GAME!/TIME!
-	// falsely trips peerDisconnected=true on the lagging peer and drops stayPaired (#495).
+	// into a paired rematch (Unranked/Direct stayPaired), Bo3/Bo5/Bo7 next game (bo3Next), or
+	// opt-in Room Results Screen (enterViewingResults). Emitting kDisconnect while a peer is
+	// 5-15 frames behind finishing Slot 0x71 GAME!/TIME! falsely trips peerDisconnected=true
+	// on the lagging peer and drops stayPaired (#495) or kicks the lagging peer out of Results.
 	// Keep kDisconnect bursts active for genuine aborts, exits, cancels, and non-paired endings.
 	inline constexpr bool ShouldSendDisconnectBurstOnRollbackDisengage(
 		bool preserveTransport,
 		bool cleanMatchResultDetach,
 		bool bo3Next,
-		bool stayPaired) noexcept
+		bool stayPaired,
+		bool enterViewingResults = false) noexcept
 	{
 		if (preserveTransport)
 			return false;
-		if (cleanMatchResultDetach && (bo3Next || stayPaired))
+		if (cleanMatchResultDetach && (bo3Next || stayPaired || enterViewingResults))
 			return false;
 		return true;
+	}
+
+	// Decide whether a clean MatchResult rollback detach enters native MeleeViewResultScene
+	// (opt-in Room Show Results Screen). Mid-match peer disconnects, L+R+A+START / desync
+	// aborts, Salty Runback, autoSkipResults, non-room modes, and No-Contest / multi-winner
+	// outcomes always skip Results. A late post-GAME! transport kDisconnect from a peer that
+	// detached milliseconds earlier must not kick a peer that reached clean MatchResult.
+	inline constexpr bool ShouldEnterViewingResultsOnCleanDetach(
+		bool inRoomSessionMode,
+		bool autoSkipResults,
+		bool midMatchPeerDisconnectedLatched,
+		bool abortingToCss,
+		bool saltyRunback,
+		bool outcomeAllowsResults) noexcept
+	{
+		return inRoomSessionMode &&
+		       !autoSkipResults &&
+		       !midMatchPeerDisconnectedLatched &&
+		       !abortingToCss &&
+		       !saltyRunback &&
+		       outcomeAllowsResults;
 	}
 
 	// Distinguish a genuine opponent disconnect (mid-match latch or explicit post-MatchResult

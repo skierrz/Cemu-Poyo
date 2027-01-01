@@ -7470,6 +7470,7 @@ namespace Smash4Online
 			bool bo3Next = false;
 			bool stayPaired = false;
 			bool detachedOnPeerDisc = false;
+			bool enterViewingResults = false;
 			const auto netHudDetach = Rollback::GetNetHudMetrics();
 			{
 				std::lock_guard lk(g_mtx);
@@ -7479,6 +7480,14 @@ namespace Smash4Online
 					!g_peerDisconnectedLatched && netHudDetach.postMatchFastDetach;
 				detachedOnPeerDisc = ResolveResultsDetachPeerDisconnect(
 					g_peerDisconnectedLatched, netHudDetach.peerDisconnected, netHudDetach.postMatchFastDetach);
+				const bool outcomeAllowsResults = DoesMatchEndOutcomeAllowViewingResultsLocked();
+				enterViewingResults = ShouldEnterViewingResultsOnCleanDetach(
+					g_inRoomSessionMode,
+					g_activeSetup.autoSkipResults,
+					g_peerDisconnectedLatched,
+					g_abortingToCss.load(std::memory_order_acquire),
+					g_activeSetup.saltyRunback,
+					outcomeAllowsResults);
 				stayPaired = ShouldStayPairedAfterResultsDetach(
 					bo3Next,
 					g_pairedRematchState == PairedRematchState::StayAfterGameEnd,
@@ -7525,37 +7534,29 @@ namespace Smash4Online
 					std::lock_guard lk(g_mtx);
 					const int32_t dFrame = g_desyncTrack.hasDesyncFrame
 						? static_cast<int32_t>(g_desyncTrack.desyncFrame) : -1;
-					endgJson = BuildReplayEndGameJsonLocked(lastF, /*aborted=*/false, detachedOnPeerDisc, dFrame);
+					const bool replayPeerDisc = detachedOnPeerDisc && !enterViewingResults;
+					endgJson = BuildReplayEndGameJsonLocked(lastF, /*aborted=*/false, replayPeerDisc, dFrame);
 				}
 				BrawlOnlineCore::ReplayEndGame(endgJson, lastF);
 				BrawlOnlineCore::SpectateEndGame();
 			}
 			// Flush a symmetric match-end input tail to all 2P/3P/4P remote peers BEFORE
 			// closing the socket so peers 1-15 frames behind still confirm anchor + buffer
-			// cleanly without stalling (#173). Suppress kDisconnect burst when staying paired
-			// or advancing Bo3/Bo5/Bo7 so a peer still finishing Slot 0x71 never drops pairing (#495).
+			// cleanly without stalling (#173). Suppress kDisconnect burst when staying paired,
+			// advancing Bo3/Bo5/Bo7, or entering Room Results Screen so a peer still finishing
+			// Slot 0x71 never drops pairing (#495) or gets kicked out of Results.
 			(void)Rollback::FlushMatchEndInputTail(kMatchEndTailFlushFrames);
 			const bool sendDisconnectBurst = ShouldSendDisconnectBurstOnRollbackDisengage(
 				/*preserveTransport=*/false,
 				/*cleanMatchResultDetach=*/true,
 				bo3Next,
-				stayPaired);
+				stayPaired,
+				enterViewingResults);
 			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false, sendDisconnectBurst);
 			Rollback::SetPreFrameZeroRollbackIsolationActive(false);
 			StopMatchDriveKeepAwake();
 			bool armPostSetRankedChat = false;
-			bool enterViewingResults = false;
 			std::string endedRankedMatchId;
-			{
-				std::lock_guard lk(g_mtx);
-				const bool outcomeAllowsResults = DoesMatchEndOutcomeAllowViewingResultsLocked();
-				enterViewingResults = g_inRoomSessionMode &&
-					!g_activeSetup.autoSkipResults &&
-					!detachedOnPeerDisc &&
-					!g_abortingToCss.load(std::memory_order_acquire) &&
-					!g_activeSetup.saltyRunback &&
-					outcomeAllowsResults;
-			}
 			if (!bo3Next && !stayPaired)
 			{
 				std::lock_guard lk(g_mtx);
@@ -7570,7 +7571,7 @@ namespace Smash4Online
 					wasRankedSet, g_inRoomSessionMode, bo3Next, stayPaired,
 					/*wasAborted=*/false, /*wasDesyncAbort=*/false, gameResultDecided,
 					!endedRankedMatchId.empty());
-				if (detachedOnPeerDisc)
+				if (detachedOnPeerDisc && !enterViewingResults)
 				{
 					ClearMatchSessionHandoverStateLocked();
 				}
