@@ -118,6 +118,72 @@ namespace VulkanDeviceConfig
 			return "unknown";
 		}
 	}
+
+	// Decodes NVIDIA proprietary major driver version (e.g. 0x914e4000 -> 581,
+	// 0x91938000 -> 582). Returns 0 for non-NVIDIA drivers or zero rawVersion.
+	inline constexpr uint32_t DecodeNvidiaDriverMajor(
+		VkDriverId driverId,
+		uint32_t rawVersion,
+		uint32_t vendorId = 0u) noexcept
+	{
+		if (rawVersion == 0u)
+			return 0u;
+		const bool isNvidia =
+			driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY ||
+			(driverId == static_cast<VkDriverId>(0) && vendorId == 0x10DEu);
+		if (!isNvidia)
+			return 0u;
+		return (rawVersion >> 22) & 0x3FFu;
+	}
+
+	// Returns true for NVIDIA proprietary R580-branch drivers (580.00..589.99,
+	// Vulkan 1.4.312), which exhibit single-color CSS corruption under
+	// stateless_gpl+spirv across Maxwell, Pascal, and Ampere GPUs while running
+	// legacy_gpl cleanly (536.xx and 590.xx+ are unaffected).
+	inline constexpr bool IsBrokenNvidiaR580Driver(
+		VkDriverId driverId,
+		uint32_t rawVersion,
+		uint32_t vendorId = 0u) noexcept
+	{
+		const uint32_t major = DecodeNvidiaDriverMajor(driverId, rawVersion, vendorId);
+		return major >= 580u && major < 590u;
+	}
+
+	// Returns the filesystem-safe mode partition tag for shaderCache/driver/vk/
+	// so driver VkPipelineCache blobs are strictly isolated per shader pipeline
+	// mode and LTO configuration.
+	inline constexpr const char* DriverPipelineCacheModeTag(
+		ShaderPipelineMode mode,
+		bool gplLtoEnabled) noexcept
+	{
+		switch (mode)
+		{
+		case ShaderPipelineMode::StatelessGplSpirv:
+			return "stateless_gpl_spirv";
+		case ShaderPipelineMode::StatelessGplGlsl:
+			return "stateless_gpl_glsl";
+		case ShaderPipelineMode::LegacyGpl:
+			return gplLtoEnabled ? "legacy_gpl" : "legacy_gpl_nolto";
+		case ShaderPipelineMode::Monolithic:
+			return "monolithic";
+		case ShaderPipelineMode::Unknown:
+		default:
+			return "unknown";
+		}
+	}
+
+	// Formats the post-device-init VK_EXT_graphics_pipeline_library log line so
+	// stateless_gpl, legacy_gpl, and disabled are reported accurately.
+	inline constexpr const char* FormatGplPostInitStatus(
+		bool statelessGpl,
+		bool legacyGpl) noexcept
+	{
+		if (statelessGpl)
+			return "enabled (stateless_gpl)";
+		if (legacyGpl)
+			return "enabled (legacy_gpl)";
+		return "disabled";
+	}
 	struct ExtensionAvailability
 	{
 		bool tooling_info = false;
@@ -212,6 +278,7 @@ namespace VulkanDeviceConfig
 		bool stateless_gpl = false;
 		bool legacy_gpl = false;
 		bool pre_turing_nvidia = false;
+		bool nvidia_r580_driver = false;
 		VulkanGpl::CapabilityResult gplCap{};
 
 		bool UseLto() const noexcept
@@ -460,11 +527,13 @@ namespace VulkanDeviceConfig
 
 		const bool preTuringNvidia = IsPreTuringNvidia(ext, q);
 		out.pre_turing_nvidia = preTuringNvidia;
+		const bool nvidiaR580Driver = IsBrokenNvidiaR580Driver(q.driverId, q.driverVersion, q.vendorId);
+		out.nvidia_r580_driver = nvidiaR580Driver;
 
 		const bool hasVaryingBudget =
 			q.maxVertexOutputComponents >= 128u &&
 			q.maxFragmentInputComponents >= 128u;
-		const bool statelessGplAutoAllowed = out.gplCap.driverAllowed && !preTuringNvidia;
+		const bool statelessGplAutoAllowed = out.gplCap.driverAllowed && !preTuringNvidia && !nvidiaR580Driver;
 		const bool statelessGplAllowed =
 			(out.gplCap.envToggle != VulkanGpl::EnvToggle::ForceOff) &&
 			(q.forceStatelessGplEnv || out.gplCap.envToggle == VulkanGpl::EnvToggle::ForceOn || statelessGplAutoAllowed);
