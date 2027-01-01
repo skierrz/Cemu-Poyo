@@ -863,6 +863,11 @@ namespace ForGloryOnline::CoreBackend
 			{
 				flags |= smash4_online::kMmFlagTeams;
 			}
+			if (cfg.no_dlc ||
+			    !ResolveEffectiveQueueGatePolicy(manifest, nullptr, GetLocalUnownedDlcStageMask()).has_full_ranked_dlc)
+			{
+				flags |= smash4_online::kMmFlagQueueNoDlc;
+			}
 			pkt.flags = flags;
 			pkt.team_id = cfg.preferred_team_id;
 			pkt.region = cfg.region;
@@ -2252,6 +2257,8 @@ namespace ForGloryOnline::CoreBackend
 			cfg.netcode_version = smash4_online::kCurrentNetcodeVersion;
 			cfg.client_release = smash4_online::pack_client_release_from_string(
 				ResolveMatchTelemetryClientVersion());
+			cfg.no_dlc = !ResolveEffectiveQueueGatePolicy(
+				g_activeManifestSha256, nullptr, GetLocalUnownedDlcStageMask()).has_full_ranked_dlc;
 			cfg.identity = g_userIdentity;
 			if (!g_handoverConsumed)
 			{
