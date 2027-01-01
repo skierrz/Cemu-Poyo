@@ -575,6 +575,39 @@ namespace Smash4SpectateOverlay
 		}
 		ImGui::End();
 
+		// Multiview 2x2 caster controls (top-left compact monochrome pill: Zoom/Restore + Close).
+		// Keeps the top-right status pill unobstructed and sends multiviewRequest via status.json.
+		if (snap.multiview && !snap.isRoomWatch)
+		{
+			const char* zoomLabel = snap.multiviewZoomed ? "Restore" : "Zoom";
+			const char* closeLabel = "Close";
+			const float zoomBtnW = std::ceil(ImGui::CalcTextSize(zoomLabel).x) + 2.0f * exitBtnPadX;
+			const float closeBtnW = std::ceil(ImGui::CalcTextSize(closeLabel).x) + 2.0f * exitBtnPadX;
+			const float mvPillW = 2.0f * padX + zoomBtnW + gap + closeBtnW;
+			const float mvMarginX = std::round(14.0f * sc);
+			const float mvMarginY = std::round(12.0f * sc);
+			ImGui::SetNextWindowPos(ImVec2(safe.x + mvMarginX, safe.y + mvMarginY), ImGuiCond_Always);
+			ImGui::SetNextWindowSize(ImVec2(mvPillW, pillH), ImGuiCond_Always);
+			constexpr ImGuiWindowFlags kMvFlags =
+				ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+				ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoCollapse |
+				ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+			if (ImGui::Begin("##Smash4MultiviewControls", nullptr, kMvFlags))
+			{
+				const float btnH = std::max(1.0f, ImGui::GetContentRegionAvail().y);
+				if (ImGui::Button(zoomLabel, ImVec2(zoomBtnW, btnH)))
+					Smash4Spectate::RequestMultiviewAction(snap.multiviewZoomed ? "unzoom" : "zoom");
+				if (ImGui::IsItemHovered())
+					ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+				ImGui::SameLine(0.0f, gap);
+				if (ImGui::Button(closeLabel, ImVec2(closeBtnW, btnH)))
+					Smash4Spectate::RequestMultiviewAction("close");
+				if (ImGui::IsItemHovered())
+					ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+			}
+			ImGui::End();
+		}
+
 		// Secondary upper-center monochrome floating pill (5s cancellable end countdown,
 		// between-games hold, 15s busy explainer, or catch-up %/ETA with clickable/B-button watch-here).
 		// Zero colored accent bars.

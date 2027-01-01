@@ -50,6 +50,17 @@ namespace Smash4Spectate
 		std::string statusPath;
 	};
 
+	struct MultiviewWindowPlacement
+	{
+		int32_t x = 0;
+		int32_t y = 0;
+		int32_t width = 0;
+		int32_t height = 0;
+		uint64_t raise = 0u;
+		bool multiview = false;
+		bool zoomed = false;
+	};
+
 	enum class UiPillPhase : uint8_t
 	{
 		kHidden = 0,
@@ -135,6 +146,8 @@ namespace Smash4Spectate
 		bool userDroppedCatchUp = false;
 		bool dlcStageStandby = false;
 		uint16_t dlcStandbyStageId = 0u;
+		bool multiview = false;
+		bool multiviewZoomed = false;
 		std::string banner;
 		std::string errorMessage;
 	};
@@ -229,6 +242,7 @@ namespace Smash4Spectate
 	bool ParseCommJson(std::string_view jsonText,
 	                   const std::filesystem::path& commFilePath,
 	                   CommConfig& out);
+	bool ParseMultiviewWindowJson(std::string_view jsonText, MultiviewWindowPlacement& out);
 	bool ParseSpectatorChatJson(std::string_view jsonText, ChatSnapshot& inOut, std::string* doneRunOut = nullptr, uint64_t* doneSeqOut = nullptr);
 	bool ParseSpectatorListJson(std::string_view jsonText, ChatSnapshot& inOut);
 	struct SpectateHeaderRuleInputs
@@ -279,7 +293,11 @@ namespace Smash4Spectate
 	bool IsEnabled() noexcept;
 	bool IsStandaloneCliMode() noexcept;
 	bool IsRoomWatchMode() noexcept;
+	bool IsMultiviewMode() noexcept;
+	bool IsMultiviewZoomed() noexcept;
 	bool IsActiveMatchPlayback() noexcept;
+	bool PollAndConsumeMultiviewWindowPlacement(MultiviewWindowPlacement& out, bool& outShouldRaise);
+	void RequestMultiviewAction(const char* action);
 	bool ShouldMuteAudioForCatchup() noexcept;
 	bool ShouldSkipPresentForCatchup() noexcept;
 
