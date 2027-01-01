@@ -277,20 +277,62 @@ def main() -> int:
             plist_txt = plist_txt.replace("Cemu_release", "Cemu")
             plist.write_text(plist_txt, encoding="utf-8")
         new_bin.chmod(new_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-        # Normalize any build-tree absolute paths to bundled Frameworks dylibs before Mach-O audit & signing.
+        # Normalize any build-tree absolute dylib/rpath load commands before Mach-O audit & signing.
         frameworks = app_dst / "Contents" / "Frameworks"
         if frameworks.is_dir():
             bundled_names = {p.name for p in frameworks.glob("*.dylib") if p.is_file()}
-            rc_ot, out_ot, _ = run_capture(["otool", "-L", str(new_bin)])
-            if rc_ot == 0:
-                for line in out_ot.splitlines()[1:]:
-                    dep = line.strip().split(" ", 1)[0]
-                    if not dep or dep.startswith(ALLOWED_MACOS_DYLIB_PREFIXES):
-                        continue
-                    dep_base = os.path.basename(dep)
-                    if dep_base in bundled_names:
+            targets = [new_bin] + sorted(
+                p for p in frameworks.glob("*.dylib") if p.is_file() and not p.is_symlink()
+            )
+            for target in targets:
+                if target != new_bin:
+                    subprocess.run(
+                        ["install_name_tool", "-id", f"@rpath/{target.name}", str(target)],
+                        check=True,
+                    )
+                rc_ot, out_ot, _ = run_capture(["otool", "-L", str(target)])
+                if rc_ot == 0:
+                    for line in out_ot.splitlines()[1:]:
+                        dep = line.strip().split(" ", 1)[0]
+                        if not dep or dep.startswith(ALLOWED_MACOS_DYLIB_PREFIXES):
+                            continue
+                        dep_base = os.path.basename(dep)
+                        if dep_base in bundled_names:
+                            subprocess.run(
+                                [
+                                    "install_name_tool",
+                                    "-change",
+                                    dep,
+                                    f"@executable_path/../Frameworks/{dep_base}",
+                                    str(target),
+                                ],
+                                check=True,
+                            )
+                rc_l, out_l, _ = run_capture(["otool", "-l", str(target)])
+                if rc_l == 0:
+                    cur_cmd = ""
+                    has_fw_rpath = False
+                    bad_rpaths: List[str] = []
+                    for raw_line in out_l.splitlines():
+                        sline = raw_line.strip()
+                        parts = sline.split()
+                        if len(parts) >= 2 and parts[0] == "cmd":
+                            cur_cmd = parts[1]
+                            continue
+                        if cur_cmd == "LC_RPATH" and len(parts) >= 2 and parts[0] == "path":
+                            rp = parts[1]
+                            if rp == "@executable_path/../Frameworks":
+                                has_fw_rpath = True
+                            elif not rp.startswith(ALLOWED_MACOS_RPATH_PREFIXES):
+                                bad_rpaths.append(rp)
+                    for bad_rp in bad_rpaths:
                         subprocess.run(
-                            ["install_name_tool", "-change", dep, f"@executable_path/../Frameworks/{dep_base}", str(new_bin)],
+                            ["install_name_tool", "-delete_rpath", bad_rp, str(target)],
+                            check=True,
+                        )
+                    if target == new_bin and not has_fw_rpath:
+                        subprocess.run(
+                            ["install_name_tool", "-add_rpath", "@executable_path/../Frameworks", str(target)],
                             check=True,
                         )
         for dsym in list(src.glob("*.dSYM")):
