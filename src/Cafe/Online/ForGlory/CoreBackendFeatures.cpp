@@ -3157,32 +3157,45 @@ namespace ForGloryOnline::CoreBackend
 			return false;
 		if (chat.HasActiveGroup())
 		{
+			auto collectDisabledNotices = []() {
+				std::vector<std::string> notices;
+				std::lock_guard lk(Detail::g_mtx);
+				for (size_t i = 0; i < Detail::g_peerChatDisabledSlot.size(); ++i)
+				{
+					if (!Detail::g_peerChatDisabledSlot[i])
+						continue;
+					std::string oppName = Detail::g_peerChatDisabledName[i];
+					if (oppName.empty() && Detail::g_room.inRoom && i < Detail::g_room.slots.size() &&
+					    Detail::g_room.slots[i].occupied)
+					{
+						oppName = Detail::g_room.slots[i].name;
+					}
+					notices.push_back(FormatPeerChatDisabledNotice(oppName, /*rankedBlindActive=*/false));
+				}
+				return notices;
+			};
+
 			const auto res = chat.Send(text);
 			if (res == ForGloryOnline::ChatClient::SendResult::Sent)
 			{
 				// Append grey "<Opponent> has chat disabled" notice if any connected peer signaled chat disabled.
-				std::vector<std::string> notices;
-				{
-					std::lock_guard lk(Detail::g_mtx);
-					for (size_t i = 0; i < Detail::g_peerChatDisabledSlot.size(); ++i)
-					{
-						if (!Detail::g_peerChatDisabledSlot[i])
-							continue;
-						std::string oppName = Detail::g_peerChatDisabledName[i];
-						if (oppName.empty() && Detail::g_room.inRoom && i < Detail::g_room.slots.size() &&
-						    Detail::g_room.slots[i].occupied)
-						{
-							oppName = Detail::g_room.slots[i].name;
-						}
-						notices.push_back(FormatPeerChatDisabledNotice(oppName, /*rankedBlindActive=*/false));
-					}
-				}
-				for (const auto& n : notices)
+				for (const auto& n : collectDisabledNotices())
 					chat.AddNotice(n);
 				return true;
 			}
 			if (res == ForGloryOnline::ChatClient::SendResult::NoReaders)
-				chat.AddNotice("Nobody can read chat yet.");
+			{
+				const auto notices = collectDisabledNotices();
+				if (!notices.empty())
+				{
+					for (const auto& n : notices)
+						chat.AddNotice(n);
+				}
+				else
+				{
+					chat.AddNotice("Nobody can read chat yet.");
+				}
+			}
 			else if (res == ForGloryOnline::ChatClient::SendResult::TooFast)
 				chat.AddNotice("You're sending messages too fast.");
 			return false;

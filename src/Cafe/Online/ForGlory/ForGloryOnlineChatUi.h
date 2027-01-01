@@ -201,8 +201,9 @@ namespace ForGloryOnline::OnlineChatUi
 	CollapseStepResult StepCollapseState(CollapseState& st, const CollapseStepInput& in) noexcept;
 
 	// Crisp BrawlOnline-parity chat & top-left Ping font pixel height calculator (exact BrawlOnline
-	// OnlineChatUI.cpp formula: clamp(13 * (logicalH / 720)^0.30, 12, 18) * dpi * pct / 100).
-	// Produces 13.0px at 720p, ~14.7px at 1080p, ~16.0px at 1440p, capped at 18.0px at 4K (100% DPI).
+	// OnlineChatUI.cpp formula: clamp(13 * (logicalH / 720)^0.30, 12, 18) * effDpi * pct / 100).
+	// Produces 13.0px at 720p, ~14.7px at 1080p, ~16.0px at 1440p; above 1440p (e.g. 4K where Cemu
+	// may report dpiScale = 1.0), scales effective DPI with max(dpi, safeH / 1080) for ~29.4px at 4K.
 	inline float ComputeChatFontPx(float safeH, float dpiScale, int textSizePercent = 100) noexcept
 	{
 		constexpr float kFontBasePx = 13.0f;
@@ -212,8 +213,9 @@ namespace ForGloryOnline::OnlineChatUi
 		constexpr float kMaxFontPx = 18.0f;
 		const float dpi = (std::isfinite(dpiScale) && dpiScale > 0.0f) ? std::clamp(dpiScale, 0.5f, 4.0f) : 1.0f;
 		const float h = (std::isfinite(safeH) && safeH > 1.0f) ? std::clamp(safeH, 1.0f, 16384.0f) : kFontBaseHeight;
-		const float logicalH = std::max(h / dpi, 1.0f);
-		const float basePx = dpi * std::clamp(
+		const float effDpi = (h > 1440.0f) ? std::clamp(std::max(dpi, h / 1080.0f), 0.5f, 4.0f) : dpi;
+		const float logicalH = std::max(h / effDpi, 1.0f);
+		const float basePx = effDpi * std::clamp(
 			kFontBasePx * std::pow(logicalH / kFontBaseHeight, kFontGrowth),
 			kMinFontPx, kMaxFontPx);
 		const int pct = std::clamp(textSizePercent, 70, 200);

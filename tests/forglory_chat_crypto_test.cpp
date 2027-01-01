@@ -1546,6 +1546,192 @@ namespace
 		fs::remove_all(rootTmp, ec);
 		std::printf("[PASS] TestStaffBadgeWireValidationAndMessagePropagation\n");
 	}
+
+	void TestBufferedPeerKeyHandshakeWaitAndPaddingPing()
+	{
+		namespace fs = std::filesystem;
+		const fs::path rootTmp = fs::temp_directory_path() / "forglory_chat_buffered_handshake_test";
+		std::error_code ec;
+		fs::remove_all(rootTmp, ec);
+		const fs::path dirA = rootTmp / "alice";
+		const fs::path dirB = rootTmp / "bob";
+		fs::create_directories(dirA, ec);
+		fs::create_directories(dirB, ec);
+
+		const std::string uidA = "11111111-1111-4111-8111-111111111111";
+		const std::string uidB = "22222222-2222-4222-8222-222222222222";
+		const std::string tokA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+		const std::string tokB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+		ForGloryOnline::ChatClient alice, bob;
+		alice.ResetForTesting(dirA, uidA);
+		bob.ResetForTesting(dirB, uidB);
+		const std::string keyA = alice.IdentityPublicKeyHex();
+		const std::string keyB = bob.IdentityPublicKeyHex();
+
+		auto makeHelloOk = [](const std::string& tok) {
+			return std::string(R"({"type":"chat-hello-ok","connToken":")") + tok + "\"}";
+		};
+		auto makeMember = [](const std::string& uid, const std::string& name, const std::string& code,
+		                     const std::string& idKey, const std::string& kx, const std::string& sig) {
+			picojson::object m;
+			m["uid"] = picojson::value(uid);
+			m["displayName"] = picojson::value(name);
+			m["connectCode"] = picojson::value(code);
+			m["idKey"] = picojson::value(idKey);
+			m["kx"] = kx.empty() ? picojson::value() : picojson::value(kx);
+			m["kxSig"] = sig.empty() ? picojson::value() : picojson::value(sig);
+			return picojson::value(m);
+		};
+		auto makeGroup = [](const std::string& group, const std::string& you, picojson::array members) {
+			picojson::object g;
+			g["type"] = picojson::value("chat-group");
+			g["group"] = picojson::value(group);
+			g["kind"] = picojson::value("room");
+			g["you"] = picojson::value(you);
+			g["members"] = picojson::value(std::move(members));
+			return picojson::value(g).serialize();
+		};
+		auto extractKx = [](const std::vector<std::string>& outbox, std::string& kxOut, std::string& sigOut) {
+			for (const auto& s : outbox)
+			{
+				picojson::value v;
+				if (!picojson::parse(v, s).empty() || !v.is<picojson::object>())
+					continue;
+				const auto& o = v.get<picojson::object>();
+				auto it = o.find("type");
+				if (it != o.end() && it->second.is<std::string>() && it->second.get<std::string>() == "chat-key")
+				{
+					kxOut = o.at("kx").get<std::string>();
+					sigOut = o.at("sig").get<std::string>();
+					return true;
+				}
+			}
+			return false;
+		};
+		auto countNotice = [](ForGloryOnline::ChatClient& c, std::string_view needle) {
+			bool changed = false;
+			const auto view = c.GetView(0u, changed);
+			size_t n = 0u;
+			for (const auto& l : view.recentLines)
+			{
+				if (l.kind == 2u && l.text == needle)
+					++n;
+			}
+			return n;
+		};
+
+		CRYPTO_CHECK(alice.OnServerMessage(makeHelloOk(tokA)));
+		CRYPTO_CHECK(bob.OnServerMessage(makeHelloOk(tokB)));
+
+		// 1. Benign ~4 KiB padding ping line from server must be accepted & ignored cleanly (zero drops).
+		{
+			std::string padPing = std::string(R"({"type":"ping","pad":")") + std::string(4071u, ' ') + "\"}";
+			CRYPTO_CHECK(padPing.size() == 4095u);
+			const auto before = alice.GetCounters();
+			CRYPTO_CHECK(alice.OnServerMessage(padPing));
+			const auto after = alice.GetCounters();
+			CRYPTO_CHECK(after.dropJson == before.dropJson && after.badGroups == before.badGroups);
+		}
+
+		// 2. Solo room member -> Send() MUST still return NoReaders.
+		const std::string groupId = "room-QNQMDP-1";
+		CRYPTO_CHECK(alice.OnServerMessage(makeGroup(groupId, uidA, { makeMember(uidA, "Alice", "ALIC#1", keyA, "", "") })));
+		std::string aKx, aSig;
+		CRYPTO_CHECK(extractKx(alice.TakeOutbox(), aKx, aSig));
+		CRYPTO_CHECK(alice.OnServerMessage(makeGroup(groupId, uidA, { makeMember(uidA, "Alice", "ALIC#1", keyA, aKx, aSig) })));
+		CRYPTO_CHECK(alice.Send("talking to myself") == ForGloryOnline::ChatClient::SendResult::NoReaders);
+
+		// 3. Bob joins room with kx = null (chat-group #1) -> Alice sends immediately -> buffered (Sent, 0 NoReaders)!
+		CRYPTO_CHECK(alice.OnServerMessage(makeGroup(groupId, uidA, {
+			makeMember(uidA, "Alice", "ALIC#1", keyA, aKx, aSig),
+			makeMember(uidB, "Bob", "BOB#2", keyB, "", ""),
+		})));
+		CRYPTO_CHECK(bob.OnServerMessage(makeGroup(groupId, uidB, {
+			makeMember(uidA, "Alice", "ALIC#1", keyA, aKx, aSig),
+			makeMember(uidB, "Bob", "BOB#2", keyB, "", ""),
+		})));
+		std::string bKx, bSig;
+		CRYPTO_CHECK(extractKx(bob.TakeOutbox(), bKx, bSig));
+
+		CRYPTO_CHECK(alice.Send("yo ggs ready?") == ForGloryOnline::ChatClient::SendResult::Sent);
+		// Must stay buffered (not dropped, no chat-send yet, no "Nobody can read chat yet." notice).
+		CRYPTO_CHECK(alice.TakeOutbox().empty());
+		CRYPTO_CHECK(countNotice(alice, "Nobody can read chat yet.") == 0u);
+
+		// 4. Bob's chat-group #2 arrives with valid kx -> Alice's buffered message seals & flushes immediately!
+		CRYPTO_CHECK(alice.OnServerMessage(makeGroup(groupId, uidA, {
+			makeMember(uidA, "Alice", "ALIC#1", keyA, aKx, aSig),
+			makeMember(uidB, "Bob", "BOB#2", keyB, bKx, bSig),
+		})));
+		CRYPTO_CHECK(bob.OnServerMessage(makeGroup(groupId, uidB, {
+			makeMember(uidA, "Alice", "ALIC#1", keyA, aKx, aSig),
+			makeMember(uidB, "Bob", "BOB#2", keyB, bKx, bSig),
+		})));
+		const auto aliceOut = alice.TakeOutbox();
+		CRYPTO_CHECK(aliceOut.size() == 1u);
+		CRYPTO_CHECK(countNotice(alice, "Nobody can read chat yet.") == 0u);
+
+		picojson::value sendVal;
+		CRYPTO_CHECK(picojson::parse(sendVal, aliceOut[0]).empty() && sendVal.is<picojson::object>());
+		CRYPTO_CHECK(sendVal.get<picojson::object>().at("type").get<std::string>() == "chat-send");
+		const std::string boxHex = sendVal.get<picojson::object>()
+			.at("boxes").get<picojson::object>()
+			.at(uidB).get<std::string>();
+		picojson::object relay;
+		relay["type"] = picojson::value("chat-msg");
+		relay["group"] = picojson::value(groupId);
+		relay["from"] = picojson::value(uidA);
+		relay["box"] = picojson::value(boxHex);
+		CRYPTO_CHECK(bob.OnServerMessage(picojson::value(relay).serialize()));
+		{
+			bool changed = false;
+			const auto bobView = bob.GetView(0u, changed);
+			CRYPTO_CHECK(!bobView.recentLines.empty());
+			CRYPTO_CHECK(bobView.recentLines.back().text == "yo ggs ready?");
+		}
+
+		// 5. Disconnected (AwaitRejoinLocked) -> Send() MUST return NoReaders (never buffer while offline).
+		alice.OnConnectionLost();
+		CRYPTO_CHECK(alice.Send("offline test") == ForGloryOnline::ChatClient::SendResult::NoReaders);
+
+		// 6. Peer leaves before publishing kx -> buffered send drops & emits "Nobody can read chat yet." once.
+		alice.ResetForTesting(dirA, uidA);
+		CRYPTO_CHECK(alice.OnServerMessage(makeHelloOk(tokA)));
+		CRYPTO_CHECK(alice.OnServerMessage(makeGroup("room-LEAVE-1", uidA, {
+			makeMember(uidA, "Alice", "ALIC#1", keyA, "", ""),
+			makeMember(uidB, "Bob", "BOB#2", keyB, "", ""),
+		})));
+		(void)alice.TakeOutbox();
+		CRYPTO_CHECK(alice.Send("hello before leave") == ForGloryOnline::ChatClient::SendResult::Sent);
+		CRYPTO_CHECK(alice.OnServerMessage(makeGroup("room-LEAVE-1", uidA, {
+			makeMember(uidA, "Alice", "ALIC#1", keyA, "", ""),
+		})));
+		CRYPTO_CHECK(countNotice(alice, "Nobody can read chat yet.") == 1u);
+
+		// 7. Peer stays unkeyed past 8s timeout -> buffered sends drop & emit "Nobody can read chat yet." once.
+		alice.ResetForTesting(dirA, uidA);
+		CRYPTO_CHECK(alice.OnServerMessage(makeHelloOk(tokA)));
+		CRYPTO_CHECK(alice.OnServerMessage(makeGroup("room-TIMEOUT-1", uidA, {
+			makeMember(uidA, "Alice", "ALIC#1", keyA, "", ""),
+			makeMember(uidB, "Bob", "BOB#2", keyB, "", ""),
+		})));
+		(void)alice.TakeOutbox();
+		CRYPTO_CHECK(alice.Send("first buffered") == ForGloryOnline::ChatClient::SendResult::Sent);
+		CRYPTO_CHECK(alice.Send("second buffered") == ForGloryOnline::ChatClient::SendResult::Sent);
+		CRYPTO_CHECK(countNotice(alice, "Nobody can read chat yet.") == 0u);
+		alice.ExpirePendingKeyWaitTimerForTest();
+		(void)alice.TakeOutbox();
+		CRYPTO_CHECK(countNotice(alice, "Nobody can read chat yet.") == 1u);
+		// Subsequent tick must not re-emit.
+		(void)alice.TakeOutbox();
+		CRYPTO_CHECK(countNotice(alice, "Nobody can read chat yet.") == 1u);
+
+		alice.Shutdown();
+		bob.Shutdown();
+		fs::remove_all(rootTmp, ec);
+		std::printf("[PASS] TestBufferedPeerKeyHandshakeWaitAndPaddingPing\n");
+	}
 } // namespace
 
 int main()
@@ -1558,13 +1744,14 @@ int main()
 	TestV0315ChatDeliveryResilienceAndDiagnostics();
 	TestEightMemberRoomChatForRoomWatch();
 	TestStaffBadgeWireValidationAndMessagePropagation();
+	TestBufferedPeerKeyHandshakeWaitAndPaddingPing();
 #ifdef _WIN32
 	TestWinHttpChunkedStreamLoopback();
 	TestPostSetRankedChatGraceAndZeroCrossOpponentLeak();
-	std::printf("ALL ForGloryChatCrypto TESTS PASSED (10/10)\n");
+	std::printf("ALL ForGloryChatCrypto TESTS PASSED (11/11)\n");
 #else
 	TestPostSetRankedChatGraceAndZeroCrossOpponentLeak();
-	std::printf("ALL ForGloryChatCrypto TESTS PASSED (9/9)\n");
+	std::printf("ALL ForGloryChatCrypto TESTS PASSED (10/10)\n");
 #endif
 	return 0;
 }

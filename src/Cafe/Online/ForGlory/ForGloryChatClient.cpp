@@ -56,6 +56,7 @@ namespace
 	constexpr size_t kSendPerMinute = 30u;
 	constexpr uint32_t kMaxOutboxHeadRetries = 5u;
 	constexpr auto kKeyResendInterval = std::chrono::seconds(3);
+	constexpr auto kPendingKeyWaitTimeout = std::chrono::seconds(8);
 	constexpr auto kDropLogInterval = std::chrono::seconds(2);
 	constexpr auto kRejoinTimeout = std::chrono::seconds(100);
 	constexpr auto kIgnorePollInterval = std::chrono::seconds(1);
@@ -981,6 +982,14 @@ bool ChatClient::AnyReaderLocked() const
 		[](const MemberState& m) { return m.pair.has_value(); });
 }
 
+bool ChatClient::HasOtherMemberAwaitingKeyLocked() const
+{
+	if (m_kind == GroupKind::None || m_rejoinDue || m_rejoinSentAt)
+		return false;
+	return std::any_of(m_members.begin(), m_members.end(),
+		[this](const MemberState& m) { return m.uid != m_you && !m.pair; });
+}
+
 std::string ChatClient::CodeLocked() const
 {
 	if (m_kind == GroupKind::Room)
@@ -1019,11 +1028,32 @@ std::string ChatClient::NameOfLocked(std::string_view uid) const
 	return m ? m->name : std::string("that player");
 }
 
-void ChatClient::ProcessPendingLocked()
+void ChatClient::ProcessPendingLocked(Clock::time_point now)
 {
+	if (m_pending.empty())
+		return;
+	if (m_kind == GroupKind::None || !m_identity)
+	{
+		m_pending.clear();
+		return;
+	}
+	if (!AnyReaderLocked())
+	{
+		if (HasOtherMemberAwaitingKeyLocked())
+		{
+			if ((now - m_pending.front().queuedAt) < kPendingKeyWaitTimeout)
+				return;
+			m_pending.clear();
+			AddSystemLineLocked("Nobody can read chat yet.");
+			return;
+		}
+		m_pending.clear();
+		AddSystemLineLocked("Nobody can read chat yet.");
+		return;
+	}
 	while (!m_pending.empty())
 	{
-		std::string text = std::move(m_pending.front());
+		std::string text = std::move(m_pending.front().text);
 		m_pending.pop_front();
 		if (m_kind == GroupKind::None || !m_identity)
 			break;
@@ -1243,7 +1273,7 @@ bool ChatClient::OnServerMessage(const std::string& packet)
 		const MemberState* me = FindMemberLocked(m_localUid);
 		if (me && (!me->kx || *me->kx != m_key->publicKey))
 			QueueKeyLocked(now);
-		ProcessPendingLocked();
+		ProcessPendingLocked(now);
 		++m_serial;
 		return true;
 	}
@@ -1396,7 +1426,7 @@ std::vector<std::string> ChatClient::TakeOutboxAt(Clock::time_point now)
 		if (!me || !me->kx || *me->kx != m_key->publicKey)
 			QueueKeyLocked(now);
 	}
-	ProcessPendingLocked();
+	ProcessPendingLocked(now);
 	std::vector<std::string> out(
 		std::make_move_iterator(m_outbox.begin()),
 		std::make_move_iterator(m_outbox.end()));
@@ -1421,6 +1451,14 @@ void ChatClient::ExpirePostSetGraceTimerForTest()
 	std::lock_guard lk(m_mtx);
 	if (m_postSetGraceExpiresAt)
 		*m_postSetGraceExpiresAt = Clock::now() - std::chrono::seconds(1);
+}
+
+void ChatClient::ExpirePendingKeyWaitTimerForTest()
+{
+	std::lock_guard lk(m_mtx);
+	const auto expiredAt = Clock::now() - kPendingKeyWaitTimeout - std::chrono::seconds(1);
+	for (PendingMessage& pm : m_pending)
+		pm.queuedAt = expiredAt;
 }
 
 size_t ChatClient::DispatchOutboxBatch(const std::vector<std::string>& batch,
@@ -1567,7 +1605,7 @@ ChatClient::SendResult ChatClient::Send(const std::string& text)
 	(void)TickPostSetGraceLocked(now);
 	if (m_kind == GroupKind::None || !m_identity)
 		return SendResult::NoGroup;
-	if (!AnyReaderLocked())
+	if (!AnyReaderLocked() && !HasOtherMemberAwaitingKeyLocked())
 		return SendResult::NoReaders;
 	while (!m_sentTimes.empty() && (now - m_sentTimes.front()) > std::chrono::minutes(1))
 		m_sentTimes.pop_front();
@@ -1577,7 +1615,7 @@ ChatClient::SendResult ChatClient::Send(const std::string& text)
 		return SendResult::TooFast;
 
 	m_sentTimes.push_back(now);
-	m_pending.push_back(*cleaned);
+	m_pending.push_back(PendingMessage{ *cleaned, now });
 
 	StoredLine l{};
 	l.view.kind = 1u;
@@ -1588,7 +1626,7 @@ ChatClient::SendResult ChatClient::Send(const std::string& text)
 	l.view.color = ColorOfLocked(m_you);
 	l.view.staffBadge = me ? me->staffBadge : std::string{};
 	AddLineLocked(std::move(l));
-	ProcessPendingLocked();
+	ProcessPendingLocked(now);
 	return SendResult::Sent;
 }
 
@@ -1795,12 +1833,39 @@ void ChatClient::StopTransport()
 			::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveSession));
 			m_outboxActiveSession = nullptr;
 		}
+		m_outboxConnBaseUrl.clear();
+		m_outboxConnUa.clear();
 	}
 #endif
 	if (m_streamThread.joinable())
 		m_streamThread.join();
 	if (m_outboxThread.joinable())
 		m_outboxThread.join();
+	CloseOutboxSessionHandles();
+}
+
+void ChatClient::CloseOutboxSessionHandles()
+{
+#ifdef _WIN32
+	std::lock_guard hlk(m_handleMtx);
+	if (m_outboxActiveRequest)
+	{
+		::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveRequest));
+		m_outboxActiveRequest = nullptr;
+	}
+	if (m_outboxActiveConnect)
+	{
+		::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveConnect));
+		m_outboxActiveConnect = nullptr;
+	}
+	if (m_outboxActiveSession)
+	{
+		::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveSession));
+		m_outboxActiveSession = nullptr;
+	}
+	m_outboxConnBaseUrl.clear();
+	m_outboxConnUa.clear();
+#endif
 }
 
 #ifdef _WIN32
@@ -1857,39 +1922,84 @@ bool ChatClient::PostChatCommandSync(const std::string& baseUrl, const std::stri
 		clientVer = m_appVersion;
 	}
 	const std::wstring ua = BuildChatHttpUserAgentWide(clientVer);
-	HINTERNET hSession = ::WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-		WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-	if (!hSession)
-		return false;
-	HINTERNET hConnect = ::WinHttpConnect(hSession, parsed->host.c_str(), parsed->port, 0);
-	if (!hConnect)
-	{
-		::WinHttpCloseHandle(hSession);
-		return false;
-	}
-	const DWORD reqFlags = parsed->isHttps ? WINHTTP_FLAG_SECURE : 0u;
-	HINTERNET hReq = ::WinHttpOpenRequest(hConnect, L"POST", parsed->target.c_str(),
-		nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags);
-	if (!hReq)
-	{
-		::WinHttpCloseHandle(hConnect);
-		::WinHttpCloseHandle(hSession);
-		return false;
-	}
+
+	// Reuse a persistent WinHTTP session + connection per (baseUrl, UA) with HTTP/2 enabled so
+	// chat-key and chat-send POSTs complete in 1 RTT instead of paying a cold TLS handshake per POST.
+	bool needOpen = false;
 	{
 		std::lock_guard hlk(m_handleMtx);
 		if (m_stopRequested.load(std::memory_order_acquire))
+			return false;
+		needOpen = (!m_outboxActiveSession || !m_outboxActiveConnect ||
+		            m_outboxConnBaseUrl != baseUrl || m_outboxConnUa != ua);
+	}
+	if (needOpen)
+	{
+		CloseOutboxSessionHandles();
+		HINTERNET hSession = ::WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+			WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+		if (!hSession)
+			return false;
+		HardenWinHttpHandles(hSession, nullptr, parsed->isHttps);
+#ifndef WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL
+		constexpr DWORD kWinHttpOptEnableHttpProtocol = 133u;
+#else
+		constexpr DWORD kWinHttpOptEnableHttpProtocol = WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL;
+#endif
+#ifndef WINHTTP_PROTOCOL_FLAG_HTTP2
+		constexpr DWORD kWinHttpProtoHttp2 = 0x1u;
+#else
+		constexpr DWORD kWinHttpProtoHttp2 = WINHTTP_PROTOCOL_FLAG_HTTP2;
+#endif
+		DWORD http2Flags = kWinHttpProtoHttp2;
+		(void)::WinHttpSetOption(hSession, kWinHttpOptEnableHttpProtocol, &http2Flags, sizeof(http2Flags));
+		HINTERNET hConnect = ::WinHttpConnect(hSession, parsed->host.c_str(), parsed->port, 0);
+		if (!hConnect)
 		{
-			::WinHttpCloseHandle(hReq);
+			::WinHttpCloseHandle(hSession);
+			return false;
+		}
+		std::lock_guard hlk(m_handleMtx);
+		if (m_stopRequested.load(std::memory_order_acquire))
+		{
 			::WinHttpCloseHandle(hConnect);
 			::WinHttpCloseHandle(hSession);
 			return false;
 		}
 		m_outboxActiveSession = hSession;
 		m_outboxActiveConnect = hConnect;
+		m_outboxConnBaseUrl = baseUrl;
+		m_outboxConnUa = ua;
+	}
+
+	const DWORD reqFlags = parsed->isHttps ? WINHTTP_FLAG_SECURE : 0u;
+	HINTERNET hReq = nullptr;
+	{
+		std::lock_guard hlk(m_handleMtx);
+		if (m_stopRequested.load(std::memory_order_acquire) || !m_outboxActiveConnect)
+			return false;
+		hReq = ::WinHttpOpenRequest(static_cast<HINTERNET>(m_outboxActiveConnect), L"POST",
+			parsed->target.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags);
+		if (!hReq)
+		{
+			if (m_outboxActiveConnect)
+			{
+				::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveConnect));
+				m_outboxActiveConnect = nullptr;
+			}
+			if (m_outboxActiveSession)
+			{
+				::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveSession));
+				m_outboxActiveSession = nullptr;
+			}
+			m_outboxConnBaseUrl.clear();
+			m_outboxConnUa.clear();
+			return false;
+		}
 		m_outboxActiveRequest = hReq;
 	}
-	HardenWinHttpHandles(hSession, hReq, parsed->isHttps);
+
+	HardenWinHttpHandles(nullptr, hReq, parsed->isHttps);
 	(void)::WinHttpSetTimeouts(hReq, 3000, 3000, 5000, 5000);
 	std::wstring hdrs = Utf8ToWide(
 		"Content-Type: application/json\r\n"
@@ -1919,6 +2029,20 @@ bool ChatClient::PostChatCommandSync(const std::string& baseUrl, const std::stri
 		{
 			winErr = ::GetLastError();
 		}
+		// Drain the small JSON response body so WinHTTP keeps the HTTP/1.1 Keep-Alive / HTTP/2 socket pooled.
+		char drainBuf[512];
+		size_t drained = 0u;
+		while (drained < 4096u)
+		{
+			DWORD avail = 0;
+			if (!::WinHttpQueryDataAvailable(hReq, &avail) || avail == 0u)
+				break;
+			const DWORD toRead = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(drainBuf)));
+			DWORD got = 0;
+			if (!::WinHttpReadData(hReq, drainBuf, toRead, &got) || got == 0u)
+				break;
+			drained += got;
+		}
 	}
 	else
 	{
@@ -1931,15 +2055,21 @@ bool ChatClient::PostChatCommandSync(const std::string& baseUrl, const std::stri
 			::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveRequest));
 			m_outboxActiveRequest = nullptr;
 		}
-		if (m_outboxActiveConnect)
+		// Reset persistent session/connect on any error so the next attempt opens cleanly.
+		if (!ok)
 		{
-			::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveConnect));
-			m_outboxActiveConnect = nullptr;
-		}
-		if (m_outboxActiveSession)
-		{
-			::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveSession));
-			m_outboxActiveSession = nullptr;
+			if (m_outboxActiveConnect)
+			{
+				::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveConnect));
+				m_outboxActiveConnect = nullptr;
+			}
+			if (m_outboxActiveSession)
+			{
+				::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveSession));
+				m_outboxActiveSession = nullptr;
+			}
+			m_outboxConnBaseUrl.clear();
+			m_outboxConnUa.clear();
 		}
 	}
 	if (!ok && !m_stopRequested.load(std::memory_order_acquire))
@@ -1966,8 +2096,13 @@ void ChatClient::OutboxThreadMain()
 		{
 			std::unique_lock lk(m_mtx);
 			m_outboxCv.wait_for(lk, std::chrono::milliseconds(250), [&]() {
-				return m_stopRequested.load(std::memory_order_acquire) ||
-				       (m_streamReady && !m_connToken.empty() && (!m_outbox.empty() || !m_pending.empty() || m_rejoinDue));
+				if (m_stopRequested.load(std::memory_order_acquire))
+					return true;
+				if (!m_streamReady || m_connToken.empty())
+					return false;
+				const bool pendingActionable =
+					!m_pending.empty() && (AnyReaderLocked() || !HasOtherMemberAwaitingKeyLocked());
+				return !m_outbox.empty() || pendingActionable || m_rejoinDue;
 			});
 			if (m_stopRequested.load(std::memory_order_acquire))
 				break;
@@ -1998,6 +2133,7 @@ void ChatClient::OutboxThreadMain()
 			});
 		}
 	}
+	CloseOutboxSessionHandles();
 }
 
 void ChatClient::StreamThreadMain()

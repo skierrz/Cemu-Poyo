@@ -8594,7 +8594,8 @@ namespace
 			BFG_CHECK(ForGloryOnline::ResolveShowAdvancedNetStats(true, nullptr));
 			BFG_CHECK(!ForGloryOnline::ResolveShowAdvancedNetStats(true, "0"));
 
-			// Exact BrawlOnline OnlineChatUI font scale: 13.0px at 720p, ~14.7px at 1080p, ~16.0px at 1440p, 18.0px cap at 4K.
+			// Exact BrawlOnline OnlineChatUI font scale: 13.0px at 720p, ~14.7px at 1080p, ~16.0px at 1440p;
+			// above 1440p (4K at dpi=1.0), effective DPI scales with max(dpi, safeH/1080) -> ~29.4px (2x 1080p).
 			const float px720 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(720.0f, 1.0f, 100);
 			const float px1080 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(1080.0f, 1.0f, 100);
 			const float px1440 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(1440.0f, 1.0f, 100);
@@ -8602,7 +8603,8 @@ namespace
 			BFG_CHECK(std::fabs(px720 - 13.0f) < 0.05f);
 			BFG_CHECK(px1080 > 14.4f && px1080 < 15.0f);
 			BFG_CHECK(px1440 > 15.7f && px1440 < 16.3f);
-			BFG_CHECK(std::fabs(px4k - 18.0f) < 0.05f);
+			BFG_CHECK(std::fabs(px4k - (2.0f * px1080)) < 0.05f);
+			BFG_CHECK(px4k > 28.8f && px4k < 30.0f);
 			// Hostile float safety.
 			const float pxHostile = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(
 				std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN(), 100);
@@ -10481,6 +10483,47 @@ namespace
 			// Leaving match group clears peer chatDisabled state so next opponent starts fresh.
 			ForGloryOnline::CoreBackend::ChatLeaveMatchGroup();
 			BFG_CHECK(!ForGloryOnline::CoreBackend::IsPeerChatDisabled(1));
+
+			// Active E2EE room group with 1 member (SendResult::NoReaders) + peer chatDisabled:
+			// Must emit "<Peer> has chat disabled" instead of "Nobody can read chat yet.".
+			{
+				const std::filesystem::path noReaderDir =
+					std::filesystem::temp_directory_path() / "forglory_chat_disabled_noreaders_test";
+				std::error_code ec;
+				std::filesystem::remove_all(noReaderDir, ec);
+				std::filesystem::create_directories(noReaderDir, ec);
+				const std::string uidA = "11111111-1111-4111-8111-111111111111";
+				auto& gchat = ForGloryOnline::GlobalChatClient();
+				gchat.ResetForTesting(noReaderDir, uidA);
+				const std::string keyA = gchat.IdentityPublicKeyHex();
+				BFG_CHECK(gchat.OnServerMessage(
+					R"({"type":"chat-hello-ok","connToken":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})"));
+				const std::string soloGrp = std::string(
+					R"({"type":"chat-group","group":"room-DISA-1","kind":"room","you":")") + uidA +
+					R"(","members":[{"uid":")" + uidA +
+					R"(","displayName":"Host","connectCode":"HOST#1","idKey":")" + keyA +
+					R"(","kx":null,"kxSig":null}]})";
+				BFG_CHECK(gchat.OnServerMessage(soloGrp));
+
+				ForGloryOnline::CoreBackend::OnPeerChatDisabledSignal(1, "Player Two", true);
+				BFG_CHECK(!ForGloryOnline::CoreBackend::ChatSend("can you hear me?"));
+				bool ch2 = false;
+				const auto v2 = gchat.GetView(0u, ch2);
+				BFG_CHECK(!v2.recentLines.empty());
+				BFG_CHECK(v2.recentLines.back().kind == 2u);
+				BFG_CHECK(v2.recentLines.back().text == "Player Two has chat disabled");
+
+				// Without peer chatDisabled, solo group still emits "Nobody can read chat yet.".
+				ForGloryOnline::CoreBackend::ResetPeerChatDisabledState();
+				BFG_CHECK(!ForGloryOnline::CoreBackend::ChatSend("still solo"));
+				const auto v3 = gchat.GetView(0u, ch2);
+				BFG_CHECK(!v3.recentLines.empty());
+				BFG_CHECK(v3.recentLines.back().kind == 2u);
+				BFG_CHECK(v3.recentLines.back().text == "Nobody can read chat yet.");
+
+				gchat.Shutdown();
+				std::filesystem::remove_all(noReaderDir, ec);
+			}
 		}
 
 		std::printf("  [PASS] Suite 44: Bottom-Right Cemu OSD Stacking, BrawlOnline Peer-Wait OSD, Post-Match Telemetry & Chat Feedback\n");

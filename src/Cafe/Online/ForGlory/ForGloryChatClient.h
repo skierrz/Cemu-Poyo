@@ -155,10 +155,11 @@ namespace ForGloryOnline
 
 		// Deterministic test reset (stops transport, wipes state, sets onlineDir & uid without starting threads).
 		void ResetForTesting(const std::filesystem::path& onlineDir, const std::string& localUid);
-		// Deterministic test hooks for transient HTTP failure requeue & unacked chat-key retry.
+		// Deterministic test hooks for transient HTTP failure requeue, unacked chat-key retry, & pending-key wait.
 		size_t FlushOutboxWithSenderForTest(std::function<bool(const std::string&)> sender);
 		void ExpireKeyResendTimerForTest();
 		void ExpirePostSetGraceTimerForTest();
+		void ExpirePendingKeyWaitTimerForTest();
 
 	private:
 		using Clock = std::chrono::steady_clock;
@@ -193,6 +194,12 @@ namespace ForGloryOnline
 			std::string raw;
 		};
 
+		struct PendingMessage
+		{
+			std::string text;
+			Clock::time_point queuedAt{};
+		};
+
 		struct FileStamp
 		{
 			bool exists = false;
@@ -203,6 +210,7 @@ namespace ForGloryOnline
 
 		void StartTransportLocked();
 		void StopTransport();
+		void CloseOutboxSessionHandles();
 		void StreamThreadMain();
 		void OutboxThreadMain();
 		bool PostChatCommandSync(const std::string& baseUrl, const std::string& connToken, const std::string& bodyJson);
@@ -228,11 +236,12 @@ namespace ForGloryOnline
 		void QueueOutboxLocked(const std::string& json);
 		void QueueKeyLocked(Clock::time_point now);
 		void QueueRejoinLocked(Clock::time_point now);
-		void ProcessPendingLocked();
+		void ProcessPendingLocked(Clock::time_point now);
 		MemberState* FindMemberLocked(std::string_view uid);
 		const MemberState* FindMemberLocked(std::string_view uid) const;
 		int ColorOfLocked(std::string_view uid) const;
 		bool AnyReaderLocked() const;
+		bool HasOtherMemberAwaitingKeyLocked() const;
 		std::string CodeLocked() const;
 		std::string TitleLocked() const;
 		std::string NameOfLocked(std::string_view uid) const;
@@ -257,7 +266,7 @@ namespace ForGloryOnline
 		std::optional<Clock::time_point> m_keySentAt;
 		uint64_t m_seq = 0;
 
-		std::deque<std::string> m_pending;
+		std::deque<PendingMessage> m_pending;
 		std::deque<std::string> m_outbox;
 		uint32_t m_outboxHeadFailCount = 0u;
 		std::deque<Clock::time_point> m_sentTimes;
@@ -294,6 +303,8 @@ namespace ForGloryOnline
 		void* m_outboxActiveSession = nullptr;
 		void* m_outboxActiveConnect = nullptr;
 		void* m_outboxActiveRequest = nullptr;
+		std::string m_outboxConnBaseUrl;
+		std::wstring m_outboxConnUa;
 	};
 
 	ChatClient& GlobalChatClient();
