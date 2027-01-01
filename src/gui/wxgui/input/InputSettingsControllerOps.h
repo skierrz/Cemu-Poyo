@@ -22,6 +22,24 @@ namespace InputSettingsControllerOps
 		return panels[typeIdx];
 	}
 
+	// Refreshes ONLY the panel matching `emulatedController->type()` when its panel is already shown.
+	// Never invokes load_controller on hidden panels for other controller types (which previously
+	// passed non-Wiimote controllers into WiimoteInputPanel::load_controller and crashed on nullptr).
+	template <typename TPanel, typename LoadPanelFn>
+	bool RefreshShownPanelForController(const std::array<TPanel*, EmulatedController::Type::MAX>& panels,
+	                                    const EmulatedControllerPtr& emulatedController,
+	                                    EmulatedController::Type activeApi,
+	                                    LoadPanelFn&& loadPanel)
+	{
+		if (!emulatedController || emulatedController->type() != activeApi)
+			return false;
+		TPanel* panel = ResolveActivePanel(panels, emulatedController);
+		if (!panel)
+			return false;
+		loadPanel(panel, emulatedController);
+		return true;
+	}
+
 	inline int ComputePostRemoveSelection(int removedSelection, int remainingCount) noexcept
 	{
 		if (remainingCount <= 0)

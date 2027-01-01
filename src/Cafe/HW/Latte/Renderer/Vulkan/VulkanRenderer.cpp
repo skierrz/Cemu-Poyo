@@ -11,6 +11,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineLibraryCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineStableCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCachePolicy.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanNullTextureSpec.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanSwapchainFormatPolicy.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanViewportDepthPolicy.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanFormatFeatures.h"
@@ -24,6 +25,7 @@
 #include "Cafe/HW/Latte/Core/LatteBufferCache.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "Cafe/HW/Latte/Core/LatteOverlay.h"
+#include "Cafe/HW/Latte/Core/LatteShader.h"
 
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.h"
 
@@ -34,6 +36,7 @@
 
 #include "config/ActiveSettings.h"
 #include "config/CemuConfig.h"
+#include "config/LaunchSettings.h"
 #include "WindowSystem.h"
 
 #include "imgui/imgui_extension.h"
@@ -44,6 +47,9 @@
 #include "Cafe/HW/Latte/Core/LatteTiming.h" // vsync control
 #include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/Rollback/Rollback.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "smash4_online/clip_recorder.h"
+#endif
 
 #include <array>
 #include <condition_variable>
@@ -412,6 +418,19 @@ void VulkanRenderer::DetermineVendor()
 		? driverProperties.driverID
 		: static_cast<VkDriverId>(0);
 	m_featureControl.driverId = driverId;
+	m_featureControl.formattedDriverVersion = VulkanDeviceConfig::FormatVulkanDriverVersion(
+		driverId, m_featureControl.driverVersion, m_featureControl.vendorId);
+
+	if (m_featureControl.deviceExtensions.driver_properties)
+	{
+		m_featureControl.driverName.assign(driverProperties.driverName, strnlen(driverProperties.driverName, VK_MAX_DRIVER_NAME_SIZE));
+		m_featureControl.driverInfo.assign(driverProperties.driverInfo, strnlen(driverProperties.driverInfo, VK_MAX_DRIVER_INFO_SIZE));
+	}
+	else
+	{
+		m_featureControl.driverName.clear();
+		m_featureControl.driverInfo.clear();
+	}
 
 	if(driverId == VK_DRIVER_ID_MESA_RADV || driverId == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA)
 		m_vendor = GfxVendor::Mesa;
@@ -420,18 +439,20 @@ void VulkanRenderer::DetermineVendor()
 
 	if (m_featureControl.deviceExtensions.driver_properties)
 	{
-		cemuLog_log(LogType::Force, "Driver version: {}", driverProperties.driverInfo);
+		cemuLog_log(LogType::Force, "Driver version: {} (decoded={}, raw=0x{:08x})",
+			m_featureControl.driverInfo, m_featureControl.formattedDriverVersion, properties.properties.driverVersion);
 
 		if(m_vendor == GfxVendor::Nvidia)
 		{
 			// multithreaded pipelines on nvidia (requires 515 or higher)
-			m_featureControl.disableMultithreadedCompilation = (StringHelpers::ToInt(std::string(driverProperties.driverInfo)) < 515);
+			m_featureControl.disableMultithreadedCompilation = (StringHelpers::ToInt(m_featureControl.driverInfo) < 515);
 		}
 	}
 
 	else
 	{
-		cemuLog_log(LogType::Force, "Driver version (as stored in device info): {:08}", properties.properties.driverVersion);
+		cemuLog_log(LogType::Force, "Driver version (decoded={}, raw=0x{:08x})",
+			m_featureControl.formattedDriverVersion, properties.properties.driverVersion);
 
 		if(m_vendor == GfxVendor::Nvidia)
 		{
@@ -455,7 +476,9 @@ void VulkanRenderer::GetDeviceFeatures()
 	extAvail.driver_properties = m_featureControl.deviceExtensions.driver_properties;
 	extAvail.external_memory_host = m_featureControl.deviceExtensions.external_memory_host;
 	extAvail.synchronization2 = m_featureControl.deviceExtensions.synchronization2;
+	extAvail.dynamic_rendering = m_featureControl.deviceExtensions.dynamic_rendering;
 	extAvail.shader_float_controls = m_featureControl.deviceExtensions.shader_float_controls;
+	extAvail.shader_float16_int8 = m_featureControl.deviceExtensions.shader_float16_int8;
 	extAvail.present_wait = m_featureControl.deviceExtensions.present_wait;
 	extAvail.depth_clip_enable = m_featureControl.deviceExtensions.depth_clip_enable;
 	extAvail.pipeline_robustness = m_featureControl.deviceExtensions.pipeline_robustness;
@@ -464,12 +487,24 @@ void VulkanRenderer::GetDeviceFeatures()
 	extAvail.attachment_feedback_loop_dynamic_state = m_featureControl.deviceExtensions.attachment_feedback_loop_dynamic_state;
 	extAvail.pipeline_library = m_featureControl.deviceExtensions.pipeline_library;
 	extAvail.graphics_pipeline_library = m_featureControl.deviceExtensions.graphics_pipeline_library;
+	extAvail.extended_dynamic_state = m_featureControl.deviceExtensions.extended_dynamic_state;
+	extAvail.extended_dynamic_state2 = m_featureControl.deviceExtensions.extended_dynamic_state2;
 
 	const bool canQueryPcc = VulkanDeviceConfig::CanQueryPipelineCreationCacheControl(
+		extAvail, m_featureControl.instanceApiVersion, m_featureControl.deviceApiVersion);
+	const bool canQueryFloat16Int8 = VulkanDeviceConfig::CanQueryShaderFloat16Int8(
 		extAvail, m_featureControl.instanceApiVersion, m_featureControl.deviceApiVersion);
 
 	/* Get Vulkan features via GetPhysicalDeviceFeatures2 (chain only supported structs) */
 	void* prevStruct = nullptr;
+	VkPhysicalDeviceShaderFloat16Int8Features float16Int8Feature{};
+	if (canQueryFloat16Int8)
+	{
+		float16Int8Feature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+		float16Int8Feature.pNext = prevStruct;
+		prevStruct = &float16Int8Feature;
+	}
+
 	VkPhysicalDeviceCustomBorderColorFeaturesEXT bcf{};
 	if (extAvail.custom_border_color)
 	{
@@ -539,6 +574,14 @@ void VulkanRenderer::GetDeviceFeatures()
 		prevStruct = &vertexAttributeDivisorFeature;
 	}
 
+	VkPhysicalDeviceDynamicRenderingFeaturesKHR dynamicRenderingFeature{};
+	if (extAvail.dynamic_rendering)
+	{
+		dynamicRenderingFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR;
+		dynamicRenderingFeature.pNext = prevStruct;
+		prevStruct = &dynamicRenderingFeature;
+	}
+
 	VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gplFeatures{};
 	if (extAvail.graphics_pipeline_library)
 	{
@@ -547,11 +590,28 @@ void VulkanRenderer::GetDeviceFeatures()
 		prevStruct = &gplFeatures;
 	}
 
+	VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds1Feature{};
+	if (extAvail.extended_dynamic_state)
+	{
+		eds1Feature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT;
+		eds1Feature.pNext = prevStruct;
+		prevStruct = &eds1Feature;
+	}
+
+	VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2Feature{};
+	if (extAvail.extended_dynamic_state2)
+	{
+		eds2Feature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT;
+		eds2Feature.pNext = prevStruct;
+		prevStruct = &eds2Feature;
+	}
+
 	VkPhysicalDeviceFeatures2 physicalDeviceFeatures2{};
 	physicalDeviceFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
 	physicalDeviceFeatures2.pNext = prevStruct;
 
 	vkGetPhysicalDeviceFeatures2(m_physicalDevice, &physicalDeviceFeatures2);
+	m_featureControl.shaderFloat16 = canQueryFloat16Int8 && (float16Int8Feature.shaderFloat16 == VK_TRUE);
 
 	/* Get Vulkan device properties and limits */
 	VkPhysicalDeviceFloatControlsPropertiesKHR pfcp{};
@@ -587,14 +647,62 @@ void VulkanRenderer::GetDeviceFeatures()
 
 	const auto gplEnvOpt = ReadProcessEnvVar("CEMU_VK_GPL");
 	const auto gplLtoEnvOpt = ReadProcessEnvVar("CEMU_VK_GPL_LTO");
+	const auto statelessGplEnvOpt = ReadProcessEnvVar("CEMU_VK_STATELESS_GPL");
+	const auto pipeLibEnvOpt = ReadProcessEnvVar("CEMU_VK_PIPELINE_LIBRARIES");
+	const auto dynRendEnvOpt = ReadProcessEnvVar("CEMU_VK_DYNAMIC_RENDERING");
+	bool requestStatelessGpl = GetConfig().vk_pipeline_libraries.GetValue();
+	bool forceStatelessGplEnv = false;
+	bool statelessOnlyDisabledByEnv = false;
+	if (statelessGplEnvOpt && !statelessGplEnvOpt->empty())
+	{
+		const auto toggle = VulkanGpl::ParseEnvToggle(statelessGplEnvOpt->c_str());
+		if (toggle == VulkanGpl::EnvToggle::ForceOff)
+		{
+			requestStatelessGpl = false;
+			forceStatelessGplEnv = false;
+			statelessOnlyDisabledByEnv = true;
+		}
+		else if (toggle == VulkanGpl::EnvToggle::ForceOn)
+		{
+			requestStatelessGpl = true;
+			forceStatelessGplEnv = true;
+		}
+	}
+	else if (pipeLibEnvOpt && !pipeLibEnvOpt->empty())
+	{
+		const auto toggle = VulkanGpl::ParseEnvToggle(pipeLibEnvOpt->c_str());
+		if (toggle == VulkanGpl::EnvToggle::ForceOff)
+		{
+			requestStatelessGpl = false;
+			forceStatelessGplEnv = false;
+		}
+		else if (toggle == VulkanGpl::EnvToggle::ForceOn)
+		{
+			requestStatelessGpl = true;
+			forceStatelessGplEnv = true;
+		}
+	}
+	bool explicitDynamicRendering = GetConfig().vk_dynamic_rendering.GetValue();
+	if (dynRendEnvOpt && !dynRendEnvOpt->empty())
+		explicitDynamicRendering = ((*dynRendEnvOpt)[0] != '0');
+	const char* effectiveGplEnv = gplEnvOpt ? gplEnvOpt->c_str() : nullptr;
+	if (!effectiveGplEnv && !requestStatelessGpl && !statelessOnlyDisabledByEnv)
+		effectiveGplEnv = "0";
+
 	VulkanDeviceConfig::QueriedFeatureSupport queried{};
 	queried.instanceApiVersion = m_featureControl.instanceApiVersion;
 	queried.deviceApiVersion = m_featureControl.deviceApiVersion;
 	queried.driverId = m_featureControl.driverId;
 	queried.driverVersion = m_featureControl.driverVersion;
+	queried.vendorId = m_featureControl.vendorId;
+	queried.deviceId = m_featureControl.deviceId;
 	queried.runningUnderWine = m_featureControl.runningUnderWine;
-	queried.gplEnvValue = gplEnvOpt ? gplEnvOpt->c_str() : nullptr;
+	queried.gplEnvValue = effectiveGplEnv;
 	queried.gplLtoEnvValue = gplLtoEnvOpt ? gplLtoEnvOpt->c_str() : nullptr;
+	queried.requestStatelessGpl = requestStatelessGpl;
+	queried.forceStatelessGplEnv = forceStatelessGplEnv;
+	queried.explicitDynamicRendering = explicitDynamicRendering;
+	queried.shaderFloat16Feature = canQueryFloat16Int8 && (float16Int8Feature.shaderFloat16 == VK_TRUE);
 	queried.pipelineCreationCacheControlFeature = canQueryPcc && (pcc.pipelineCreationCacheControl == VK_TRUE);
 	queried.customBorderColorsFeature = extAvail.custom_border_color && (bcf.customBorderColors == VK_TRUE);
 	queried.customBorderColorWithoutFormatFeature = extAvail.custom_border_color && (bcf.customBorderColorWithoutFormat == VK_TRUE);
@@ -607,6 +715,11 @@ void VulkanRenderer::GetDeviceFeatures()
 	queried.maxVertexAttribDivisor = extAvail.vertex_attribute_divisor ? vertexAttributeDivisorProperties.maxVertexAttribDivisor : 0u;
 	queried.attachmentFeedbackLoopLayoutFeature = extAvail.attachment_feedback_loop_layout && (attachmentFeedbackLoopLayoutFeature.attachmentFeedbackLoopLayout == VK_TRUE);
 	queried.attachmentFeedbackLoopDynamicStateFeature = extAvail.attachment_feedback_loop_dynamic_state && (attachmentFeedbackLoopDynamicStateFeature.attachmentFeedbackLoopDynamicState == VK_TRUE);
+	queried.dynamicRenderingFeature = extAvail.dynamic_rendering && (dynamicRenderingFeature.dynamicRendering == VK_TRUE);
+	queried.extendedDynamicStateFeature = extAvail.extended_dynamic_state && (eds1Feature.extendedDynamicState == VK_TRUE);
+	queried.extendedDynamicState2Feature = extAvail.extended_dynamic_state2 && (eds2Feature.extendedDynamicState2 == VK_TRUE);
+	queried.maxVertexOutputComponents = prop2.properties.limits.maxVertexOutputComponents;
+	queried.maxFragmentInputComponents = prop2.properties.limits.maxFragmentInputComponents;
 	queried.graphicsPipelineLibraryFeature = extAvail.graphics_pipeline_library && (gplFeatures.graphicsPipelineLibrary == VK_TRUE);
 	queried.graphicsPipelineLibraryFastLinkingProp = extAvail.graphics_pipeline_library && (gplProperties.graphicsPipelineLibraryFastLinking == VK_TRUE);
 	queried.graphicsPipelineLibraryIndependentInterpProp = extAvail.graphics_pipeline_library && (gplProperties.graphicsPipelineLibraryIndependentInterpolationDecoration == VK_TRUE);
@@ -634,10 +747,13 @@ void VulkanRenderer::GetDeviceFeatures()
 	m_featureControl.deviceExtensions.attachment_feedback_loop_layout = resolved.attachment_feedback_loop_layout;
 	m_featureControl.deviceExtensions.attachment_feedback_loop_dynamic_state = resolved.attachment_feedback_loop_dynamic_state;
 	m_featureControl.deviceExtensions.pipeline_library = resolved.pipeline_library;
-	m_featureControl.deviceExtensions.graphics_pipeline_library = resolved.graphics_pipeline_library;
+	m_featureControl.deviceExtensions.graphics_pipeline_library = resolved.stateless_gpl;
+	m_featureControl.deviceExtensions.legacy_graphics_pipeline_library = resolved.legacy_gpl;
+	m_featureControl.deviceExtensions.extended_dynamic_state = resolved.extended_dynamic_state;
+	m_featureControl.deviceExtensions.extended_dynamic_state2 = resolved.extended_dynamic_state2;
 	m_featureControl.graphicsPipelineLibrary.fastLinking = resolved.gplCap.fastLinking;
 	m_featureControl.graphicsPipelineLibrary.independentInterpolationDecoration = resolved.gplCap.independentInterpolationDecoration;
-	m_featureControl.graphicsPipelineLibrary.ltoEnabled = resolved.gplCap.ltoEnabled;
+	m_featureControl.graphicsPipelineLibrary.ltoEnabled = resolved.UseLto();
 	m_featureControl.shaderFloatControls.shaderRoundingModeRTEFloat32 = resolved.shader_rounding_mode_rte_float32;
 
 	if (resolved.present_wait)
@@ -687,17 +803,24 @@ void VulkanRenderer::GetDeviceFeatures()
 		cemuLog_log(LogType::Force, "VK_EXT_attachment_feedback_loop_layout(_dynamic_state) not supported");
 
 	cemuLog_log(LogType::Force,
-		"Vulkan: VK_EXT_graphics_pipeline_library: {} (ext={}, feature={}, fastLinking={}, independentInterp={}, lto={}, driverId={}, driverVersion={}.{}.{} (0x{:08x}), wine={}, driverAllowed={}, CEMU_VK_GPL={}, CEMU_VK_GPL_LTO={})",
-		resolved.gplCap.enabled ? "enabled" : "disabled",
+		"Vulkan: VK_EXT_graphics_pipeline_library: {} (stateless={}, legacy={}, dynRend={}, eds1={}, eds2={}, ext={}, feature={}, fastLinking={}, independentInterp={}, varyings={}/{}, lto={}, shaderFloat16={}, preTuringNv={}, driverId={}, driverVersion={} (0x{:08x}), wine={}, driverAllowed={}, CEMU_VK_GPL={}, CEMU_VK_GPL_LTO={})",
+		resolved.graphics_pipeline_library ? "enabled" : "disabled",
+		resolved.stateless_gpl ? 1 : 0,
+		resolved.legacy_gpl ? 1 : 0,
+		resolved.dynamic_rendering ? 1 : 0,
+		resolved.extended_dynamic_state ? 1 : 0,
+		resolved.extended_dynamic_state2 ? 1 : 0,
 		(extAvail.pipeline_library && extAvail.graphics_pipeline_library) ? 1 : 0,
 		queried.graphicsPipelineLibraryFeature ? 1 : 0,
 		resolved.gplCap.fastLinking ? 1 : 0,
 		resolved.gplCap.independentInterpolationDecoration ? 1 : 0,
-		resolved.gplCap.ltoEnabled ? 1 : 0,
+		queried.maxVertexOutputComponents,
+		queried.maxFragmentInputComponents,
+		resolved.UseLto() ? 1 : 0,
+		queried.shaderFloat16Feature ? 1 : 0,
+		resolved.pre_turing_nvidia ? 1 : 0,
 		static_cast<uint32_t>(m_featureControl.driverId),
-		VK_API_VERSION_MAJOR(m_featureControl.driverVersion),
-		VK_API_VERSION_MINOR(m_featureControl.driverVersion),
-		VK_API_VERSION_PATCH(m_featureControl.driverVersion),
+		m_featureControl.formattedDriverVersion,
 		m_featureControl.driverVersion,
 		m_featureControl.runningUnderWine ? 1 : 0,
 		resolved.gplCap.driverAllowed ? 1 : 0,
@@ -890,8 +1013,12 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		cfg.attachment_feedback_loop_layout = fc.deviceExtensions.attachment_feedback_loop_layout;
 		cfg.attachment_feedback_loop_dynamic_state = fc.deviceExtensions.attachment_feedback_loop_dynamic_state;
 		cfg.pipeline_library = fc.deviceExtensions.pipeline_library;
-		cfg.graphics_pipeline_library = fc.deviceExtensions.graphics_pipeline_library;
-		cfg.gplCap.enabled = fc.deviceExtensions.graphics_pipeline_library;
+		cfg.stateless_gpl = fc.deviceExtensions.graphics_pipeline_library;
+		cfg.legacy_gpl = fc.deviceExtensions.legacy_graphics_pipeline_library;
+		cfg.graphics_pipeline_library = cfg.stateless_gpl || cfg.legacy_gpl;
+		cfg.extended_dynamic_state = fc.deviceExtensions.extended_dynamic_state;
+		cfg.extended_dynamic_state2 = fc.deviceExtensions.extended_dynamic_state2;
+		cfg.gplCap.enabled = cfg.graphics_pipeline_library;
 		cfg.gplCap.fastLinking = fc.graphicsPipelineLibrary.fastLinking;
 		cfg.gplCap.independentInterpolationDecoration = fc.graphicsPipelineLibrary.independentInterpolationDecoration;
 		cfg.gplCap.ltoEnabled = fc.graphicsPipelineLibrary.ltoEnabled;
@@ -919,7 +1046,10 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		fc.deviceExtensions.attachment_feedback_loop_layout = cfg.attachment_feedback_loop_layout;
 		fc.deviceExtensions.attachment_feedback_loop_dynamic_state = cfg.attachment_feedback_loop_dynamic_state;
 		fc.deviceExtensions.pipeline_library = cfg.pipeline_library;
-		fc.deviceExtensions.graphics_pipeline_library = cfg.graphics_pipeline_library;
+		fc.deviceExtensions.graphics_pipeline_library = cfg.stateless_gpl;
+		fc.deviceExtensions.legacy_graphics_pipeline_library = cfg.legacy_gpl;
+		fc.deviceExtensions.extended_dynamic_state = cfg.extended_dynamic_state;
+		fc.deviceExtensions.extended_dynamic_state2 = cfg.extended_dynamic_state2;
 		fc.graphicsPipelineLibrary.fastLinking = cfg.gplCap.fastLinking;
 		fc.graphicsPipelineLibrary.independentInterpolationDecoration = cfg.gplCap.independentInterpolationDecoration;
 		fc.graphicsPipelineLibrary.ltoEnabled = cfg.gplCap.ltoEnabled;
@@ -1140,6 +1270,7 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		const VkPhysicalDeviceFeatures deviceFeatures =
 			VulkanDeviceConfig::BuildCoreDeviceFeatures(supportedCoreFeatures, attemptConfig.pipeline_robustness);
 		m_featureControl.geometryShader = deviceFeatures.geometryShader == VK_TRUE;
+		m_featureControl.imageCubeArray = deviceFeatures.imageCubeArray == VK_TRUE;
 		m_graphicsShaderStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 		if (m_featureControl.geometryShader)
 			m_graphicsShaderStageMask |= VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
@@ -1260,6 +1391,35 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		throw std::runtime_error(fmt::format("Unable to create a logical device: {}", result));
 	}
 
+	{
+		const bool statelessGplEnabled = m_featureControl.deviceExtensions.graphics_pipeline_library;
+		const auto shaderMode = VulkanDeviceConfig::ClassifyShaderPipelineMode(
+			statelessGplEnabled,
+			statelessGplEnabled && LatteShader_IsDirectSpirvConfigEnabled(),
+			m_featureControl.deviceExtensions.legacy_graphics_pipeline_library);
+		m_featureControl.shaderPipelineModeTelemetry = VulkanDeviceConfig::ShaderPipelineModeTelemetryName(shaderMode);
+		cemuLog_log(LogType::Force,
+			"Vulkan: Init summary: vendorId=0x{:04x} deviceId=0x{:04x} driverId={} driverVersion={} (0x{:08x}) driverName=\"{}\" driverInfo=\"{}\" vkApi={}.{}.{} shaderMode={} dynRend={} eds1={} eds2={} fastLink={} indepInterp={} shaderFloat16={} imageCubeArray={}",
+			m_featureControl.vendorId,
+			m_featureControl.deviceId,
+			static_cast<uint32_t>(m_featureControl.driverId),
+			m_featureControl.formattedDriverVersion,
+			m_featureControl.driverVersion,
+			m_featureControl.driverName,
+			m_featureControl.driverInfo,
+			VK_API_VERSION_MAJOR(m_featureControl.deviceApiVersion),
+			VK_API_VERSION_MINOR(m_featureControl.deviceApiVersion),
+			VK_API_VERSION_PATCH(m_featureControl.deviceApiVersion),
+			VulkanDeviceConfig::ShaderPipelineModeLogName(shaderMode),
+			m_featureControl.deviceExtensions.dynamic_rendering ? 1 : 0,
+			m_featureControl.deviceExtensions.extended_dynamic_state ? 1 : 0,
+			m_featureControl.deviceExtensions.extended_dynamic_state2 ? 1 : 0,
+			m_featureControl.graphicsPipelineLibrary.fastLinking ? 1 : 0,
+			m_featureControl.graphicsPipelineLibrary.independentInterpolationDecoration ? 1 : 0,
+			m_featureControl.shaderFloat16 ? 1 : 0,
+			m_featureControl.imageCubeArray ? 1 : 0);
+	}
+
 	InitializeDeviceVulkan(m_logicalDevice);
 
 	vkGetDeviceQueue(m_logicalDevice, m_indices.graphicsFamily, 0, &m_graphicsQueue);
@@ -1305,7 +1465,25 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 	swapchain_createDescriptorSetLayout();
 
 	// extension info
-	// cemuLog_log(LogType::Force, "VK_KHR_dynamic_rendering: {}", m_featureControl.deviceExtensions.dynamic_rendering?"supported":"not supported");
+	if (m_featureControl.deviceExtensions.graphics_pipeline_library)
+	{
+		bool hasAllFuncs = vkCmdSetCullModeEXT && vkCmdSetFrontFaceEXT && vkCmdSetPrimitiveTopologyEXT &&
+			vkCmdSetDepthTestEnableEXT && vkCmdSetDepthWriteEnableEXT && vkCmdSetDepthCompareOpEXT &&
+			vkCmdSetStencilTestEnableEXT && vkCmdSetStencilOpEXT &&
+			vkCmdSetRasterizerDiscardEnableEXT && vkCmdSetDepthBiasEnableEXT && vkCmdSetPrimitiveRestartEnableEXT;
+		if (!hasAllFuncs)
+		{
+			cemuLog_log(LogType::Force, "Vulkan: Missing extended dynamic state entry points; disabling GPL path");
+			m_featureControl.deviceExtensions.graphics_pipeline_library = false;
+			const auto fallbackMode = VulkanDeviceConfig::ClassifyShaderPipelineMode(
+				false,
+				false,
+				m_featureControl.deviceExtensions.legacy_graphics_pipeline_library);
+			m_featureControl.shaderPipelineModeTelemetry = VulkanDeviceConfig::ShaderPipelineModeTelemetryName(fallbackMode);
+		}
+	}
+	cemuLog_log(LogType::Force, "Vulkan: VK_KHR_dynamic_rendering: {}", m_featureControl.deviceExtensions.dynamic_rendering ? "enabled" : "disabled");
+	cemuLog_log(LogType::Force, "Vulkan: VK_EXT_graphics_pipeline_library: {}", m_featureControl.deviceExtensions.graphics_pipeline_library ? "enabled" : "disabled");
 
 	void* bufferPtr;
 	// init ringbuffer for uniform vars
@@ -1356,8 +1534,8 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 
 	if (IsGraphicsPipelineLibraryEnabled())
 	{
-		std::lock_guard lock(m_gplCacheMutex);
-		m_gplCache = std::make_shared<VulkanPipelineLibraryCache>(
+		std::lock_guard lock(m_legacyGplCacheMutex);
+		m_legacyGplCache = std::make_shared<VulkanPipelineLibraryCache>(
 			m_logicalDevice,
 			m_featureControl.graphicsPipelineLibrary.independentInterpolationDecoration,
 			UseAttachmentFeedbackLoop());
@@ -1366,10 +1544,22 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 	// start compilation threads
 	RendererShaderVk::Init(); // shaders
 	PipelineCompiler::CompileThreadPool_Start(); // pipelines
+	if (UsePipelineLibraries())
+		m_gplCache = std::make_unique<VulkanGplCache>(this);
 }
 
 VulkanRenderer::~VulkanRenderer()
 {
+	try
+	{
+		LatteShader_StopPrecompileThread();
+		if (m_gplCache)
+			m_gplCache->StopWorkers();
+	}
+	catch (...)
+	{
+	}
+
 	auto waitDeviceIdleNoexcept = [this]() noexcept {
 		if (m_logicalDevice == VK_NULL_HANDLE)
 			return;
@@ -1455,6 +1645,16 @@ VulkanRenderer::~VulkanRenderer()
 			m_numSubmittedCmdBuffers, m_countCommandBufferFinished);
 	}
 
+	// Tear down clip readback staging/blit resources strictly AFTER SubmitCommandBuffer() +
+	// WaitDeviceIdle() so no pending command buffer references destroyed images or buffers.
+	try
+	{
+		ShutdownClipReadbackRing();
+	}
+	catch (...)
+	{
+	}
+
 	// Stop preload threads and background compile workers BEFORE flushing and joining
 	// the final pipeline cache save thread so late worker compiles are merged cleanly.
 	try
@@ -1503,6 +1703,11 @@ VulkanRenderer::~VulkanRenderer()
 	// tear down GPL cached libraries cleanly before pipeline cache / device destruction
 	try
 	{
+		if (m_gplCache)
+		{
+			m_gplCache->Shutdown();
+			m_gplCache.reset();
+		}
 		ShutdownPipelineLibraryCache();
 	}
 	catch (...)
@@ -1512,8 +1717,14 @@ VulkanRenderer::~VulkanRenderer()
 	try
 	{
 		const VulkanShaderObsStats sessionObs = VulkanRenderer_GetSessionStats();
+		const double vsAvgMs = sessionObs.gplVsLibsCompiled
+			? static_cast<double>(sessionObs.gplVsCompileTotalUs) / (static_cast<double>(sessionObs.gplVsLibsCompiled) * 1000.0)
+			: 0.0;
+		const double psAvgMs = sessionObs.gplPsLibsCompiled
+			? static_cast<double>(sessionObs.gplPsCompileTotalUs) / (static_cast<double>(sessionObs.gplPsLibsCompiled) * 1000.0)
+			: 0.0;
 		cemuLog_log(LogType::Force,
-			"[VulkanShader] Session summary: runtimeShaders={} pipelinesHit={} pipelinesMiss={} pipelinesAsync={} asyncDrawSkips={} syncStalls={} syncTotalUs={} maxCompileUs={} probeStalls={} probeMaxUs={} probeLockMaxUs={} cacheSaves={} cacheBytes={} cacheSaveMs={} cacheSaveFail={}",
+			"[VulkanShader] Session summary: runtimeShaders={} pipelinesHit={} pipelinesMiss={} pipelinesAsync={} asyncDrawSkips={} syncStalls={} syncTotalUs={} maxCompileUs={} probeStalls={} probeMaxUs={} probeLockMaxUs={} vsLibs={} (avg {:.2f}ms) psLibs={} (avg {:.2f}ms) fb={} pipeFail={} cacheSaves={} cacheBytes={} cacheSaveMs={} cacheSaveFail={}",
 			sessionObs.runtimeShadersCompiled,
 			sessionObs.pipelinesCacheHit,
 			sessionObs.pipelinesCacheMiss,
@@ -1525,6 +1736,12 @@ VulkanRenderer::~VulkanRenderer()
 			sessionObs.renderProbeStalls,
 			sessionObs.renderProbeMaxUs,
 			sessionObs.renderProbeLockWaitMaxUs,
+			sessionObs.gplVsLibsCompiled,
+			vsAvgMs,
+			sessionObs.gplPsLibsCompiled,
+			psAvgMs,
+			sessionObs.spirvFallbacks,
+			sessionObs.pipelineCreateFailures,
 			sessionObs.pipelineCacheSaves,
 			sessionObs.pipelineCacheLastBytes,
 			sessionObs.pipelineCacheLastSaveMs,
@@ -1715,8 +1932,8 @@ void VulkanRenderer::ShutdownPipelineLibraryCache()
 {
 	std::shared_ptr<VulkanPipelineLibraryCache> cache;
 	{
-		std::lock_guard lock(m_gplCacheMutex);
-		cache = std::move(m_gplCache);
+		std::lock_guard lock(m_legacyGplCacheMutex);
+		cache = std::move(m_legacyGplCache);
 	}
 	if (cache)
 		cache->Shutdown();
@@ -2037,6 +2254,352 @@ void VulkanRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool pad
 		SaveScreenshot(rgb_data, width, height, !padView);
 }
 
+struct VulkanRenderer::ClipReadbackRingState
+{
+	static constexpr size_t kRingSize = 3;
+	struct Slot
+	{
+		VkImage blitImage = VK_NULL_HANDLE;
+		VkDeviceMemory blitMemory = VK_NULL_HANDLE;
+		VkBuffer stagingBuffer = VK_NULL_HANDLE;
+		VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
+		void* mappedPtr = nullptr;
+		uint64 cmdBufId = 0;
+		uint64 emulatedTicks = 0;
+		bool inFlight = false;
+	};
+	std::array<Slot, kRingSize> slots{};
+	size_t nextSlot = 0;
+	int width = 0;
+	int height = 0;
+	VkFormat blitFormat = VK_FORMAT_UNDEFINED;
+	bool isBgra = true;
+};
+
+void VulkanRenderer::ShutdownClipReadbackRing()
+{
+	if (!m_clipReadbackRing)
+		return;
+	auto owned = std::move(m_clipReadbackRing);
+	if (m_logicalDevice == VK_NULL_HANDLE)
+		return;
+	if (!m_deviceLost.load(std::memory_order_acquire))
+	{
+		try
+		{
+			WaitDeviceIdle();
+		}
+		catch (...)
+		{
+		}
+	}
+	for (auto& s : owned->slots)
+	{
+		if (s.mappedPtr && s.stagingMemory != VK_NULL_HANDLE)
+		{
+			vkUnmapMemory(m_logicalDevice, s.stagingMemory);
+			s.mappedPtr = nullptr;
+		}
+		if (s.stagingBuffer != VK_NULL_HANDLE)
+		{
+			vkDestroyBuffer(m_logicalDevice, s.stagingBuffer, nullptr);
+			s.stagingBuffer = VK_NULL_HANDLE;
+		}
+		if (s.stagingMemory != VK_NULL_HANDLE)
+		{
+			vkFreeMemory(m_logicalDevice, s.stagingMemory, nullptr);
+			s.stagingMemory = VK_NULL_HANDLE;
+		}
+		if (s.blitImage != VK_NULL_HANDLE)
+		{
+			vkDestroyImage(m_logicalDevice, s.blitImage, nullptr);
+			s.blitImage = VK_NULL_HANDLE;
+		}
+		if (s.blitMemory != VK_NULL_HANDLE)
+		{
+			vkFreeMemory(m_logicalDevice, s.blitMemory, nullptr);
+			s.blitMemory = VK_NULL_HANDLE;
+		}
+		s.inFlight = false;
+	}
+}
+
+void VulkanRenderer::DrainClipReadbackRing(bool waitAll)
+{
+#if defined(ENABLE_4GLORY_PLUGIN)
+	if (!m_clipReadbackRing)
+		return;
+	auto& ring = *m_clipReadbackRing;
+	auto& rec = smash4_online::global_clip_recorder();
+
+	// Drain slots in chronological submission order (oldest first).
+	for (size_t offset = 0; offset < ClipReadbackRingState::kRingSize; ++offset)
+	{
+		const size_t idx = (ring.nextSlot + offset) % ClipReadbackRingState::kRingSize;
+		auto& slot = ring.slots[idx];
+		if (!slot.inFlight)
+			continue;
+		if (waitAll)
+		{
+			if (slot.cmdBufId == GetCurrentCommandBufferId() && m_cmdBufferRecording)
+				SubmitCommandBuffer();
+			WaitCommandBufferFinished(slot.cmdBufId);
+		}
+		else if (!HasCommandBufferFinished(slot.cmdBufId))
+		{
+			continue;
+		}
+		slot.inFlight = false;
+		if (slot.mappedPtr && rec.wants_frames())
+		{
+			if (ring.isBgra)
+				rec.add_video_frame_bgra(static_cast<const uint8_t*>(slot.mappedPtr), ring.width, ring.height, ring.width * 4, slot.emulatedTicks);
+			else
+				rec.add_video_frame_rgba(static_cast<const uint8_t*>(slot.mappedPtr), ring.width, ring.height, ring.width * 4, slot.emulatedTicks);
+		}
+	}
+#else
+	(void)waitAll;
+#endif
+}
+
+void VulkanRenderer::FlushClipReadback()
+{
+	if (!m_clipReadbackRing)
+		return;
+	DrainClipReadbackRing(/*waitAll=*/true);
+}
+
+void VulkanRenderer::HandleClipReadback(LatteTextureView* texView, bool padView)
+{
+#if defined(ENABLE_4GLORY_PLUGIN)
+	if (padView || !texView)
+		return;
+
+	// Always drain completed readbacks even after WantsFrames() turns false so trailing frames finish.
+	if (m_clipReadbackRing)
+		DrainClipReadbackRing(/*waitAll=*/false);
+
+	auto& rec = smash4_online::global_clip_recorder();
+	if (!rec.wants_frames())
+		return;
+
+	auto* texViewVk = static_cast<LatteTextureViewVk*>(texView);
+	auto* baseImageTex = texViewVk->GetBaseImage();
+	if (!baseImageTex || texViewVk->firstMip != 0)
+		return;
+
+	int srcW = 0, srcH = 0;
+	baseImageTex->GetEffectiveSize(srcW, srcH, 0);
+	if (srcW <= 0 || srcH <= 0)
+		return;
+
+	const int dstW = rec.width();
+	const int dstH = rec.height();
+	if (dstW <= 0 || dstH <= 0)
+		return;
+
+	const VkFormat srcFmt = baseImageTex->GetFormat();
+	const bool srcSrgb = (srcFmt == VK_FORMAT_R8G8B8A8_SRGB || srcFmt == VK_FORMAT_B8G8R8A8_SRGB);
+
+	// Prefer BGRA dst (matching sRGB/UNORM of source to preserve exact gamma without dark-clip shift).
+	VkFormat chosenFmt = srcSrgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM;
+	bool chosenBgra = true;
+	VkFormatProperties srcProps{};
+	vkGetPhysicalDeviceFormatProperties(m_physicalDevice, srcFmt, &srcProps);
+	if ((srcProps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) == 0)
+		return;
+
+	VkFormatProperties dstProps{};
+	vkGetPhysicalDeviceFormatProperties(m_physicalDevice, chosenFmt, &dstProps);
+	if ((dstProps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) == 0)
+	{
+		chosenFmt = srcSrgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+		chosenBgra = false;
+		vkGetPhysicalDeviceFormatProperties(m_physicalDevice, chosenFmt, &dstProps);
+		if ((dstProps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) == 0)
+			return;
+	}
+
+	// Lazily initialize or recreate ring if output resolution or sRGB format changed.
+	if (!m_clipReadbackRing || m_clipReadbackRing->width != dstW || m_clipReadbackRing->height != dstH || m_clipReadbackRing->blitFormat != chosenFmt)
+	{
+		if (m_clipReadbackRing)
+		{
+			DrainClipReadbackRing(/*waitAll=*/true);
+			ShutdownClipReadbackRing();
+		}
+		auto ring = std::make_unique<ClipReadbackRingState>();
+		ring->width = dstW;
+		ring->height = dstH;
+		ring->blitFormat = chosenFmt;
+		ring->isBgra = chosenBgra;
+
+		const VkDeviceSize byteSize = static_cast<VkDeviceSize>(dstW) * static_cast<VkDeviceSize>(dstH) * 4u;
+		bool allOk = true;
+		for (auto& slot : ring->slots)
+		{
+			VkImageCreateInfo imgInfo{};
+			imgInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+			imgInfo.imageType = VK_IMAGE_TYPE_2D;
+			imgInfo.format = chosenFmt;
+			imgInfo.extent = { static_cast<uint32>(dstW), static_cast<uint32>(dstH), 1u };
+			imgInfo.mipLevels = 1;
+			imgInfo.arrayLayers = 1;
+			imgInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+			imgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+			imgInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+			imgInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+			imgInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			if (vkCreateImage(m_logicalDevice, &imgInfo, nullptr, &slot.blitImage) != VK_SUCCESS)
+			{
+				allOk = false;
+				break;
+			}
+			VkMemoryRequirements memReq{};
+			vkGetImageMemoryRequirements(m_logicalDevice, slot.blitImage, &memReq);
+			uint32 memIdx = 0;
+			if (!memoryManager->FindMemoryType(memReq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, memIdx))
+			{
+				allOk = false;
+				break;
+			}
+			VkMemoryAllocateInfo allocInfo{};
+			allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+			allocInfo.allocationSize = memReq.size;
+			allocInfo.memoryTypeIndex = memIdx;
+			if (vkAllocateMemory(m_logicalDevice, &allocInfo, nullptr, &slot.blitMemory) != VK_SUCCESS ||
+			    vkBindImageMemory(m_logicalDevice, slot.blitImage, slot.blitMemory, 0) != VK_SUCCESS)
+			{
+				allOk = false;
+				break;
+			}
+			memoryManager->CreateBuffer(
+				byteSize,
+				VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+				slot.stagingBuffer,
+				slot.stagingMemory);
+			if (slot.stagingBuffer == VK_NULL_HANDLE)
+			{
+				memoryManager->CreateBuffer(
+					byteSize,
+					VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+					VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+					slot.stagingBuffer,
+					slot.stagingMemory);
+			}
+			if (slot.stagingBuffer == VK_NULL_HANDLE ||
+			    vkMapMemory(m_logicalDevice, slot.stagingMemory, 0, VK_WHOLE_SIZE, 0, &slot.mappedPtr) != VK_SUCCESS)
+			{
+				allOk = false;
+				break;
+			}
+		}
+		m_clipReadbackRing = std::move(ring);
+		if (!allOk)
+		{
+			cemuLog_log(LogType::Force, "[VulkanClipReadback] Failed to allocate 3-slot readback ring ({}x{})", dstW, dstH);
+			ShutdownClipReadbackRing();
+			return;
+		}
+	}
+
+	auto& ring = *m_clipReadbackRing;
+	auto& slot = ring.slots[ring.nextSlot];
+	if (slot.inFlight)
+	{
+		if (slot.cmdBufId == GetCurrentCommandBufferId() && m_cmdBufferRecording)
+			SubmitCommandBuffer();
+		WaitCommandBufferFinished(slot.cmdBufId);
+		slot.inFlight = false;
+		if (slot.mappedPtr && rec.wants_frames())
+		{
+			if (ring.isBgra)
+				rec.add_video_frame_bgra(static_cast<const uint8_t*>(slot.mappedPtr), ring.width, ring.height, ring.width * 4, slot.emulatedTicks);
+			else
+				rec.add_video_frame_rgba(static_cast<const uint8_t*>(slot.mappedPtr), ring.width, ring.height, ring.width * 4, slot.emulatedTicks);
+		}
+	}
+
+	auto* textureVk = baseImageTex->GetImageObj();
+	textureVk->flagForCurrentCommandBuffer();
+
+	int fitW = dstW, fitH = dstH;
+	rec.fit_size(srcW, srcH, &fitW, &fitH);
+	const int x0 = (dstW - fitW) / 2;
+	const int y0 = (dstH - fitH) / 2;
+
+	VkImageSubresourceRange dstRange{};
+	dstRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	dstRange.baseMipLevel = 0;
+	dstRange.levelCount = 1;
+	dstRange.baseArrayLayer = 0;
+	dstRange.layerCount = 1;
+
+	barrier_image<TRANSFER_READ, TRANSFER_WRITE>(slot.blitImage, dstRange, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	if (fitW != dstW || fitH != dstH)
+	{
+		VkClearColorValue black{};
+		black.float32[3] = 1.0f;
+		vkCmdClearColorImage(m_state.currentCommandBuffer, slot.blitImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &dstRange);
+	}
+
+	VkImageSubresourceLayers srcLayers{};
+	srcLayers.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	srcLayers.mipLevel = 0;
+	srcLayers.baseArrayLayer = texViewVk->firstSlice;
+	srcLayers.layerCount = 1;
+	barrier_image<IMAGE_WRITE | TRANSFER_WRITE, SYNC_OP::TRANSFER_READ>(baseImageTex, srcLayers, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+
+	VkImageBlit blitRegion{};
+	blitRegion.srcSubresource = srcLayers;
+	blitRegion.srcOffsets[0] = { 0, 0, 0 };
+	blitRegion.srcOffsets[1] = { srcW, srcH, 1 };
+	blitRegion.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	blitRegion.dstSubresource.mipLevel = 0;
+	blitRegion.dstSubresource.baseArrayLayer = 0;
+	blitRegion.dstSubresource.layerCount = 1;
+	blitRegion.dstOffsets[0] = { x0, y0, 0 };
+	blitRegion.dstOffsets[1] = { x0 + fitW, y0 + fitH, 1 };
+
+	vkCmdBlitImage(
+		m_state.currentCommandBuffer,
+		textureVk->m_image,
+		VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		slot.blitImage,
+		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		1,
+		&blitRegion,
+		VK_FILTER_LINEAR);
+
+	barrier_image<TRANSFER_READ, TRANSFER_WRITE | IMAGE_WRITE>(baseImageTex, srcLayers, baseImageTex->GetDefaultLayout());
+	barrier_image<TRANSFER_WRITE, TRANSFER_READ>(slot.blitImage, dstRange, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+
+	VkBufferImageCopy copyRegion{};
+	copyRegion.bufferOffset = 0;
+	copyRegion.bufferRowLength = static_cast<uint32>(dstW);
+	copyRegion.bufferImageHeight = static_cast<uint32>(dstH);
+	copyRegion.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	copyRegion.imageSubresource.mipLevel = 0;
+	copyRegion.imageSubresource.baseArrayLayer = 0;
+	copyRegion.imageSubresource.layerCount = 1;
+	copyRegion.imageOffset = { 0, 0, 0 };
+	copyRegion.imageExtent = { static_cast<uint32>(dstW), static_cast<uint32>(dstH), 1u };
+
+	vkCmdCopyImageToBuffer(m_state.currentCommandBuffer, slot.blitImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, slot.stagingBuffer, 1, &copyRegion);
+
+	slot.cmdBufId = GetCurrentCommandBufferId();
+	slot.emulatedTicks = Rollback::ConsumeReplayRenderVideoTick();
+	slot.inFlight = true;
+	ring.nextSlot = (ring.nextSlot + 1u) % ClipReadbackRingState::kRingSize;
+	m_submitOnIdle = true;
+#else
+	(void)texView;
+	(void)padView;
+#endif
+}
+
 void VulkanRenderer::HandleOverlayScreenshotRequest(bool padView)
 {
 	if (!m_screenshot_requested || !m_screenshot_include_overlay || padView)
@@ -2180,31 +2743,30 @@ VkDeviceCreateInfo VulkanRenderer::CreateDeviceCreateInfo(const std::vector<VkDe
 	cfg.attachment_feedback_loop_layout = m_featureControl.deviceExtensions.attachment_feedback_loop_layout;
 	cfg.attachment_feedback_loop_dynamic_state = m_featureControl.deviceExtensions.attachment_feedback_loop_dynamic_state;
 	cfg.pipeline_library = m_featureControl.deviceExtensions.pipeline_library;
-	cfg.graphics_pipeline_library = m_featureControl.deviceExtensions.graphics_pipeline_library;
+	cfg.stateless_gpl = m_featureControl.deviceExtensions.graphics_pipeline_library;
+	cfg.legacy_gpl = m_featureControl.deviceExtensions.legacy_graphics_pipeline_library;
+	cfg.graphics_pipeline_library = cfg.stateless_gpl || cfg.legacy_gpl;
+	cfg.extended_dynamic_state = m_featureControl.deviceExtensions.extended_dynamic_state;
+	cfg.extended_dynamic_state2 = m_featureControl.deviceExtensions.extended_dynamic_state2;
 	used_extensions = VulkanDeviceConfig::BuildDeviceExtensionNames(cfg);
 
-	VkDeviceCreateInfo createInfo{};
-	createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-	createInfo.pQueueCreateInfos = queueCreateInfos.data();
-	createInfo.queueCreateInfoCount = (uint32_t)queueCreateInfos.size();
-	createInfo.pEnabledFeatures = &deviceFeatures;
-	createInfo.enabledExtensionCount = used_extensions.size();
-	createInfo.ppEnabledExtensionNames = used_extensions.data();
-
-	createInfo.pNext = deviceExtensionStructs;
-
-	if (!m_layerNames.empty())
-	{
-		createInfo.enabledLayerCount = m_layerNames.size();
-		createInfo.ppEnabledLayerNames = m_layerNames.data();
-	}
-
-	return createInfo;
+	return VulkanDeviceConfig::BuildDeviceCreateInfoHeader(
+		queueCreateInfos.data(),
+		static_cast<uint32_t>(queueCreateInfos.size()),
+		&deviceFeatures,
+		used_extensions.data(),
+		static_cast<uint32_t>(used_extensions.size()),
+		deviceExtensionStructs);
 }
 
 RendererShader* VulkanRenderer::shader_create(RendererShader::ShaderType type, uint64 baseHash, uint64 auxHash, const std::string& source, bool isGameShader, bool isGfxPackShader)
 {
 	return new RendererShaderVk(type, baseHash, auxHash, isGameShader, isGfxPackShader, source);
+}
+
+RendererShader* VulkanRenderer::shader_create_spirv(RendererShader::ShaderType type, uint64 baseHash, uint64 auxHash, std::span<const uint32> spirvBinary)
+{
+	return new RendererShaderVk(type, baseHash, auxHash, spirvBinary);
 }
 
 VulkanRenderer::QueueFamilyIndices VulkanRenderer::FindQueueFamilies(VkSurfaceKHR surface, VkPhysicalDevice device)
@@ -2277,7 +2839,10 @@ bool VulkanRenderer::CheckDeviceExtensionSupport(const VkPhysicalDevice device, 
 	info.deviceExtensions.external_memory_host = isExtensionAvailable(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 	info.deviceExtensions.synchronization2 = false; // unused by Cemu renderer
 	info.deviceExtensions.shader_float_controls = isExtensionAvailable(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
-	info.deviceExtensions.dynamic_rendering = false; // isExtensionAvailable(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+	info.deviceExtensions.shader_float16_int8 = isExtensionAvailable(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+	info.deviceExtensions.dynamic_rendering = isExtensionAvailable(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+	info.deviceExtensions.extended_dynamic_state = isExtensionAvailable(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+	info.deviceExtensions.extended_dynamic_state2 = isExtensionAvailable(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
 	info.deviceExtensions.depth_clip_enable = isExtensionAvailable(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
 	info.deviceExtensions.pipeline_robustness = isExtensionAvailable(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME);
 	info.deviceExtensions.vertex_attribute_divisor = isExtensionAvailable(VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
@@ -2287,7 +2852,6 @@ bool VulkanRenderer::CheckDeviceExtensionSupport(const VkPhysicalDevice device, 
 	info.deviceExtensions.graphics_pipeline_library =
 		info.deviceExtensions.pipeline_library &&
 		isExtensionAvailable(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
-	// dynamic rendering doesn't provide any benefits for us right now. Driver implementations are very unoptimized as of Feb 2022
 	info.deviceExtensions.present_wait = isExtensionAvailable(VK_KHR_PRESENT_WAIT_EXTENSION_NAME) && isExtensionAvailable(VK_KHR_PRESENT_ID_EXTENSION_NAME);
 
 	// check for validation layers and frame debuggers
@@ -2763,24 +3327,7 @@ struct VulkanRenderer::DecoupledPresentState
 		subpass.colorAttachmentCount = 1;
 		subpass.pColorAttachments = &colorRef;
 
-		// Ensure any prior PresentThread copy/blit reading this slot completes before LatteThread overwrites it
-		VkSubpassDependency depIn{};
-		depIn.srcSubpass = VK_SUBPASS_EXTERNAL;
-		depIn.dstSubpass = 0;
-		depIn.srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-		depIn.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-		depIn.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-		depIn.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-
-		VkSubpassDependency depOut{};
-		depOut.srcSubpass = 0;
-		depOut.dstSubpass = VK_SUBPASS_EXTERNAL;
-		depOut.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-		depOut.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-		depOut.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-		depOut.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-
-		VkSubpassDependency deps[2] = { depIn, depOut };
+		const auto deps = VulkanDeviceConfig::BuildDecoupledOffscreenSubpassDependencies();
 
 		VkRenderPassCreateInfo rpInfo{};
 		rpInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
@@ -2788,8 +3335,8 @@ struct VulkanRenderer::DecoupledPresentState
 		rpInfo.pAttachments = &colorAttachment;
 		rpInfo.subpassCount = 1;
 		rpInfo.pSubpasses = &subpass;
-		rpInfo.dependencyCount = 2;
-		rpInfo.pDependencies = deps;
+		rpInfo.dependencyCount = static_cast<uint32_t>(deps.size());
+		rpInfo.pDependencies = deps.data();
 
 		VkRenderPass rp = VK_NULL_HANDLE;
 		if (vkCreateRenderPass(device, &rpInfo, nullptr, &rp) != VK_SUCCESS)
@@ -2802,6 +3349,8 @@ bool VulkanRenderer::ShouldUseDecoupledPresent() const
 {
 	if (!m_mainSwapchainInfo || !m_mainSwapchainInfo->IsValid())
 		return false;
+	if (LaunchSettings::RenderModeEnabled())
+		return true;
 	if (const char* env = std::getenv("CEMU_VK_PRESENT_THREAD"); env && env[0])
 		return env[0] != '0';
 	return Rollback::IsEnabled();
@@ -2815,6 +3364,8 @@ void VulkanRenderer::InitDecoupledPresent()
 	auto state = std::make_unique<DecoupledPresentState>();
 	state->format = m_mainSwapchainInfo->m_surfaceFormat.format;
 	state->desiredSwapchainFormat.store(state->format, std::memory_order_release);
+	if (LaunchSettings::RenderModeEnabled())
+		state->nullPresent = true;
 	if (const char* np = std::getenv("CEMU_VK_NULL_PRESENT"); np && np[0] && np[0] != '0')
 		state->nullPresent = true;
 
@@ -3606,57 +4157,21 @@ void VulkanRenderer::SetHasDefinedRenderTargetImage(bool mainWindow, bool define
 }
 
 
-void VulkanRenderer::CreateNullTexture(NullTexture& nullTex, VkImageType imageType)
+void VulkanRenderer::CreateNullTexture(NullTexture& nullTex, VkImageType imageType, VkImageViewType viewType)
 {
-	// these are used when the game requests NULL ptr textures
-	VkImageCreateInfo imageInfo{};
-	imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-	if (imageType == VK_IMAGE_TYPE_1D)
-	{
-		imageInfo.extent.width = 4;
-		imageInfo.extent.height = 1;
-	}
-	else if (imageType == VK_IMAGE_TYPE_2D)
-	{
-		imageInfo.extent.width = 4;
-		imageInfo.extent.height = 1;
-	}
-	else
-	{
-		cemu_assert(false);
-	}
-	imageInfo.mipLevels = 1;
-	imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-	imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-	imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
-	imageInfo.extent.depth = 1;
-	imageInfo.arrayLayers = 1;
-	imageInfo.imageType = imageType;
-	imageInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
-	if (vkCreateImage(m_logicalDevice, &imageInfo, nullptr, &nullTex.image) != VK_SUCCESS)
+	// these are used when the game requests NULL ptr textures or binds a dimension mismatch
+	cemu_assert(imageType == VK_IMAGE_TYPE_1D || imageType == VK_IMAGE_TYPE_2D || imageType == VK_IMAGE_TYPE_3D);
+	const auto plan = VulkanNullTextureSpec::BuildNullTexturePlan(imageType, viewType, m_featureControl.imageCubeArray);
+	if (vkCreateImage(m_logicalDevice, &plan.imageInfo, nullptr, &nullTex.image) != VK_SUCCESS)
 		UnrecoverableError("Failed to create nullTex image");
 	nullTex.allocation = memoryManager->imageMemoryAllocate(nullTex.image);
 
 	VkClearColorValue clrColor{};
-	ClearColorImageRaw(nullTex.image, 0, 0, clrColor, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+	for (uint32 i = 0; i < plan.clearCount; i++)
+		ClearColorImageRaw(nullTex.image, plan.clearCoords[i].sliceIndex, plan.clearCoords[i].mipIndex, clrColor, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
 	// texture view
-	VkImageViewCreateInfo viewInfo{};
-	viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+	VkImageViewCreateInfo viewInfo = plan.viewInfo;
 	viewInfo.image = nullTex.image;
-	if (imageType == VK_IMAGE_TYPE_1D)
-		viewInfo.viewType = VK_IMAGE_VIEW_TYPE_1D;
-	else if (imageType == VK_IMAGE_TYPE_2D)
-		viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-	else
-	{
-		cemu_assert(false);
-	}
-	viewInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
-	viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	viewInfo.subresourceRange.baseMipLevel = 0;
-	viewInfo.subresourceRange.levelCount = 1;
-	viewInfo.subresourceRange.baseArrayLayer = 0;
-	viewInfo.subresourceRange.layerCount = 1;
 	if (vkCreateImageView(m_logicalDevice, &viewInfo, nullptr, &nullTex.view) != VK_SUCCESS)
 		UnrecoverableError("Failed to create nullTex image view");
 	// sampler
@@ -3678,10 +4193,30 @@ void VulkanRenderer::CreateNullTexture(NullTexture& nullTex, VkImageType imageTy
 	vkCreateSampler(m_logicalDevice, &samplerInfo, nullptr, &nullTex.sampler);
 }
 
+const VulkanRenderer::NullTexture& VulkanRenderer::GetNullTextureForDim(Latte::E_DIM dim) const
+{
+	switch (dim)
+	{
+	case Latte::E_DIM::DIM_1D:
+		return nullTexture1D;
+	case Latte::E_DIM::DIM_2D_ARRAY:
+		return nullTexture2DArray;
+	case Latte::E_DIM::DIM_CUBEMAP:
+		return nullTextureCubeArray;
+	case Latte::E_DIM::DIM_3D:
+		return nullTexture3D;
+	default:
+		return nullTexture2D;
+	}
+}
+
 void VulkanRenderer::CreateNullObjects()
 {
-	CreateNullTexture(nullTexture1D, VK_IMAGE_TYPE_1D);
-	CreateNullTexture(nullTexture2D, VK_IMAGE_TYPE_2D);
+	CreateNullTexture(nullTexture1D, VK_IMAGE_TYPE_1D, VK_IMAGE_VIEW_TYPE_1D);
+	CreateNullTexture(nullTexture2D, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D);
+	CreateNullTexture(nullTexture2DArray, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+	CreateNullTexture(nullTextureCubeArray, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY);
+	CreateNullTexture(nullTexture3D, VK_IMAGE_TYPE_3D, VK_IMAGE_VIEW_TYPE_3D);
 }
 
 void VulkanRenderer::DeleteNullTexture(NullTexture& nullTex)
@@ -3707,6 +4242,9 @@ void VulkanRenderer::DeleteNullObjects()
 {
 	DeleteNullTexture(nullTexture1D);
 	DeleteNullTexture(nullTexture2D);
+	DeleteNullTexture(nullTexture2DArray);
+	DeleteNullTexture(nullTextureCubeArray);
+	DeleteNullTexture(nullTexture3D);
 }
 
 void VulkanRenderer::ImguiInit()
@@ -3732,12 +4270,20 @@ void VulkanRenderer::ImguiInit()
 	subpass.colorAttachmentCount = 1;
 	subpass.pColorAttachments = &colorAttachmentRef;
 
+	const auto decoupledDeps = VulkanDeviceConfig::BuildDecoupledOffscreenSubpassDependencies();
 	VkRenderPassCreateInfo renderPassInfo = {};
 	renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
 	renderPassInfo.attachmentCount = 1;
 	renderPassInfo.pAttachments = &colorAttachment;
 	renderPassInfo.subpassCount = 1;
 	renderPassInfo.pSubpasses = &subpass;
+	// VUID-VkRenderPassBeginInfo-renderPass-00904: match DecoupledPresentState::CreateOffscreenRenderPass
+	// subpass dependencies so m_imguiRenderPass is compatible with offscreen slot framebuffers.
+	if (m_mainDecoupledPresent)
+	{
+		renderPassInfo.dependencyCount = static_cast<uint32_t>(decoupledDeps.size());
+		renderPassInfo.pDependencies = decoupledDeps.data();
+	}
 	const auto result = vkCreateRenderPass(m_logicalDevice, &renderPassInfo, nullptr, &m_imguiRenderPass);
 	if (result != VK_SUCCESS)
 		throw VkException(result, "can't create imgui renderpass");
@@ -3819,6 +4365,9 @@ void VulkanRenderer::Shutdown()
 		}
 	}
 	// stop preload and compilation threads before tearing down GPL cache
+	LatteShader_StopPrecompileThread();
+	if (m_gplCache)
+		m_gplCache->StopWorkers();
 	VulkanPipelineStableCache::GetInstance().EndLoading();
 	RendererShaderVk::Shutdown();
 	PipelineCompiler::CompileThreadPool_Stop();
@@ -4046,6 +4595,18 @@ void VulkanRenderer::ImguiEnd()
 		std::lock_guard<std::mutex> queueLock(m_queueSubmitMutex);
 		ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), m_state.currentCommandBuffer);
 	}
+	m_state.currentPipeline = VK_NULL_HANDLE;
+	m_state.currentPipelineIsGpl = false;
+	m_state.gplDynValid = false;
+	m_state.feedbackLoopImageAspect = 0xFFFFFFFF;
+	m_state.prevPolygonFrontOffsetU32 = 0xFFFFFFFF;
+	m_state.prevPolygonFrontScaleU32 = 0xFFFFFFFF;
+	m_state.prevPolygonFrontClampU32 = 0xFFFFFFFF;
+	// ImGui_ImplVulkan_SetupRenderState binds ImGui's vertex buffer (slot 0) and index buffer.
+	m_state.currentVertexBinding[0].offset = 0xFFFFFFFF;
+	m_state.activeIndexType = Renderer::INDEX_TYPE::NONE;
+	m_state.activeIndexBufferIndex = std::numeric_limits<uint32>::max();
+	m_state.activeIndexBufferOffset = std::numeric_limits<uint32>::max();
 	vkCmdEndRenderPass(m_state.currentCommandBuffer);
 
 	// restore viewport and scissor box
@@ -5283,6 +5844,7 @@ VkPipeline VulkanRenderer::backbufferBlit_createGraphicsPipeline(VkDescriptorSet
 	result = vkCreateGraphicsPipelines(m_logicalDevice, m_pipeline_cache, 1, &pipelineInfo, nullptr, &pipeline);
 	if (result != VK_SUCCESS)
 	{
+		VulkanShaderObs::RecordPipelineCreateFailure();
 		cemuLog_log(LogType::Force, "Failed to create graphics pipeline. Error {}", result);
 		throw std::runtime_error(fmt::format("Failed to create graphics pipeline: {}", result));
 	}
@@ -5495,12 +6057,16 @@ void VulkanRenderer::Flush(bool waitIdle)
 		SubmitCommandBuffer();
 	if (waitIdle)
 		WaitCommandBufferFinished(GetCurrentCommandBufferId());
+	if (m_clipReadbackRing)
+		DrainClipReadbackRing(waitIdle);
 }
 
 void VulkanRenderer::NotifyLatteCommandProcessorIdle()
 {
 	if (m_submitOnIdle)
 		SubmitCommandBuffer();
+	if (m_clipReadbackRing)
+		DrainClipReadbackRing(false);
 }
 
 void VulkanBenchmarkPrintResults();
@@ -5524,7 +6090,15 @@ void VulkanRenderer::SwapBuffers(bool swapTV, bool swapDRC)
 		SubmitCommandBuffer();
 
 	if(swapTV)
+	{
 		VulkanBenchmarkPrintResults();
+		if (m_gplCache)
+		{
+			m_gplCache->OnFrameEnd();
+			if ((++m_gplStatsFrameCounter % 300) == 0)
+				m_gplCache->LogStats(false);
+		}
+	}
 }
 
 void VulkanRenderer::ClearColorbuffer(bool padView)
@@ -5554,12 +6128,8 @@ void VulkanRenderer::ClearColorImageRaw(VkImage image, uint32 sliceIndex, uint32
 {
 	draw_endRenderPass();
 
-	VkImageSubresourceRange subresourceRange{};
-	subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	subresourceRange.baseMipLevel = mipIndex;
-	subresourceRange.levelCount = 1;
-	subresourceRange.baseArrayLayer = sliceIndex;
-	subresourceRange.layerCount = 1;
+	VkImageSubresourceRange subresourceRange =
+		VulkanNullTextureSpec::BuildClearColorSubresourceRange(sliceIndex, mipIndex);
 
 	barrier_image<SYNC_OP::ANY_TRANSFER | SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE, SYNC_OP::ANY_TRANSFER>(image, subresourceRange, inputLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
@@ -5745,6 +6315,12 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 
 	vkCmdBindPipeline(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 	m_state.currentPipeline = pipeline;
+	m_state.currentPipelineIsGpl = false;
+	m_state.gplDynValid = false;
+	m_state.feedbackLoopImageAspect = 0xFFFFFFFF;
+	m_state.prevPolygonFrontOffsetU32 = 0xFFFFFFFF;
+	m_state.prevPolygonFrontScaleU32 = 0xFFFFFFFF;
+	m_state.prevPolygonFrontClampU32 = 0xFFFFFFFF;
 
 	auto outputUniforms = shader->FillUniformBlockBuffer(*texView, {imageWidth, imageHeight}, padView);
 
@@ -5757,8 +6333,9 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 
 	vkCmdEndRenderPass(m_state.currentCommandBuffer);
 
-	// restore viewport
+	// restore viewport and scissor box
 	vkCmdSetViewport(m_state.currentCommandBuffer, 0, 1, &m_state.currentViewport);
+	vkCmdSetScissor(m_state.currentCommandBuffer, 0, 1, &m_state.currentScissorRect);
 
 	// mark current target image as well defined
 	SetHasDefinedRenderTargetImage(mainWindow, true);
@@ -6785,7 +7362,7 @@ void VKRObjectSampler::DestroyCache()
 	s_samplerCache.clear();
 }
 
-VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint32 colorAttachmentCount)
+VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint32 colorAttachmentCount, bool createVkRenderPass)
 {
 	VulkanRenderer* vkRenderer = VulkanRenderer::GetInstance();
 	bool useAttachmentFeedbackLoop = vkRenderer->UseAttachmentFeedbackLoop();
@@ -6807,7 +7384,7 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 		stateHash = std::rotl<uint64>(stateHash, 7);
 	}
 	m_hashForPipeline = stateHash;
-	m_colorAttachmentCount = colorAttachmentCount;
+	m_renderPassColorAttachmentCount = colorAttachmentCount;
 
 	// setup Vulkan renderpass
 	std::vector<VkAttachmentDescription> attachments_descriptions;
@@ -6840,6 +7417,7 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 
 		numColorAttachments = i + 1;
 	}
+	m_colorAttachmentCount = static_cast<uint32>(numColorAttachments);
 
 	VkAttachmentReference depth_stencil_attachments_references{};
 	bool hasDepthStencilAttachment = false;
@@ -6847,6 +7425,7 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 	{
 		depth_stencil_attachments_references.attachment = VK_ATTACHMENT_UNUSED;
 		m_depthAttachmentFormat = VK_FORMAT_UNDEFINED;
+		m_hasStencilAttachment = false;
 	}
 	else
 	{
@@ -6854,6 +7433,7 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 		depth_stencil_attachments_references.attachment = (uint32)attachments_descriptions.size();
 		depth_stencil_attachments_references.layout = attachmentLayout;
 		m_depthAttachmentFormat = attachmentInfo.depthAttachment.format;
+		m_hasStencilAttachment = attachmentInfo.depthAttachment.hasStencil;
 
 		VkAttachmentDescription entry{};
 		entry.format = attachmentInfo.depthAttachment.format;
@@ -6874,6 +7454,9 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 		entry.finalLayout = attachmentLayout;
 		attachments_descriptions.emplace_back(entry);
 	}
+
+	if (!createVkRenderPass)
+		return;
 
 	// todo - use numColorAttachments instead of .size() or colorAttachmentCount (needs adjusting in many places)
 
@@ -7052,13 +7635,16 @@ VKRObjectPipeline::~VKRObjectPipeline()
 	}
 	if (device != VK_NULL_HANDLE)
 	{
-		if (m_vertexDSL != VK_NULL_HANDLE)
-			vkDestroyDescriptorSetLayout(device, m_vertexDSL, nullptr);
-		if (m_pixelDSL != VK_NULL_HANDLE)
-			vkDestroyDescriptorSetLayout(device, m_pixelDSL, nullptr);
-		if (m_geometryDSL != VK_NULL_HANDLE)
-			vkDestroyDescriptorSetLayout(device, m_geometryDSL, nullptr);
-		if (m_pipelineLayout != VK_NULL_HANDLE)
+		if (m_ownsDescriptorSetLayouts)
+		{
+			if (m_vertexDSL != VK_NULL_HANDLE)
+				vkDestroyDescriptorSetLayout(device, m_vertexDSL, nullptr);
+			if (m_pixelDSL != VK_NULL_HANDLE)
+				vkDestroyDescriptorSetLayout(device, m_pixelDSL, nullptr);
+			if (m_geometryDSL != VK_NULL_HANDLE)
+				vkDestroyDescriptorSetLayout(device, m_geometryDSL, nullptr);
+		}
+		if (m_ownsPipelineLayout && m_pipelineLayout != VK_NULL_HANDLE)
 			vkDestroyPipelineLayout(device, m_pipelineLayout, nullptr);
 	}
 }

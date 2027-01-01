@@ -13,6 +13,7 @@
 #include "Cafe/Online/Smash4/Smash4QueueGate.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "smash4_online/mii_sync.h"
+#include "smash4_online/replay_format.h"
 #endif
 #include "Cafe/CafeSystem.h"
 #include "Cafe/HW/Espresso/PoyoBridge.h"
@@ -448,6 +449,7 @@ namespace Smash4Online::Detail
 	extern bool g_viewingResultsBo3;
 	extern bool g_viewingResultsPendingRoomReturn;
 	void FinishPendingViewingResultsRoomReturn() noexcept;
+	extern bool g_hasOsSleepMsWrapper;
 	extern std::atomic<bool> g_bootToOnlinePending;
 	extern std::atomic<bool> g_bootToOnlineWantWifiView;
 	extern std::atomic<bool> g_returnToOnlineMenuOnExit;
@@ -1072,6 +1074,11 @@ namespace Smash4Online::Detail
 	extern std::mutex g_gpTraceMtx;
 	extern std::array<GameplayTraceEntry, 64> g_gpTraceRing;
 	extern int32_t g_lastLoggedChkFrame;
+#if defined(ENABLE_4GLORY_PLUGIN)
+	bool LookupFighterTelemetryForFrame(int32_t simFrame,
+	                                    smash4_online::ReplayFighterTelemetryFrame& out);
+	void ClearFighterTelemetryRing() noexcept;
+#endif
 	extern std::atomic<uint32_t> g_lastInMatchVpadHold;
 	extern uint64_t g_abortReturnDeadlineFrame;
 	extern int g_lrasHoldFrames;

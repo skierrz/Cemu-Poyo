@@ -147,7 +147,7 @@ namespace
 		BA_CHECK(!view.open);
 		BA_CHECK(sent == "ggs!");
 
-		// Hot-reload when quick-chat.json is updated on disk.
+		// Hot-reload when quick-chat.json is updated on disk (legacy bare JSON array).
 		std::this_thread::sleep_for(std::chrono::milliseconds(50));
 		{
 			std::ofstream ofs(tmpDir / "quick-chat.json", std::ios::binary);
@@ -161,6 +161,36 @@ namespace
 		view = ForGloryOnline::CoreBackend::QuickChatTick(sent);
 		BA_CHECK(view.messages.size() == 16u);
 		BA_CHECK(view.messages[0] == "updated first");
+		BA_CHECK(view.messages[15] == "16");
+
+		// Hot-reload launcher object schema: {"version":1,"messages":[16 strings]}.
+		{
+			std::ofstream ofs(tmpDir / "quick-chat.json", std::ios::binary);
+			ofs << R"({"version":1,"messages":["GGs!","One more?","BRB","GLHF","Nice stock!","LOL","Nerf Puff","My b","Gotta go","Play later","Lag","One sec","Well played","Thanks","Too good","Fun set!"]})";
+		}
+		const auto bumpedObj = std::filesystem::last_write_time(tmpDir / "quick-chat.json", ec) + std::chrono::seconds(4);
+		std::filesystem::last_write_time(tmpDir / "quick-chat.json", bumpedObj, ec);
+
+		ForGloryOnline::CoreBackend::QuickChatSetDefaultPhrasesIfEmpty();
+		view = ForGloryOnline::CoreBackend::QuickChatTick(sent);
+		BA_CHECK(view.messages.size() == 16u);
+		BA_CHECK(view.messages[0] == "GGs!");
+		BA_CHECK(view.messages[1] == "One more?");
+		BA_CHECK(view.messages[4] == "Nice stock!");
+		BA_CHECK(view.messages[12] == "Well played");
+		BA_CHECK(view.messages[15] == "Fun set!");
+
+		// Removing quick-chat.json restores exact DEFAULT_QUICK_CHAT 1:1 parity with app/src/common/quick_chat.ts.
+		std::filesystem::remove(tmpDir / "quick-chat.json", ec);
+		ForGloryOnline::CoreBackend::QuickChatSetDefaultPhrasesIfEmpty();
+		view = ForGloryOnline::CoreBackend::QuickChatTick(sent);
+		const std::vector<std::string> expectedDefaults = {
+			"ggs", "brb", "good luck", "one more",
+			"sorry", "lol", "nerf jigglypuff", "my b",
+			"gotta go", "let's play again later", "bad connection", "one sec",
+			"well played", "thanks", "too good", "that was fun",
+		};
+		BA_CHECK(view.messages == expectedDefaults);
 
 		ForGloryOnline::CoreBackend::QuickChatSetOnCss(false);
 		std::filesystem::remove_all(tmpDir, ec);

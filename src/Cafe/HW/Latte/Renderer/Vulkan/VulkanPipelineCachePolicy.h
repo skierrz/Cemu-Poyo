@@ -54,6 +54,21 @@ namespace VulkanPipelineCachePolicy
 		return count;
 	}
 
+	// Computes stateless Vulkan GPL stage worker count (half hardware threads clamped
+	// to [2, 8], capped at 2 on Intel Windows proprietary drivers, or 1 when disabled).
+	inline constexpr uint32_t ComputeGplWorkerThreadCount(
+		uint32_t hardwareConcurrency,
+		bool disableMultithreadedCompilation,
+		bool isIntelWindowsDriver) noexcept
+	{
+		if (disableMultithreadedCompilation)
+			return 1u;
+		uint32_t count = std::clamp<uint32_t>(hardwareConcurrency / 2u, 2u, 8u);
+		if (isIntelWindowsDriver)
+			count = std::min(count, 2u);
+		return count;
+	}
+
 	// Routes background async pipeline compiles (!isRenderThread && showInOverlay)
 	// to a dedicated worker VkPipelineCache so they cannot contend on the driver's
 	// internal cache mutex with render-thread FAIL_ON_PIPELINE_COMPILE_REQUIRED probes.
@@ -66,6 +81,18 @@ namespace VulkanPipelineCachePolicy
 	{
 		if (!isRenderThread && showInOverlay && hasWorkerCache)
 			return PipelineCacheTarget::Worker;
+		return PipelineCacheTarget::Main;
+	}
+
+	// Stateless Vulkan GPL stage library compiles ALWAYS target Main (the disk-loaded
+	// VkPipelineCache) so background precompile and async workers hit warm driver blobs
+	// immediately on boot instead of compiling every VS/PS cold against an empty worker
+	// cache. PipelineCacheSaveThread defers exclusive locks out of active matches and
+	// VulkanGplCache::StopWorkers() joins before the final save thread join.
+	inline constexpr PipelineCacheTarget SelectGplStageCacheTarget(
+		bool /*isRenderThread*/,
+		bool /*hasWorkerCache*/) noexcept
+	{
 		return PipelineCacheTarget::Main;
 	}
 

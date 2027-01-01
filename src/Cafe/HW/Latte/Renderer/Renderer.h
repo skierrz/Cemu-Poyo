@@ -56,6 +56,8 @@ public:
 
 	RendererAPI GetType() const { return m_rendererAPI; }
 	const std::string& GetDeviceName() { return m_selectedDeviceName; }
+	virtual std::string GetDriverVersionString() const { return {}; }
+	virtual std::string GetShaderPipelineMode() const { return {}; }
 
 	virtual void Initialize();
 	virtual void Shutdown();
@@ -75,6 +77,8 @@ public:
 
 	virtual void HandleScreenshotRequest(LatteTextureView* texView, bool padView){}
 	virtual void HandleOverlayScreenshotRequest(bool padView){}
+	virtual void HandleClipReadback(LatteTextureView* texView, bool padView){}
+	virtual void FlushClipReadback(){}
 
 	virtual void DrawBackbufferQuad(LatteTextureView* texView, RendererOutputShader* shader, bool useLinearTexFilter,
 												sint32 imageX, sint32 imageY, sint32 imageWidth, sint32 imageHeight,
@@ -147,6 +151,7 @@ public:
 
 	// shader
 	virtual RendererShader* shader_create(RendererShader::ShaderType type, uint64 baseHash, uint64 auxHash, const std::string& source, bool compileAsync, bool isGfxPackSource) = 0;
+	virtual RendererShader* shader_create_spirv(RendererShader::ShaderType type, uint64 baseHash, uint64 auxHash, std::span<const uint32> spirvBinary) { return nullptr; }
 
 	// streamout
 	virtual void streamout_setupXfbBuffer(uint32 bufferIndex, sint32 ringBufferOffset, uint32 rangeAddr, uint32 rangeSize) = 0;

@@ -815,6 +815,35 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 	add_test(NAME CemuRankedActiveSidecar COMMAND CemuRankedActiveSidecarTest)
 	set_tests_properties(CemuRankedActiveSidecar PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
 
+	add_executable(CemuPublicCasualGameReportTest
+		tests/public_casual_game_report_test.cpp
+		$<TARGET_OBJECTS:CemuTestCoreBackendObj>
+	)
+	target_compile_definitions(CemuPublicCasualGameReportTest PRIVATE
+		ENABLE_4GLORY_PLUGIN=1
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
+	target_include_directories(CemuPublicCasualGameReportTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuPublicCasualGameReportTest PRIVATE
+		smash4_online::all
+		wiiunet::rollback_core
+		wiiunet::transport
+		wiiunet::smash4_compat
+		brawlonline::picojson
+		brawlonline::monocypher
+		ws2_32
+		winhttp
+		bcrypt
+		advapi32
+	)
+	if(MSVC)
+		set_property(TARGET CemuPublicCasualGameReportTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuPublicCasualGameReport COMMAND CemuPublicCasualGameReportTest)
+	set_tests_properties(CemuPublicCasualGameReport PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
+
 	add_executable(CemuEarlyShutdownAndSettingsRegressionTest
 		tests/early_shutdown_and_settings_regression_test.cpp
 	)
@@ -1002,6 +1031,24 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 		set_property(TARGET CemuRoomCodeUiTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuRoomCodeUi COMMAND CemuRoomCodeUiTest)
+
+	add_executable(CemuClipRenderPipelineTest
+		tests/clip_render_pipeline_test.cpp
+	)
+	target_compile_definitions(CemuClipRenderPipelineTest PRIVATE
+		ENABLE_4GLORY_PLUGIN=1
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
+	target_include_directories(CemuClipRenderPipelineTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuClipRenderPipelineTest PRIVATE
+		smash4_online::core
+	)
+	if(MSVC)
+		set_property(TARGET CemuClipRenderPipelineTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuClipRenderPipeline COMMAND CemuClipRenderPipelineTest)
 endif()
 
 if(CEMU_BUILD_TESTS)
@@ -1184,6 +1231,21 @@ if(CEMU_BUILD_TESTS AND ENABLE_VULKAN)
 		set_property(TARGET CemuVulkanSwapchainAndTeardownTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuVulkanSwapchainAndTeardown COMMAND CemuVulkanSwapchainAndTeardownTest)
+
+	add_executable(CemuVulkanNullTextureSpecTest
+		tests/vulkan_null_texture_spec_test.cpp
+	)
+	target_compile_definitions(CemuVulkanNullTextureSpecTest PRIVATE
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
+	target_include_directories(CemuVulkanNullTextureSpecTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/dependencies/Vulkan-Headers/include
+	)
+	if(MSVC)
+		set_property(TARGET CemuVulkanNullTextureSpecTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuVulkanNullTextureSpec COMMAND CemuVulkanNullTextureSpecTest)
 endif()
 
 if(CEMU_BUILD_TESTS AND WIN32)
@@ -1216,6 +1278,8 @@ endif()
 add_subdirectory(src)
 
 if(CEMU_BUILD_TESTS)
+	add_subdirectory(tests/shader_harness)
+
 	add_executable(CemuRplUnloadEarlyShutdownTest
 		tests/rpl_unload_early_shutdown_test.cpp
 		src/Cafe/OS/RPL/rpl.cpp

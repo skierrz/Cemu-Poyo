@@ -293,8 +293,14 @@ namespace Smash4Online::Detail
 		if (!g_vulkanShaderMatchObsArmed.exchange(false, std::memory_order_acq_rel))
 			return;
 		const VulkanShaderObsStats vkObs = VulkanRenderer_SnapshotAndResetMatchStats();
+		const double vsAvgMs = vkObs.gplVsLibsCompiled
+			? static_cast<double>(vkObs.gplVsCompileTotalUs) / (static_cast<double>(vkObs.gplVsLibsCompiled) * 1000.0)
+			: 0.0;
+		const double psAvgMs = vkObs.gplPsLibsCompiled
+			? static_cast<double>(vkObs.gplPsCompileTotalUs) / (static_cast<double>(vkObs.gplPsLibsCompiled) * 1000.0)
+			: 0.0;
 		cemuLog_log(LogType::Force,
-			"[VulkanShader] Match summary: runtimeShaders={} pipelinesHit={} pipelinesMiss={} pipelinesAsync={} asyncDrawSkips={} syncStalls={} syncStallsInMatch={} syncTotalUs={} maxCompileUs={}",
+			"[VulkanShader] Match summary: runtimeShaders={} pipelinesHit={} pipelinesMiss={} pipelinesAsync={} asyncDrawSkips={} syncStalls={} syncStallsInMatch={} syncTotalUs={} maxCompileUs={} vsLibs={} (avg {:.2f}ms) psLibs={} (avg {:.2f}ms) fb={} pipeFail={}",
 			vkObs.runtimeShadersCompiled,
 			vkObs.pipelinesCacheHit,
 			vkObs.pipelinesCacheMiss,
@@ -303,7 +309,13 @@ namespace Smash4Online::Detail
 			vkObs.syncCompileStalls,
 			vkObs.syncCompileStallsInMatch,
 			vkObs.syncCompileTotalUs,
-			vkObs.maxCompileUs);
+			vkObs.maxCompileUs,
+			vkObs.gplVsLibsCompiled,
+			vsAvgMs,
+			vkObs.gplPsLibsCompiled,
+			psAvgMs,
+			vkObs.spirvFallbacks,
+			vkObs.pipelineCreateFailures);
 	}
 
 	void SetRememberedLocalPortColor(uint8_t col) noexcept
@@ -634,6 +646,56 @@ namespace Smash4Online::Detail
 				RoomCreate(true, false);
 			}
 		}
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
+	// BattleResourceManager::DestroyAllSlots (USA v304 0x030C2958, leaf=false):
+	// Retail MeleeLocalSequenceScene::OnExit (0x02176A04 -> 0x02A4C788 -> 0x030C2958) destroys
+	// all 22 resource slots assuming fighter/stage async preloads on BattleResourceManager+0x80
+	// (MultitaskEngine, Core 2) were already drained by CSS exit (0x02A4C6F0). When a forced
+	// SceneReplace bypasses 0x02A4C6F0 while Core 2 is still running 0x030C1098 -> 0x030C0828 ->
+	// 0x030BEEE0 -> 0x0289A050, ~FighterResource (0x030BE8C0 -> 0x02898D74) zeroes map._Myhead
+	// out from under Core 2, causing a 0xc0000005 READ at 0x00000004 (#586). Yield cleanly via
+	// retail OSSleepMsWrapper (0x033FCBBC) until MultitaskEngine is idle before freeing any slot.
+	PoyoBridge::GuestHookAction HookBattleResourceManagerDestroyAllSlots(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		if (Rollback::IsResimulating() || !g_hasOsSleepMsWrapper)
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		const uint32_t resMgr = ctx.gpr[3];
+		if (resMgr < 0x10000000u ||
+		    !memory_isAddressRangeAccessible(
+		        resMgr + kBattleResourceMgrMultitaskOff,
+		        kMultitaskCurrentTaskOff + 4u))
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		const uint32_t meBase = resMgr + kBattleResourceMgrMultitaskOff;
+		uint32_t queued = ReadBE32(meBase + kMultitaskQueuedCountOff);
+		uint32_t running = ReadBE32(meBase + kMultitaskRunningCountOff);
+		uint32_t curTask = ReadBE32(meBase + kMultitaskCurrentTaskOff);
+		if (!IsBattleResourceMultitaskBusy(queued, running, curTask))
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		const uint32_t savedR3 = ctx.gpr[3];
+		const uint32_t savedR4 = ctx.gpr[4];
+		const uint32_t savedR5 = ctx.gpr[5];
+		const uint32_t savedR6 = ctx.gpr[6];
+		uint32_t ticks = 0u;
+		while (ticks < kBattleResMultitaskDrainMaxTicks &&
+		       IsBattleResourceMultitaskBusy(queued, running, curTask))
+		{
+			PoyoBridge::CallGuest(ctx, kVaOsSleepMsWrapper, 10u);
+			++ticks;
+			queued = ReadBE32(meBase + kMultitaskQueuedCountOff);
+			running = ReadBE32(meBase + kMultitaskRunningCountOff);
+			curTask = ReadBE32(meBase + kMultitaskCurrentTaskOff);
+		}
+		ctx.gpr[3] = savedR3;
+		ctx.gpr[4] = savedR4;
+		ctx.gpr[5] = savedR5;
+		ctx.gpr[6] = savedR6;
+		cemuLog_log(LogType::Force,
+			"[Smash4OnlineUI] Drained BattleResourceManager MultitaskEngine before DestroyAllSlots (resMgr=0x{:08x} waitedMs={} remQueued={} remRunning={} remTask=0x{:08x})",
+			resMgr, ticks * 10u, queued, running, curTask);
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
@@ -4468,6 +4530,19 @@ namespace Smash4Online
 			kVaResultCanSaveReplay, kSig4ResultCanSaveReplay);
 		if (g_hasResultCanSaveReplayHook)
 			PoyoBridge::RegisterGuestHook(kVaResultCanSaveReplay, &HookResultCanSaveReplay, nullptr, true);
+		g_hasOsSleepMsWrapper = PoyoBridge::VerifyGuestSig4(
+			kVaOsSleepMsWrapper, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u });
+		if (g_hasOsSleepMsWrapper &&
+		    PoyoBridge::VerifyGuestSig4(
+		        kVaBattleResourceMgrDestroyAllSlots,
+		        { 0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x93A1000Cu }))
+		{
+			PoyoBridge::RegisterGuestHook(
+				kVaBattleResourceMgrDestroyAllSlots,
+				&HookBattleResourceManagerDestroyAllSlots,
+				nullptr,
+				false);
+		}
 
 		if (const char* lm = std::getenv("CEMU_SMASH4_LOG_MSBT"); lm && lm[0] && lm[0] != '0')
 			g_logMsbtLabels = true;

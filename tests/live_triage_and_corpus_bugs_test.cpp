@@ -19,6 +19,7 @@
 
 #include "audio/RollbackAudioClockPacer.h"
 #include "audio/ScopedComInit.h"
+#include "Cafe/HW/Latte/Core/LatteBootSplashTga.h"
 #include "Cafe/Online/Smash4/Smash4Online.h"
 #include "Cafe/Rollback/RollbackAudioCycleGuard.h"
 #include "config/GraphicPackConfigXml.h"
@@ -472,6 +473,124 @@ namespace
 		// Sanity: unknown ID still falls back to "Fighter".
 		LT_CHECK(std::strcmp(Smash4Online::CanonicalSmash4FighterName(250u), "Fighter") == 0);
 	}
+
+	// 6. #572: Boot splash bootTvTex.tga / bootDRCTex.tga size sanity cap + std::bad_alloc guard
+	void TestBug572BootSplashTgaOomGuard(const std::filesystem::path& repoRoot)
+	{
+		using namespace LatteBootSplashTga;
+
+		// File-size bounds checks (reject empty, header-only, oversized > 64 MiB, UINT32_MAX).
+		LT_CHECK(!IsValidBootSplashTgaFileSize(0u));
+		LT_CHECK(!IsValidBootSplashTgaFileSize(18u));
+		LT_CHECK(IsValidBootSplashTgaFileSize(19u));
+		LT_CHECK(IsValidBootSplashTgaFileSize(kMaxBootSplashTgaBytes));
+		LT_CHECK(!IsValidBootSplashTgaFileSize(kMaxBootSplashTgaBytes + 1u));
+		LT_CHECK(!IsValidBootSplashTgaFileSize(0xFFFFFFFFu));
+
+		// Valid 2x1 24-bit uncompressed BGR TGA decodes cleanly to RGB.
+		std::vector<uint8_t> goodTga(18u + 6u, 0u);
+		goodTga[2] = 2u;  // uncompressed RGB
+		goodTga[12] = 2u; // width = 2
+		goodTga[14] = 1u; // height = 1
+		goodTga[16] = 24u;
+		goodTga[18] = 0x10u; goodTga[19] = 0x20u; goodTga[20] = 0x30u; // BGR -> RGB (0x30, 0x20, 0x10)
+		goodTga[21] = 0x40u; goodTga[22] = 0x50u; goodTga[23] = 0x60u;
+		uint8_t imgType = 0u, bpp = 0u;
+		uint16_t w = 0u, h = 0u;
+		std::vector<uint8_t> rgb;
+		LT_CHECK(DecodeBootSplashTgaSafe(goodTga, imgType, w, h, bpp, rgb));
+		LT_CHECK(imgType == 2u && w == 2u && h == 1u && bpp == 24u);
+		LT_CHECK(rgb.size() == 6u && rgb[0] == 0x30u && rgb[1] == 0x20u && rgb[2] == 0x10u);
+
+		// Crafted TGA with huge signed-overflow dimensions (0x8000 x 0x8000) MUST fail safely.
+		std::vector<uint8_t> craftedTga(64u, 0u);
+		craftedTga[2] = 2u;
+		craftedTga[12] = 0x00u; craftedTga[13] = 0x80u;
+		craftedTga[14] = 0x00u; craftedTga[15] = 0x80u;
+		craftedTga[16] = 24u;
+		LT_CHECK(!DecodeBootSplashTgaSafe(craftedTga, imgType, w, h, bpp, rgb));
+		LT_CHECK(rgb.empty());
+
+		// Simulated std::bad_alloc during optional boot splash read MUST be caught cleanly (no SIGABRT).
+		bool sawOom = false;
+		const bool oomRes = ReadAndDecodeBootSplashTgaSafe(
+			static_cast<uint32_t>(goodTga.size()),
+			[](uint8_t*, uint32_t) -> bool { throw std::bad_alloc(); },
+			imgType, w, h, bpp, rgb, &sawOom);
+		LT_CHECK(!oomRes);
+		LT_CHECK(sawOom);
+		LT_CHECK(rgb.empty());
+
+		// Oversized file size bypasses readFn completely without allocating.
+		bool calledRead = false;
+		const bool bigRes = ReadAndDecodeBootSplashTgaSafe(
+			kMaxBootSplashTgaBytes + 1024u,
+			[&](uint8_t*, uint32_t) -> bool { calledRead = true; return true; },
+			imgType, w, h, bpp, rgb, &sawOom);
+		LT_CHECK(!bigRes);
+		LT_CHECK(!calledRead);
+		LT_CHECK(!sawOom);
+
+		// Source wiring check on LatteShaderCache.cpp.
+		const std::string src = ReadWholeFile(repoRoot / "src/Cafe/HW/Latte/Core/LatteShaderCache.cpp");
+		const std::string loadFn = ExtractFunctionBody(src, "loadBackgroundTexture = ");
+		LT_CHECK(!loadFn.empty());
+		LT_CHECK(loadFn.find("std::bad_alloc") != std::string::npos);
+		LT_CHECK(loadFn.find("kMaxBootSplashTgaBytes") != std::string::npos);
+		LT_CHECK(loadFn.find("fsc_close(fscfile)") != std::string::npos);
+	}
+
+	// 7. #549: S4MS/S4SK peer-abort early exit (S4DC), abort burst on failure, shutdown & heard-peer silence exit
+	void TestBug549S4msPeerAbortEarlyExit(const std::filesystem::path& repoRoot)
+	{
+		using namespace Smash4Online;
+
+		constexpr uint32_t kMatchHash = 0x31B8A5C3u;
+		const auto pkt = MakePairedCssDisconnectPacket(0u, kMatchHash, kS4dcReasonPreMatchAbort, 0u);
+		uint8_t raw[sizeof(pkt)]{};
+		std::memcpy(raw, &pkt, sizeof(pkt));
+
+		// Peer slot 0 abort accepted by local slot 1.
+		uint8_t peerSlot = 0xFFu;
+		uint8_t reason = 0u;
+		LT_CHECK(TryParseS4msAbortPacket(raw, static_cast<int>(sizeof(raw)), 1u, kMatchHash, peerSlot, reason));
+		LT_CHECK(peerSlot == 0u);
+		LT_CHECK(reason == kS4dcReasonPreMatchAbort);
+
+		// Own slot ignored (never self-abort on looped packet).
+		LT_CHECK(!TryParseS4msAbortPacket(raw, static_cast<int>(sizeof(raw)), 0u, kMatchHash, peerSlot, reason));
+		// Mismatched matchIdHash ignored.
+		LT_CHECK(!TryParseS4msAbortPacket(raw, static_cast<int>(sizeof(raw)), 1u, 0xDEADBEEFu, peerSlot, reason));
+		// Wildcard matchIdHash=0 accepted.
+		const auto wildPkt = MakePairedCssDisconnectPacket(0u, 0u, kS4dcReasonAppShutdown, 1u);
+		std::memcpy(raw, &wildPkt, sizeof(wildPkt));
+		LT_CHECK(TryParseS4msAbortPacket(raw, static_cast<int>(sizeof(raw)), 1u, kMatchHash, peerSlot, reason));
+		LT_CHECK(reason == kS4dcReasonAppShutdown);
+		// Invalid reason 0 or 4 rejected.
+		const auto badReason = MakePairedCssDisconnectPacket(0u, kMatchHash, 0u, 0u);
+		std::memcpy(raw, &badReason, sizeof(badReason));
+		LT_CHECK(!TryParseS4msAbortPacket(raw, static_cast<int>(sizeof(raw)), 1u, kMatchHash, peerSlot, reason));
+
+		// State-machine priority: LocalShutdown > PeerAbortPacket > Complete > HeardPeerSilentTimeout > DeadlineExpired > Continue.
+		LT_CHECK(EvaluateS4msWaitLoopExit(true, true, true, true, 15000u, 12000u) == S4msWaitExitReason::LocalShutdown);
+		LT_CHECK(EvaluateS4msWaitLoopExit(false, true, true, true, 3550u, 12000u) == S4msWaitExitReason::PeerAbortPacket);
+		LT_CHECK(EvaluateS4msWaitLoopExit(false, false, true, true, 500u, 12000u) == S4msWaitExitReason::Complete);
+		// Cold-boot peer NOT yet heard keeps full 12s grace.
+		LT_CHECK(EvaluateS4msWaitLoopExit(false, false, false, false, 8000u, 12000u) == S4msWaitExitReason::Continue);
+		// Peer heard then silent >= 3000ms exits early instead of blocking 12s.
+		LT_CHECK(EvaluateS4msWaitLoopExit(false, false, false, true, 3550u, 12000u) == S4msWaitExitReason::HeardPeerSilentTimeout);
+		LT_CHECK(EvaluateS4msWaitLoopExit(false, false, false, false, 12000u, 12000u) == S4msWaitExitReason::DeadlineExpired);
+
+		// Source wiring check on Smash4PeerTransport.cpp.
+		const std::string src = ReadWholeFile(repoRoot / "src/Cafe/Online/Smash4/Smash4PeerTransport.cpp");
+		const std::string fn = ExtractFunctionBody(src, "ExchangePreMatchPicks(");
+		LT_CHECK(!fn.empty());
+		LT_CHECK(fn.find("TryParseS4msAbortPacket(") != std::string::npos);
+		LT_CHECK(fn.find("kS4dcReasonPreMatchAbort") != std::string::npos);
+		LT_CHECK(fn.find("EvaluateS4msWaitLoopExit(") != std::string::npos);
+		LT_CHECK(fn.find("g_shutdownDisconnectSent") != std::string::npos);
+		LT_CHECK(fn.find("kS4msHeardPeerSilenceTimeoutMs") != std::string::npos);
+	}
 } // namespace
 
 int main()
@@ -482,6 +601,8 @@ int main()
 	TestBug530XAudio2BalancedCom(repoRoot);
 	TestAudioThreadVirtualCyclesDeterminism(repoRoot);
 	TestBug464BossFighterNames();
+	TestBug572BootSplashTgaOomGuard(repoRoot);
+	TestBug549S4msPeerAbortEarlyExit(repoRoot);
 
 	if (g_failures != 0)
 	{

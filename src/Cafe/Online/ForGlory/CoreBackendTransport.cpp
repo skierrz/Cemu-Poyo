@@ -3117,6 +3117,25 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_muteMusicChangedCb = cb;
 	}
 
+	void SetClipSavedToastCallback(ClipSavedToastFn cb) noexcept
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_clipSavedToastCb = cb;
+	}
+
+	smash4_online::ClipHotkeyConfig GetClipHotkeyConfig() noexcept
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		return Detail::g_clipHotkeyConfig;
+	}
+
+	void SetClipHotkeyConfigForTest(const smash4_online::ClipHotkeyConfig& cfg) noexcept
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_clipHotkeyConfig.enabled = cfg.enabled;
+		Detail::g_clipHotkeyConfig.chord_mask = smash4_online::sanitize_clip_chord_mask(cfg.chord_mask);
+	}
+
 	Rollback::ITransportAdapter* GetTransportAdapter() noexcept
 	{
 		return &Detail::g_transport;

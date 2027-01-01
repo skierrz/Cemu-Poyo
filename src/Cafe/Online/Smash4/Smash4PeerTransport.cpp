@@ -3856,15 +3856,48 @@ namespace Smash4Online::Detail
 			localPkt.reserved[0], hasLocalMiiPkt ? 1 : 0, hasLocalRoomRulesPkt ? 1 : 0,
 			setup.players[localPkt.slot].displayName, localPkt.nametag, remotes.size());
 		// Cold-boot modded peers (e.g. 4xM BaseSnapshot) can take >6s before reaching S4MS;
-		// allow 12s across all player counts so slow first boots never falsely time out.
+		// allow 12s initial wait across all player counts, while exiting immediately on peer S4DC
+		// abort packets, local shutdown, or 3s silence from a peer that already entered S4MS (#549).
 		constexpr int s4msTimeoutMs = 12000;
-		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(s4msTimeoutMs);
-		auto nextSend = std::chrono::steady_clock::now();
+		const auto s4msStart = std::chrono::steady_clock::now();
+		const auto deadline = s4msStart + std::chrono::milliseconds(s4msTimeoutMs);
+		auto nextSend = s4msStart;
+		bool peerAborted = false;
+		uint8_t abortPeerSlot = 0xFFu;
+		uint8_t abortPeerReason = 0u;
+		bool localShutdownAbort = false;
+		bool heardPeerSilentAbort = false;
+		std::array<bool, 8> peerEverHeard{};
+		std::array<std::chrono::steady_clock::time_point, 8> peerLastRxAt{};
+		auto notePeerHeard = [&](uint8_t slot, std::chrono::steady_clock::time_point rxNow) {
+			if (slot < 8u && slot != localPkt.slot)
+			{
+				peerEverHeard[slot] = true;
+				peerLastRxAt[slot] = rxNow;
+			}
+		};
+		auto anyHeardPeerSilent = [&](std::chrono::steady_clock::time_point checkNow) -> bool {
+			for (const auto& [rslot, ra] : remotes)
+			{
+				if (rslot >= 0 && rslot < 8 && rslot != static_cast<int>(localPkt.slot) && peerEverHeard[rslot])
+				{
+					const auto silentMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+						checkNow - peerLastRxAt[rslot]).count();
+					if (silentMs >= static_cast<int64_t>(kS4msHeardPeerSilenceTimeoutMs))
+						return true;
+				}
+			}
+			return false;
+		};
 
 		while (std::chrono::steady_clock::now() < deadline)
 		{
 			const auto now = std::chrono::steady_clock::now();
-			if (now >= nextSend)
+			const uint64_t elapsedMs = static_cast<uint64_t>(std::max<int64_t>(
+				0, std::chrono::duration_cast<std::chrono::milliseconds>(now - s4msStart).count()));
+			const bool shutdownNow =
+				g_shutdownDisconnectSent.load(std::memory_order_acquire) || !CafeSystem::IsTitleRunning();
+			if (now >= nextSend && !shutdownNow)
 			{
 				refreshLocalRoomRulesPkt();
 				for (const auto& [rslot, ra] : remotes)
@@ -3984,7 +4017,28 @@ namespace Smash4Online::Detail
 						casualAndEquipReady = false;
 				}
 			}
-			if (barrier.shouldComplete && casualAndEquipReady)
+			const auto waitExit = EvaluateS4msWaitLoopExit(
+				shutdownNow,
+				peerAborted,
+				barrier.shouldComplete && casualAndEquipReady,
+				anyHeardPeerSilent(now),
+				elapsedMs,
+				static_cast<uint64_t>(s4msTimeoutMs));
+			if (waitExit == S4msWaitExitReason::LocalShutdown)
+			{
+				localShutdownAbort = true;
+				cemuLog_log(LogType::Force, "[Smash4S4MS] Exiting pick exchange early due to local shutdown");
+				break;
+			}
+			if (waitExit == S4msWaitExitReason::HeardPeerSilentTimeout)
+			{
+				heardPeerSilentAbort = true;
+				cemuLog_log(LogType::Force,
+					"[Smash4S4MS] Remote peer went silent for >= {}ms after entering pre-match - exiting wait loop early",
+					static_cast<unsigned long long>(kS4msHeardPeerSilenceTimeoutMs));
+				break;
+			}
+			if (waitExit == S4msWaitExitReason::Complete)
 			{
 				if (barrier.applyItemMaskFallback)
 				{
@@ -4032,11 +4086,20 @@ namespace Smash4Online::Detail
 			uint8_t rxRaw[512]{};
 			Online::UdpEndpoint fromEp{};
 			const int n = sock.RecvFrom(rxRaw, sizeof(rxRaw), &fromEp);
+			if (TryParseS4msAbortPacket(rxRaw, n, localPkt.slot, preMatchIdHash, abortPeerSlot, abortPeerReason))
+			{
+				peerAborted = true;
+				cemuLog_log(LogType::Force,
+					"[Smash4S4MS] Peer slot={} sent S4DC abort (reason={}) - exiting pick exchange immediately",
+					static_cast<unsigned>(abortPeerSlot), static_cast<unsigned>(abortPeerReason));
+				break;
+			}
 			if (n == static_cast<int>(sizeof(PreMatchPacket)) &&
 			    std::memcmp(rxRaw, "S4MS", 4) == 0 && rxRaw[4] == 1 && rxRaw[5] < 8 && (rxRaw[11] & 2u) == 0u)
 			{
 				PreMatchPacket rx{};
 				std::memcpy(&rx, rxRaw, sizeof(rx));
+				notePeerHeard(rx.slot, now);
 				if (!received[rx.slot])
 				{
 					received[rx.slot] = true;
@@ -4142,6 +4205,7 @@ namespace Smash4Online::Detail
 			{
 				PreMatchMiiPacket mrx{};
 				std::memcpy(&mrx, rxRaw, sizeof(mrx));
+				notePeerHeard(mrx.slot, now);
 				const uint32_t rxCrc =
 					(static_cast<uint32_t>(rxRaw[128]) << 24u) |
 					(static_cast<uint32_t>(rxRaw[129]) << 16u) |
@@ -4193,6 +4257,7 @@ namespace Smash4Online::Detail
 #endif
 				if (s4rmValid)
 				{
+					notePeerHeard(rxRaw[5], now);
 					receivedRoomRules = true;
 					RoomRulesConfig syncedGuestRules{};
 					{
@@ -4398,6 +4463,7 @@ namespace Smash4Online::Detail
 					static_cast<uint32_t>(rxRaw[23]);
 				if (rxCrc == Crc32Bytes(rxRaw, 20u))
 				{
+					notePeerHeard(rxRaw[5], now);
 					std::array<uint32_t, 3> mask{};
 					for (size_t i = 0u; i < 3u; ++i)
 					{
@@ -4438,6 +4504,7 @@ namespace Smash4Online::Detail
 				                     localPkt.slot, preMatchIdHash,
 				                     csSlot, csRoomOn, csLocked, csSp))
 				{
+					notePeerHeard(csSlot, now);
 					receivedCustomSpec[csSlot] = true;
 					peerCustomSpecVals[csSlot] = csSp;
 					if (csSlot == 0u && localPkt.slot != 0u && csRoomOn)
@@ -4567,6 +4634,7 @@ namespace Smash4Online::Detail
 				                     localPkt.slot, preMatchIdHash,
 				                     dlSlot, dlOwnedStages, dlMissingFighters))
 				{
+					notePeerHeard(dlSlot, now);
 					peerOwnedDlcStageMasks[dlSlot] = dlOwnedStages;
 					receivedDlcCaps[dlSlot] = true;
 				}
@@ -4574,6 +4642,7 @@ namespace Smash4Online::Detail
 			else if (n == static_cast<int>(sizeof(SetupKeyPacket)) &&
 			         std::memcmp(rxRaw, "S4SK", 4) == 0 && rxRaw[4] == 1u && rxRaw[5] < 8u)
 			{
+				notePeerHeard(rxRaw[5], now);
 				// Peer already advanced to S4SK while we still await S4RM/S4IM/S4MP/S4CS/S4DL/S4MS:
 				// immediately pull by sending our S4MS back so peer echoes all companion packets!
 				sock.SendTo(&localPkt, sizeof(localPkt), fromEp);
@@ -4722,7 +4791,7 @@ namespace Smash4Online::Detail
 		bool allSkSeen = false;
 		auto skAckDrainDeadline = std::chrono::steady_clock::time_point::max();
 		bool skKeyMismatch = false;
-		bool mismatch = !allPicksComplete;
+		bool mismatch = !allPicksComplete || peerAborted || localShutdownAbort || heardPeerSilentAbort;
 		const int skTimeoutMs = (ho.players.size() >= 3u) ? 6000 : 3500;
 		const auto skDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(skTimeoutMs);
 		auto nextSkSend = std::chrono::steady_clock::now();
@@ -4730,6 +4799,12 @@ namespace Smash4Online::Detail
 		while (std::chrono::steady_clock::now() < skDeadline && !mismatch)
 		{
 			const auto now = std::chrono::steady_clock::now();
+			if (g_shutdownDisconnectSent.load(std::memory_order_acquire) || !CafeSystem::IsTitleRunning())
+			{
+				localShutdownAbort = true;
+				mismatch = true;
+				break;
+			}
 			localSk.reserved[0] = localAckMask;
 			if (now >= nextSkSend)
 			{
@@ -4845,6 +4920,15 @@ namespace Smash4Online::Detail
 
 			uint8_t rxBuf[512]{};
 			const int n = sock.RecvFrom(rxBuf, sizeof(rxBuf));
+			if (TryParseS4msAbortPacket(rxBuf, n, localPkt.slot, preMatchIdHash, abortPeerSlot, abortPeerReason))
+			{
+				peerAborted = true;
+				mismatch = true;
+				cemuLog_log(LogType::Force,
+					"[Smash4S4SK] Peer slot={} sent S4DC abort (reason={}) - exiting barrier immediately",
+					static_cast<unsigned>(abortPeerSlot), static_cast<unsigned>(abortPeerReason));
+				break;
+			}
 			if (n == static_cast<int>(sizeof(SetupKeyPacket)) && std::memcmp(rxBuf, "S4SK", 4) == 0)
 			{
 				SetupKeyPacket rxSk{};
@@ -4970,9 +5054,23 @@ namespace Smash4Online::Detail
 		if (!remotes.empty() && (!allPicksComplete || !allSkComplete || mismatch))
 		{
 			ClearCachedConfirmedS4skEcho();
+			if (!peerAborted)
+			{
+				const uint8_t abortReason = localShutdownAbort ? kS4dcReasonAppShutdown : kS4dcReasonPreMatchAbort;
+				for (int k = 0; k < kShutdownDisconnectBurstCount; ++k)
+				{
+					const auto abortPkt = MakePairedCssDisconnectPacket(
+						localPkt.slot, preMatchIdHash, abortReason, static_cast<uint32_t>(k));
+					for (const auto& [rslot, ra] : remotes)
+						sock.SendTo(&abortPkt, sizeof(abortPkt), ra);
+					if (k + 1 < kShutdownDisconnectBurstCount)
+						sock.WaitReadable(kShutdownDisconnectBurstSpacingMs);
+				}
+			}
 			cemuLog_log(LogType::Force,
-				"[Smash4S4MS] Pre-match sync FAILED (allPicks={}, allSk={}, skMismatch={}, expectRm={}, gotRm={}) - aborting match launch",
+				"[Smash4S4MS] Pre-match sync FAILED (allPicks={}, allSk={}, skMismatch={}, peerAborted={}, heardSilent={}, localShutdown={}, expectRm={}, gotRm={}) - aborting match launch",
 				allPicksComplete ? 1 : 0, allSkComplete ? 1 : 0, skKeyMismatch ? 1 : 0,
+				peerAborted ? 1 : 0, heardPeerSilentAbort ? 1 : 0, localShutdownAbort ? 1 : 0,
 				expectRoomRules ? 1 : 0, receivedRoomRules ? 1 : 0);
 			mismatch = true;
 		}
@@ -4990,6 +5088,11 @@ namespace Smash4Online::Detail
 			while (std::chrono::steady_clock::now() < burstDeadline)
 			{
 				const auto now = std::chrono::steady_clock::now();
+				if (g_shutdownDisconnectSent.load(std::memory_order_acquire) || !CafeSystem::IsTitleRunning())
+				{
+					mismatch = true;
+					break;
+				}
 				if (nextSeq < 8 && now >= nextPing)
 				{
 					PingProbePacket pg{};
@@ -5010,6 +5113,12 @@ namespace Smash4Online::Detail
 				uint8_t rxRaw[256]{};
 				Online::UdpEndpoint from{};
 				const int n = sock.RecvFrom(rxRaw, sizeof(rxRaw), &from);
+				if (TryParseS4msAbortPacket(rxRaw, n, localPkt.slot, matchHash, abortPeerSlot, abortPeerReason))
+				{
+					peerAborted = true;
+					mismatch = true;
+					break;
+				}
 				if (n == static_cast<int>(sizeof(SetupKeyPacket)) && std::memcmp(rxRaw, "S4SK", 4) == 0)
 				{
 					// Peer is still finishing the S4SK barrier after packet drop: echo our confirmed S4SK immediately!

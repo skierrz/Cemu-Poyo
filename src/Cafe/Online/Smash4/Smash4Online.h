@@ -1211,6 +1211,33 @@ namespace Smash4Online
 		       mode == BrawlOnlineCore::SearchMode::Direct;
 	}
 
+	// Authoritative gate for posting completed public casual games (Unranked 1v1 and 2v2 Doubles)
+	// to POST /v1/ranked/report-game for hidden matchmaking MMR.
+	// Strictly excludes Ranked (owned by RankedOnGameResult), Rooms, Direct, Offline/Training,
+	// Replays, Spectate, and No-Contest / invalid-winner endings.
+	inline constexpr bool ShouldReportPublicCasualGameResult(
+		bool startNetSession,
+		bool rankedMode,
+		bool inRoomMode,
+		bool mockRoomActive,
+		bool hasActiveHandover,
+		BrawlOnlineCore::SearchMode mode,
+		bool validWinner,
+		uint8_t endReason,
+		bool replayPlaybackActive,
+		bool spectatePlaybackActive) noexcept
+	{
+		if (!startNetSession || rankedMode || inRoomMode || mockRoomActive ||
+		    !hasActiveHandover || !validWinner ||
+		    replayPlaybackActive || spectatePlaybackActive ||
+		    endReason == kEndReasonNoContest)
+		{
+			return false;
+		}
+		return mode == BrawlOnlineCore::SearchMode::Unranked ||
+		       mode == BrawlOnlineCore::SearchMode::Twos;
+	}
+
 	// Authoritative Return-to-CSS handover preservation helper shared across 1c-bis (Results net detach)
 	// and step 5 (g_pendingReturnToCss disengage). When 1c-bis already transitioned StayAfterGameEnd ->
 	// PendingCssEntry (or pendingBo3NextGame -> pendingReenterStageSelectAfterCss) on the same or
@@ -2031,6 +2058,65 @@ namespace Smash4Online
 		return stackBegin >= 0x10000000u &&
 		       stackEnd > stackBegin &&
 		       ((stackEnd - stackBegin) & 3u) == 0u;
+	}
+
+	// Mirrors retail USA v304 SceneManager::isTransitioning (0x033B91D8) plus queued request
+	// count (mgr+0x28) and pending replace/pop/resetAndReplace latches (mgr+0x159..0x15B).
+	// Never enqueue a host SceneReplace while SceneManager is already mid-push/pop/replace (#586).
+	inline constexpr bool IsSceneManagerTransitionInFlight(
+		uint32_t pendingReqCount,
+		uint32_t enterDelayFrames,
+		uint32_t exitDelayFrames,
+		uint32_t transitionOp,
+		uint8_t replacePending,
+		uint8_t popPending,
+		uint8_t resetReplacePending) noexcept
+	{
+		return pendingReqCount != 0u ||
+		       enterDelayFrames != 0u ||
+		       exitDelayFrames != 0u ||
+		       transitionOp != 0u ||
+		       replacePending != 0u ||
+		       popPending != 0u ||
+		       resetReplacePending != 0u;
+	}
+
+	// Mirrors retail USA v304 BattleResourceManager (*[0x102F9028]) embedded MultitaskEngine (+0x80)
+	// state (0x033FC540..0x033FC9A8). Worker thread increments runningCount (+0x4C) before
+	// decrementing queuedCount (+0x00) under mutex +0x1C, so all three are zero iff idle (#586).
+	inline constexpr bool IsBattleResourceMultitaskBusy(
+		uint32_t queuedCount,
+		uint32_t runningCount,
+		uint32_t currentTaskVa) noexcept
+	{
+		return queuedCount != 0u || runningCount != 0u || currentTaskVa != 0u;
+	}
+
+	// Unified scene-replace quiescence gate:
+	// - NEVER replace while MeleeLocalSequenceScene is mid-loading (even on room rejection).
+	// - NEVER replace while SceneManager has an in-flight push/pop/replace transition (#586).
+	// - NEVER replace while BattleResourceManager's MultitaskEngine has queued/running tasks,
+	//   because MeleeLocalSequenceScene::OnExit (0x02176A04 -> 0x02A4C788 -> 0x030C2958) destroys
+	//   FighterResource std::map nodes out from under Core 2 (0x030C0828 -> 0x0289A004) (#586).
+	// - For non-reject replaces on live Online CSS, also wait for the 25-frame CSS settle window.
+	//   (Room-reject aborts pause HookCssUpdate via CanRunLiveOnlineCssUpdate once armed, so they
+	//   rely on the real retail SceneManager + MultitaskEngine + curSceneObj invariants above.)
+	inline bool ShouldDeferSceneReplaceForQuiescence(
+		std::string_view curScene,
+		bool onCssLive,
+		uint32_t cssUpdateFrame,
+		bool roomRejectAbort,
+		bool sceneMgrTransitionInFlight,
+		bool battleResMultitaskBusy) noexcept
+	{
+		if (curScene == "MeleeLocalSequenceScene")
+			return true;
+		if (sceneMgrTransitionInFlight || battleResMultitaskBusy)
+			return true;
+		if (!roomRejectAbort && curScene == "CharacterSelectNormalScene" &&
+		    onCssLive && cssUpdateFrame < 25u) // INVARIANT-TIMING(CSS entry settle)
+			return true;
+		return false;
 	}
 
 	inline bool NeedsStackUnwindForRootSceneReplace(
@@ -6148,9 +6234,10 @@ namespace Smash4Online
 	}
 
 	// Reconcile local CSS ready/lock latches against authoritative room slot flags.
-	// Whenever the local player is sitting out or watching (whether via local toggle,
-	// Host Force-Sit-Out, or RoomWatch), both g_roomLocalReady and g_onlineCssLock MUST
-	// clear immediately so CSS input and START un-sit-out are never deadlocked.
+	// Whenever the local player is sitting out, watching, reconnecting (roomJoining), or the
+	// authoritative backend/server snapshot says local ready is false (e.g. brief disconnect
+	// rejoin or new-guest host unready), both g_roomLocalReady and g_onlineCssLock MUST clear
+	// immediately so local CSS UI and server truth never diverge.
 	inline constexpr bool ReconcileRoomLocalReadyAndCssLock(
 		bool inRoom,
 		int localSlot,
@@ -6158,9 +6245,14 @@ namespace Smash4Online
 		bool localWatching,
 		bool charPickActive,
 		bool& roomLocalReady,
-		bool& onlineCssLock) noexcept
+		bool& onlineCssLock,
+		bool roomJoining = false,
+		bool authoritativeLocalReady = true) noexcept
 	{
-		if (!inRoom || localSlot < 0 || (!localSittingOut && !localWatching))
+		const bool mustClear =
+			roomJoining ||
+			(localSlot >= 0 && (localSittingOut || localWatching || !authoritativeLocalReady));
+		if (!inRoom || !mustClear)
 			return false;
 		bool changed = false;
 		if (roomLocalReady)
@@ -6664,11 +6756,12 @@ namespace Smash4Online
 		bool onlineLocked,
 		bool roomLocalReady,
 		bool mayLock = true,
-		bool miiSpecialsPickerOpen = false) noexcept
+		bool miiSpecialsPickerOpen = false,
+		bool roomJoining = false) noexcept
 	{
 		if (!coinPlaced || onlineLocked || roomLocalReady || !mayLock || miiSpecialsPickerOpen)
 			return false;
-		if (inRoom && (roomLocalSlot < 0 || roomLocalSlot >= 4 || localSittingOut))
+		if (inRoom && (roomLocalSlot < 0 || roomLocalSlot >= 4 || localSittingOut || roomJoining))
 			return false;
 		return true;
 	}
@@ -8838,6 +8931,65 @@ namespace Smash4Online
 	}
 
 	// Pure readiness gate for consuming a launcher room/queue transition IPC (#346).
+	enum class LauncherRoomIpcAction : uint8_t
+	{
+		None = 0,
+		EnterRoomCss = 1,
+		RejectAlreadyFailed = 2
+	};
+
+	// Never enter a ghost Room CSS for a deferred launcher create_room/join_room IPC whose
+	// backend room request already failed with a terminal server error (e.g. room_not_found
+	// while the player was in an offline match or transition) (#586).
+	inline constexpr LauncherRoomIpcAction EvaluatePendingLauncherRoomIpc(
+		bool hasPendingRoomIpc,
+		bool mockRoomActive,
+		bool roomError,
+		bool roomInRoom,
+		bool roomJoining) noexcept
+	{
+		if (!hasPendingRoomIpc)
+			return LauncherRoomIpcAction::None;
+		if (!mockRoomActive && roomError && !roomInRoom && !roomJoining)
+			return LauncherRoomIpcAction::RejectAlreadyFailed;
+		return LauncherRoomIpcAction::EnterRoomCss;
+	}
+
+	enum class GhostRoomRejectAction : uint8_t
+	{
+		ClearOnly = 0,
+		CancelPendingCssEntry = 1,
+		ExitToOnlineMenu = 2
+	};
+
+	// Route server room rejection cleanly based on where the scene transition actually is:
+	// - Mid-load inside MeleeLocalSequenceScene -> arm MenuSequenceScene exit (which waits for
+	//   MeleeLocalSequenceScene + SceneManager + BattleResourceManager quiescence before exit).
+	// - Unconsumed pending MeleeLocalSequenceScene / MenuSequence -> CSS while NOT yet on CSS ->
+	//   cancel the pending transition in place with zero scene swap.
+	// - Live on CSS (including cold-boot State::Booting Online CSS) -> exit cleanly to Online Menu.
+	// - Already on Online Menu / offline scene with no pending CSS entry -> clear room flags only.
+	inline GhostRoomRejectAction ResolveGhostRoomRejectAction(
+		std::string_view curScene,
+		bool onCss,
+		bool onlineCssSession,
+		uint32_t pendingReplaceSceneNameVa,
+		bool pendingMenuSeqToCss) noexcept
+	{
+		if (curScene == "MeleeLocalSequenceScene")
+			return GhostRoomRejectAction::ExitToOnlineMenu;
+		const bool onOnlineCss = onCss || (onlineCssSession && curScene == "CharacterSelectNormalScene");
+		if (pendingReplaceSceneNameVa == kVaMeleeLocalSeqSceneNameConst || pendingMenuSeqToCss)
+		{
+			return onOnlineCss
+				? GhostRoomRejectAction::ExitToOnlineMenu
+				: GhostRoomRejectAction::CancelPendingCssEntry;
+		}
+		if (onOnlineCss)
+			return GhostRoomRejectAction::ExitToOnlineMenu;
+		return GhostRoomRejectAction::ClearOnly;
+	}
+
 	// Permits MenuButtonSequenceScene, settled Online CSS, and an explicit allowlist of
 	// verified menu-heap-only offline CSS / Stage Select / Options / offline Rules scenes,
 	// while strictly excluding boot/title scenes, in-flight sequence/controller transitions,
@@ -8858,7 +9010,8 @@ namespace Smash4Online
 		bool inMeleeScene,
 		bool inPracticeQueue,
 		bool inOnlineStageStrike,
-		bool inNativeRuleFlow) noexcept
+		bool inNativeRuleFlow,
+		bool sssSceneLive = true) noexcept
 	{
 		if (!hasSceneMgr || cssEntryTransitionGuarded || inMeleeScene || inPracticeQueue || curScene.empty())
 			return false;
@@ -8924,7 +9077,7 @@ namespace Smash4Online
 			return true;
 
 		if (curScene == "StageSelectScene")
-			return !inOnlineStageStrike;
+			return !inOnlineStageStrike && sssSceneLive;
 
 		// Explicit allowlist of verified menu-heap-only Options scenes
 		// (OptionViewButtonScene & OptionViewButtonTryScene run under SystemIngameCallScene 3D heap).
@@ -9718,12 +9871,21 @@ namespace Smash4Online
 	};
 	static_assert(sizeof(PairedCssKeepalivePacket) == 16);
 
+	inline constexpr uint8_t kS4dcReasonGracefulDisconnect = 1u;
+	inline constexpr uint8_t kS4dcReasonAppShutdown = 2u;
+	inline constexpr uint8_t kS4dcReasonPreMatchAbort = 3u;
+	// Once a remote peer has begun transmitting S4MS/S4SK every 50ms, 3000ms of complete silence
+	// (60 consecutive missed packets) means the peer aborted or disconnected (covers older clients
+	// that do not emit S4DC on pre-match abort, while preserving full 12s cold-boot grace for peers
+	// not yet heard).
+	inline constexpr uint64_t kS4msHeardPeerSilenceTimeoutMs = 3000ull;
+
 	struct alignas(4) PairedCssDisconnectPacket
 	{
 		char magic[4];        // "S4DC"
 		uint8_t version;      // 1
 		uint8_t slot;         // 0..7
-		uint8_t reason;       // 1=graceful_disconnect, 2=app_shutdown
+		uint8_t reason;       // 1=graceful_disconnect, 2=app_shutdown, 3=prematch_abort
 		uint8_t reserved;     // 0
 		uint32_t matchIdHash; // FNV-1a low 32 bits of matchId (0 = wildcard)
 		uint32_t seq;         // burst index 0..2
@@ -9776,6 +9938,60 @@ namespace Smash4Online
 		if (pkt.version != 1u || pkt.slot >= 8u || pkt.slot == localSlot)
 			return false;
 		return (expectedMatchHash == 0u || pkt.matchIdHash == 0u || pkt.matchIdHash == expectedMatchHash);
+	}
+
+	inline bool TryParseS4msAbortPacket(
+		const uint8_t* raw,
+		int len,
+		uint8_t localSlot,
+		uint32_t expectedMatchHash,
+		uint8_t& outPeerSlot,
+		uint8_t& outReason) noexcept
+	{
+		if (!raw || len != static_cast<int>(sizeof(PairedCssDisconnectPacket)))
+			return false;
+		if (std::memcmp(raw, "S4DC", 4) != 0)
+			return false;
+		PairedCssDisconnectPacket dc{};
+		std::memcpy(&dc, raw, sizeof(dc));
+		if (!IsValidRemoteDisconnectPacket(dc, localSlot, expectedMatchHash))
+			return false;
+		if (dc.reason < kS4dcReasonGracefulDisconnect || dc.reason > kS4dcReasonPreMatchAbort)
+			return false;
+		outPeerSlot = dc.slot;
+		outReason = dc.reason;
+		return true;
+	}
+
+	enum class S4msWaitExitReason : uint8_t
+	{
+		Continue = 0,
+		Complete = 1,
+		PeerAbortPacket = 2,
+		LocalShutdown = 3,
+		HeardPeerSilentTimeout = 4,
+		DeadlineExpired = 5,
+	};
+
+	inline constexpr S4msWaitExitReason EvaluateS4msWaitLoopExit(
+		bool localShutdown,
+		bool peerAbortReceived,
+		bool barrierComplete,
+		bool anyHeardPeerSilent,
+		uint64_t elapsedMs,
+		uint64_t totalTimeoutMs) noexcept
+	{
+		if (localShutdown)
+			return S4msWaitExitReason::LocalShutdown;
+		if (peerAbortReceived)
+			return S4msWaitExitReason::PeerAbortPacket;
+		if (barrierComplete)
+			return S4msWaitExitReason::Complete;
+		if (anyHeardPeerSilent)
+			return S4msWaitExitReason::HeardPeerSilentTimeout;
+		if (elapsedMs >= totalTimeoutMs)
+			return S4msWaitExitReason::DeadlineExpired;
+		return S4msWaitExitReason::Continue;
 	}
 
 	// Dead-peer liveness on paired Unranked/Direct CSS:
@@ -10432,6 +10648,17 @@ namespace Smash4Online
 		if (needsStrike && canReenterStageSelect)
 			return PracticeExitPreMatchAction::ReenterStageSelectAfterCss;
 		return PracticeExitPreMatchAction::StartAfterPreMatch;
+	}
+
+	// On PreMatchOutcome::Mismatch while PracticeScene (Waiting Room) is active or staged,
+	// if exitPracticeToCss() fails (e.g. BaseSnapshot restore error), callers MUST still
+	// disengage gameplay rollback before clearing handover state so rollback never stays
+	// armed across subsequent CSS/Room transitions.
+	inline constexpr bool ShouldDisengageRollbackOnPreMatchMismatch(
+		bool practiceActiveOrStaged,
+		bool exitPracticeSucceeded) noexcept
+	{
+		return practiceActiveOrStaged && !exitPracticeSucceeded;
 	}
 
 	// Decision helper for HookLaunchMelee during PracticeScene staging/cancel races:

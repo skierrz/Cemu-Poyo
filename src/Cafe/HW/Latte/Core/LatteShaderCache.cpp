@@ -1,4 +1,5 @@
 #include "Cafe/CafeSystem.h"
+#include "Cafe/HW/Latte/Core/LatteBootSplashTga.h"
 #include "Cafe/HW/Latte/Core/LatteConst.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/Core/LatteShader.h"
@@ -132,34 +133,20 @@ typedef struct
 
 bool LoadTGAFile(const std::vector<uint8>& buffer, TGAFILE *tgaFile)
 {
-	if (buffer.size() <= 18)
+	if (!tgaFile)
 		return false;
 
-	tgaFile->imageTypeCode = buffer[2];
-	if (tgaFile->imageTypeCode != 2 && tgaFile->imageTypeCode != 3)
+	uint8_t imageTypeCode = 0u;
+	uint16_t width = 0u;
+	uint16_t height = 0u;
+	uint8_t bitCount = 0u;
+	if (!LatteBootSplashTga::DecodeBootSplashTgaSafe(buffer, imageTypeCode, width, height, bitCount, tgaFile->imageData))
 		return false;
 
-	tgaFile->imageWidth = *(uint16*)(buffer.data() + 12);
-	tgaFile->imageHeight = *(uint16*)(buffer.data() + 14);
-	tgaFile->bitCount = buffer[16];
-
-	// Color mode -> 3 = BGR, 4 = BGRA.
-	const uint8 colorMode = tgaFile->bitCount / 8;
-	if (colorMode != 3)
-		return false;
-
-	const uint32 imageSize = tgaFile->imageWidth * tgaFile->imageHeight * colorMode;
-	if (imageSize + 18 >= buffer.size())
-		return false;
-
-	tgaFile->imageData.resize(imageSize);
-	std::copy(buffer.data() + 18, buffer.data() + 18 + imageSize, tgaFile->imageData.begin());
-	// Change from BGR to RGB so OpenGL can read the image data.
-	for (uint32 imageIdx = 0; imageIdx < imageSize; imageIdx += colorMode)
-	{
-		std::swap(tgaFile->imageData[imageIdx], tgaFile->imageData[imageIdx + 2]);
-	}
-
+	tgaFile->imageTypeCode = imageTypeCode;
+	tgaFile->imageWidth = static_cast<short int>(width);
+	tgaFile->imageHeight = static_cast<short int>(height);
+	tgaFile->bitCount = bitCount;
 	return true;
 }
 
@@ -436,15 +423,29 @@ void LatteShaderCache_Load()
 		auto fscfile = fsc_open(texPath.c_str(), FSC_ACCESS_FLAG::OPEN_FILE | FSC_ACCESS_FLAG::READ_PERMISSION, &status);
 		if (fscfile)
 		{
-			uint32 size = fsc_getFileSize(fscfile);
-			if (size > 0)
+			const uint32 size = fsc_getFileSize(fscfile);
+			if (size > LatteBootSplashTga::kMaxBootSplashTgaBytes)
 			{
-				std::vector<uint8> tmpData(size);
-				fsc_readFile(fscfile, tmpData.data(), size);
-				const bool backgroundLoaded = LoadTGAFile(tmpData, &file);
+				cemuLog_log(LogType::Force, "Skipping oversized optional boot splash {} (size={} bytes, cap={} bytes)",
+					fileName, size, LatteBootSplashTga::kMaxBootSplashTgaBytes);
+			}
+			else if (size > 0)
+			{
+				try
+				{
+					std::vector<uint8> tmpData(size);
+					fsc_readFile(fscfile, tmpData.data(), size);
+					const bool backgroundLoaded = LoadTGAFile(tmpData, &file);
 
-				if (backgroundLoaded)
-					out = g_renderer->GenerateTexture(file.imageData, { file.imageWidth, file.imageHeight });
+					if (backgroundLoaded)
+						out = g_renderer->GenerateTexture(file.imageData, { file.imageWidth, file.imageHeight });
+				}
+				catch (const std::bad_alloc&)
+				{
+					out = nullptr;
+					cemuLog_log(LogType::Force, "Skipping optional boot splash {} due to out-of-memory (size={} bytes)",
+						fileName, size);
+				}
 			}
 
 			fsc_close(fscfile);

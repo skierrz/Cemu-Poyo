@@ -4,6 +4,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineStableCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCachePolicy.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanDeviceConfig.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanViewportDepthPolicy.h"
 #include <chrono>
 #include <condition_variable>
@@ -354,14 +355,17 @@ void PipelineCompiler::CreateDescriptorSetLayout(VulkanRenderer* vkRenderer, Lat
 
 bool PipelineCompiler::InitShaderStages(VulkanRenderer* vkRenderer, RendererShaderVk* vkVertexShader, RendererShaderVk* vkPixelShader, RendererShaderVk* vkGeometryShader)
 {
+	const bool rasterizerDiscard = (rasterizer.rasterizerDiscardEnable == VK_TRUE);
+	const bool includePixelStage = VulkanDeviceConfig::ShouldIncludeFragmentStage(vkPixelShader != nullptr, rasterizerDiscard);
+
 	// prepare shader stages
 	cemu_assert_debug(vkVertexShader == nullptr || vkVertexShader->IsCompiled());
-	cemu_assert_debug(vkPixelShader == nullptr || vkPixelShader->IsCompiled());
+	cemu_assert_debug(!includePixelStage || vkPixelShader->IsCompiled());
 	cemu_assert_debug(vkGeometryShader == nullptr || vkGeometryShader->IsCompiled());
 
 	if ((vkVertexShader && vkVertexShader->GetShaderModule() == VK_NULL_HANDLE) ||
 		(vkGeometryShader && vkGeometryShader->GetShaderModule() == VK_NULL_HANDLE) ||
-		(vkPixelShader && vkPixelShader->GetShaderModule() == VK_NULL_HANDLE))
+		(includePixelStage && vkPixelShader->GetShaderModule() == VK_NULL_HANDLE))
 	{
 		cemuLog_log(LogType::Force, "Vulkan-Info: Pipeline creation failed due to invalid shader(s)");
 		return false;
@@ -375,7 +379,9 @@ bool PipelineCompiler::InitShaderStages(VulkanRenderer* vkRenderer, RendererShad
 	else if (m_rectEmulationGS)
 		shaderStages.emplace_back(vkRenderer->CreatePipelineShaderStageCreateInfo(VK_SHADER_STAGE_GEOMETRY_BIT, m_rectEmulationGS->GetShaderModule(), "main"));
 
-	if (vkPixelShader)
+	// VUID-VkGraphicsPipelineCreateInfo-pStages-06894 & VUID-RuntimeSpirv-OpEntryPoint-08743:
+	// omit VK_SHADER_STAGE_FRAGMENT_BIT when static rasterizerDiscardEnable == VK_TRUE.
+	if (includePixelStage)
 		shaderStages.emplace_back(vkRenderer->CreatePipelineShaderStageCreateInfo(VK_SHADER_STAGE_FRAGMENT_BIT, vkPixelShader->GetShaderModule(), "main"));
 
 	return true;
@@ -385,6 +391,7 @@ void PipelineCompiler::InitVertexInputState(const LatteContextRegister& latteReg
 {
 	vertexInputAttributeDescription.reserve(16);
 	vertexInputBindingDescription.reserve(fetchShader->bufferGroups.size());
+	uint32 boundLocationsMask = 0;
 
 	for (auto& bufferGroup : fetchShader->bufferGroups)
 	{
@@ -405,6 +412,8 @@ void PipelineCompiler::InitVertexInputState(const LatteContextRegister& latteReg
 			entry.binding = attr.attributeBufferIndex;
 			entry.format = GetVertexFormat(attr.format);
 			vertexInputAttributeDescription.emplace_back(entry);
+			if (semanticId < 32)
+				boundLocationsMask |= (1u << semanticId);
 
 			if (fetchType.has_value())
 				cemu_assert_debug(fetchType == attr.fetchType);
@@ -451,6 +460,24 @@ void PipelineCompiler::InitVertexInputState(const LatteContextRegister& latteReg
 			}
 			else
 				m_vertexInputBindingDivisors.push_back({bufferIndex, instanceDivisor});
+		}
+	}
+
+	if (vertexShader && vertexShader->isStateless && !vertexInputBindingDescription.empty())
+	{
+		for (uint32 k = 0; k < vertexShader->statelessAttrCount; k++)
+		{
+			sint32 loc = vertexShader->resourceMapping.attributeMapping[vertexShader->statelessAttrSemantics[k]];
+			if (loc >= 0 && loc < 32 && (boundLocationsMask & (1u << loc)) == 0)
+			{
+				VkVertexInputAttributeDescription dummy{};
+				dummy.location = (uint32)loc;
+				dummy.binding = vertexInputBindingDescription[0].binding;
+				dummy.format = VK_FORMAT_R8_UINT;
+				dummy.offset = 0;
+				vertexInputAttributeDescription.emplace_back(dummy);
+				boundLocationsMask |= (1u << loc);
+			}
 		}
 	}
 
@@ -712,8 +739,11 @@ void PipelineCompiler::InitBlendState(const LatteContextRegister& latteRegister,
 		}
 	}
 
-	colorBlending.attachmentCount = colorBlendAttachments.size();
-	colorBlending.pAttachments = colorBlendAttachments.data();
+	if (VulkanRenderer::GetInstance()->m_featureControl.deviceExtensions.dynamic_rendering)
+		colorBlending.attachmentCount = renderPassObj->GetColorAttachmentCount();
+	else
+		colorBlending.attachmentCount = colorBlendAttachments.size();
+	colorBlending.pAttachments = colorBlending.attachmentCount ? colorBlendAttachments.data() : nullptr;
 
 	// we use VK_DYNAMIC_STATE_BLEND_CONSTANTS, the blend constants here don't matter
 	colorBlending.blendConstants[0] = 0;
@@ -860,8 +890,8 @@ void PipelineCompiler::InitDepthStencilState(const LatteContextRegister& latteRe
 
 void PipelineCompiler::InitDynamicState(PipelineInfo* pipelineInfo, bool usesBlendConstants, bool usesDepthBias)
 {
-
-	if (usesBlendConstants)
+	const bool rasterizerDiscard = (rasterizer.rasterizerDiscardEnable == VK_TRUE);
+	if (usesBlendConstants && !rasterizerDiscard)
 	{
 		dynamicStates.emplace_back(VK_DYNAMIC_STATE_BLEND_CONSTANTS);
 		pipelineInfo->usesBlendConstants = true;
@@ -975,12 +1005,13 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 	if (!vkRenderer->m_featureControl.deviceExtensions.pipeline_creation_cache_control)
 		forceCompile = true; // if VK_EXT_pipeline_creation_cache_control is not supported we always force synchronous compilation
 
+	const bool rasterizerDiscard = (rasterizer.rasterizerDiscardEnable == VK_TRUE);
 	if (!forceCompile)
 	{
 		// fail early if some shader stages are not compiled
 		if (m_vkVertexShader && m_vkVertexShader->IsCompiled() == false)
 			return false;
-		if (m_vkPixelShader && m_vkPixelShader->IsCompiled() == false)
+		if (!rasterizerDiscard && m_vkPixelShader && m_vkPixelShader->IsCompiled() == false)
 			return false;
 		if (m_vkGeometryShader && m_vkGeometryShader->IsCompiled() == false)
 			return false;
@@ -990,7 +1021,7 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 		// if some shader stages are not compiled yet, compile them now
 		if (m_vkVertexShader && m_vkVertexShader->IsCompiled() == false)
 			m_vkVertexShader->PreponeCompilation(isRenderThread);
-		if (m_vkPixelShader && m_vkPixelShader->IsCompiled() == false)
+		if (!rasterizerDiscard && m_vkPixelShader && m_vkPixelShader->IsCompiled() == false)
 			m_vkPixelShader->PreponeCompilation(isRenderThread);
 		if (m_vkGeometryShader && m_vkGeometryShader->IsCompiled() == false)
 			m_vkGeometryShader->PreponeCompilation(isRenderThread);
@@ -1016,11 +1047,11 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 	pipelineInfo.pViewportState = &viewportState;
 	pipelineInfo.pDynamicState = &dynamicState;
 	pipelineInfo.pRasterizationState = &rasterizer;
-	pipelineInfo.pMultisampleState = &multisampling;
-	pipelineInfo.pColorBlendState = &colorBlending;
+	pipelineInfo.pMultisampleState = rasterizerDiscard ? nullptr : &multisampling;
+	pipelineInfo.pColorBlendState = rasterizerDiscard ? nullptr : &colorBlending;
 	pipelineInfo.layout = m_pipelineLayout;
-	pipelineInfo.renderPass = m_renderPassObj->m_renderPass;
-	pipelineInfo.pDepthStencilState = &depthStencilState;
+	pipelineInfo.renderPass = vkRenderer->m_featureControl.deviceExtensions.dynamic_rendering ? VK_NULL_HANDLE : m_renderPassObj->m_renderPass;
+	pipelineInfo.pDepthStencilState = rasterizerDiscard ? nullptr : &depthStencilState;
 	pipelineInfo.subpass = 0;
 	pipelineInfo.basePipelineHandle = nullptr;
 	pipelineInfo.flags = 0;
@@ -1028,6 +1059,19 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 		pipelineInfo.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
 
 	void* prevStruct = nullptr;
+
+	VkPipelineRenderingCreateInfoKHR pipelineRenderingInfo{};
+	if (vkRenderer->m_featureControl.deviceExtensions.dynamic_rendering)
+	{
+		pipelineRenderingInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
+		pipelineRenderingInfo.pNext = prevStruct;
+		pipelineRenderingInfo.viewMask = 0;
+		pipelineRenderingInfo.colorAttachmentCount = m_renderPassObj->GetColorAttachmentCount();
+		pipelineRenderingInfo.pColorAttachmentFormats = pipelineRenderingInfo.colorAttachmentCount ? m_renderPassObj->m_colorAttachmentFormat : nullptr;
+		pipelineRenderingInfo.depthAttachmentFormat = m_renderPassObj->GetDepthFormat();
+		pipelineRenderingInfo.stencilAttachmentFormat = m_renderPassObj->HasStencilAttachment() ? m_renderPassObj->GetDepthFormat() : VK_FORMAT_UNDEFINED;
+		prevStruct = &pipelineRenderingInfo;
+	}
 
 	VkPipelineCreationFeedbackCreateInfoEXT creationFeedbackInfo{};
 	VkPipelineCreationFeedbackEXT creationFeedback{};
@@ -1130,6 +1174,7 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 	}
 	else
 	{
+		VulkanShaderObs::RecordPipelineCreateFailure();
 		cemuLog_log(LogType::Force, "Failed to create graphics pipeline. Error {}", (sint32)result);
 		cemu_assert_debug(false);
 		return true; // true indicates that caller should no longer attempt to compile this pipeline again
@@ -1218,7 +1263,7 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 
 	VulkanRenderer* vkRenderer = VulkanRenderer::GetInstance();
 	auto gplCache = vkRenderer->AcquirePipelineLibraryCache();
-	if (!vkRenderer->IsGraphicsPipelineLibraryEnabled() || !gplCache || gplCache->IsShuttingDown())
+	if (vkRenderer->UseDynamicRendering() || !vkRenderer->IsGraphicsPipelineLibraryEnabled() || !gplCache || gplCache->IsShuttingDown())
 		return false;
 
 	const bool rasterizerDiscard = (rasterizer.rasterizerDiscardEnable == VK_TRUE);
@@ -1265,7 +1310,7 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 	for (size_t i = 0; i < 8; ++i)
 		rpKey.colorFormats[i] = m_renderPassObj->GetColorFormat(i);
 	rpKey.depthFormat = m_renderPassObj->GetDepthFormat();
-	rpKey.colorAttachmentCount = static_cast<uint32_t>(std::max<sint32>(0, m_renderPassObj->m_colorAttachmentCount));
+	rpKey.colorAttachmentCount = static_cast<uint32_t>(std::max<sint32>(0, m_renderPassObj->m_renderPassColorAttachmentCount));
 	rpKey.useAttachmentFeedbackLoop = vkRenderer->UseAttachmentFeedbackLoop();
 
 	auto canonicalRp = gplCache->GetOrCreateRenderPass(rpKey);

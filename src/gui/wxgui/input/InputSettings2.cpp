@@ -460,12 +460,12 @@ void InputSettings2::update_state()
 	// enabled correct panel for active controller
 	if (active_api && emulated_controller && emulated_controller->type() == active_api.value())
 	{
-		// same controller type panel already shown, refresh content of panels
-		for (auto* panel : page_data.m_panels)
-		{
-			if (panel)
-				panel->load_controller(page_data.m_controller);
-		}
+		// same controller type panel already shown, refresh ONLY the matching active panel
+		InputSettingsControllerOps::RefreshShownPanelForController(
+			page_data.m_panels,
+			page_data.m_controller,
+			active_api.value(),
+			[](InputPanel* panel, const EmulatedControllerPtr& ec) { panel->load_controller(ec); });
 		return;
 	}
 

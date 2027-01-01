@@ -497,6 +497,30 @@ namespace Smash4Online
 		g_roomRulesToastUntil = std::chrono::steady_clock::now() + std::chrono::seconds(clampedSecs);
 	}
 
+	namespace
+	{
+		std::atomic<int64_t> g_clipSavedToastUntilMs{ 0 };
+	}
+
+	void TriggerClipSavedToast(int durationSecs) noexcept
+	{
+		const int clampedSecs = std::clamp(durationSecs, 1, 6);
+		const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count();
+		g_clipSavedToastUntilMs.store(nowMs + static_cast<int64_t>(clampedSecs) * 1000LL,
+		                              std::memory_order_release);
+	}
+
+	int64_t GetClipSavedToastRemainingMs() noexcept
+	{
+		const int64_t untilMs = g_clipSavedToastUntilMs.load(std::memory_order_acquire);
+		if (untilMs <= 0)
+			return 0;
+		const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count();
+		return (untilMs > nowMs) ? (untilMs - nowMs) : 0;
+	}
+
 	void ToggleCssMultiModOnlyThis()
 	{
 		if (!BrawlOnlineCore::IsAvailable() || !g_coreInited)

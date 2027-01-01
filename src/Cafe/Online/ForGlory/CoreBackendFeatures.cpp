@@ -178,6 +178,8 @@ namespace ForGloryOnline::CoreBackend
 #endif
 			std::mutex g_telemetryTestSinkMtx;
 			MatchTelemetryTestSinkFn g_telemetryTestSink;
+			std::mutex g_publicCasualReportTestSinkMtx;
+			PublicCasualReportTestSinkFn g_publicCasualReportTestSink;
 
 			smash4_online::OfficialRulesetsBundle g_officialRulesets =
 				smash4_online::default_official_rulesets_bundle();
@@ -2532,6 +2534,252 @@ namespace ForGloryOnline::CoreBackend
 			});
 	}
 
+	void SetPublicCasualReportSinkForTest(PublicCasualReportTestSinkFn sink)
+	{
+		std::lock_guard lk(Detail::g_publicCasualReportTestSinkMtx);
+		Detail::g_publicCasualReportTestSink = std::move(sink);
+	}
+
+	std::string BuildPublicCasualReportGameJson(
+		const BrawlOnlineCore::MatchHandover& handover,
+		const BrawlOnlineCore::ReportedGameResult& res,
+		std::string_view canonicalMatchId,
+		std::string_view localUid,
+		std::string_view playKey)
+	{
+		const bool isUnranked = (handover.mode == BrawlOnlineCore::SearchMode::Unranked);
+		const bool isTwos = (handover.mode == BrawlOnlineCore::SearchMode::Twos);
+		if (!isUnranked && !isTwos)
+			return {};
+		if (res.end != 0u || res.cancelled)
+			return {};
+		const uint32_t gameIndex = (res.game == 0u) ? 1u : res.game;
+		if (gameIndex == 0u || gameIndex > kMaxCasualReportGameIndex)
+			return {};
+		const std::string matchId = Detail::TrimAscii(canonicalMatchId);
+		if (matchId.empty() || matchId.size() > 128u)
+			return {};
+		const int localSlot = handover.localSlot;
+		if (localSlot < 0 || localSlot >= 4)
+			return {};
+
+		const std::string uidStr = Detail::TrimAscii(localUid);
+		const std::string playKeyStr = Detail::TrimAscii(playKey);
+
+		bool localWon = false;
+		bool opponentWon = false;
+		if (isTwos)
+		{
+			const bool localPresent = (res.presentMask & static_cast<uint8_t>(1u << localSlot)) != 0u;
+			const bool winnerPresent = (res.winner < 4u) &&
+				((res.presentMask & static_cast<uint8_t>(1u << res.winner)) != 0u);
+			if (!localPresent || !winnerPresent)
+				return {};
+			localWon = (res.team[res.winner] == res.team[static_cast<size_t>(localSlot)]);
+			opponentWon = !localWon;
+		}
+		else
+		{
+			if (localSlot >= 2 || res.winner >= 2u)
+				return {};
+			if (res.presentMask != 0u &&
+			    (res.presentMask & static_cast<uint8_t>(1u << res.winner)) == 0u)
+			{
+				return {};
+			}
+			localWon = (res.winner == static_cast<uint8_t>(localSlot));
+			opponentWon = !localWon;
+		}
+
+		picojson::object o;
+		if (!uidStr.empty())
+			o["uid"] = picojson::value(uidStr);
+		if (!playKeyStr.empty())
+			o["playKey"] = picojson::value(playKeyStr);
+		o["matchId"] = picojson::value(matchId);
+		o["gameIndex"] = picojson::value(static_cast<double>(gameIndex));
+		if (localWon)
+		{
+			if (IsValidUuid36(uidStr))
+				o["winner"] = picojson::value(uidStr);
+			o["winnerIsOpponent"] = picojson::value(false);
+		}
+		else if (opponentWon)
+		{
+			o["winnerIsOpponent"] = picojson::value(true);
+		}
+		o["stageId"] = picojson::value(static_cast<double>(res.stageId));
+
+		picojson::array chars;
+		for (int s = 0; s < 4; ++s)
+		{
+			if ((res.presentMask & static_cast<uint8_t>(1u << s)) != 0u)
+				chars.emplace_back(static_cast<double>(res.fighterId[static_cast<size_t>(s)]));
+		}
+		if (!chars.empty())
+			o["characters"] = picojson::value(std::move(chars));
+
+		// For 2v2 Doubles, include explicit ReportedTwosPlayer entries (uid, team, left, eliminated)
+		// whenever all 4 seats have valid distinct UUIDs and a balanced 2v2 team split (0/1).
+		// Otherwise omit "players" so accounts resolves seats cleanly from mm_matches.teams/pairs.
+		if (isTwos)
+		{
+			std::array<std::string, 4> seatUids{};
+			std::array<uint8_t, 4> seatTeams{ 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+			for (const auto& hp : handover.players)
+			{
+				if (hp.slot < 0 || hp.slot >= 4)
+					continue;
+				const size_t idx = static_cast<size_t>(hp.slot);
+				const std::string pUid = Detail::TrimAscii(hp.uid);
+				if (IsValidUuid36(pUid))
+					seatUids[idx] = pUid;
+				if (hp.team <= 1u)
+					seatTeams[idx] = hp.team;
+			}
+			if (seatUids[static_cast<size_t>(localSlot)].empty() && IsValidUuid36(uidStr))
+				seatUids[static_cast<size_t>(localSlot)] = uidStr;
+			for (int s = 0; s < 4; ++s)
+			{
+				if ((res.presentMask & static_cast<uint8_t>(1u << s)) != 0u &&
+				    res.team[static_cast<size_t>(s)] <= 1u)
+				{
+					seatTeams[static_cast<size_t>(s)] = res.team[static_cast<size_t>(s)];
+				}
+			}
+			bool allSeatsValid = true;
+			int team0Count = 0;
+			int team1Count = 0;
+			for (int s = 0; s < 4; ++s)
+			{
+				const size_t idx = static_cast<size_t>(s);
+				if (!IsValidUuid36(seatUids[idx]) || seatTeams[idx] > 1u)
+				{
+					allSeatsValid = false;
+					break;
+				}
+				for (int prev = 0; prev < s; ++prev)
+				{
+					if (seatUids[static_cast<size_t>(prev)] == seatUids[idx])
+					{
+						allSeatsValid = false;
+						break;
+					}
+				}
+				if (!allSeatsValid)
+					break;
+				if (seatTeams[idx] == 0u)
+					++team0Count;
+				else
+					++team1Count;
+			}
+			if (allSeatsValid && team0Count == 2 && team1Count == 2)
+			{
+				picojson::array playersArr;
+				for (int s = 0; s < 4; ++s)
+				{
+					const size_t idx = static_cast<size_t>(s);
+					const bool seatLeft = (res.quitter == static_cast<uint8_t>(s)) ||
+					                      ((res.presentMask & static_cast<uint8_t>(1u << s)) == 0u);
+					const bool seatEliminated = seatLeft && (res.stocks[idx] <= 0);
+					picojson::object po;
+					po["uid"] = picojson::value(seatUids[idx]);
+					po["team"] = picojson::value(static_cast<double>(seatTeams[idx]));
+					po["left"] = picojson::value(seatLeft);
+					po["eliminated"] = picojson::value(seatEliminated);
+					playersArr.emplace_back(std::move(po));
+				}
+				o["players"] = picojson::value(std::move(playersArr));
+			}
+		}
+
+		return picojson::value(o).serialize();
+	}
+
+	void PublicCasualOnGameResult(const BrawlOnlineCore::MatchHandover& handover,
+	                              const BrawlOnlineCore::ReportedGameResult& res)
+	{
+		const bool isUnranked = (handover.mode == BrawlOnlineCore::SearchMode::Unranked);
+		const bool isTwos = (handover.mode == BrawlOnlineCore::SearchMode::Twos);
+		if (!isUnranked && !isTwos)
+			return;
+		if (res.end != 0u || res.cancelled)
+			return;
+		if (Detail::g_httpStoppingFast.load(std::memory_order_acquire))
+			return;
+
+		std::string baseUrl;
+		std::string matchId;
+		std::string uid;
+		std::string playKey;
+		std::vector<std::pair<std::string, std::string>> postHeaders;
+		{
+			// Strictly read-only lock: never mutate Ranked Bo3/set/sidecar/poll state.
+			std::lock_guard lk(Detail::g_mtx);
+			Detail::ParseUserJsonFileLocked(false);
+			baseUrl = Detail::ResolveRankedApiBaseUrlLocked();
+			matchId = ResolveCanonicalPublicMatchId(
+				handover.matchId,
+				Detail::g_hasStoredAssignment,
+				Detail::g_storedAssignment.match_id,
+				Detail::g_storedAssignment.canonical_match_id,
+				Detail::g_storedAssignment.session_seed);
+			uid = Detail::g_userIdentity.uid_str;
+			playKey = Detail::g_userIdentity.play_key;
+			postHeaders = Detail::BuildRankedHeadersLocked(true);
+		}
+
+		const std::string modeTag = isTwos ? "twos" : "unranked";
+		if (baseUrl.empty() || matchId.empty())
+		{
+			Detail::EmitLog("[ForGlory:Unranked] PublicCasualOnGameResult skipped (mode=" + modeTag +
+				" baseUrlEmpty=" + std::to_string(baseUrl.empty() ? 1 : 0) +
+				" matchIdEmpty=" + std::to_string(matchId.empty() ? 1 : 0) + ")");
+			return;
+		}
+
+		const std::string bodyJson = BuildPublicCasualReportGameJson(handover, res, matchId, uid, playKey);
+		if (bodyJson.empty())
+		{
+			Detail::EmitLog("[ForGlory:Unranked] PublicCasualOnGameResult skipped (mode=" + modeTag +
+				" matchId=" + matchId + " game=" + std::to_string(std::max<uint32_t>(1u, res.game)) +
+				" winner=" + std::to_string(res.winner) + ")");
+			return;
+		}
+
+		const std::string url = baseUrl + "/v1/ranked/report-game";
+		const uint32_t gameIdx = std::max<uint32_t>(1u, res.game);
+
+		PublicCasualReportTestSinkFn testSink;
+		{
+			std::lock_guard lk(Detail::g_publicCasualReportTestSinkMtx);
+			testSink = Detail::g_publicCasualReportTestSink;
+		}
+		if (testSink)
+		{
+			testSink(url, bodyJson, postHeaders);
+			return;
+		}
+
+		Detail::EmitLog("[ForGlory:Unranked] POST " + url + " (mode=" + modeTag +
+			" matchId=" + matchId + " game=" + std::to_string(gameIdx) +
+			" winner=" + std::to_string(res.winner) + ")");
+		Detail::EnqueueHttpRequestAsync(
+			"POST",
+			url,
+			bodyJson,
+			std::move(postHeaders),
+			[modeTag, matchId, gameIdx](smash4_online::HttpPostResponse resp) {
+				if (!resp.transport_ok || resp.http_status < 200 || resp.http_status >= 300)
+				{
+					Detail::EmitLog("[ForGlory:Unranked] POST /v1/ranked/report-game failed (mode=" + modeTag +
+						" matchId=" + matchId + " game=" + std::to_string(gameIdx) +
+						" status=" + std::to_string(resp.http_status) +
+						(resp.error.empty() ? std::string{} : (" err=" + resp.error)) + ")");
+				}
+			});
+	}
+
 	void RankedOnPeerGone(bool early)
 	{
 		std::string baseUrl;
@@ -3144,10 +3392,10 @@ namespace ForGloryOnline::CoreBackend
 		{
 			// Matches app/src/common/quick_chat.ts DEFAULT_QUICK_CHAT 1:1 (group = up/right/down/left, dir = up/right/down/left).
 			return {
-				"ggs", "one more", "brb", "good luck",
-				"well played", "that was fun", "thanks", "too good",
-				"sorry", "my b", "lol", "wow",
-				"gotta go", "one sec", "let's play again later", "bad connection",
+				"ggs", "brb", "good luck", "one more",
+				"sorry", "lol", "nerf jigglypuff", "my b",
+				"gotta go", "let's play again later", "bad connection", "one sec",
+				"well played", "thanks", "too good", "that was fun",
 			};
 		}
 
@@ -3203,9 +3451,23 @@ namespace ForGloryOnline::CoreBackend
 							std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
 							picojson::value parsed;
 							const std::string err = picojson::parse(parsed, raw);
-							if (err.empty() && parsed.is<picojson::array>())
+							const picojson::array* arrPtr = nullptr;
+							if (err.empty())
 							{
-								const auto& arr = parsed.get<picojson::array>();
+								if (parsed.is<picojson::array>())
+								{
+									arrPtr = &parsed.get<picojson::array>();
+								}
+								else if (parsed.is<picojson::object>())
+								{
+									const auto& obj = parsed.get<picojson::object>();
+									if (auto it = obj.find("messages"); it != obj.end() && it->second.is<picojson::array>())
+										arrPtr = &it->second.get<picojson::array>();
+								}
+							}
+							if (arrPtr != nullptr)
+							{
+								const auto& arr = *arrPtr;
 								std::vector<std::string> next(kQuickChatSlots);
 								for (size_t i = 0; i < kQuickChatSlots && i < arr.size(); ++i)
 								{
@@ -3966,6 +4228,43 @@ namespace ForGloryOnline::CoreBackend
 		return out;
 	}
 
+	std::string SanitizeMatchTelemetryGpuDriver(std::string_view raw, size_t maxLen)
+	{
+		std::string out;
+		out.reserve(std::min<size_t>(raw.size(), maxLen));
+		for (char c : raw)
+		{
+			const unsigned char u = static_cast<unsigned char>(c);
+			const bool ok =
+				(u >= 'A' && u <= 'Z') ||
+				(u >= 'a' && u <= 'z') ||
+				(u >= '0' && u <= '9') ||
+				c == '.' || c == '-' || c == '_';
+			if (!ok)
+				continue;
+			if (out.size() >= maxLen)
+				break;
+			out.push_back(c);
+		}
+		return out;
+	}
+
+	std::string NormalizeMatchTelemetryShaderPipelineMode(std::string_view raw)
+	{
+		const std::string clean = SanitizeMatchTelemetryPerfMode(raw, 32u);
+		if (clean.empty())
+			return {};
+		if (clean == "stateless_gpl_spirv" ||
+			clean == "stateless_gpl_glsl" ||
+			clean == "legacy_gpl" ||
+			clean == "monolithic" ||
+			clean == "unknown")
+		{
+			return clean;
+		}
+		return "unknown";
+	}
+
 	std::string SanitizeMatchTelemetryPerfMode(std::string_view raw, size_t maxLen)
 	{
 		std::string out;
@@ -4258,6 +4557,24 @@ namespace ForGloryOnline::CoreBackend
 		else
 		{
 			o["gpu_name"] = picojson::value();
+		}
+		if (payload.gpuDriver.has_value())
+		{
+			const std::string clean = SanitizeMatchTelemetryGpuDriver(*payload.gpuDriver, 48u);
+			o["gpu_driver"] = clean.empty() ? picojson::value() : picojson::value(clean);
+		}
+		else
+		{
+			o["gpu_driver"] = picojson::value();
+		}
+		if (payload.shaderPipelineMode.has_value())
+		{
+			const std::string clean = NormalizeMatchTelemetryShaderPipelineMode(*payload.shaderPipelineMode);
+			o["shader_pipeline_mode"] = clean.empty() ? picojson::value() : picojson::value(clean);
+		}
+		else
+		{
+			o["shader_pipeline_mode"] = picojson::value();
 		}
 		if (payload.ramGb.has_value() && *payload.ramGb > 0u)
 			o["ram_gb"] = picojson::value(static_cast<double>(std::clamp<uint32_t>(*payload.ramGb, 1u, 16384u)));

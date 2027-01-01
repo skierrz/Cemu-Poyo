@@ -13,8 +13,10 @@
 #include <vulkan/vulkan_core.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -22,6 +24,100 @@
 
 namespace VulkanDeviceConfig
 {
+	// Decodes VkPhysicalDeviceProperties::driverVersion using vendor/driver-specific
+	// bit packing so NVIDIA (e.g. 0x91938000 -> "582.78") and Intel Windows
+	// (18-bit major / 14-bit minor) never display garbled VK_API_VERSION_* triples.
+	inline std::string FormatVulkanDriverVersion(
+		VkDriverId driverId,
+		uint32_t rawVersion,
+		uint32_t vendorId = 0u)
+	{
+		if (rawVersion == 0u)
+			return "0.0.0";
+
+		char buf[48]{};
+		const bool isNvidia =
+			driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY ||
+			(driverId == static_cast<VkDriverId>(0) && vendorId == 0x10DEu);
+		if (isNvidia)
+		{
+			const uint32_t major = (rawVersion >> 22) & 0x3FFu;
+			const uint32_t minor = (rawVersion >> 14) & 0xFFu;
+			std::snprintf(buf, sizeof(buf), "%u.%02u", major, minor);
+			return std::string(buf);
+		}
+		if (driverId == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS)
+		{
+			const uint32_t major = (rawVersion >> 14) & 0x3FFFFu;
+			const uint32_t minor = rawVersion & 0x3FFFu;
+			std::snprintf(buf, sizeof(buf), "%u.%u", major, minor);
+			return std::string(buf);
+		}
+		const uint32_t major = VK_API_VERSION_MAJOR(rawVersion);
+		const uint32_t minor = VK_API_VERSION_MINOR(rawVersion);
+		const uint32_t patch = VK_API_VERSION_PATCH(rawVersion);
+		std::snprintf(buf, sizeof(buf), "%u.%u.%u", major, minor, patch);
+		return std::string(buf);
+	}
+
+	enum class ShaderPipelineMode : uint8_t
+	{
+		Unknown = 0,
+		StatelessGplSpirv = 1,
+		StatelessGplGlsl = 2,
+		LegacyGpl = 3,
+		Monolithic = 4,
+	};
+
+	inline constexpr ShaderPipelineMode ClassifyShaderPipelineMode(
+		bool statelessGpl,
+		bool directSpirvEnabled,
+		bool legacyGpl) noexcept
+	{
+		if (statelessGpl)
+			return directSpirvEnabled
+				? ShaderPipelineMode::StatelessGplSpirv
+				: ShaderPipelineMode::StatelessGplGlsl;
+		if (legacyGpl)
+			return ShaderPipelineMode::LegacyGpl;
+		return ShaderPipelineMode::Monolithic;
+	}
+
+	inline constexpr const char* ShaderPipelineModeLogName(ShaderPipelineMode mode) noexcept
+	{
+		switch (mode)
+		{
+		case ShaderPipelineMode::StatelessGplSpirv:
+			return "stateless_gpl+spirv";
+		case ShaderPipelineMode::StatelessGplGlsl:
+			return "stateless_gpl+glsl";
+		case ShaderPipelineMode::LegacyGpl:
+			return "legacy_gpl";
+		case ShaderPipelineMode::Monolithic:
+			return "monolithic";
+		case ShaderPipelineMode::Unknown:
+		default:
+			return "unknown";
+		}
+	}
+
+	inline constexpr const char* ShaderPipelineModeTelemetryName(ShaderPipelineMode mode) noexcept
+	{
+		switch (mode)
+		{
+		case ShaderPipelineMode::StatelessGplSpirv:
+			return "stateless_gpl_spirv";
+		case ShaderPipelineMode::StatelessGplGlsl:
+			return "stateless_gpl_glsl";
+		case ShaderPipelineMode::LegacyGpl:
+			return "legacy_gpl";
+		case ShaderPipelineMode::Monolithic:
+			return "monolithic";
+		case ShaderPipelineMode::Unknown:
+		default:
+			return "unknown";
+		}
+	}
 	struct ExtensionAvailability
 	{
 		bool tooling_info = false;
@@ -34,7 +130,9 @@ namespace VulkanDeviceConfig
 		bool driver_properties = false;
 		bool external_memory_host = false;
 		bool synchronization2 = false;
+		bool dynamic_rendering = false;
 		bool shader_float_controls = false;
+		bool shader_float16_int8 = false;
 		bool present_wait = false; // requires both VK_KHR_present_wait and VK_KHR_present_id
 		bool depth_clip_enable = false;
 		bool pipeline_robustness = false;
@@ -43,6 +141,8 @@ namespace VulkanDeviceConfig
 		bool attachment_feedback_loop_dynamic_state = false;
 		bool pipeline_library = false;
 		bool graphics_pipeline_library = false;
+		bool extended_dynamic_state = false;
+		bool extended_dynamic_state2 = false;
 	};
 
 	struct QueriedFeatureSupport
@@ -51,10 +151,16 @@ namespace VulkanDeviceConfig
 		uint32_t deviceApiVersion = VK_API_VERSION_1_1;
 		VkDriverId driverId = static_cast<VkDriverId>(0);
 		uint32_t driverVersion = 0u;
+		uint32_t vendorId = 0u;
+		uint32_t deviceId = 0u;
 		bool runningUnderWine = false;
 		const char* gplEnvValue = nullptr;
 		const char* gplLtoEnvValue = nullptr;
+		bool requestStatelessGpl = false;
+		bool forceStatelessGplEnv = false;
+		bool explicitDynamicRendering = false;
 
+		bool shaderFloat16Feature = false;
 		bool pipelineCreationCacheControlFeature = false;
 		bool customBorderColorsFeature = false;
 		bool customBorderColorWithoutFormatFeature = false;
@@ -67,6 +173,11 @@ namespace VulkanDeviceConfig
 		uint32_t maxVertexAttribDivisor = 0;
 		bool attachmentFeedbackLoopLayoutFeature = false;
 		bool attachmentFeedbackLoopDynamicStateFeature = false;
+		bool dynamicRenderingFeature = false;
+		bool extendedDynamicStateFeature = false;
+		bool extendedDynamicState2Feature = false;
+		uint32_t maxVertexOutputComponents = 0;
+		uint32_t maxFragmentInputComponents = 0;
 		bool graphicsPipelineLibraryFeature = false;
 		bool graphicsPipelineLibraryFastLinkingProp = false;
 		bool graphicsPipelineLibraryIndependentInterpProp = false;
@@ -96,7 +207,17 @@ namespace VulkanDeviceConfig
 		bool attachment_feedback_loop_dynamic_state = false;
 		bool pipeline_library = false;
 		bool graphics_pipeline_library = false;
+		bool extended_dynamic_state = false;
+		bool extended_dynamic_state2 = false;
+		bool stateless_gpl = false;
+		bool legacy_gpl = false;
+		bool pre_turing_nvidia = false;
 		VulkanGpl::CapabilityResult gplCap{};
+
+		bool UseLto() const noexcept
+		{
+			return legacy_gpl && gplCap.ltoEnabled;
+		}
 
 		bool UseAttachmentFeedbackLoop() const noexcept
 		{
@@ -122,9 +243,94 @@ namespace VulkanDeviceConfig
 				pipeline_robustness ||
 				vertex_attribute_divisor ||
 				UseAttachmentFeedbackLoop() ||
-				graphics_pipeline_library;
+				graphics_pipeline_library ||
+				extended_dynamic_state ||
+				extended_dynamic_state2;
 		}
 	};
+
+	// Shared subpass dependencies for the decoupled offscreen present render pass
+	// and m_imguiRenderPass when decoupled present is active. Keeping both render
+	// passes on the exact same dependency array guarantees Vulkan Section 8.2
+	// render-pass compatibility (VUID-VkRenderPassBeginInfo-renderPass-00904)
+	// while synchronizing prior PresentThread transfer reads, BackbufferQuad
+	// color writes, and ImGui LOAD_OP_LOAD + color writes.
+	inline std::array<VkSubpassDependency, 2> BuildDecoupledOffscreenSubpassDependencies() noexcept
+	{
+		VkSubpassDependency depIn{};
+		depIn.srcSubpass = VK_SUBPASS_EXTERNAL;
+		depIn.dstSubpass = 0;
+		depIn.srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		depIn.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		depIn.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		depIn.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+		VkSubpassDependency depOut{};
+		depOut.srcSubpass = 0;
+		depOut.dstSubpass = VK_SUBPASS_EXTERNAL;
+		depOut.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		depOut.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		depOut.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		depOut.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+		return { depIn, depOut };
+	}
+
+	inline bool AreSubpassDependenciesCompatible(
+		const VkSubpassDependency* a, uint32_t aCount,
+		const VkSubpassDependency* b, uint32_t bCount) noexcept
+	{
+		if (aCount != bCount)
+			return false;
+		for (uint32_t i = 0; i < aCount; ++i)
+		{
+			if (a[i].srcSubpass != b[i].srcSubpass ||
+				a[i].dstSubpass != b[i].dstSubpass ||
+				a[i].srcStageMask != b[i].srcStageMask ||
+				a[i].dstStageMask != b[i].dstStageMask ||
+				a[i].srcAccessMask != b[i].srcAccessMask ||
+				a[i].dstAccessMask != b[i].dstAccessMask ||
+				a[i].dependencyFlags != b[i].dependencyFlags)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// VUID-VkGraphicsPipelineCreateInfo-pStages-06894: when static
+	// rasterizerDiscardEnable == VK_TRUE (no dynamic RASTERIZER_DISCARD_ENABLE),
+	// fragment shader state is not required and pStages must omit
+	// VK_SHADER_STAGE_FRAGMENT_BIT.
+	inline constexpr bool ShouldIncludeFragmentStage(
+		bool hasPixelShader,
+		bool staticRasterizerDiscardEnable) noexcept
+	{
+		return hasPixelShader && !staticRasterizerDiscardEnable;
+	}
+
+	inline VkDeviceCreateInfo BuildDeviceCreateInfoHeader(
+		const VkDeviceQueueCreateInfo* queueCreateInfos,
+		uint32_t queueCreateInfoCount,
+		const VkPhysicalDeviceFeatures* enabledFeatures,
+		const char* const* enabledExtensions,
+		uint32_t enabledExtensionCount,
+		const void* pNext) noexcept
+	{
+		VkDeviceCreateInfo createInfo{};
+		createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+		createInfo.pNext = pNext;
+		createInfo.queueCreateInfoCount = queueCreateInfoCount;
+		createInfo.pQueueCreateInfos = queueCreateInfos;
+		// VUID-VkDeviceCreateInfo-enabledLayerCount-12384: device layers are deprecated;
+		// enabledLayerCount must be 0 (validation layers are enabled at VkInstance creation).
+		createInfo.enabledLayerCount = 0;
+		createInfo.ppEnabledLayerNames = nullptr;
+		createInfo.enabledExtensionCount = enabledExtensionCount;
+		createInfo.ppEnabledExtensionNames = enabledExtensions;
+		createInfo.pEnabledFeatures = enabledFeatures;
+		return createInfo;
+	}
 
 	inline bool IsPipelineCreationCacheControlCore(uint32_t instanceApiVersion, uint32_t deviceApiVersion) noexcept
 	{
@@ -138,6 +344,39 @@ namespace VulkanDeviceConfig
 	{
 		return IsPipelineCreationCacheControlCore(instanceApiVersion, deviceApiVersion) ||
 			ext.pipeline_creation_cache_control;
+	}
+
+	inline bool IsShaderFloat16Int8Core(uint32_t instanceApiVersion, uint32_t deviceApiVersion) noexcept
+	{
+		return (instanceApiVersion >= VK_API_VERSION_1_2) && (deviceApiVersion >= VK_API_VERSION_1_2);
+	}
+
+	inline bool CanQueryShaderFloat16Int8(
+		const ExtensionAvailability& ext,
+		uint32_t instanceApiVersion,
+		uint32_t deviceApiVersion) noexcept
+	{
+		return IsShaderFloat16Int8Core(instanceApiVersion, deviceApiVersion) ||
+			ext.shader_float16_int8;
+	}
+
+	// Returns true for pre-Turing NVIDIA GPUs (Kepler / Maxwell / Pascal, GTX 7xx/9xx/10xx)
+	// on the proprietary NVIDIA driver. All consumer pre-Turing NVIDIA GPUs report
+	// VkPhysicalDeviceShaderFloat16Int8Features::shaderFloat16 == VK_FALSE, whereas all
+	// Turing+ GPUs (GTX 1650/1660, RTX 20xx/30xx/40xx/50xx) report VK_TRUE.
+	// Falls back to PCI deviceId < 0x1E00 when shaderFloat16 cannot be queried.
+	inline bool IsPreTuringNvidia(
+		const ExtensionAvailability& ext,
+		const QueriedFeatureSupport& q) noexcept
+	{
+		const bool isNvidiaProprietary =
+			(q.driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY) ||
+			(q.driverId == static_cast<VkDriverId>(0) && q.vendorId == 0x10DEu);
+		if (!isNvidiaProprietary)
+			return false;
+		if (CanQueryShaderFloat16Int8(ext, q.instanceApiVersion, q.deviceApiVersion))
+			return !q.shaderFloat16Feature;
+		return (q.deviceId != 0u) && (q.deviceId < 0x1E00u);
 	}
 
 	// Resolves final logical-device extension and feature enables with strict
@@ -166,7 +405,9 @@ namespace VulkanDeviceConfig
 		out.cubic_filter = ext.cubic_filter;
 		out.external_memory_host = ext.external_memory_host;
 		out.synchronization2 = false;
-		out.dynamic_rendering = false;
+		out.dynamic_rendering = ext.dynamic_rendering && q.dynamicRenderingFeature;
+		out.extended_dynamic_state = ext.extended_dynamic_state && q.extendedDynamicStateFeature;
+		out.extended_dynamic_state2 = ext.extended_dynamic_state2 && q.extendedDynamicState2Feature;
 
 		const bool pccCore = IsPipelineCreationCacheControlCore(q.instanceApiVersion, q.deviceApiVersion);
 		const bool pccQueryable = CanQueryPipelineCreationCacheControl(ext, q.instanceApiVersion, q.deviceApiVersion);
@@ -216,8 +457,42 @@ namespace VulkanDeviceConfig
 			q.gplLtoEnvValue,
 			q.driverVersion,
 			q.runningUnderWine);
-		out.graphics_pipeline_library = out.gplCap.enabled;
-		out.pipeline_library = out.gplCap.enabled;
+
+		const bool preTuringNvidia = IsPreTuringNvidia(ext, q);
+		out.pre_turing_nvidia = preTuringNvidia;
+
+		const bool hasVaryingBudget =
+			q.maxVertexOutputComponents >= 128u &&
+			q.maxFragmentInputComponents >= 128u;
+		const bool statelessGplAutoAllowed = out.gplCap.driverAllowed && !preTuringNvidia;
+		const bool statelessGplAllowed =
+			(out.gplCap.envToggle != VulkanGpl::EnvToggle::ForceOff) &&
+			(q.forceStatelessGplEnv || out.gplCap.envToggle == VulkanGpl::EnvToggle::ForceOn || statelessGplAutoAllowed);
+		const bool statelessGplOk =
+			q.requestStatelessGpl &&
+			out.dynamic_rendering &&
+			out.extended_dynamic_state &&
+			out.extended_dynamic_state2 &&
+			gplExtSupported &&
+			q.graphicsPipelineLibraryFeature &&
+			q.graphicsPipelineLibraryFastLinkingProp &&
+			q.graphicsPipelineLibraryIndependentInterpProp &&
+			hasVaryingBudget &&
+			statelessGplAllowed;
+
+		out.stateless_gpl = statelessGplOk;
+		if (!statelessGplOk)
+		{
+			if (!q.explicitDynamicRendering)
+				out.dynamic_rendering = false;
+			out.extended_dynamic_state = false;
+			out.extended_dynamic_state2 = false;
+		}
+		// Legacy 4-part VkRenderPass GPL stays active only when stateless GPL is inactive
+		// and VK_KHR_dynamic_rendering is off (e.g. unit tests or older drivers without EDS 1/2).
+		out.legacy_gpl = !statelessGplOk && !out.dynamic_rendering && out.gplCap.enabled;
+		out.graphics_pipeline_library = out.stateless_gpl || out.legacy_gpl;
+		out.pipeline_library = out.graphics_pipeline_library;
 
 		return out;
 	}
@@ -293,11 +568,17 @@ namespace VulkanDeviceConfig
 			extensions.emplace_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
 			extensions.emplace_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
 		}
+		if (cfg.dynamic_rendering)
+			extensions.emplace_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
 		if (cfg.graphics_pipeline_library)
 		{
 			extensions.emplace_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
 			extensions.emplace_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
 		}
+		if (cfg.extended_dynamic_state)
+			extensions.emplace_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+		if (cfg.extended_dynamic_state2)
+			extensions.emplace_back(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
 		return extensions;
 	}
 
@@ -324,8 +605,14 @@ namespace VulkanDeviceConfig
 		}
 		if (cfg.vertex_attribute_divisor)
 			names.emplace_back("vertexAttributeInstanceRateDivisor");
+		if (cfg.dynamic_rendering)
+			names.emplace_back("dynamicRendering");
 		if (cfg.graphics_pipeline_library)
 			names.emplace_back("graphicsPipelineLibrary");
+		if (cfg.extended_dynamic_state)
+			names.emplace_back("extendedDynamicState");
+		if (cfg.extended_dynamic_state2)
+			names.emplace_back("extendedDynamicState2");
 		return names;
 	}
 
@@ -342,7 +629,10 @@ namespace VulkanDeviceConfig
 		VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT attachmentFeedbackLoopLayoutFeature{};
 		VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT attachmentFeedbackLoopDynamicStateFeature{};
 		VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR vertexAttributeDivisorFeature{};
+		VkPhysicalDeviceDynamicRenderingFeaturesKHR dynamicRenderingFeature{};
 		VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gplDeviceFeature{};
+		VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds1Feature{};
+		VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2Feature{};
 
 		DeviceFeatureChain() = default;
 		DeviceFeatureChain(const DeviceFeatureChain&) = delete;
@@ -361,7 +651,10 @@ namespace VulkanDeviceConfig
 			attachmentFeedbackLoopLayoutFeature = {};
 			attachmentFeedbackLoopDynamicStateFeature = {};
 			vertexAttributeDivisorFeature = {};
+			dynamicRenderingFeature = {};
 			gplDeviceFeature = {};
+			eds1Feature = {};
+			eds2Feature = {};
 
 			void* head = nullptr;
 
@@ -425,12 +718,33 @@ namespace VulkanDeviceConfig
 				vertexAttributeDivisorFeature.vertexAttributeInstanceRateDivisor = VK_TRUE;
 				head = &vertexAttributeDivisorFeature;
 			}
+			if (cfg.dynamic_rendering)
+			{
+				dynamicRenderingFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR;
+				dynamicRenderingFeature.pNext = head;
+				dynamicRenderingFeature.dynamicRendering = VK_TRUE;
+				head = &dynamicRenderingFeature;
+			}
 			if (cfg.graphics_pipeline_library)
 			{
 				gplDeviceFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT;
 				gplDeviceFeature.pNext = head;
 				gplDeviceFeature.graphicsPipelineLibrary = VK_TRUE;
 				head = &gplDeviceFeature;
+			}
+			if (cfg.extended_dynamic_state)
+			{
+				eds1Feature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT;
+				eds1Feature.pNext = head;
+				eds1Feature.extendedDynamicState = VK_TRUE;
+				head = &eds1Feature;
+			}
+			if (cfg.extended_dynamic_state2)
+			{
+				eds2Feature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT;
+				eds2Feature.pNext = head;
+				eds2Feature.extendedDynamicState2 = VK_TRUE;
+				head = &eds2Feature;
 			}
 
 			return head;

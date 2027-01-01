@@ -253,6 +253,7 @@ namespace Smash4Online::Detail
 	uint32_t g_viewingResultsFrames = 0u;
 	bool g_viewingResultsBo3 = false;
 	bool g_viewingResultsPendingRoomReturn = false;
+	bool g_hasOsSleepMsWrapper = false;
 	std::atomic<bool> g_bootToOnlinePending{ false };
 	std::atomic<bool> g_bootToOnlineWantWifiView{ false };
 	std::atomic<bool> g_returnToOnlineMenuOnExit{ false };

@@ -1,5 +1,6 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
 
 #include <shared_mutex>
 
@@ -441,6 +442,7 @@ CopySurfacePipelineInfo* VulkanRenderer::copySurface_getOrCreateGraphicsPipeline
 	}
 	if (result != VK_SUCCESS)
 	{
+		VulkanShaderObs::RecordPipelineCreateFailure();
 		copyPipeline->vkObjPipeline->SetPipeline(nullptr);
 		cemuLog_log(LogType::Force, "Failed to create graphics pipeline for surface copy. Error {} Info:", (sint32)result);
 		cemu_assert_suspicious();
@@ -686,6 +688,12 @@ void VulkanRenderer::surfaceCopy_viaDrawcall(LatteTextureVk* srcTextureVk, sint3
 	copySurfacePipelineInfo->vkObjPipeline->flagForCurrentCommandBuffer();
 
 	m_state.currentPipeline = copySurfacePipelineInfo->vkObjPipeline->GetPipeline();
+	m_state.currentPipelineIsGpl = false;
+	m_state.gplDynValid = false;
+	m_state.feedbackLoopImageAspect = 0xFFFFFFFF;
+	m_state.prevPolygonFrontOffsetU32 = 0xFFFFFFFF;
+	m_state.prevPolygonFrontScaleU32 = 0xFFFFFFFF;
+	m_state.prevPolygonFrontClampU32 = 0xFFFFFFFF;
 
 	vkCmdBindDescriptorSets(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
 		copySurfacePipelineInfo->vkObjPipeline->m_pipelineLayout, 0, 1, &vkObjDescriptorSet->descriptorSet, 0, nullptr);

@@ -1626,6 +1626,29 @@ namespace
 		return x0 + pillW;
 	}
 
+	// Whisper-quiet BrawlOnline-parity top-left "Clip Saved" OSD toast (cyan text + soft shadow,
+	// smooth fade-out, zero colored bars, zero bloated card boxes, zero GPU-thread mutexes).
+	void RenderClipSavedOsd(const ViewportCtx& v, float dpiScale, float topLeftPingRightPx)
+	{
+		const int64_t remMs = Smash4Online::GetClipSavedToastRemainingMs();
+		if (remMs <= 0)
+			return;
+		const float alpha = (remMs < 450) ? std::clamp(static_cast<float>(remMs) / 450.0f, 0.0f, 1.0f) : 1.0f;
+		const uint8_t a = static_cast<uint8_t>(std::lround(alpha * 255.0f));
+		if (a == 0u)
+			return;
+		const float sc = std::clamp(dpiScale, 0.75f, 3.0f);
+		const float sz = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(v.gh, sc, 100);
+		ImFont* const font = v.pickGothic(sz);
+		const float padEdge = std::round(8.0f * sc);
+		const float pillH = ForGloryOnline::OnlineChatUi::ComputeTopLeftPingPillHeight(v.gh, sc);
+		const float x = (topLeftPingRightPx > 0.0f)
+			? std::round(topLeftPingRightPx + 12.0f * sc)
+			: std::round(v.gx + padEdge);
+		const float y = std::round(v.gy + padEdge + (pillH - sz) * 0.5f);
+		AddShadowText(v.dl, font, sz, ImVec2(x, y), IM_COL32(104, 232, 255, a), "Clip Saved");
+	}
+
 	// Native-styled frameless "Tap Z: Color | Hold Z: Disconnect" prompt placed directly above the
 	// bottom-right native P2 chara_base opponent card when paired in Unranked / Direct 1v1 rematch
 	// (zero colored accent bar; reveals smooth crimson hold progress bar once held past short-tap).
@@ -4852,6 +4875,7 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	// 1. Render top-left minimal Ping telemetry first so collapsed "> Chat (T)" docks beside it on
 	//    one compact top-left line (exact BrawlOnline taskbar-chip layout).
 	const float topLeftPingRightPx = RenderInMatchNetPill(v, s4, dpiScale);
+	RenderClipSavedOsd(v, dpiScale, topLeftPingRightPx);
 
 	ImGui::PopFont();
 
