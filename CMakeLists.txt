@@ -905,6 +905,22 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 	add_test(NAME CemuRoomRotationAndBench COMMAND CemuRoomRotationAndBenchTest)
 	set_tests_properties(CemuRoomRotationAndBench PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
 
+	add_executable(CemuRoomCasualAndResultsTest
+		tests/room_casual_and_results_test.cpp
+	)
+	target_compile_definitions(CemuRoomCasualAndResultsTest PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_include_directories(CemuRoomCasualAndResultsTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuRoomCasualAndResultsTest PRIVATE
+		smash4_online::core
+		wiiunet::smash4_compat
+	)
+	if(MSVC)
+		set_property(TARGET CemuRoomCasualAndResultsTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuRoomCasualAndResults COMMAND CemuRoomCasualAndResultsTest)
+
 	add_executable(CemuVctrlAndControlsRegressionTest
 		tests/vctrl_and_controls_regression_test.cpp
 	)

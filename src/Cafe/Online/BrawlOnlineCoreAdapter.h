@@ -227,6 +227,26 @@ namespace BrawlOnlineCore
 		bool hasCustomMiiSizeOverride = false;
 		bool customMiiSize = false;
 		std::array<uint32_t, 3> itemSwitchMask{ 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+		// Opt-In Room Results Screen & Casual Room Suite (synced via S4RC trailer on S4RL/S4RX).
+		bool showResults = false;
+		bool sdPenalty2 = false;
+		uint8_t suddenDeathMode = 0u;  // 0=CompetitiveTiebreak, 1=Classic300, 2=Off
+		uint8_t equipmentMode = 0u;    // 0=Off, 1=PlayerCustom, 2=HostGlobal
+		uint8_t equipStatCap = 200u;   // 0..200
+		int16_t globalEquipAttack = 0;
+		int16_t globalEquipDefense = 0;
+		int16_t globalEquipSpeed = 0;
+		std::array<uint8_t, 3> globalEquipBonuses{ 0xFFu, 0xFFu, 0xFFu };
+		bool specialSmashEnabled = false;
+		uint8_t specialVital = 0u;     // 0=Normal, 1=300%, 2=Stamina
+		uint8_t specialSize = 0u;      // 0=Normal, 1=Mega, 2=Mini
+		uint8_t specialHead = 0u;      // 0=Normal, 1=Flower, 2=Bunny
+		uint8_t specialBody = 0u;      // 0=Normal, 1=Metal, 2=Clear, 3=Tail, 4=Rocket, 5=Screw, 6=BackShield
+		uint8_t specialStatus = 0u;    // 0=Normal, 1=Curry, 2=Reflect
+		uint8_t specialWeight = 0u;    // 0=Normal, 1=Light, 2=Heavy
+		uint8_t specialSpeed = 0u;     // 0=Normal, 1=Slow, 2=Fast
+		uint8_t specialCamera = 0u;    // 0=Normal, 1=Fixed, 2=Angled
+		uint16_t specialStaminaHp = 150u;
 	};
 
 	struct RoomRulesetSnapshot

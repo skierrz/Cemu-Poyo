@@ -106,7 +106,28 @@ namespace Smash4Online::Detail
 		}
 		s += "|" + std::to_string(room.rotationPolicy) + ":" +
 		     std::to_string(room.activeSeatCap) + ":" +
-		     std::to_string(room.maxWinStreak);
+		     std::to_string(room.maxWinStreak) + "|" +
+		     std::to_string(room.rules.showResults ? 1 : 0) + ":" +
+		     std::to_string(room.rules.sdPenalty2 ? 1 : 0) + ":" +
+		     std::to_string(room.rules.suddenDeathMode) + ":" +
+		     std::to_string(room.rules.equipmentMode) + ":" +
+		     std::to_string(room.rules.equipStatCap) + ":" +
+		     std::to_string(room.rules.globalEquipAttack) + "," +
+		     std::to_string(room.rules.globalEquipDefense) + "," +
+		     std::to_string(room.rules.globalEquipSpeed) + "," +
+		     std::to_string(room.rules.globalEquipBonuses[0]) + "," +
+		     std::to_string(room.rules.globalEquipBonuses[1]) + "," +
+		     std::to_string(room.rules.globalEquipBonuses[2]) + "|" +
+		     std::to_string(room.rules.specialSmashEnabled ? 1 : 0) + ":" +
+		     std::to_string(room.rules.specialVital) + ":" +
+		     std::to_string(room.rules.specialSize) + ":" +
+		     std::to_string(room.rules.specialHead) + ":" +
+		     std::to_string(room.rules.specialBody) + ":" +
+		     std::to_string(room.rules.specialStatus) + ":" +
+		     std::to_string(room.rules.specialWeight) + ":" +
+		     std::to_string(room.rules.specialSpeed) + ":" +
+		     std::to_string(room.rules.specialCamera) + ":" +
+		     std::to_string(room.rules.specialStaminaHp);
 		return s;
 	}
 
@@ -137,6 +158,7 @@ namespace Smash4Online::Detail
 		g_roomRules.hasExplicitStageExtras = false;
 		g_roomRules.omegaStages.clear();
 		g_roomRules.linkedStages.clear();
+		g_roomRules.casual = {};
 	}
 
 	void SyncGuestRulesFromRoomSnapshot(const BrawlOnlineCore::RoomSnapshot& room, bool allowToast)
@@ -201,6 +223,26 @@ namespace Smash4Online::Detail
 				g_roomRules.customFighters = room.rules.customFighters;
 				g_roomRules.hasCustomMiiSizeOverride = room.rules.hasCustomMiiSizeOverride;
 				g_roomRules.customMiiSize = room.rules.customMiiSize;
+				g_roomRules.casual.show_results = room.rules.showResults;
+				g_roomRules.casual.sd_penalty_2 = room.rules.sdPenalty2;
+				g_roomRules.casual.sudden_death_mode = room.rules.suddenDeathMode;
+				g_roomRules.casual.equipment_mode = room.rules.equipmentMode;
+				g_roomRules.casual.equip_stat_cap = room.rules.equipStatCap;
+				g_roomRules.casual.global_equipment.attack = room.rules.globalEquipAttack;
+				g_roomRules.casual.global_equipment.defense = room.rules.globalEquipDefense;
+				g_roomRules.casual.global_equipment.speed = room.rules.globalEquipSpeed;
+				g_roomRules.casual.global_equipment.bonus_ids = room.rules.globalEquipBonuses;
+				g_roomRules.casual.special_smash.enabled = room.rules.specialSmashEnabled;
+				g_roomRules.casual.special_smash.vital = room.rules.specialVital;
+				g_roomRules.casual.special_smash.size = room.rules.specialSize;
+				g_roomRules.casual.special_smash.head = room.rules.specialHead;
+				g_roomRules.casual.special_smash.body = room.rules.specialBody;
+				g_roomRules.casual.special_smash.status = room.rules.specialStatus;
+				g_roomRules.casual.special_smash.weight = room.rules.specialWeight;
+				g_roomRules.casual.special_smash.speed = room.rules.specialSpeed;
+				g_roomRules.casual.special_smash.camera = room.rules.specialCamera;
+				g_roomRules.casual.special_smash.stamina_hp = room.rules.specialStaminaHp;
+				g_roomRules.casual.canonicalize();
 				g_roomRules.hasRulesetHandicapPolicy = room.rules.hasExplicitHandicap;
 				ResolveGuestRoomHandicapSync(
 					room.isHost,
@@ -329,6 +371,27 @@ namespace Smash4Online::Detail
 		wr.hasExplicitHandicap = cfg.hasHandicapPolicyOverride || cfg.hasRulesetHandicapPolicy || cfg.handicap;
 		wr.hasCustomMiiSizeOverride = cfg.hasCustomMiiSizeOverride;
 		wr.customMiiSize = cfg.customMiiSize;
+		smash4_online::RoomCasualRules cleanCasual = cfg.casual;
+		cleanCasual.canonicalize();
+		wr.showResults = cleanCasual.show_results;
+		wr.sdPenalty2 = cleanCasual.sd_penalty_2;
+		wr.suddenDeathMode = cleanCasual.sudden_death_mode;
+		wr.equipmentMode = cleanCasual.equipment_mode;
+		wr.equipStatCap = cleanCasual.equip_stat_cap;
+		wr.globalEquipAttack = cleanCasual.global_equipment.attack;
+		wr.globalEquipDefense = cleanCasual.global_equipment.defense;
+		wr.globalEquipSpeed = cleanCasual.global_equipment.speed;
+		wr.globalEquipBonuses = cleanCasual.global_equipment.bonus_ids;
+		wr.specialSmashEnabled = cleanCasual.special_smash.enabled;
+		wr.specialVital = cleanCasual.special_smash.vital;
+		wr.specialSize = cleanCasual.special_smash.size;
+		wr.specialHead = cleanCasual.special_smash.head;
+		wr.specialBody = cleanCasual.special_smash.body;
+		wr.specialStatus = cleanCasual.special_smash.status;
+		wr.specialWeight = cleanCasual.special_smash.weight;
+		wr.specialSpeed = cleanCasual.special_smash.speed;
+		wr.specialCamera = cleanCasual.special_smash.camera;
+		wr.specialStaminaHp = cleanCasual.special_smash.stamina_hp;
 		// Update stage list, format, and bestOf BEFORE RoomSetRules so the atomic SM4M RoomRules (0x28)
 		// publish, S4RR broadcast, and any concurrent RoomSnapshot poll see ALL updated fields together.
 		if (pushStages)
@@ -442,7 +505,7 @@ namespace Smash4Online::Detail
 			WriteU8(r + 0x0Cu, cfg.pauseNormal ? 1u : 0u);
 			WriteU8(r + 0x0Du, cfg.scoreDisplay ? 1u : 0u);
 			WriteU8(r + 0x0Fu, cfg.damageGauge ? 1u : 0u);
-			WriteU8(r + 0x10u, 0xFFu);
+			WriteU8(r + 0x10u, cfg.casual.sd_penalty_2 ? 0xFEu : 0xFFu);
 		}
 		WriteU8(kVaAppState + 0xE4u, std::min<uint8_t>(cfg.itemFrequency, 3u));
 		WriteStageMask16(kVaAppState + 0xF4u, cfg.starters);
@@ -584,6 +647,7 @@ namespace Smash4Online::Detail
 					cfg.pauseNormal = (ReadU8(r + 0x0Cu) != 0u);
 					cfg.scoreDisplay = (ReadU8(r + 0x0Du) != 0u);
 					cfg.damageGauge = (ReadU8(r + 0x0Fu) != 0u);
+					cfg.casual.sd_penalty_2 = (ReadU8(r + 0x10u) == 0xFEu);
 				}
 				EnsureValidStrikesForStarters(cfg);
 				g_roomRules = cfg;
@@ -747,8 +811,31 @@ namespace Smash4Online
 	void SetRoomRulesTab(int tab)
 	{
 		std::lock_guard lk(g_mtx);
-		g_roomRulesTab = (tab % 6 + 6) % 6;
+		g_roomRulesTab = (tab % 3 + 3) % 3;
 		g_roomRulesCursor = 0;
+	}
+
+	void RequestOpenRoomCasualRulesModal() noexcept
+	{
+		bool canOpen = false;
+		{
+			std::lock_guard lk(g_mtx);
+			canOpen = g_inRoomSessionMode && (g_currentScene == "RuleViewRuleScene");
+		}
+		if (canOpen)
+			OpenCodePrompt(CodePromptKind::RoomRulesModal);
+	}
+
+	void SetRoomRulesCasualButtonHovered(bool hovered) noexcept
+	{
+		g_roomRulesCasualBtnHovered.store(hovered, std::memory_order_release);
+	}
+
+	void SetRoomRulesModalCursor(int row) noexcept
+	{
+		std::lock_guard lk(g_mtx);
+		const int maxRows = (g_roomRulesTab == 0) ? 4 : ((g_roomRulesTab == 1) ? 9 : 10);
+		g_roomRulesCursor = std::clamp(row, 0, maxRows - 1);
 	}
 
 	void SetStageSwitchCursor(int idx)
@@ -943,190 +1030,212 @@ namespace Smash4Online
 			tab = g_roomRulesTab;
 			cfg = g_roomRules;
 		}
-		if (tab == 5) // LOCAL tab: Input Delay 0..9f (always editable by both host & guest!)
-		{
-			if (row == 0)
-				Rollback::SetUserInputDelay(std::clamp(Rollback::GetEffectiveInputDelay() + delta, 0, 9));
-			return;
-		}
 		const auto rm = GetEffectiveRoomSnapshot();
 		if (rm.inRoom && !rm.isHost)
 		{
 			g_pendingCssSfx.store(3u, std::memory_order_release);
 			return;
 		}
-		static constexpr uint8_t kBo[] = { 1, 3, 5, 7 };
-		auto cycleBo = [&](uint8_t curBo) -> uint8_t {
-			int idx = 0;
-			for (int i = 0; i < 4; ++i) if (kBo[i] == curBo) idx = i;
-			return kBo[(idx + delta + 4) % 4];
+		const int dir = (delta >= 0) ? 1 : -1;
+		auto cycleBonusSlot = [&](uint8_t slotIdx) {
+			if (slotIdx >= 3u)
+				return;
+			const auto& order = smash4_online::curated_equipment_bonus_order();
+			// Index 0 = None (0xFF), indices 1..order.size() = bonus IDs
+			const size_t total = order.size() + 1u;
+			size_t curIdx = 0u;
+			const uint8_t curId = cfg.casual.global_equipment.bonus_ids[slotIdx];
+			if (curId != smash4_online::kEquipBonusNone)
+			{
+				for (size_t i = 0u; i < order.size(); ++i)
+				{
+					if (order[i] == curId)
+					{
+						curIdx = i + 1u;
+						break;
+					}
+				}
+			}
+			for (size_t step = 0u; step < total; ++step)
+			{
+				curIdx = (curIdx + static_cast<size_t>((dir > 0) ? 1 : (total - 1u))) % total;
+				const uint8_t cand = (curIdx == 0u) ? smash4_online::kEquipBonusNone : order[curIdx - 1u];
+				bool dup = false;
+				if (cand != smash4_online::kEquipBonusNone)
+				{
+					for (uint8_t j = 0u; j < 3u; ++j)
+					{
+						if (j != slotIdx && cfg.casual.global_equipment.bonus_ids[j] == cand)
+						{
+							dup = true;
+							break;
+						}
+					}
+				}
+				if (!dup)
+				{
+					cfg.casual.global_equipment.bonus_ids[slotIdx] = cand;
+					break;
+				}
+			}
+			if (cfg.casual.equipment_mode != static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal) &&
+			    cfg.casual.global_equipment.has_any_bonus())
+			{
+				cfg.casual.equipment_mode = static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal);
+			}
 		};
 
-		bool pushStages = false;
-		bool pushFormat = false;
-		if (tab == 0) // RULES tab
+		if (tab == 0) // CASUAL tab
 		{
-			if (row == 0) // Ruleset
+			if (row == 0) // Show Results Screen
+				cfg.casual.show_results = !cfg.casual.show_results;
+			else if (row == 1) // SD Penalty: -1 vs -2
+				cfg.casual.sd_penalty_2 = !cfg.casual.sd_penalty_2;
+			else if (row == 2) // Sudden Death: 0=Competitive %, 1=Classic 300%, 2=Off
+				cfg.casual.sudden_death_mode = static_cast<uint8_t>((static_cast<int>(cfg.casual.sudden_death_mode) + dir + 3) % 3);
+			else if (row == 3) // Custom Fighters (Quick Toggle)
+				cfg.customFighters = !cfg.customFighters;
+		}
+		else if (tab == 1) // EQUIPMENT tab
+		{
+			if (row == 0) // Equipment Mode: 0=Off, 1=Player Custom, 2=Host Global
+				cfg.casual.equipment_mode = static_cast<uint8_t>((static_cast<int>(cfg.casual.equipment_mode) + dir + 3) % 3);
+			else if (row == 1) // 1-Click Host Presets: None -> SLAJ -> SLHG -> Smooth Lander -> None
 			{
-				int nextIdx = 0;
+				static constexpr smash4_online::HostEquipmentPresetKind kCycle[] = {
+					smash4_online::HostEquipmentPresetKind::kNone,
+					smash4_online::HostEquipmentPresetKind::kSlaj,
+					smash4_online::HostEquipmentPresetKind::kSlhg,
+					smash4_online::HostEquipmentPresetKind::kSmoothLander,
+				};
+				const auto curPreset = smash4_online::detect_host_equipment_preset(cfg.casual);
+				int curIdx = 0;
+				for (int i = 0; i < 4; ++i)
 				{
-					std::lock_guard lk(g_mtx);
-					nextIdx = g_selectedRulesetIdx + delta;
+					if (kCycle[i] == curPreset)
+					{
+						curIdx = i;
+						break;
+					}
 				}
-				SelectRulesetByIndex(nextIdx);
-				return;
+				const int nextIdx = (curIdx + dir + 4) % 4;
+				smash4_online::apply_host_equipment_preset(cfg.casual, kCycle[nextIdx]);
 			}
-			else if (row == 1) // Style: 0=Time, 1=Stock, 2=Coin
-				cfg.style = static_cast<uint8_t>((static_cast<int>(cfg.style) + delta + 3) % 3);
-			else if (row == 2) // Stocks: 1..99
+			else if (row == 2) // Stat Cap: 0, 50, 100, 120, 150, 200
 			{
-				int v = static_cast<int>(cfg.stocks) + delta;
-				if (v < 1) v = 99;
-				else if (v > 99) v = 1;
-				cfg.stocks = static_cast<uint8_t>(v);
+				static constexpr uint8_t kCaps[] = { 0u, 50u, 100u, 120u, 150u, 200u };
+				int idx = 5;
+				for (int i = 0; i < 6; ++i)
+				{
+					if (kCaps[i] == cfg.casual.equip_stat_cap)
+					{
+						idx = i;
+						break;
+					}
+				}
+				cfg.casual.equip_stat_cap = kCaps[(idx + dir + 6) % 6];
 			}
-			else if (row == 3) // Time Limit: 0=Inf, 1..99
+			else if (row == 3) // Global Attack
 			{
-				int v = static_cast<int>(cfg.timeMinutes) + delta;
-				if (v < 0) v = 99;
-				else if (v > 99) v = 0;
-				cfg.timeMinutes = static_cast<uint8_t>(v);
+				cfg.casual.global_equipment.attack = static_cast<int16_t>(
+					std::clamp<int>(static_cast<int>(cfg.casual.global_equipment.attack) + dir * 10, -200, 200));
+				if (cfg.casual.global_equipment.attack != 0)
+					cfg.casual.equipment_mode = static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal);
 			}
-			else if (row == 4) // Team Attack
-				cfg.teamAttack = !cfg.teamAttack;
-			else if (row == 5) // Set Format: Free Play(1)/Bo3(3)/Bo5(5)/Bo7(7)
+			else if (row == 4) // Global Defense
 			{
-				cfg.bestOf = cycleBo(cfg.bestOf);
-				pushFormat = true;
+				cfg.casual.global_equipment.defense = static_cast<int16_t>(
+					std::clamp<int>(static_cast<int>(cfg.casual.global_equipment.defense) + dir * 10, -200, 200));
+				if (cfg.casual.global_equipment.defense != 0)
+					cfg.casual.equipment_mode = static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal);
 			}
-			else if (row == 6 && rm.set.active) // Set Action
+			else if (row == 5) // Global Speed
 			{
-				TriggerRoomSetAction(rm.set.paused && rm.set.canResume);
-				return;
+				cfg.casual.global_equipment.speed = static_cast<int16_t>(
+					std::clamp<int>(static_cast<int>(cfg.casual.global_equipment.speed) + dir * 10, -200, 200));
+				if (cfg.casual.global_equipment.speed != 0)
+					cfg.casual.equipment_mode = static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal);
+			}
+			else if (row >= 6 && row <= 8) // Global Bonus 1..3
+			{
+				cycleBonusSlot(static_cast<uint8_t>(row - 6));
 			}
 		}
-		else if (tab == 1) // MORE RULES tab
+		else if (tab == 2) // SPECIAL SMASH tab
 		{
-			if (row == 0) // Damage Ratio: 5..20 (0.5x..2.0x)
-				cfg.damageRatio = static_cast<uint8_t>(std::clamp(static_cast<int>(cfg.damageRatio) + delta, 5, 20));
-			else if (row == 1) // Pause: Hold/Off vs Normal
-				cfg.pauseNormal = !cfg.pauseNormal;
-			else if (row == 2) // Score Display
-				cfg.scoreDisplay = !cfg.scoreDisplay;
-			else if (row == 3) // Damage Gauge
-				cfg.damageGauge = !cfg.damageGauge;
-			else if (row == 4) // Stock Control
-				cfg.stockControl = !cfg.stockControl;
+			auto& sp = cfg.casual.special_smash;
+			if (row == 0) // Special Smash Enabled
+			{
+				sp.enabled = !sp.enabled;
+				if (!sp.enabled)
+					sp = smash4_online::SpecialSmashConfig{};
+			}
+			else if (row == 1) // Vital: 0=Normal, 1=300%, 2=Stamina
+			{
+				sp.vital = static_cast<uint8_t>((static_cast<int>(sp.vital) + dir + 3) % 3);
+				if (sp.vital != 0u) sp.enabled = true;
+			}
+			else if (row == 2) // Stamina HP: 10..990 (step 10)
+			{
+				const int nextHp = std::clamp<int>(static_cast<int>(sp.stamina_hp) + dir * 10, 10, 990);
+				sp.stamina_hp = static_cast<uint16_t>(nextHp);
+				sp.vital = static_cast<uint8_t>(smash4_online::SpecialVital::kStamina);
+				sp.enabled = true;
+			}
+			else if (row == 3) // Size: 0..2
+			{
+				sp.size = static_cast<uint8_t>((static_cast<int>(sp.size) + dir + 3) % 3);
+				if (sp.size != 0u) sp.enabled = true;
+			}
+			else if (row == 4) // Head: 0..2
+			{
+				sp.head = static_cast<uint8_t>((static_cast<int>(sp.head) + dir + 3) % 3);
+				if (sp.head != 0u) sp.enabled = true;
+			}
+			else if (row == 5) // Body: 0..6
+			{
+				sp.body = static_cast<uint8_t>((static_cast<int>(sp.body) + dir + 7) % 7);
+				if (sp.body != 0u) sp.enabled = true;
+			}
+			else if (row == 6) // Status: 0..2
+			{
+				sp.status = static_cast<uint8_t>((static_cast<int>(sp.status) + dir + 3) % 3);
+				if (sp.status != 0u) sp.enabled = true;
+			}
+			else if (row == 7) // Gravity / Weight: 0..2
+			{
+				sp.weight = static_cast<uint8_t>((static_cast<int>(sp.weight) + dir + 3) % 3);
+				if (sp.weight != 0u) sp.enabled = true;
+			}
+			else if (row == 8) // Speed: 0..2
+			{
+				sp.speed = static_cast<uint8_t>((static_cast<int>(sp.speed) + dir + 3) % 3);
+				if (sp.speed != 0u) sp.enabled = true;
+			}
+			else if (row == 9) // Camera: 0..2
+			{
+				sp.camera = static_cast<uint8_t>((static_cast<int>(sp.camera) + dir + 3) % 3);
+				if (sp.camera != 0u) sp.enabled = true;
+			}
+			if (!sp.has_any_modifier() && row != 0)
+				sp.enabled = false;
 		}
-		else if (tab == 2) // MATCH SETUP tab
-		{
-			if (row == 0) // Set Format
-			{
-				cfg.bestOf = cycleBo(cfg.bestOf);
-				pushFormat = true;
-			}
-			else if (row == 1) // Stage Choice: 0..4
-			{
-				cfg.stageChoice = static_cast<uint8_t>((static_cast<int>(cfg.stageChoice) + delta + 5) % 5);
-				pushStages = true;
-				pushFormat = true;
-			}
-			else if (row == 2) // Bans: 0..3
-			{
-				cfg.bans = static_cast<uint8_t>((static_cast<int>(cfg.bans) + delta + 4) % 4);
-				pushFormat = true;
-			}
-			else if (row == 3) // DSR
-			{
-				cfg.dsr = !cfg.dsr;
-				pushFormat = true;
-			}
-			else if (row == 4) // Strike Pattern (dynamic per starter count)
-			{
-				const auto patterns = ValidStrikePatternsForCount(cfg.starters.size());
-				if (!patterns.empty())
-				{
-					int idx = 0;
-					for (int i = 0; i < static_cast<int>(patterns.size()); ++i)
-						if (patterns[i] == cfg.strikes) idx = i;
-					idx = (idx + delta + static_cast<int>(patterns.size())) % static_cast<int>(patterns.size());
-					cfg.strikes = patterns[idx];
-					pushFormat = true;
-				}
-			}
-			else if (row == 5) // Alternate Stages
-			{
-				cfg.alternateStages = !cfg.alternateStages;
-				pushFormat = true;
-			}
-			else if (row == 6) // Rotation Mode: 0=Manual, 1=WinnerStays, 2=LoserStays, 3=RoundRobin
-			{
-				cfg.rotationPolicy = static_cast<uint8_t>((static_cast<int>(cfg.rotationPolicy) + delta + 4) % 4);
-				if (cfg.rotationPolicy != 1u)
-					cfg.maxWinStreak = 0u;
-				if (cfg.rotationPolicy != 0u && cfg.activeSeatCap < 2u)
-					cfg.activeSeatCap = rm.teams ? 4u : 2u;
-				(void)RoomSetRotation(cfg.rotationPolicy, cfg.activeSeatCap, cfg.maxWinStreak);
-				g_pendingCssSfx.store(1u, std::memory_order_release);
-				return;
-			}
-			else if (row == 7) // Active Fighter Seats: 2P / 3P / 4P (locked to 4 in Teams/2v2)
-			{
-				if (rm.teams)
-				{
-					g_pendingCssSfx.store(3u, std::memory_order_release);
-					return;
-				}
-				const uint8_t curCap = std::clamp<uint8_t>(cfg.activeSeatCap >= 2u ? cfg.activeSeatCap : 2u, 2u, 4u);
-				const uint8_t nextCap = static_cast<uint8_t>(2 + ((static_cast<int>(curCap) - 2 + delta + 3) % 3));
-				cfg.activeSeatCap = nextCap;
-				(void)RoomSetRotation(cfg.rotationPolicy, cfg.activeSeatCap, cfg.maxWinStreak);
-				g_pendingCssSfx.store(1u, std::memory_order_release);
-				return;
-			}
-			else if (row == 8) // Winner Stays Win Streak Cap: Off (0) or 2..9
-			{
-				if (cfg.rotationPolicy == 1u)
-				{
-					int nextS = static_cast<int>(cfg.maxWinStreak) + delta;
-					if (nextS == 1)
-						nextS = (delta > 0) ? 2 : 0;
-					else if (nextS < 0)
-						nextS = 9;
-					else if (nextS > 9)
-						nextS = 0;
-					cfg.maxWinStreak = static_cast<uint8_t>(nextS);
-					(void)RoomSetRotation(cfg.rotationPolicy, cfg.activeSeatCap, cfg.maxWinStreak);
-					g_pendingCssSfx.store(1u, std::memory_order_release);
-				}
-				else
-				{
-					g_pendingCssSfx.store(3u, std::memory_order_release);
-				}
-				return;
-			}
-		}
-		else if (tab == 3) // STAGE SWITCH tab
-		{
-			const auto& cat = GetStageCatalog();
-			if (row >= 0 && row < static_cast<int>(cat.size()))
-				ToggleStageSwitchEntry(cat[row].stageId);
-			return;
-		}
-		else if (tab == 4) // ITEMS tab
-		{
-			if (row == 0) // Item Frequency: 0..3 (Off, Low, Medium, High)
-				cfg.itemFrequency = static_cast<uint8_t>((static_cast<int>(ClampRetailItemFrequency(cfg.itemFrequency)) + delta + 4) % 4);
-			else if (row == 1) // Hazards
-				cfg.hazards = !cfg.hazards;
-		}
+		cfg.casual.canonicalize();
 		{
 			std::lock_guard lk(g_mtx);
 			g_roomRules = cfg;
 		}
+		if (g_inNativeRuleFlow.load(std::memory_order_acquire))
+		{
+			for (const uint32_t off : { kAppRuleLiveOff, kAppRuleBackupOff })
+			{
+				WriteU8(kVaAppState + off + 0x06u, cfg.customFighters ? 1u : 0u);
+				WriteU8(kVaAppState + off + 0x10u, cfg.casual.sd_penalty_2 ? 0xFEu : 0xFFu);
+			}
+		}
 		ApplyOnlineCssRulesAndAutoJoin(false);
 		g_pendingCssSfx.store(1u, std::memory_order_release);
-		PushRoomRulesToWire(cfg, pushStages, pushFormat);
+		PushRoomRulesToWire(cfg, false, false);
 	}
 
 

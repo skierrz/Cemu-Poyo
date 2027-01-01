@@ -366,6 +366,18 @@ namespace Smash4Online
 	{
 		if (kind == CodePromptKind::RoomRulesModal)
 		{
+			if (g_inNativeRuleFlow.load(std::memory_order_acquire))
+			{
+				std::lock_guard lk(g_mtx);
+				g_codePrompt = CodePromptKind::RoomRulesModal;
+				g_codePromptError.clear();
+				g_roomRulesTab = 0;
+				g_roomRulesCursor = 0;
+				g_modalCrossSourceDeduper.Reset();
+				BumpFilterSnapEpoch();
+				g_pendingCssSfx.store(1u, std::memory_order_release);
+				return;
+			}
 			bool enterNative = false;
 			{
 				std::lock_guard lk(g_mtx);
@@ -1186,6 +1198,7 @@ namespace Smash4Online
 			}
 			if (curPhase == MatchLifecyclePhase::ReturningToCss ||
 			    curPhase == MatchLifecyclePhase::MatchEndedPendingExit ||
+			    curPhase == MatchLifecyclePhase::ViewingResults ||
 			    ShouldBlockCanonicalInputForMeleeScene(
 			        curPhase,
 			        g_inMeleeScene.load(std::memory_order_acquire),
@@ -1194,10 +1207,11 @@ namespace Smash4Online
 				CloseCssMiiSpecialsPickerIfOpen();
 				if (curPhase == MatchLifecyclePhase::ReturningToCss)
 					Rollback::ResetActiveMappedShoulderRouting();
-		Rollback::SetLastLocalMappedVpadHold(0u);
-				// Hard-guard ReturningToCss, MatchEndedPendingExit, and MeleeScene: NEVER mutate
-				// g_activeLocalSource or route CSS/menu inputs (such as START/LRAS held at match end)
-				// into TriggerOnlineCssStart / StartMatchmaking!
+				if (curPhase != MatchLifecyclePhase::ViewingResults)
+					Rollback::SetLastLocalMappedVpadHold(0u);
+				// Hard-guard ReturningToCss, MatchEndedPendingExit, ViewingResults, and MeleeScene:
+				// NEVER mutate g_activeLocalSource or route CSS/menu inputs into StartMatchmaking;
+				// allow local controller presses straight into retail MeleeViewResultScene during ViewingResults.
 				return false;
 			}
 			const bool inStageStrike = (curPhase == MatchLifecyclePhase::StageStriking) || g_inOnlineStageStrike.load(std::memory_order_acquire);
@@ -1648,90 +1662,28 @@ namespace Smash4Online
 							int nextTab = 0;
 							{
 								std::lock_guard lk(g_mtx);
-								nextTab = (g_roomRulesTab + ((edgePress & kBtnR) ? 1 : 5)) % 6;
+								nextTab = (g_roomRulesTab + ((edgePress & kBtnR) ? 1 : 2)) % 3;
 							}
 							SetRoomRulesTab(nextTab);
+							g_pendingCssSfx.store(1u, std::memory_order_release);
 						}
-						const auto rm = GetEffectiveRoomSnapshot();
 						int tab = 0;
 						{
 							std::lock_guard lk(g_mtx);
-							tab = g_roomRulesTab;
+							tab = std::clamp(g_roomRulesTab, 0, 2);
 						}
-						if (tab == 3) // STAGE SWITCH: 7-column 2D D-pad cursor + A toggle + Y Loser-Picks-From-List
+						const int maxRows = (tab == 0) ? 4 : ((tab == 1) ? 9 : 10);
+						int cur = 0;
 						{
-							const auto& cat = GetStageCatalog();
-							const int count = static_cast<int>(cat.size());
-							if (count > 0)
-							{
-								constexpr int kCols = 7;
-								const int rows = (count + kCols - 1) / kCols;
-								int idx = 0;
-								{
-									std::lock_guard lk(g_mtx);
-									idx = std::clamp(g_roomStageSwitchCursor, 0, count - 1);
-									int r = idx / kCols;
-									int c = idx % kCols;
-									if (dirStep & kBtnLeft) c = (c + kCols - 1) % kCols;
-									else if (dirStep & kBtnRight) c = (c + 1) % kCols;
-									if (dirStep & kBtnUp) r = (r + rows - 1) % rows;
-									else if (dirStep & kBtnDown) r = (r + 1) % rows;
-									idx = std::clamp(r * kCols + c, 0, count - 1);
-									g_roomStageSwitchCursor = idx;
-								}
-								if (edgePress & kBtnA)
-									ToggleStageSwitchEntry(cat[idx].stageId);
-							}
-							if (edgePress & kBtnY)
-							{
-								if (rm.inRoom && !rm.isHost)
-								{
-									g_pendingCssSfx.store(3u, std::memory_order_release);
-								}
-								else
-								{
-									RoomRulesConfig cfgCopy{};
-									{
-										std::lock_guard lk(g_mtx);
-										g_roomRules.stageChoice = (g_roomRules.stageChoice == 2u) ? 0u : 2u;
-										cfgCopy = g_roomRules;
-									}
-									g_pendingCssSfx.store(1u, std::memory_order_release);
-									PushRoomRulesToWire(cfgCopy, true, true);
-								}
-							}
+							std::lock_guard lk(g_mtx);
+							if (dirStep & kBtnUp) g_roomRulesCursor = (g_roomRulesCursor + maxRows - 1) % maxRows;
+							else if (dirStep & kBtnDown) g_roomRulesCursor = (g_roomRulesCursor + 1) % maxRows;
+							g_roomRulesCursor = std::clamp(g_roomRulesCursor, 0, maxRows - 1);
+							cur = g_roomRulesCursor;
 						}
-						else
-						{
-							if (tab == 0 && (edgePress & kBtnX))
-							{
-								OpenCodePrompt(CodePromptKind::RulesetCode);
-							}
-							else
-							{
-								int maxRows = 1;
-								switch (tab)
-								{
-								case 0: maxRows = rm.set.active ? 7 : 6; break; // RULES
-								case 1: maxRows = 5; break;                     // MORE RULES
-								case 2: maxRows = 9; break;                     // MATCH SETUP (+ Rotation Mode, Active Seats, Win Streak)
-								case 4: maxRows = 2; break;                     // ITEMS
-								case 5: maxRows = 1; break;                     // LOCAL
-								default: maxRows = 1; break;
-								}
-								int cur = 0;
-								{
-									std::lock_guard lk(g_mtx);
-									if (dirStep & kBtnUp) g_roomRulesCursor = (g_roomRulesCursor + maxRows - 1) % maxRows;
-									else if (dirStep & kBtnDown) g_roomRulesCursor = (g_roomRulesCursor + 1) % maxRows;
-									g_roomRulesCursor = std::clamp(g_roomRulesCursor, 0, maxRows - 1);
-									cur = g_roomRulesCursor;
-								}
-								if (dirStep & kBtnLeft) CycleRoomRuleRow(cur, -1);
-								else if ((dirStep & kBtnRight) || (edgePress & kBtnA)) CycleRoomRuleRow(cur, 1);
-							}
-						}
-						if (edgePress & (kBtnB | kBtnPlus))
+						if (dirStep & kBtnLeft) CycleRoomRuleRow(cur, -1);
+						else if ((dirStep & kBtnRight) || (edgePress & kBtnA)) CycleRoomRuleRow(cur, 1);
+						if (edgePress & (kBtnB | kBtnPlus | kBtnX))
 							CancelCodePrompt();
 					}
 					else if (prompt == CodePromptKind::RankedPingPopup)
@@ -1784,6 +1736,18 @@ namespace Smash4Online
 			if (g_inNativeRuleFlow.load(std::memory_order_acquire))
 			{
 				CloseCssMiiSpecialsPickerIfOpen();
+				bool onMainRuleScene = false;
+				{
+					std::lock_guard lk(g_mtx);
+					onMainRuleScene = g_inRoomSessionMode && (g_currentScene == "RuleViewRuleScene");
+				}
+				if (onMainRuleScene && newFrame && (edgePress & kBtnX) != 0u)
+				{
+					OpenCodePrompt(CodePromptKind::RoomRulesModal);
+					st.lastFrameConsumedByModal = true;
+					zeroAll();
+					return true;
+				}
 				return false;
 			}
 
@@ -2396,7 +2360,15 @@ namespace Smash4Online
 					const uint32_t miiSlotBase = kVaCssSelectionBlock + static_cast<uint32_t>(localSlot) * kCssSlotStride;
 					const uint8_t miiSlotKind = ReadU8(miiSlotBase + 0x1Eu);
 					const uint8_t miiLocalFid = ReadU8(miiSlotBase + 0x18u + 0x02u);
-					const bool miiCoinPlaced = (miiSlotKind == 2u) && IsMiiUiFighter(miiLocalFid) && !IsLocalCoinHeldInHandForSlot(localSlot);
+					bool roomAllowsAllFighterEditor = false;
+					{
+						std::lock_guard lk(g_mtx);
+						roomAllowsAllFighterEditor = inRoom &&
+							smash4_online::CssFighterLoadoutOverride::is_editor_visible(
+								true, g_roomRules.customFighters, g_roomRules.casual, miiLocalFid);
+					}
+					const bool eligibleFighter = IsMiiUiFighter(miiLocalFid) || roomAllowsAllFighterEditor;
+					const bool miiCoinPlaced = (miiSlotKind == 2u) && eligibleFighter && !IsLocalCoinHeldInHandForSlot(localSlot);
 					const bool canHandleMiiSpecials = CanProcessCssMiiSpecialsInput(
 						onCss,
 						snap.cssSceneVisible,
@@ -2405,7 +2377,7 @@ namespace Smash4Online
 						localSittingOut,
 						miiSlotKind,
 						miiCoinPlaced,
-						miiLocalFid,
+						roomAllowsAllFighterEditor ? static_cast<uint8_t>(1u) : miiLocalFid,
 						prompt,
 						snap.quickChatOpen,
 						/*subWidgetOpen=*/false, // already early-returned at Priority 5 entry
@@ -3112,7 +3084,8 @@ namespace Smash4Online
 			const MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
 			const State curState = MatchLifecyclePhaseToState(curPhase);
 			if (curPhase == MatchLifecyclePhase::ReturningToCss ||
-			    curPhase == MatchLifecyclePhase::MatchEndedPendingExit)
+			    curPhase == MatchLifecyclePhase::MatchEndedPendingExit ||
+			    curPhase == MatchLifecyclePhase::ViewingResults)
 			{
 				return;
 			}

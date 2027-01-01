@@ -41,6 +41,9 @@ namespace Smash4Online::Addresses
 		{ 0x02FBC9F8u, { 0x9421FF38u, 0xBF0100A8u, 0x7C0802A6u, 0x900100CCu }, "MeleeScene::updateResult", true },
 		{ 0x02FBD100u, { 0x7C0802A6u, 0x9421FFE0u, 0x93E1001Cu, 0x7C7F1B78u }, "MeleeScene::isResultFinished", true },
 		{ 0x02FBD1E0u, { 0x7C0802A6u, 0x9421FFD8u, 0x93C10020u, 0x93810018u }, "MeleeScene::onExitResult", true },
+		// Opt-In Room Results Screen (MeleeViewResultScene): single-local-controller advance & hide retail Save Replay
+		{ 0x02181D68u, { 0x7C0802A6u, 0x90010004u, 0x7C691B78u, 0x9421FFF8u }, "MeleeViewResultScene::isPerPlayerReadyMode", false },
+		{ 0x02186DD8u, { 0x7C0802A6u, 0x90010004u, 0x9421FFF8u, 0x89830148u }, "MeleeViewResultScene::canSaveReplay", false },
 		{ 0x02FC5A24u, { 0x9421FFA8u, 0xBF21003Cu, 0x7C0802A6u, 0x9001005Cu }, "MeleePause::UpdatePaused", true },
 		{ 0x02FC5D54u, { 0x9421FFC0u, 0xBF210024u, 0x7C0802A6u, 0x7C7E1B78u }, "MeleePause::State_Unpaused", false },
 		{ 0x02652EB8u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }, "PhotoSaveTask::Start", false },
@@ -427,6 +430,21 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaFadeManagerGlobalPtr = 0x102F704Cu;
 	constexpr uint32_t kVaFadeManagerSetMode = 0x03023C70u;
 	constexpr uint32_t kVaFadeManagerStartDefault = 0x03023AA8u;
+	constexpr uint32_t kVaResultIsPerPlayerReadyMode = 0x02181D68u;
+	constexpr std::array<uint32_t, 4> kSig4ResultIsPerPlayerReadyMode = {
+		0x7C0802A6u, 0x90010004u, 0x7C691B78u, 0x9421FFF8u
+	};
+	constexpr uint32_t kVaResultCanSaveReplay = 0x02186DD8u;
+	constexpr std::array<uint32_t, 4> kSig4ResultCanSaveReplay = {
+		0x7C0802A6u, 0x90010004u, 0x9421FFF8u, 0x89830148u
+	};
+	constexpr uint32_t kVaApplyCustomSlotEquipment = 0x03012270u;
+	constexpr std::array<uint32_t, 4> kSig4ApplyCustomSlotEquipment = {
+		0x9421FA40u, 0xBF410578u, 0x7C0802A6u, 0xDBE105B0u
+	};
+	constexpr uint32_t kVaAppStateStaminaHpBase = 0x1048901Cu; // appState (0x10488240) + 0x0DDC (u32[8] BE)
+	constexpr uint32_t kMatchRuleSetupStaminaBit = 0x00000020u;
+	constexpr uint32_t kMatchRuleSetupNoSuddenDeathBit = 0x00100000u;
 	constexpr uint32_t kMatchRuleSetupNoResultsBit16 = 0x00008000u;
 	constexpr uint32_t kBattleCtrlRuleSetupPtrOff = 0x08u;
 	constexpr uint32_t kBattleCtrlMatchResultPtrOff = 0x14u;
@@ -463,6 +481,8 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kOffNusStopTempHandleScratch = 0x102D0u; // 16-byte temp NUSound2 handle for mispredicted Stop
 	constexpr uint32_t kOffCoinPosScratch = 0x102E0u;        // 8-byte {float x, float y} for CssCoin::setPos
 	constexpr uint32_t kOffSfxHandleScratch = 0x10300u;      // 48-byte (0x30) retail SoundHandle for UiSfxPlay / SetPitch / Release
+	constexpr uint32_t kOffEquipSlotScratch = 0x10340u;      // 64-byte (0x40) customSlotStruct scratch for 0x03012270
+	constexpr uint32_t kEquipSlotScratchBytes = 0x40u;
 	constexpr uint32_t kOffPopupParamScratch = 0x12000u;     // 0xAC4-byte PopupParam
 	constexpr uint32_t kScratchArenaTotalBytes = 0x14000u;  // 80 KiB total arena (16 KiB multiple for CoW page isolation)
 
@@ -496,6 +516,7 @@ namespace Smash4Online::Addresses
 		constexpr uint32_t VaNusPlayTempHandleScratch() const noexcept { return Resolve(kOffNusPlayTempHandleScratch); }
 		constexpr uint32_t VaNusStopTempHandleScratch() const noexcept { return Resolve(kOffNusStopTempHandleScratch); }
 		constexpr uint32_t VaCoinPosScratch() const noexcept { return Resolve(kOffCoinPosScratch); }
+		constexpr uint32_t VaEquipSlotScratch() const noexcept { return Resolve(kOffEquipSlotScratch); }
 		constexpr uint32_t VaPopupParamScratch() const noexcept { return Resolve(kOffPopupParamScratch); }
 		constexpr bool OverlapsRange(uint32_t rangeStart, uint32_t rangeSize) const noexcept
 		{
