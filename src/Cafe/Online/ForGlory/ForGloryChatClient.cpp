@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "Cafe/Online/ForGlory/ForGloryChatClient.h"
+#include "Cafe/Online/ForGlory/CurlHttp.h"
 #include "Cafe/Online/ForGlory/ForGloryChatText.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 
 #include <smash4_online/host.h>
+#include <smash4_online/platform_util.h>
 
 #include <picojson.h>
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -20,7 +23,6 @@
 #endif
 #include <windows.h>
 #include <sddl.h>
-#include <winhttp.h>
 #else
 #include <cerrno>
 #include <fcntl.h>
@@ -338,86 +340,80 @@ namespace
 		return seed;
 	}
 
-#ifdef _WIN32
-	std::wstring Utf8ToWide(std::string_view s)
+	std::string BuildChatHttpUserAgent(std::string_view configuredVersion)
 	{
-		if (s.empty())
-			return {};
-		const int n = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-		if (n <= 0)
-			return {};
-		std::wstring w(static_cast<size_t>(n), L'\0');
-		::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-		return w;
-	}
-
-	void HardenWinHttpHandles(HINTERNET hSession, HINTERNET hReq, bool isHttps)
-	{
-		if (hSession && isHttps)
+		std::string raw(configuredVersion);
+		if (raw.empty())
 		{
-#ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
-			constexpr DWORD kTls13Flag = 0x00002000u;
-#else
-			constexpr DWORD kTls13Flag = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-#endif
-			DWORD protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | kTls13Flag;
-			if (!::WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos, sizeof(protos)))
+			if (const auto envVer = smash4_online::platform::get_env("FORGLORY_CLIENT_VERSION"); envVer && !envVer->empty())
+				raw = *envVer;
+			else if (const auto launcherVer = smash4_online::platform::get_env("FORGLORY_LAUNCHER_VERSION");
+			         launcherVer && !launcherVer->empty())
 			{
-				protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-				(void)::WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos, sizeof(protos));
+				raw = *launcherVer;
+				if (raw.find('-') == std::string::npos)
+					raw += "-cemu-poyo";
 			}
 		}
-		if (hReq)
+		std::string ua = "4Glory/";
+		size_t appended = 0u;
+		for (unsigned char c : raw)
 		{
-			// Never follow HTTP 3xx redirects so playKey / X-Chat-Conn-Token cannot leak to third parties.
-			DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-			(void)::WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
-			DWORD disableFlags = WINHTTP_DISABLE_REDIRECTS;
-			(void)::WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disableFlags, sizeof(disableFlags));
+			if (appended >= 64u)
+				break;
+			if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			    c == '.' || c == '-' || c == '_' || c == '+')
+			{
+				ua.push_back(static_cast<char>(c));
+				++appended;
+			}
 		}
+		if (appended == 0u)
+			ua += "0.3.17-cemu-poyo";
+		return ua;
 	}
 
-	struct CrackedHttpUrl
+	// Splits stream bytes into NDJSON lines, however they are cut into chunks. A line over
+	// kMaxPacketBytes is dropped whole. Lines can hold the connection token, so they are wiped.
+	class NdjsonLineSplitter
 	{
-		std::wstring host;
-		std::wstring target;
-		INTERNET_PORT port = 443;
-		bool isHttps = true;
+	public:
+		NdjsonLineSplitter() { m_line.reserve(1024u); }
+		~NdjsonLineSplitter() { WipeString(m_line); }
+		NdjsonLineSplitter(const NdjsonLineSplitter&) = delete;
+		NdjsonLineSplitter& operator=(const NdjsonLineSplitter&) = delete;
+
+		template<typename OnLine>
+		void Feed(std::string_view chunk, OnLine&& onLine)
+		{
+			for (const char c : chunk)
+			{
+				if (c == '\n')
+				{
+					if (!m_oversized)
+					{
+						if (!m_line.empty() && m_line.back() == '\r')
+							m_line.pop_back();
+						if (!m_line.empty())
+							onLine(m_line);
+					}
+					WipeString(m_line);
+					m_oversized = false;
+				}
+				else if (!m_oversized)
+				{
+					if (m_line.size() < kMaxPacketBytes)
+						m_line.push_back(c);
+					else
+						m_oversized = true;
+				}
+			}
+		}
+
+	private:
+		std::string m_line;
+		bool m_oversized = false;
 	};
-
-	std::optional<CrackedHttpUrl> CrackAllowedUrl(const std::string& url)
-	{
-		if (!smash4_online::is_allowed_https_endpoint(url))
-			return std::nullopt;
-		const std::wstring wUrl = Utf8ToWide(url);
-		URL_COMPONENTSW uc{};
-		uc.dwStructSize = sizeof(uc);
-		wchar_t hostBuf[256]{};
-		wchar_t pathBuf[2048]{};
-		wchar_t extraBuf[1024]{};
-		uc.lpszHostName = hostBuf;
-		uc.dwHostNameLength = static_cast<DWORD>(std::size(hostBuf));
-		uc.lpszUrlPath = pathBuf;
-		uc.dwUrlPathLength = static_cast<DWORD>(std::size(pathBuf));
-		uc.lpszExtraInfo = extraBuf;
-		uc.dwExtraInfoLength = static_cast<DWORD>(std::size(extraBuf));
-		if (!::WinHttpCrackUrl(wUrl.c_str(), static_cast<DWORD>(wUrl.size()), 0, &uc) ||
-		    (uc.nScheme != INTERNET_SCHEME_HTTP && uc.nScheme != INTERNET_SCHEME_HTTPS))
-		{
-			return std::nullopt;
-		}
-		CrackedHttpUrl out{};
-		out.host.assign(uc.lpszHostName, uc.dwHostNameLength);
-		out.target.assign(uc.lpszUrlPath, uc.dwUrlPathLength);
-		if (out.target.empty())
-			out.target = L"/";
-		if (uc.dwExtraInfoLength > 0u)
-			out.target.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
-		out.port = uc.nPort;
-		out.isHttps = (uc.nScheme == INTERNET_SCHEME_HTTPS);
-		return out;
-	}
-#endif
 
 	std::string NormalizeStaffBadgeTier(const std::optional<std::string>& raw)
 	{
@@ -660,7 +656,13 @@ std::string ChatClient::BuildHelloJson()
 	o["type"] = picojson::value("hello");
 	o["user"] = picojson::value(user);
 	o["appVersion"] = picojson::value(m_appVersion);
+#if defined(_WIN32)
 	o["platform"] = picojson::value("win");
+#elif defined(__APPLE__)
+	o["platform"] = picojson::value("mac");
+#else
+	o["platform"] = picojson::value("linux");
+#endif
 	o["maxGroupMembers"] = picojson::value(static_cast<double>(kMaxMembers));
 	if (!m_identityHex.empty())
 		o["chatKey"] = picojson::value(m_identityHex);
@@ -1760,200 +1762,75 @@ void ChatClient::StartTransportLocked()
 void ChatClient::StopTransport()
 {
 	m_stopRequested.store(true, std::memory_order_release);
-	m_outboxCv.notify_all();
-	m_streamCv.notify_all();
-#ifdef _WIN32
 	{
 		std::lock_guard hlk(m_handleMtx);
-		if (m_activeRequest)
-		{
-			::WinHttpCloseHandle(static_cast<HINTERNET>(m_activeRequest));
-			m_activeRequest = nullptr;
-		}
-		if (m_activeConnect)
-		{
-			::WinHttpCloseHandle(static_cast<HINTERNET>(m_activeConnect));
-			m_activeConnect = nullptr;
-		}
-		if (m_activeSession)
-		{
-			::WinHttpCloseHandle(static_cast<HINTERNET>(m_activeSession));
-			m_activeSession = nullptr;
-		}
-		if (m_outboxActiveRequest)
-		{
-			::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveRequest));
-			m_outboxActiveRequest = nullptr;
-		}
-		if (m_outboxActiveConnect)
-		{
-			::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveConnect));
-			m_outboxActiveConnect = nullptr;
-		}
-		if (m_outboxActiveSession)
-		{
-			::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveSession));
-			m_outboxActiveSession = nullptr;
-		}
+		if (m_activeTransfer)
+			m_activeTransfer->Cancel();
+		if (m_outboxActiveTransfer)
+			m_outboxActiveTransfer->Cancel();
 	}
-#endif
+	// Acquire m_mtx once after setting m_stopRequested so neither worker misses the notify.
+	{
+		std::lock_guard lk(m_mtx);
+	}
+	m_outboxCv.notify_all();
+	m_streamCv.notify_all();
 	if (m_streamThread.joinable())
 		m_streamThread.join();
 	if (m_outboxThread.joinable())
 		m_outboxThread.join();
 }
 
-#ifdef _WIN32
-namespace
-{
-	std::wstring BuildChatHttpUserAgentWide(std::string_view configuredVersion)
-	{
-		std::string raw(configuredVersion);
-		if (raw.empty())
-		{
-			if (const char* envVer = std::getenv("FORGLORY_CLIENT_VERSION"); envVer && envVer[0] != '\0')
-				raw = envVer;
-			else if (const char* launcherVer = std::getenv("FORGLORY_LAUNCHER_VERSION"); launcherVer && launcherVer[0] != '\0')
-			{
-				raw = launcherVer;
-				if (raw.find('-') == std::string::npos)
-					raw += "-cemu-poyo";
-			}
-		}
-		std::wstring ua = L"4Glory/";
-		size_t appended = 0u;
-		for (unsigned char c : raw)
-		{
-			if (appended >= 64u)
-				break;
-			if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-			    c == '.' || c == '-' || c == '_' || c == '+')
-			{
-				ua.push_back(static_cast<wchar_t>(c));
-				++appended;
-			}
-		}
-		if (appended == 0u)
-			ua += L"0.3.17-cemu-poyo";
-		return ua;
-	}
-} // namespace
-#endif
-
 bool ChatClient::PostChatCommandSync(const std::string& baseUrl, const std::string& connToken, const std::string& bodyJson)
 {
-#ifdef _WIN32
 	if (m_stopRequested.load(std::memory_order_acquire))
 		return false;
 	if (baseUrl.empty() || !IsValidConnToken(connToken) || bodyJson.empty() || bodyJson.size() > kMaxPacketBytes)
 		return false;
-	const auto parsed = CrackAllowedUrl(baseUrl + "/v1/chat/send");
-	if (!parsed)
+	CurlHttp::Request req{};
+	req.method = "POST";
+	req.url = baseUrl + "/v1/chat/send";
+	if (!smash4_online::is_allowed_https_endpoint(req.url))
 		return false;
-
-	std::string clientVer;
 	{
 		std::lock_guard lk(m_mtx);
-		clientVer = m_appVersion;
+		req.userAgent = m_appVersion;
 	}
-	const std::wstring ua = BuildChatHttpUserAgentWide(clientVer);
-	HINTERNET hSession = ::WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-		WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-	if (!hSession)
-		return false;
-	HINTERNET hConnect = ::WinHttpConnect(hSession, parsed->host.c_str(), parsed->port, 0);
-	if (!hConnect)
-	{
-		::WinHttpCloseHandle(hSession);
-		return false;
-	}
-	const DWORD reqFlags = parsed->isHttps ? WINHTTP_FLAG_SECURE : 0u;
-	HINTERNET hReq = ::WinHttpOpenRequest(hConnect, L"POST", parsed->target.c_str(),
-		nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags);
-	if (!hReq)
-	{
-		::WinHttpCloseHandle(hConnect);
-		::WinHttpCloseHandle(hSession);
-		return false;
-	}
+	req.userAgent = BuildChatHttpUserAgent(req.userAgent);
+	CurlHttp::HeaderList headers{
+		{ "Content-Type", "application/json" },
+		{ "Accept", "application/json" },
+		{ "X-Chat-Conn-Token", {} },
+	};
+	headers.back().second = connToken;
+	ScopedStringWiper tokenWiper{ headers.back().second };
+	req.headers = &headers;
+	req.body = bodyJson;
+	req.connectTimeoutMs = 3000u;
+	req.totalTimeoutMs = 5000u;
+	// The HTTP status is the whole answer; do not wait for a response body.
+	req.onResponse = [](int) { return false; };
+	req.shouldAbort = [&]() { return m_stopRequested.load(std::memory_order_acquire); };
+
+	CurlHttp::Transfer transfer;
 	{
 		std::lock_guard hlk(m_handleMtx);
 		if (m_stopRequested.load(std::memory_order_acquire))
-		{
-			::WinHttpCloseHandle(hReq);
-			::WinHttpCloseHandle(hConnect);
-			::WinHttpCloseHandle(hSession);
 			return false;
-		}
-		m_outboxActiveSession = hSession;
-		m_outboxActiveConnect = hConnect;
-		m_outboxActiveRequest = hReq;
+		m_outboxActiveTransfer = &transfer;
 	}
-	HardenWinHttpHandles(hSession, hReq, parsed->isHttps);
-	(void)::WinHttpSetTimeouts(hReq, 3000, 3000, 5000, 5000);
-	std::wstring hdrs = Utf8ToWide(
-		"Content-Type: application/json\r\n"
-		"Accept: application/json\r\n"
-		"X-Chat-Conn-Token: " + connToken + "\r\n");
-	(void)::WinHttpAddRequestHeaders(hReq, hdrs.c_str(), static_cast<DWORD>(hdrs.size()),
-		WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
-	if (!hdrs.empty())
-		CC::Wipe(hdrs.data(), hdrs.size() * sizeof(wchar_t));
-	hdrs.clear();
-
-	bool ok = false;
-	DWORD statusCode = 0;
-	DWORD winErr = 0;
-	if (::WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-		const_cast<char*>(bodyJson.data()), static_cast<DWORD>(bodyJson.size()),
-		static_cast<DWORD>(bodyJson.size()), 0) &&
-		::WinHttpReceiveResponse(hReq, nullptr))
-	{
-		DWORD sz = sizeof(statusCode);
-		if (::WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-			WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &sz, WINHTTP_NO_HEADER_INDEX))
-		{
-			ok = (statusCode >= 200 && statusCode < 300);
-		}
-		else
-		{
-			winErr = ::GetLastError();
-		}
-	}
-	else
-	{
-		winErr = ::GetLastError();
-	}
+	const CurlHttp::Response resp = transfer.Perform(req);
 	{
 		std::lock_guard hlk(m_handleMtx);
-		if (m_outboxActiveRequest)
-		{
-			::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveRequest));
-			m_outboxActiveRequest = nullptr;
-		}
-		if (m_outboxActiveConnect)
-		{
-			::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveConnect));
-			m_outboxActiveConnect = nullptr;
-		}
-		if (m_outboxActiveSession)
-		{
-			::WinHttpCloseHandle(static_cast<HINTERNET>(m_outboxActiveSession));
-			m_outboxActiveSession = nullptr;
-		}
+		m_outboxActiveTransfer = nullptr;
 	}
-	if (!ok && !m_stopRequested.load(std::memory_order_acquire))
+	const bool ok = (resp.status >= 200 && resp.status < 300);
+	if (!ok && !m_stopRequested.load(std::memory_order_acquire) && !resp.cancelled)
 	{
-		EmitLog("[ForGlory:Chat] POST /v1/chat/send failed (http=" + std::to_string(statusCode) +
-			", winErr=" + std::to_string(winErr) + ")");
+		EmitLog("[ForGlory:Chat] POST /v1/chat/send failed (http=" + std::to_string(resp.status) +
+			", curlErr=" + (resp.error.empty() ? std::string("0") : resp.error) + ")");
 	}
 	return ok;
-#else
-	(void)baseUrl;
-	(void)connToken;
-	(void)bodyJson;
-	return false;
-#endif
 }
 
 void ChatClient::OutboxThreadMain()
@@ -2002,7 +1879,6 @@ void ChatClient::OutboxThreadMain()
 
 void ChatClient::StreamThreadMain()
 {
-#ifdef _WIN32
 	int backoffMs = 1000;
 	while (!m_stopRequested.load(std::memory_order_acquire))
 	{
@@ -2016,174 +1892,84 @@ void ChatClient::StreamThreadMain()
 			clientVer = m_appVersion;
 		}
 		helloJson = BuildHelloJson();
-		const auto parsed = CrackAllowedUrl(baseUrl + "/v1/chat/stream");
-		if (!parsed || helloJson.empty() || helloJson.size() > kMaxPacketBytes)
+		const std::string streamUrl = baseUrl + "/v1/chat/stream";
+		const bool urlOk = smash4_online::is_allowed_https_endpoint(streamUrl);
+		if (!urlOk || helloJson.empty() || helloJson.size() > kMaxPacketBytes)
 		{
 			EmitLog(std::string("[ForGlory:Chat] stream aborted before connect (urlOk=") +
-				(parsed ? "1" : "0") + ", helloBytes=" + std::to_string(helloJson.size()) + ")");
+				(urlOk ? "1" : "0") + ", helloBytes=" + std::to_string(helloJson.size()) + ")");
 			break;
-		}
-
-		const std::wstring ua = BuildChatHttpUserAgentWide(clientVer);
-		HINTERNET hSession = ::WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-			WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-		HINTERNET hConnect = hSession ? ::WinHttpConnect(hSession, parsed->host.c_str(), parsed->port, 0) : nullptr;
-		const DWORD reqFlags = parsed->isHttps ? WINHTTP_FLAG_SECURE : 0u;
-		HINTERNET hReq = hConnect
-			? ::WinHttpOpenRequest(hConnect, L"POST", parsed->target.c_str(),
-				nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags)
-			: nullptr;
-		{
-			std::lock_guard hlk(m_handleMtx);
-			if (m_stopRequested.load(std::memory_order_acquire))
-			{
-				if (hReq) ::WinHttpCloseHandle(hReq);
-				if (hConnect) ::WinHttpCloseHandle(hConnect);
-				if (hSession) ::WinHttpCloseHandle(hSession);
-				break;
-			}
-			m_activeSession = hSession;
-			m_activeConnect = hConnect;
-			m_activeRequest = hReq;
 		}
 
 		bool connectedOk = false;
 		bool authDenied = false;
-		DWORD streamStatus = 0;
-		DWORD streamErr = 0;
-		if (hReq)
-		{
-			HardenWinHttpHandles(hSession, hReq, parsed->isHttps);
-			// 3s resolve/connect, 5s send, 45s receive timeout (3x mm's 15s ping keepalive)
-			// so transient jitter never churns idle streams while dead links recover cleanly
-			// and StopTransport() wakes blocked reads immediately by closing hReq.
-			(void)::WinHttpSetTimeouts(hReq, 3000, 3000, 5000, 45000);
-			const std::wstring hdrs = L"Content-Type: application/json\r\nAccept: application/x-ndjson\r\n";
-			(void)::WinHttpAddRequestHeaders(hReq, hdrs.c_str(), static_cast<DWORD>(hdrs.size()),
-				WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+		int streamStatus = 0;
+		NdjsonLineSplitter splitter;
 
-			const BOOL sent = ::WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-				const_cast<char*>(helloJson.data()), static_cast<DWORD>(helloJson.size()),
-				static_cast<DWORD>(helloJson.size()), 0);
-			// Wipe playKey from stack memory immediately once WinHttpSendRequest finishes.
-			WipeString(helloJson);
-			if (sent && ::WinHttpReceiveResponse(hReq, nullptr))
+		CurlHttp::Request req{};
+		req.method = "POST";
+		req.url = streamUrl;
+		req.userAgent = BuildChatHttpUserAgent(clientVer);
+		const CurlHttp::HeaderList headers{
+			{ "Content-Type", "application/json" },
+			{ "Accept", "application/x-ndjson" },
+		};
+		req.headers = &headers;
+		req.body = helloJson;
+		req.connectTimeoutMs = 3000u;
+		// 45s idle timeout (>= 2x mm CHAT_STREAM_KEEPALIVE = 15s) keeps idle rooms connected
+		// while recovering cleanly from half-open links across Windows, Linux, and macOS.
+		req.idleTimeoutMs = 45000u;
+		req.onBodySent = [&]() { WipeString(helloJson); };
+		req.onResponse = [&](int status) {
+			streamStatus = status;
+			if (status == 401 || status == 403)
 			{
-				DWORD statusCode = 0;
-				DWORD sz = sizeof(statusCode);
-				if (::WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-					WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &sz, WINHTTP_NO_HEADER_INDEX))
-				{
-					streamStatus = statusCode;
-					if (statusCode == 401u || statusCode == 403u)
-					{
-						authDenied = true;
-					}
-					else if (statusCode == 200u)
-					{
-						connectedOk = true;
-						backoffMs = 1000;
-						std::string lineBuf;
-						lineBuf.reserve(1024u);
-						ScopedStringWiper lineWiper{ lineBuf };
-						bool lineOversized = false;
-						char chunk[2048]{};
-						while (!m_stopRequested.load(std::memory_order_acquire))
-						{
-							// Query available chunked bytes before WinHttpReadData so synchronous
-							// WinHTTP delivers sub-2KiB NDJSON frames immediately without blocking
-							// to fill the 2048-byte buffer.
-							DWORD avail = 0u;
-							if (!::WinHttpQueryDataAvailable(hReq, &avail))
-							{
-								streamErr = ::GetLastError();
-								break;
-							}
-							if (avail == 0u)
-								break;
-							if (m_stopRequested.load(std::memory_order_acquire))
-								break;
-							const DWORD toRead = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(chunk)));
-							DWORD got = 0u;
-							if (!::WinHttpReadData(hReq, chunk, toRead, &got))
-							{
-								streamErr = ::GetLastError();
-								break;
-							}
-							if (got == 0u)
-								break;
-							for (DWORD i = 0; i < got; ++i)
-							{
-								const char c = chunk[i];
-								if (c == '\n')
-								{
-									if (!lineOversized)
-									{
-										if (!lineBuf.empty() && lineBuf.back() == '\r')
-											lineBuf.pop_back();
-										if (!lineBuf.empty())
-											(void)OnServerMessage(lineBuf);
-									}
-									WipeString(lineBuf);
-									lineOversized = false;
-								}
-								else if (!lineOversized)
-								{
-									if (lineBuf.size() < kMaxPacketBytes)
-										lineBuf.push_back(c);
-									else
-										lineOversized = true;
-								}
-							}
-						}
-						CC::Wipe(chunk, sizeof(chunk));
-					}
-				}
-				else
-				{
-					streamErr = ::GetLastError();
-				}
+				authDenied = true;
+				return false;
 			}
-			else
+			if (status == 200)
 			{
-				streamErr = ::GetLastError();
+				connectedOk = true;
+				backoffMs = 1000;
+				return true;
 			}
-		}
-		else
-		{
-			streamErr = ::GetLastError();
-		}
+			return false;
+		};
+		req.onBody = [&](std::string_view chunk) -> bool {
+			splitter.Feed(chunk, [&](const std::string& line) { (void)OnServerMessage(line); });
+			return !m_stopRequested.load(std::memory_order_acquire);
+		};
+		req.shouldAbort = [&]() { return m_stopRequested.load(std::memory_order_acquire); };
 
+		CurlHttp::Transfer transfer;
 		{
 			std::lock_guard hlk(m_handleMtx);
-			if (m_activeRequest)
-			{
-				::WinHttpCloseHandle(static_cast<HINTERNET>(m_activeRequest));
-				m_activeRequest = nullptr;
-			}
-			if (m_activeConnect)
-			{
-				::WinHttpCloseHandle(static_cast<HINTERNET>(m_activeConnect));
-				m_activeConnect = nullptr;
-			}
-			if (m_activeSession)
-			{
-				::WinHttpCloseHandle(static_cast<HINTERNET>(m_activeSession));
-				m_activeSession = nullptr;
-			}
+			if (m_stopRequested.load(std::memory_order_acquire))
+				break;
+			m_activeTransfer = &transfer;
 		}
+		const CurlHttp::Response resp = transfer.Perform(req);
+		{
+			std::lock_guard hlk(m_handleMtx);
+			m_activeTransfer = nullptr;
+		}
+		WipeString(helloJson);
+		if (streamStatus == 0 && resp.status != 0)
+			streamStatus = resp.status;
+		const std::string streamErrText = "curlErr=" + (resp.error.empty() ? std::string("0") : resp.error);
 
 		if (!connectedOk && !m_stopRequested.load(std::memory_order_acquire))
 		{
 			EmitLog("[ForGlory:Chat] stream connect failed (http=" + std::to_string(streamStatus) +
-				", winErr=" + std::to_string(streamErr) +
+				", " + streamErrText +
 				", authDenied=" + (authDenied ? "1" : "0") + ")");
 		}
 		if (m_stopRequested.load(std::memory_order_acquire) || authDenied)
 			break;
 		if (connectedOk)
 		{
-			EmitLog("[ForGlory:Chat] stream disconnected (winErr=" + std::to_string(streamErr) + "); reconnecting");
+			EmitLog("[ForGlory:Chat] stream disconnected (" + streamErrText + "); reconnecting");
 			OnConnectionLost();
 		}
 
@@ -2193,7 +1979,6 @@ void ChatClient::StreamThreadMain()
 		});
 		backoffMs = std::min(backoffMs * 2, 15000);
 	}
-#endif
 }
 
 ChatClient& GlobalChatClient()

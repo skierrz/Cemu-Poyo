@@ -742,6 +742,8 @@ add_library(CemuBrawlOnlineCore STATIC
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendSpectate.cpp>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendRoomWatch.h>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendRoomWatch.cpp>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CurlHttp.h>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CurlHttp.cpp>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryChatCrypto.h>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryChatCrypto.cpp>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryChatClient.h>
@@ -764,10 +766,8 @@ if(ENABLE_4GLORY_PLUGIN)
     wiiunet::smash4_compat
     brawlonline::picojson
     brawlonline::monocypher
+    CemuForGloryPlatformDeps
   )
-  if(WIN32)
-    target_link_libraries(CemuBrawlOnlineCore PRIVATE ws2_32 winhttp bcrypt advapi32)
-  endif()
 endif()
 
   target_link_libraries(CemuCafe PRIVATE

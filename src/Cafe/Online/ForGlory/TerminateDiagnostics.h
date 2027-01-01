@@ -37,6 +37,16 @@
 #include <windows.h>
 #include <crtdbg.h>
 #include <io.h>
+#elif defined(__linux__) || defined(__APPLE__)
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #endif
 
 namespace ForGloryOnline::TerminateDiagnostics
@@ -351,6 +361,38 @@ namespace ForGloryOnline::TerminateDiagnostics
 			}
 		}
 		return static_cast<size_t>(captured);
+#elif defined(__linux__) || defined(__APPLE__)
+		const size_t clampedMax = (maxFrames > kMaxStackFrames) ? kMaxStackFrames : maxFrames;
+		const size_t requestCount = ((clampedMax + skipFrames) > (kMaxStackFrames + 8u))
+			? (kMaxStackFrames + 8u)
+			: (clampedMax + skipFrames);
+		void* rawPtrs[kMaxStackFrames + 8u]{};
+		const int capturedRaw = ::backtrace(rawPtrs, static_cast<int>(requestCount));
+		if (capturedRaw <= static_cast<int>(skipFrames))
+			return 0u;
+		size_t outCount = 0u;
+		for (int idx = static_cast<int>(skipFrames); idx < capturedRaw && outCount < clampedMax; ++idx)
+		{
+			StackFrame& f = outFrames[outCount++];
+			f = StackFrame{};
+			f.address = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(rawPtrs[idx]));
+			Dl_info dli{};
+			if (::dladdr(rawPtrs[idx], &dli) != 0 && dli.dli_fbase != nullptr)
+			{
+				f.hasModule = true;
+				f.offset = static_cast<uint64_t>(
+					reinterpret_cast<uintptr_t>(rawPtrs[idx]) - reinterpret_cast<uintptr_t>(dli.dli_fbase));
+				if (dli.dli_fname && dli.dli_fname[0] != '\0')
+					StripPathToBasename(dli.dli_fname, f.moduleName, sizeof(f.moduleName));
+				if (f.moduleName[0] == '\0')
+					Detail::CopyTruncatedCstr("<module>", f.moduleName, sizeof(f.moduleName));
+			}
+			else
+			{
+				Detail::CopyTruncatedCstr("<unknown>", f.moduleName, sizeof(f.moduleName));
+			}
+		}
+		return outCount;
 #else
 		(void)skipFrames;
 		return 0u;
@@ -538,6 +580,20 @@ namespace ForGloryOnline::TerminateDiagnostics
 			effective.processId = static_cast<uint32_t>(::GetCurrentProcessId());
 		if (effective.threadId == 0u)
 			effective.threadId = static_cast<uint32_t>(::GetCurrentThreadId());
+#elif defined(__APPLE__)
+		if (effective.processId == 0u)
+			effective.processId = static_cast<uint32_t>(::getpid());
+		if (effective.threadId == 0u)
+		{
+			uint64_t tid = 0u;
+			(void)::pthread_threadid_np(nullptr, &tid);
+			effective.threadId = static_cast<uint32_t>(tid);
+		}
+#elif defined(__linux__)
+		if (effective.processId == 0u)
+			effective.processId = static_cast<uint32_t>(::getpid());
+		if (effective.threadId == 0u)
+			effective.threadId = static_cast<uint32_t>(::syscall(SYS_gettid));
 #endif
 		const size_t reportLen = FormatTerminateReport(effective, reportBuf, sizeof(reportBuf));
 		if (reportLen == 0u)
@@ -774,6 +830,145 @@ namespace ForGloryOnline::TerminateDiagnostics
 			// which causes MSVC UCRT to exit with code 3 and hide aborts from crash telemetry.
 			::TerminateProcess(::GetCurrentProcess(), 0xC0000409u);
 		}
+#elif defined(__linux__) || defined(__APPLE__)
+		inline uint32_t PosixCurrentTid() noexcept
+		{
+#if defined(__APPLE__)
+			uint64_t tid = 0u;
+			(void)::pthread_threadid_np(nullptr, &tid);
+			return static_cast<uint32_t>(tid);
+#else
+			return static_cast<uint32_t>(::syscall(SYS_gettid));
+#endif
+		}
+
+		inline void FlushRawStderrPosix(const char* buf, size_t len) noexcept
+		{
+			if (!buf || len == 0u)
+				return;
+			size_t off = 0u;
+			while (off < len)
+			{
+				const ssize_t n = ::write(STDERR_FILENO, buf + off, len - off);
+				if (n <= 0)
+					break;
+				off += static_cast<size_t>(n);
+			}
+		}
+
+		inline void WriteCrashdumpPosixAsyncSafe(const char* dirUtf8,
+		                                         const char* stampAscii,
+		                                         uint32_t msNow,
+		                                         const char* buf,
+		                                         size_t len) noexcept
+		{
+			if (!dirUtf8 || dirUtf8[0] == '\0' || !buf || len == 0u || !stampAscii || stampAscii[0] == '\0')
+				return;
+			(void)::mkdir(dirUtf8, 0755);
+			char pathBuf[640]{};
+			int n = std::snprintf(pathBuf, sizeof(pathBuf), "%s/terminate_%s.txt", dirUtf8, stampAscii);
+			if (n <= 0 || static_cast<size_t>(n) >= sizeof(pathBuf))
+				return;
+			int fd = ::open(pathBuf, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+			if (fd < 0)
+			{
+				n = std::snprintf(pathBuf, sizeof(pathBuf), "%s/terminate_%s_%03u.txt",
+					dirUtf8, stampAscii, static_cast<unsigned>(msNow));
+				if (n <= 0 || static_cast<size_t>(n) >= sizeof(pathBuf))
+					return;
+				fd = ::open(pathBuf, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+			}
+			if (fd < 0)
+				return;
+			size_t off = 0u;
+			while (off < len)
+			{
+				const ssize_t w = ::write(fd, buf + off, len - off);
+				if (w <= 0)
+					break;
+				off += static_cast<size_t>(w);
+			}
+			(void)::close(fd);
+		}
+
+		inline void EmitFatalDiagnosticOnce(const char* reason,
+		                                    const char* exceptionWhat,
+		                                    const char* detail,
+		                                    uint32_t skipFrames) noexcept
+		{
+			if (FatalInProgressFlag().exchange(true, std::memory_order_acq_rel))
+				return;
+
+			const ContextSnapshot snap = GlobalContext().ReadBestEffort();
+			char isoNow[32]{};
+			char stampNow[32]{};
+			uint32_t msNow = 0u;
+			FormatUtcNowStack(isoNow, sizeof(isoNow), stampNow, sizeof(stampNow), &msNow);
+
+			StackFrame frames[kMaxStackFrames]{};
+			const size_t frameCount = CaptureStackFrames(frames, kMaxStackFrames, skipFrames);
+
+			TerminateReportData data{};
+			data.reason = reason;
+			data.exceptionWhat = exceptionWhat;
+			data.detail = detail;
+			data.processId = static_cast<uint32_t>(::getpid());
+			data.threadId = PosixCurrentTid();
+			data.timestampUtc = isoNow;
+			data.cemuBuild = snap.cemuBuild;
+			data.onlinePhase = snap.onlinePhase;
+			data.scene = snap.scene;
+			data.matchId = snap.matchId;
+			data.frames = frames;
+			data.frameCount = frameCount;
+
+			char reportBuf[kReportBufBytes]{};
+			const size_t len = FormatTerminateReport(data, reportBuf, sizeof(reportBuf));
+			if (len > 0u)
+			{
+				FlushRawStderrPosix(reportBuf, len);
+				WriteCrashdumpPosixAsyncSafe(snap.crashdumpDir, stampNow, msNow, reportBuf, len);
+			}
+		}
+
+		[[noreturn]] inline void OnTerminatePosix() noexcept
+		{
+			char excBuf[256]{};
+			if (!FatalInProgressFlag().load(std::memory_order_acquire))
+			{
+				if (const std::exception_ptr eptr = std::current_exception())
+				{
+					try
+					{
+						std::rethrow_exception(eptr);
+					}
+					catch (const std::exception& ex)
+					{
+						SanitizeSingleLine(ex.what() ? ex.what() : "(null)", excBuf, sizeof(excBuf));
+					}
+					catch (...)
+					{
+						CopyTruncatedCstr("uncaught non-std C++ exception", excBuf, sizeof(excBuf));
+					}
+				}
+				else
+				{
+					CopyTruncatedCstr("no active C++ exception", excBuf, sizeof(excBuf));
+				}
+			}
+			EmitFatalDiagnosticOnce("terminate", excBuf[0] ? excBuf : nullptr, nullptr, 2u);
+			std::signal(SIGABRT, SIG_DFL);
+			std::set_terminate(nullptr);
+			std::abort();
+		}
+
+		inline void OnSigAbrtPosix(int /*sig*/) noexcept
+		{
+			EmitFatalDiagnosticOnce("SIGABRT", nullptr, "process abort signal", 2u);
+			std::signal(SIGABRT, SIG_DFL);
+			(void)::raise(SIGABRT);
+			::_exit(134);
+		}
 #endif
 	} // namespace Detail
 
@@ -793,6 +988,26 @@ namespace ForGloryOnline::TerminateDiagnostics
 		(void)::_set_invalid_parameter_handler(&Detail::OnInvalidParameter);
 		(void)::_set_purecall_handler(&Detail::OnPureCall);
 		(void)std::signal(SIGABRT, &Detail::OnSigAbrt);
+#elif defined(__linux__) || defined(__APPLE__)
+		// Pre-warm libgcc unwinder before any crash so backtrace() inside SIGABRT is async-signal-safe.
+		void* warmup[4]{};
+		(void)::backtrace(warmup, 4);
+
+		// Install dedicated alternate signal stack and handle SIGABRT + std::terminate ONLY.
+		// Never touch SIGSEGV/SIGBUS here so RollbackCow's CoW fault handler remains authoritative.
+		alignas(16) static unsigned char s_altStackBuf[65536u]{};
+		stack_t ss{};
+		ss.ss_sp = s_altStackBuf;
+		ss.ss_size = sizeof(s_altStackBuf);
+		ss.ss_flags = 0;
+		(void)::sigaltstack(&ss, nullptr);
+
+		std::set_terminate(&Detail::OnTerminatePosix);
+		struct sigaction sa{};
+		sa.sa_handler = &Detail::OnSigAbrtPosix;
+		sigemptyset(&sa.sa_mask);
+		sa.sa_flags = SA_ONSTACK | SA_RESETHAND;
+		(void)::sigaction(SIGABRT, &sa, nullptr);
 #endif
 	}
 

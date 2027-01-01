@@ -11,7 +11,10 @@ namespace CemuConfigGraphicPackXml
 		std::wstring generic = p.lexically_normal().generic_wstring();
 		for (wchar_t& ch : generic)
 		{
-			ch = static_cast<wchar_t>(std::towlower(static_cast<wint_t>(ch)));
+			if (ch == L'\\')
+				ch = L'/';
+			else
+				ch = static_cast<wchar_t>(std::towlower(static_cast<wint_t>(ch)));
 		}
 		return generic;
 	}

@@ -13,6 +13,7 @@
 //   - Runtime env override for benchmarking: FORGLORY_EARLY_RULES=cross|follow|all.
 
 #include "wiiunet/early_input_core.h"
+#include "smash4_online/platform_util.h"
 
 #include <array>
 #include <cstdint>
@@ -73,19 +74,8 @@ namespace Rollback
 
 	inline EarlySuggestRuleMode ResolveLiveEarlySuggestRuleMode(bool isSmash4HpadMode) noexcept
 	{
-#if defined(_MSC_VER)
-		char* buf = nullptr;
-		size_t len = 0u;
-		if (_dupenv_s(&buf, &len, "FORGLORY_EARLY_RULES") == 0 && buf != nullptr)
-		{
-			const EarlySuggestRuleMode mode = ResolveEarlySuggestRuleMode(isSmash4HpadMode, buf);
-			std::free(buf);
-			return mode;
-		}
-		return ResolveEarlySuggestRuleMode(isSmash4HpadMode, nullptr);
-#else
-		return ResolveEarlySuggestRuleMode(isSmash4HpadMode, std::getenv("FORGLORY_EARLY_RULES"));
-#endif
+		const auto env = smash4_online::platform::get_env("FORGLORY_EARLY_RULES");
+		return ResolveEarlySuggestRuleMode(isSmash4HpadMode, env ? env->c_str() : nullptr);
 	}
 
 	inline const char* EarlySuggestRuleModeName(EarlySuggestRuleMode mode) noexcept

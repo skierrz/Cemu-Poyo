@@ -11,6 +11,8 @@
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 
+#include "TestEnv.h"
+
 #include "smash4_online/matchmaking_client.h"
 #include "wiiunet/nat_traversal.h"
 #include "wiiunet/relay_client.h"
@@ -83,30 +85,12 @@ namespace
 
 	std::string GetEnvCopy(const char* key)
 	{
-#if defined(_WIN32)
-		char* buf = nullptr;
-		size_t len = 0u;
-		if (_dupenv_s(&buf, &len, key) != 0 || !buf)
-			return {};
-		std::string s(buf);
-		std::free(buf);
-		return s;
-#else
-		const char* v = std::getenv(key);
-		return v ? std::string(v) : std::string{};
-#endif
+		return TestEnv::Get(key);
 	}
 
 	void SetEnvStr(const char* key, const std::string& val)
 	{
-#if defined(_WIN32)
-		_putenv_s(key, val.c_str());
-#else
-		if (val.empty())
-			unsetenv(key);
-		else
-			setenv(key, val.c_str(), 1);
-#endif
+		TestEnv::Set(key, val.c_str());
 	}
 
 	struct ScopedEnvOverride
@@ -391,7 +375,7 @@ namespace
 					"Content-Type: text/xml; charset=\"utf-8\"\r\n"
 					"Content-Length: " + std::to_string(body.size()) + "\r\n"
 					"Connection: close\r\n\r\n" + body;
-				(void)::send(cs, resp.data(), static_cast<int>(resp.size()), 0);
+				(void)::send(cs, resp.data(), static_cast<int>(resp.size()), wiiunet::udp::kSendNoSigPipeFlags);
 				wiiunet::udp::close_sock(cs);
 			}
 		}

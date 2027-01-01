@@ -28,6 +28,10 @@
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
+#elif defined(__APPLE__)
+#include <mach/mach_time.h>
+#elif defined(__linux__)
+#include <time.h>
 #endif
 
 namespace Rollback
@@ -211,6 +215,8 @@ namespace Rollback
 			// Graceful fallback for older Windows builds (< Win10 1803) or explicit fallback testing.
 			m_timer = ::CreateWaitableTimerW(nullptr, FALSE, nullptr);
 			m_isHighRes = false;
+#elif defined(__APPLE__) || defined(__linux__)
+			m_isHighRes = (mode == PacingTimerMode::Auto);
 #endif
 		}
 
@@ -261,6 +267,60 @@ namespace Rollback
 						::WaitForSingleObject(m_timer, INFINITE);
 					}
 					return !shouldStop();
+				}
+			}
+#endif
+
+#if defined(__APPLE__)
+			if (m_isHighRes)
+			{
+				static const mach_timebase_info_data_t kTimebase = []() noexcept {
+					mach_timebase_info_data_t info{};
+					(void)::mach_timebase_info(&info);
+					if (info.numer == 0u || info.denom == 0u)
+					{
+						info.numer = 1u;
+						info.denom = 1u;
+					}
+					return info;
+				}();
+				while (true)
+				{
+					if (shouldStop())
+						return false;
+					const uint64_t nowUs = SteadyNowUs();
+					if (nowUs >= sleepTargetUs)
+						return true;
+					const uint64_t sliceUs = std::min<uint64_t>(sleepTargetUs - nowUs, 2000ull);
+					const uint64_t sliceNs = sliceUs * 1000ull;
+					const uint64_t deltaTicks = static_cast<uint64_t>(
+						(static_cast<unsigned __int128>(sliceNs) * kTimebase.denom) / kTimebase.numer);
+					(void)::mach_wait_until(::mach_absolute_time() + deltaTicks);
+				}
+			}
+#elif defined(__linux__)
+			if (m_isHighRes)
+			{
+				while (true)
+				{
+					if (shouldStop())
+						return false;
+					const uint64_t nowUs = SteadyNowUs();
+					if (nowUs >= sleepTargetUs)
+						return true;
+					const uint64_t sliceUs = std::min<uint64_t>(sleepTargetUs - nowUs, 2000ull);
+					struct timespec ts{};
+					if (::clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+					{
+						const uint64_t totalNs = static_cast<uint64_t>(ts.tv_nsec) + sliceUs * 1000ull;
+						ts.tv_sec += static_cast<time_t>(totalNs / 1'000'000'000ull);
+						ts.tv_nsec = static_cast<long>(totalNs % 1'000'000'000ull);
+						(void)::clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
+					}
+					else
+					{
+						std::this_thread::sleep_until(Clock::time_point(std::chrono::microseconds(nowUs + sliceUs)));
+					}
 				}
 			}
 #endif

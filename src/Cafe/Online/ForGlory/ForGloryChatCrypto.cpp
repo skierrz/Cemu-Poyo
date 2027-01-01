@@ -15,6 +15,8 @@
 #endif
 #include <windows.h>
 #include <bcrypt.h>
+#elif defined(__APPLE__)
+#include <stdlib.h>
 #else
 #include <fstream>
 #endif
@@ -30,6 +32,9 @@ namespace
 #ifdef _WIN32
 		if (BCryptGenRandom(nullptr, out, static_cast<ULONG>(len), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0)
 			return;
+#elif defined(__APPLE__)
+		::arc4random_buf(out, len);
+		return;
 #else
 		std::ifstream urandom("/dev/urandom", std::ios::binary);
 		if (urandom && urandom.read(reinterpret_cast<char*>(out), static_cast<std::streamsize>(len)))

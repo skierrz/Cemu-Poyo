@@ -30,10 +30,7 @@
 #include <thread>
 #include <vector>
 
-#if defined(_WIN32)
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#endif
+#include "TestEnv.h"
 
 namespace
 {
@@ -165,30 +162,29 @@ namespace
 		return {};
 	}
 
-#if defined(_WIN32)
-	SOCKET ConnectLoopbackTcp(uint16_t port)
+	TestNet::Socket ConnectLoopbackTcp(uint16_t port)
 	{
-		SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-		if (s == INVALID_SOCKET)
-			return INVALID_SOCKET;
+		TestNet::Socket s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		if (s == TestNet::kInvalidSocket)
+			return TestNet::kInvalidSocket;
 		sockaddr_in addr{};
 		addr.sin_family = AF_INET;
 		addr.sin_port = htons(port);
 		::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
 		if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0)
 		{
-			::closesocket(s);
-			return INVALID_SOCKET;
+			TestNet::CloseSocket(s);
+			return TestNet::kInvalidSocket;
 		}
 		return s;
 	}
 
-	SOCKET BindLoopbackListener(uint16_t& outPort)
+	TestNet::Socket BindLoopbackListener(uint16_t& outPort)
 	{
 		outPort = 0;
-		SOCKET ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-		if (ls == INVALID_SOCKET)
-			return INVALID_SOCKET;
+		TestNet::Socket ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		if (ls == TestNet::kInvalidSocket)
+			return TestNet::kInvalidSocket;
 		int reuse = 1;
 		::setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
 		sockaddr_in addr{};
@@ -197,20 +193,19 @@ namespace
 		::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
 		if (::bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(ls, 8) != 0)
 		{
-			::closesocket(ls);
-			return INVALID_SOCKET;
+			TestNet::CloseSocket(ls);
+			return TestNet::kInvalidSocket;
 		}
 		sockaddr_in bound{};
-		int blen = sizeof(bound);
+		TestNet::SockLen blen = sizeof(bound);
 		if (::getsockname(ls, reinterpret_cast<sockaddr*>(&bound), &blen) != 0)
 		{
-			::closesocket(ls);
-			return INVALID_SOCKET;
+			TestNet::CloseSocket(ls);
+			return TestNet::kInvalidSocket;
 		}
 		outPort = ntohs(bound.sin_port);
 		return ls;
 	}
-#endif
 
 	// Test 1: P0 live transport RequestNetStop() + SendDisconnectBurstOnly() from a
 	// second thread (simulating Win32 GUI WM_CLOSE) while a simulated OSSched[core=0]
@@ -481,7 +476,6 @@ namespace
 	// (red-before-fix: deadlocked >20s because Win32 ::shutdown(SD_BOTH) does not unblock ::recv()).
 	void TestP1HarnessShutdownWithOpenIdleClientSocket()
 	{
-#if defined(_WIN32)
 		RollbackHarness::TcpLineServer server;
 		const bool started = server.Start(
 			0,
@@ -498,9 +492,9 @@ namespace
 		if (!started || port == 0u)
 			return;
 
-		SOCKET client = ConnectLoopbackTcp(port);
-		WMC_CHECK(client != INVALID_SOCKET);
-		if (client == INVALID_SOCKET)
+		TestNet::Socket client = ConnectLoopbackTcp(port);
+		WMC_CHECK(client != TestNet::kInvalidSocket);
+		if (client == TestNet::kInvalidSocket)
 		{
 			server.Shutdown();
 			return;
@@ -524,15 +518,13 @@ namespace
 		if (ms < 500)
 			REACHED("p1_harness_idle_client_shutdown_fast");
 
-		::closesocket(client);
-#endif
+		TestNet::CloseSocket(client);
 	}
 
 	// Test 4: P1 RollbackHarness::TcpLineServer::Shutdown() MUST cancel an in-flight
 	// long-blocking RPC (like wait_frame 30s / screenshot 10s) and join in < 500ms.
 	void TestP1HarnessShutdownCancelsBlockingRpc()
 	{
-#if defined(_WIN32)
 		std::mutex waitMtx;
 		std::condition_variable waitCv;
 		bool rpcEntered = false;
@@ -562,9 +554,9 @@ namespace
 		if (!started || port == 0u)
 			return;
 
-		SOCKET client = ConnectLoopbackTcp(port);
-		WMC_CHECK(client != INVALID_SOCKET);
-		if (client == INVALID_SOCKET)
+		TestNet::Socket client = ConnectLoopbackTcp(port);
+		WMC_CHECK(client != TestNet::kInvalidSocket);
+		if (client == TestNet::kInvalidSocket)
 		{
 			server.Shutdown();
 			return;
@@ -585,25 +577,23 @@ namespace
 		if (rpcCanceled && ms < 500)
 			REACHED("p1_harness_blocking_rpc_canceled");
 
-		::closesocket(client);
-#endif
+		TestNet::CloseSocket(client);
 	}
 
 	// Test 5: P1 CoreBackend::Detail::StopHttpWorker() MUST abort an in-flight 15s
 	// stalled background GET and join in < 500ms (red-before-fix: hung 15 seconds).
 	void TestP1StopHttpWorkerAbortsStalledBackgroundGet()
 	{
-#if defined(_WIN32)
 		uint16_t port = 0u;
-		SOCKET ls = BindLoopbackListener(port);
-		WMC_CHECK(ls != INVALID_SOCKET && port != 0u);
-		if (ls == INVALID_SOCKET)
+		TestNet::Socket ls = BindLoopbackListener(port);
+		WMC_CHECK(ls != TestNet::kInvalidSocket && port != 0u);
+		if (ls == TestNet::kInvalidSocket)
 			return;
 
 		std::atomic<bool> accepted{ false };
 		std::atomic<bool> stopBlackhole{ false };
 		std::thread blackhole([&] {
-			SOCKET conn = INVALID_SOCKET;
+			TestNet::Socket conn = TestNet::kInvalidSocket;
 			while (!stopBlackhole.load(std::memory_order_acquire))
 			{
 				fd_set rfds;
@@ -613,7 +603,7 @@ namespace
 				if (::select(static_cast<int>(ls) + 1, &rfds, nullptr, nullptr, &tv) > 0)
 				{
 					conn = ::accept(ls, nullptr, nullptr);
-					if (conn != INVALID_SOCKET)
+					if (conn != TestNet::kInvalidSocket)
 					{
 						// Drain request headers and intentionally send ZERO bytes.
 						char reqBuf[1024]{};
@@ -621,11 +611,11 @@ namespace
 						accepted.store(true, std::memory_order_release);
 						while (!stopBlackhole.load(std::memory_order_acquire))
 							std::this_thread::sleep_for(std::chrono::milliseconds(10));
-						::closesocket(conn);
+						TestNet::CloseSocket(conn);
 					}
 				}
 			}
-			::closesocket(ls);
+			TestNet::CloseSocket(ls);
 		});
 
 		ForGloryOnline::CoreBackend::Detail::EnqueueHttpRequestAsync(
@@ -650,7 +640,6 @@ namespace
 
 		stopBlackhole.store(true, std::memory_order_release);
 		blackhole.join();
-#endif
 	}
 
 	// Test 6: P1 ForGloryOnline::ChatClient::Shutdown() MUST abort BOTH an open NDJSON
@@ -658,7 +647,6 @@ namespace
 	// PostChatCommandSync did not register its WinHTTP handles so m_outboxThread hung 5s+).
 	void TestP1ChatClientShutdownAbortsStalledOutboxPost()
 	{
-#if defined(_WIN32)
 		const std::filesystem::path tmpDir =
 			std::filesystem::temp_directory_path() / "cemu_wmclose_chat_shutdown_test";
 		std::error_code ec;
@@ -675,9 +663,9 @@ namespace
 		WMC_CHECK(pubHex.size() == 64u);
 
 		uint16_t port = 0u;
-		SOCKET ls = BindLoopbackListener(port);
-		WMC_CHECK(ls != INVALID_SOCKET && port != 0u);
-		if (ls == INVALID_SOCKET)
+		TestNet::Socket ls = BindLoopbackListener(port);
+		WMC_CHECK(ls != TestNet::kInvalidSocket && port != 0u);
+		if (ls == TestNet::kInvalidSocket)
 		{
 			std::filesystem::remove_all(tmpDir, ec);
 			return;
@@ -685,7 +673,7 @@ namespace
 
 		std::atomic<bool> sendAccepted{ false };
 		std::atomic<bool> stopServer{ false };
-		std::vector<SOCKET> heldSockets;
+		std::vector<TestNet::Socket> heldSockets;
 		std::mutex heldMtx;
 
 		const std::string readyNdjson =
@@ -702,8 +690,8 @@ namespace
 				timeval tv{ 0, 25'000 };
 				if (::select(static_cast<int>(ls) + 1, &rfds, nullptr, nullptr, &tv) <= 0)
 					continue;
-				SOCKET c = ::accept(ls, nullptr, nullptr);
-				if (c == INVALID_SOCKET)
+				TestNet::Socket c = ::accept(ls, nullptr, nullptr);
+				if (c == TestNet::kInvalidSocket)
 					continue;
 				char reqBuf[4096]{};
 				const int n = ::recv(c, reqBuf, sizeof(reqBuf) - 1, 0);
@@ -728,7 +716,7 @@ namespace
 				std::lock_guard lk(heldMtx);
 				heldSockets.push_back(c);
 			}
-			::closesocket(ls);
+			TestNet::CloseSocket(ls);
 		});
 
 		chat.Configure(tmpDir, uid, playKey, "http://127.0.0.1:" + std::to_string(port),
@@ -754,12 +742,11 @@ namespace
 		fakeChatSrv.join();
 		{
 			std::lock_guard lk(heldMtx);
-			for (SOCKET s : heldSockets)
-				::closesocket(s);
+			for (TestNet::Socket s : heldSockets)
+				TestNet::CloseSocket(s);
 			heldSockets.clear();
 		}
 		std::filesystem::remove_all(tmpDir, ec);
-#endif
 	}
 
 	// Test 7: P1-A (G8.22) WM_CLOSE during Ranked Stage Striking / pre-match CharPick
@@ -768,7 +755,6 @@ namespace
 	// flushes POST /v1/ranked/report-leave with cause="window_close".
 	void TestP1ARankedPreMatchWindowClosePreservesReportLeave()
 	{
-#if defined(_WIN32)
 		const std::filesystem::path tmpDir =
 			std::filesystem::temp_directory_path() / "cemu_wmclose_ranked_leave_test";
 		std::error_code ec;
@@ -784,9 +770,9 @@ namespace
 		}
 
 		uint16_t httpPort = 0u;
-		SOCKET ls = BindLoopbackListener(httpPort);
-		WMC_CHECK(ls != INVALID_SOCKET && httpPort != 0u);
-		if (ls == INVALID_SOCKET)
+		TestNet::Socket ls = BindLoopbackListener(httpPort);
+		WMC_CHECK(ls != TestNet::kInvalidSocket && httpPort != 0u);
+		if (ls == TestNet::kInvalidSocket)
 		{
 			std::filesystem::remove_all(tmpDir, ec);
 			return;
@@ -805,11 +791,10 @@ namespace
 				timeval tv{ 0, 25'000 };
 				if (::select(static_cast<int>(ls) + 1, &rfds, nullptr, nullptr, &tv) <= 0)
 					continue;
-				SOCKET c = ::accept(ls, nullptr, nullptr);
-				if (c == INVALID_SOCKET)
+				TestNet::Socket c = ::accept(ls, nullptr, nullptr);
+				if (c == TestNet::kInvalidSocket)
 					continue;
-				const DWORD rcvMs = 200u;
-				::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvMs), sizeof(rcvMs));
+				TestNet::SetRecvTimeoutMs(c, 200u);
 				std::string req;
 				char buf[2048]{};
 				for (int i = 0; i < 8; ++i)
@@ -840,12 +825,12 @@ namespace
 					"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
 					std::to_string(body.size()) + "\r\n\r\n" + body;
 				(void)::send(c, resp.data(), static_cast<int>(resp.size()), 0);
-				::closesocket(c);
+				TestNet::CloseSocket(c);
 			}
-			::closesocket(ls);
+			TestNet::CloseSocket(ls);
 		});
 
-		_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+		TestEnv::Set("FORGLORY_DISABLE_CHAT", "1");
 		const std::string baseUrl = "http://127.0.0.1:" + std::to_string(httpPort);
 		ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43122u, baseUrl);
 
@@ -873,7 +858,7 @@ namespace
 
 		stopSrv.store(true, std::memory_order_release);
 		httpSrv.join();
-		_putenv_s("FORGLORY_DISABLE_CHAT", "");
+		TestEnv::Set("FORGLORY_DISABLE_CHAT", "");
 		std::filesystem::remove_all(tmpDir, ec);
 
 		std::string reqCopy;
@@ -890,7 +875,6 @@ namespace
 		{
 			REACHED("p1a_ranked_window_close_report_leave_sent");
 		}
-#endif
 	}
 
 	// Test 8: P0 #2 - CoreBackend::Shutdown() MUST dispatch POST /v1/live/{id}/stop
@@ -900,11 +884,10 @@ namespace
 	// enqueue 0 HTTP requests!
 	void TestP0SpectateShutdownFlushesStopAndNeverRespawnsHttpWorker()
 	{
-#if defined(_WIN32)
 		uint16_t port = 0u;
-		SOCKET ls = BindLoopbackListener(port);
-		WMC_CHECK(ls != INVALID_SOCKET && port != 0u);
-		if (ls == INVALID_SOCKET)
+		TestNet::Socket ls = BindLoopbackListener(port);
+		WMC_CHECK(ls != TestNet::kInvalidSocket && port != 0u);
+		if (ls == TestNet::kInvalidSocket)
 			return;
 
 		std::mutex capMtx;
@@ -920,11 +903,10 @@ namespace
 				timeval tv{ 0, 20'000 };
 				if (::select(static_cast<int>(ls) + 1, &rfds, nullptr, nullptr, &tv) > 0)
 				{
-					SOCKET conn = ::accept(ls, nullptr, nullptr);
-					if (conn != INVALID_SOCKET)
+					TestNet::Socket conn = ::accept(ls, nullptr, nullptr);
+					if (conn != TestNet::kInvalidSocket)
 					{
-						DWORD rto = 500;
-						::setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+						TestNet::SetRecvTimeoutMs(conn, 500);
 						std::string req;
 						char buf[2048]{};
 						const int n = ::recv(conn, buf, sizeof(buf) - 1, 0);
@@ -944,11 +926,11 @@ namespace
 							"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
 							std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
 						(void)::send(conn, resp.c_str(), static_cast<int>(resp.size()), 0);
-						::closesocket(conn);
+						TestNet::CloseSocket(conn);
 					}
 				}
 			}
-			::closesocket(ls);
+			TestNet::CloseSocket(ls);
 		});
 
 		const std::filesystem::path tmpDir =
@@ -963,7 +945,7 @@ namespace
 			  << baseUrl << R"("})";
 		}
 
-		_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+		TestEnv::Set("FORGLORY_DISABLE_CHAT", "1");
 		ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(nullptr);
 		ForGloryOnline::CoreBackend::SetActive(true);
 		ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43113u, baseUrl);
@@ -1045,7 +1027,7 @@ namespace
 		ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(nullptr);
 		ForGloryOnline::CoreBackend::Shutdown();
 		ForGloryOnline::CoreBackend::SetActive(false);
-		_putenv_s("FORGLORY_DISABLE_CHAT", "");
+		TestEnv::Set("FORGLORY_DISABLE_CHAT", "");
 		std::filesystem::remove_all(tmpDir, ec);
 
 		if (sawStop && !workerJoinableAfterShutdown &&
@@ -1053,7 +1035,6 @@ namespace
 		{
 			REACHED("p0_spectate_shutdown_stop_flushed_no_respawn");
 		}
-#endif
 	}
 } // namespace
 
@@ -1082,14 +1063,12 @@ int main()
 	WMC_CHECK(ReachedCount("p0_structural_invariants_verified") >= 1u);
 	WMC_CHECK(ReachedCount("p1_vulkan_shutdown_submit_guarded") >= 1u);
 #endif
-#if defined(_WIN32)
 	WMC_CHECK(ReachedCount("p1_harness_idle_client_shutdown_fast") >= 1u);
 	WMC_CHECK(ReachedCount("p1_harness_blocking_rpc_canceled") >= 1u);
 	WMC_CHECK(ReachedCount("p1_http_worker_stalled_get_aborted_fast") >= 1u);
 	WMC_CHECK(ReachedCount("p1_chat_client_stalled_outbox_and_stream_shutdown_fast") >= 1u);
 	WMC_CHECK(ReachedCount("p1a_ranked_window_close_report_leave_sent") >= 1u);
 	WMC_CHECK(ReachedCount("p0_spectate_shutdown_stop_flushed_no_respawn") >= 1u);
-#endif
 
 #if defined(_WIN32)
 	::WSACleanup();

@@ -193,8 +193,10 @@ namespace
 						IPC_CHECK(guestRam.desc[core][slot].isAllocated == 1u);
 						guestRam.ReleaseSlot(core, slot);
 					}
-					coord.FinishReplyDelivery();
+					// Counted before the coordinator hears of it: QuiesceForSnapshot() may return right after the last
+					// FinishReplyDelivery(), before this thread gets to run again.
 					completedFsa.fetch_add(1, std::memory_order_release);
+					coord.FinishReplyDelivery();
 				});
 			}
 		}

@@ -487,7 +487,12 @@ namespace
 		{
 			const std::filesystem::path thisFile(__FILE__);
 			std::filesystem::path repoRoot = thisFile.parent_path().parent_path();
-			const std::array<std::filesystem::path, 3> candidates = {
+			const std::array<std::filesystem::path, 4> candidates = {
+#if defined(CEMU_REPO_ROOT_DIR)
+				std::filesystem::path(CEMU_REPO_ROOT_DIR),
+#else
+				repoRoot,
+#endif
 				repoRoot,
 				std::filesystem::current_path(),
 				std::filesystem::current_path().parent_path(),

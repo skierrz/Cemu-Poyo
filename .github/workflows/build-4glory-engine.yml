@@ -1,0 +1,207 @@
+name: Build 4Glory Engine (3-OS Dry-Run)
+
+on:
+  workflow_dispatch:
+    inputs:
+      4glory_ref:
+        description: "skierrz/4glory ref providing libs/smash4_online"
+        required: false
+        default: "feat/macos-linux-shared-port"
+        type: string
+      run_macos:
+        description: "Build and test macOS arm64 (Apple Silicon)"
+        required: false
+        default: true
+        type: boolean
+      run_linux:
+        description: "Build and test Linux x64 (Ubuntu 24.04)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    if: ${{ inputs.run_macos != false }}
+    runs-on: macos-15
+    concurrency:
+      group: engine-macos-arm64-dry-run-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout Cemu-Poyo
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: cemu-poyo
+          submodules: recursive
+
+      - name: Checkout 4Glory (libs/smash4_online)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: skierrz/4glory
+          ref: ${{ inputs.4glory_ref || 'feat/macos-linux-shared-port' }}
+          token: ${{ secrets.FOURGLORY_READ_TOKEN || github.token }}
+          path: 4glory
+
+      - name: Install build tools & MoltenVK
+        run: |
+          brew install autoconf automake libtool nasm ninja pkg-config
+          curl -fSL -o MoltenVK-macos-privateapi.tar \
+            https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.1/MoltenVK-macos-privateapi.tar
+          tar xf MoltenVK-macos-privateapi.tar
+          sudo mkdir -p /usr/local/lib
+          sudo cp MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib /usr/local/lib/libMoltenVK.dylib
+          rm -rf MoltenVK MoltenVK-macos-privateapi.tar
+
+      - name: Setup CMake
+        uses: jwlawson/actions-setup-cmake@0d6a7d60b009d01c9e7523be22153ff8f19460d3
+        with:
+          cmake-version: "3.29.0"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: vcpkg-macos-arm64-${{ hashFiles('cemu-poyo/vcpkg.json', 'cemu-poyo/dependencies/vcpkg_overlay_ports_mac/**', 'cemu-poyo/dependencies/vcpkg_overlay_ports/**') }}
+          restore-keys: |
+            vcpkg-macos-arm64-
+
+      - name: Bootstrap vcpkg
+        run: |
+          mkdir -p "${{ runner.temp }}/vcpkg-cache"
+          bash cemu-poyo/dependencies/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+
+      - name: Configure & build Cemu-Poyo (macOS arm64)
+        env:
+          VCPKG_ROOT: "${{ github.workspace }}/cemu-poyo/dependencies/vcpkg"
+          VCPKG_BINARY_SOURCES: "clear;files,${{ runner.temp }}/vcpkg-cache,readwrite"
+        run: |
+          cmake -S cemu-poyo -B build-macos -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.4 \
+            -DMACOS_BUNDLE=ON \
+            -DENABLE_METAL=ON \
+            -DENABLE_VULKAN=ON \
+            -DENABLE_4GLORY_PLUGIN=ON \
+            -DCEMU_BUILD_TESTS=ON \
+            -DFORGLORY_SMASH4_ONLINE_DIR="${{ github.workspace }}/4glory/libs/smash4_online"
+          cmake --build build-macos -j "$(sysctl -n hw.ncpu)" -- -k 0
+
+      - name: Run CTest suite (macOS arm64)
+        env:
+          FORGLORY_LOOPBACK_BIND: "1"
+        run: |
+          ulimit -n 10240
+          ctest --test-dir build-macos --output-on-failure --no-tests=error
+
+      - name: Package & audit Cemu.app (otool -l + nm -m + codesign)
+        run: |
+          COMMIT="$(git -C cemu-poyo rev-parse --short HEAD)"
+          python3 cemu-poyo/scripts/package-engine-bundle.py \
+            --os macos \
+            --arch arm64 \
+            --input cemu-poyo/bin \
+            --output staged-macos \
+            --symbols-dir symbols-macos \
+            --version "0.3.38-dev" \
+            --commit "$COMMIT" \
+            --entitlements cemu-poyo/src/resource/cemu.macos.entitlements \
+            --min-macos 13.4
+          COPYFILE_DISABLE=1 tar -czf cemu-bundle-macos-arm64-dry-run.tar.gz -C staged-macos .
+
+      - name: Upload macOS arm64 engine bundle (dry-run)
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: cemu-bundle-macos-arm64-dry-run
+          path: cemu-bundle-macos-arm64-dry-run.tar.gz
+          retention-days: 7
+
+  linux-x64:
+    if: ${{ inputs.run_linux != false }}
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: engine-linux-x64-dry-run-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout Cemu-Poyo
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: cemu-poyo
+          submodules: recursive
+
+      - name: Checkout 4Glory (libs/smash4_online)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: skierrz/4glory
+          ref: ${{ inputs.4glory_ref || 'feat/macos-linux-shared-port' }}
+          token: ${{ secrets.FOURGLORY_READ_TOKEN || github.token }}
+          path: 4glory
+
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            autoconf autoconf-archive automake clang cmake extra-cmake-modules \
+            freeglut3-dev libasound2-dev libbluetooth-dev libgcrypt20-dev libglm-dev \
+            libgtk-3-dev libpipewire-0.3-dev libpulse-dev libsecret-1-dev libsystemd-dev \
+            libtool libudev-dev libusb-1.0-0-dev libvulkan-dev libwayland-dev libx11-dev \
+            libxkbcommon-dev lld nasm ninja-build pkg-config wayland-protocols
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: vcpkg-linux-x64-${{ hashFiles('cemu-poyo/vcpkg.json', 'cemu-poyo/dependencies/vcpkg_overlay_ports_linux/**', 'cemu-poyo/dependencies/vcpkg_overlay_ports/**') }}
+          restore-keys: |
+            vcpkg-linux-x64-
+
+      - name: Bootstrap vcpkg
+        run: |
+          mkdir -p "${{ runner.temp }}/vcpkg-cache"
+          bash cemu-poyo/dependencies/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+
+      - name: Configure & build Cemu-Poyo (Linux x64)
+        env:
+          VCPKG_ROOT: "${{ github.workspace }}/cemu-poyo/dependencies/vcpkg"
+          VCPKG_BINARY_SOURCES: "clear;files,${{ runner.temp }}/vcpkg-cache,readwrite"
+        run: |
+          ulimit -s unlimited
+          cmake -S cemu-poyo -B build-linux -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
+            -DENABLE_WAYLAND=ON \
+            -DENABLE_4GLORY_PLUGIN=ON \
+            -DCEMU_BUILD_TESTS=ON \
+            -DFORGLORY_SMASH4_ONLINE_DIR="${{ github.workspace }}/4glory/libs/smash4_online"
+          cmake --build build-linux -j "$(nproc)" -- -k 0
+
+      - name: Run CTest suite (Linux x64)
+        env:
+          FORGLORY_LOOPBACK_BIND: "1"
+        run: |
+          ctest --test-dir build-linux --output-on-failure --no-tests=error
+          ./cemu-poyo/bin/Cemu_release --version
+
+      - name: Package & audit Linux engine bundle
+        run: |
+          COMMIT="$(git -C cemu-poyo rev-parse --short HEAD)"
+          python3 cemu-poyo/scripts/package-engine-bundle.py \
+            --os linux \
+            --arch x64 \
+            --input cemu-poyo/bin \
+            --output staged-linux \
+            --symbols-dir symbols-linux \
+            --version "0.3.38-dev" \
+            --commit "$COMMIT"
+          tar -czf cemu-bundle-linux-x64-dry-run.tar.gz -C staged-linux .
+
+      - name: Upload Linux x64 engine bundle (dry-run)
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: cemu-bundle-linux-x64-dry-run
+          path: cemu-bundle-linux-x64-dry-run.tar.gz
+          retention-days: 7

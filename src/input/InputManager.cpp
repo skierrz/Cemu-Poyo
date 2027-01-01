@@ -84,7 +84,8 @@ InputManager::InputManager()
 
 InputManager::~InputManager()
 {
-	// destructors will not invoked forever, so we manually release resources in Shutdown().
+	// Ensure m_update_thread is always joined before destruction so early-exit paths never std::terminate().
+	Shutdown();
 }
 
 void InputManager::load() noexcept

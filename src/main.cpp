@@ -54,6 +54,10 @@
 #define _putenv(__s) putenv((char*)(__s))
 #include <sys/types.h>
 #include <sys/sysctl.h>
+#if BOOST_OS_MACOS
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
 #endif
 
 #if BOOST_OS_WINDOWS
@@ -304,6 +308,28 @@ int main(int argc, char* argv[])
 
 #else
 
+#if BOOST_OS_MACOS
+namespace
+{
+	// Prevent headless CLI runs (e.g. --convert-wua) from bouncing a Dock icon on macOS.
+	void HideFromDock() noexcept
+	{
+		Class nsAppClass = objc_getClass("NSApplication");
+		if (!nsAppClass)
+			return;
+		using SharedAppFn = id (*)(id, SEL);
+		id app = reinterpret_cast<SharedAppFn>(objc_msgSend)(
+			reinterpret_cast<id>(nsAppClass), sel_registerName("sharedApplication"));
+		if (!app)
+			return;
+		// NSApplicationActivationPolicyProhibited = 2
+		using SetPolicyFn = bool (*)(id, SEL, long);
+		(void)reinterpret_cast<SetPolicyFn>(objc_msgSend)(
+			app, sel_registerName("setActivationPolicy:"), 2L);
+	}
+} // namespace
+#endif
+
 int BreathOfTheWildChildProcessMain();
 int main(int argc, char *argv[])
 {
@@ -322,7 +348,12 @@ int main(int argc, char *argv[])
   if (parse_rc.has_value())
 		return *parse_rc;
 	if (LaunchSettings::ConvertWuaEnabled())
+	{
+#if BOOST_OS_MACOS
+		HideFromDock();
+#endif
 		WuaCliConverter::ExitHeadlessProcess(WuaCliConverter::RunFromLaunchSettings());
+	}
 	RollbackHarness::Start();
 	WindowSystem::Create();
 	Rollback::ShutdownAll();

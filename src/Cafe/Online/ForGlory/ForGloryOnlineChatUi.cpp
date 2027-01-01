@@ -4,6 +4,8 @@
 
 #include "imgui/imgui_extension.h"
 
+#include <smash4_online/platform_util.h>
+
 #include <imgui.h>
 #include <imgui_internal.h>
 
@@ -27,16 +29,6 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 
 namespace ForGloryOnline::OnlineChatUi
 {
@@ -133,42 +125,15 @@ namespace
 			g_cfgDisableChat ? "true" : "false",
 			g_cfgChatKey);
 
-		std::filesystem::path tmpPath = g_cfgPath;
-		tmpPath += ".tmp";
+		if (!smash4_online::platform::atomic_write_file(g_cfgPath, payload))
 		{
-			std::ofstream f(tmpPath, std::ios::binary | std::ios::trunc);
-			if (!f)
-				return;
-			f.write(payload.data(), static_cast<std::streamsize>(payload.size()));
-			f.flush();
-			if (!f.good())
+			std::ofstream direct(g_cfgPath, std::ios::binary | std::ios::trunc);
+			if (direct)
 			{
-				f.close();
-				std::filesystem::remove(tmpPath, ec);
-				return;
+				direct.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+				direct.flush();
 			}
 		}
-#if defined(_WIN32)
-		if (!::MoveFileExW(tmpPath.c_str(), g_cfgPath.c_str(),
-		                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-		{
-			std::filesystem::rename(tmpPath, g_cfgPath, ec);
-			if (ec)
-			{
-				std::ofstream direct(g_cfgPath, std::ios::binary | std::ios::trunc);
-				if (direct)
-				{
-					direct.write(payload.data(), static_cast<std::streamsize>(payload.size()));
-					direct.flush();
-				}
-				std::filesystem::remove(tmpPath, ec);
-			}
-		}
-#else
-		std::filesystem::rename(tmpPath, g_cfgPath, ec);
-		if (ec)
-			std::filesystem::remove(tmpPath, ec);
-#endif
 	}
 
 	void LoadConfigLocked()
@@ -224,68 +189,25 @@ namespace
 		SaveConfigLocked();
 	}
 
-	// ---- Win32 Clipboard integration for ImGui 1.89.5 ----
+	// ---- Unified host clipboard bridge for ImGui 1.89.5 (Windows, Linux, macOS) ----
 	std::string g_clipCache;
+	std::atomic<GetClipboardTextFn> g_clipGetFn{ nullptr };
+	std::atomic<SetClipboardTextFn> g_clipSetFn{ nullptr };
 
-	const char* Win32GetClipboardText(void*)
+	const char* HostGetClipboardText(void*)
 	{
 		g_clipCache.clear();
-#if defined(_WIN32)
-		if (!::OpenClipboard(nullptr))
-			return g_clipCache.c_str();
-		HANDLE h = ::GetClipboardData(CF_UNICODETEXT);
-		if (h)
-		{
-			const wchar_t* ws = static_cast<const wchar_t*>(::GlobalLock(h));
-			if (ws)
-			{
-				const int len = ::WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
-				if (len > 1)
-				{
-					g_clipCache.resize(static_cast<size_t>(len - 1));
-					::WideCharToMultiByte(CP_UTF8, 0, ws, -1, g_clipCache.data(), len, nullptr, nullptr);
-				}
-				::GlobalUnlock(h);
-			}
-		}
-		::CloseClipboard();
-#endif
+		if (const auto fn = g_clipGetFn.load(std::memory_order_acquire))
+			g_clipCache = fn();
 		return g_clipCache.c_str();
 	}
 
-	void Win32SetClipboardText(void*, const char* text)
+	void HostSetClipboardText(void*, const char* text)
 	{
-#if defined(_WIN32)
-		if (!text)
-			text = "";
-		const int wlen = ::MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
-		if (wlen <= 0)
-			return;
-		HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, static_cast<size_t>(wlen) * sizeof(wchar_t));
-		if (!h)
-			return;
-		wchar_t* dst = static_cast<wchar_t*>(::GlobalLock(h));
-		if (!dst)
-		{
-			::GlobalFree(h);
-			return;
-		}
-		::MultiByteToWideChar(CP_UTF8, 0, text, -1, dst, wlen);
-		::GlobalUnlock(h);
-		if (::OpenClipboard(nullptr))
-		{
-			::EmptyClipboard();
-			if (!::SetClipboardData(CF_UNICODETEXT, h))
-				::GlobalFree(h);
-			::CloseClipboard();
-		}
-		else
-		{
-			::GlobalFree(h);
-		}
-#else
-		(void)text;
-#endif
+		const std::string_view sv = text ? std::string_view(text) : std::string_view{};
+		g_clipCache.assign(sv);
+		if (const auto fn = g_clipSetFn.load(std::memory_order_acquire))
+			fn(sv);
 	}
 
 	// ---- Hotkey state ----
@@ -1954,15 +1876,21 @@ float GetLastRenderedAlpha() noexcept
 	return g_lastRect.alpha;
 }
 
+void SetClipboardHandlers(GetClipboardTextFn getFn, SetClipboardTextFn setFn) noexcept
+{
+	g_clipGetFn.store(getFn, std::memory_order_release);
+	g_clipSetFn.store(setFn, std::memory_order_release);
+}
+
 void EnsureClipboardInstalled() noexcept
 {
 	if (!ImGui::GetCurrentContext())
 		return;
 	ImGuiIO& io = ImGui::GetIO();
-	if (io.GetClipboardTextFn != &Win32GetClipboardText)
+	if (io.GetClipboardTextFn != &HostGetClipboardText)
 	{
-		io.GetClipboardTextFn = &Win32GetClipboardText;
-		io.SetClipboardTextFn = &Win32SetClipboardText;
+		io.GetClipboardTextFn = &HostGetClipboardText;
+		io.SetClipboardTextFn = &HostSetClipboardText;
 	}
 }
 

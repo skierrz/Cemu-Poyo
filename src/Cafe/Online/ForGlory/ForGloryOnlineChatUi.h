@@ -10,7 +10,7 @@
 //   - Idle 8s fade to 0.35 opacity during active matches
 //   - Port-colored sender names, clickable opponent Display Names + Connect Code display
 //   - Mouse text selection (drag/double-click/triple-click) + right-click Copy
-//   - Input box Ctrl+C / Ctrl+V / Ctrl+X / Ctrl+A / Ctrl+W word-rubout + Win32 clipboard
+//   - Input box Ctrl/Cmd+C / V / X / A / Ctrl+W word-rubout + unified wxTheClipboard bridge
 //   - Options -> Increase / Decrease / Reset font size (70%..200% stepped, persisted)
 //   - Blocks game keyboard input while typing (via typing callback / WindowSystem::chat_typing)
 //   - Exact BrawlOnline Quick-Chat 4-way D-pad compass overlay
@@ -258,7 +258,12 @@ namespace ForGloryOnline::OnlineChatUi
 	bool IsDisabled() noexcept;
 	void SetDisabledForTest(bool disabled) noexcept;
 
-	// Install Win32 clipboard callbacks onto the current ImGuiIO context if not yet wired.
+	// Register host clipboard callbacks (wxTheClipboard bridge) for all platforms.
+	using GetClipboardTextFn = std::string (*)();
+	using SetClipboardTextFn = void (*)(std::string_view);
+	void SetClipboardHandlers(GetClipboardTextFn getFn, SetClipboardTextFn setFn) noexcept;
+
+	// Install unified clipboard callbacks onto the current ImGuiIO context if not yet wired.
 	void EnsureClipboardInstalled() noexcept;
 
 	// Render interactive Chat (T) window and Quick-Chat compass for this ImGui frame.
