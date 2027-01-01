@@ -3394,13 +3394,32 @@ namespace ForGloryOnline::CoreBackend
 							g_roomLobbySync.unconfirmedTxMs = nowMs;
 							ConfigureMmClientLocked();
 							std::string retryErr;
-							const bool retryOk = (g_roomLobbySync.pendingOp == RoomLobbySyncState::PendingOp::Create)
-								? g_mmClient.create_room(
+							const auto effectiveRetryOp =
+								RoomLobbySyncState::ResolveRetryOp(g_roomLobbySync.pendingOp, g_room.isHost);
+							if (g_roomLobbySync.pendingOp == RoomLobbySyncState::PendingOp::None)
+							{
+								g_roomLobbySync.pendingOp = effectiveRetryOp;
+								EmitLog("[ForGlory] Unconfirmed room retry had PendingOp::None - resolved from isHost=" +
+									std::to_string(g_room.isHost ? 1 : 0));
+							}
+							bool retryOk = false;
+							switch (effectiveRetryOp)
+							{
+							case RoomLobbySyncState::PendingOp::Create:
+								retryOk = g_mmClient.create_room(
 									g_room.code,
 									std::clamp<uint8_t>(g_room.maxPlayers, 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers)),
 									!g_room.isPublic,
-									&retryErr)
-								: g_mmClient.join_room(g_room.code, &retryErr);
+									&retryErr);
+								break;
+							case RoomLobbySyncState::PendingOp::Join:
+								retryOk = g_mmClient.join_room(g_room.code, &retryErr);
+								break;
+							case RoomLobbySyncState::PendingOp::None:
+							default:
+								retryOk = false;
+								break;
+							}
 							if (retryOk)
 							{
 								auto retryOut = g_mmClient.poll_outbound_datagrams();

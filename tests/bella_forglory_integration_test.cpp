@@ -26657,7 +26657,225 @@ int main()
 			BFG_CHECK(Smash4Online::NormalizeReplayBgmIdFromJson(std::numeric_limits<double>::quiet_NaN(), true) == 0xFFu);
 			std::printf("  [PASS] Suite 116: S4IM Fail-Closed Item-Sync & Exact Replay BGM Metadata\n");
 		}
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 116 SUITES PASSED\n");
+		std::printf("[117/117] TestBug554IpcRoomCreateRetryNeverFallsThroughToJoin...\n");
+		std::fflush(stdout);
+		{
+			// Pure RoomLobbySyncState::ResolveRetryOp invariants (#554):
+			// PendingOp::None MUST NEVER silently fall through to Join when isHost == true.
+			using PendingOp = ForGloryOnline::CoreBackend::Detail::RoomLobbySyncState::PendingOp;
+			BFG_CHECK(ForGloryOnline::CoreBackend::Detail::RoomLobbySyncState::ResolveRetryOp(PendingOp::Create, true) == PendingOp::Create);
+			BFG_CHECK(ForGloryOnline::CoreBackend::Detail::RoomLobbySyncState::ResolveRetryOp(PendingOp::Create, false) == PendingOp::Create);
+			BFG_CHECK(ForGloryOnline::CoreBackend::Detail::RoomLobbySyncState::ResolveRetryOp(PendingOp::Join, true) == PendingOp::Join);
+			BFG_CHECK(ForGloryOnline::CoreBackend::Detail::RoomLobbySyncState::ResolveRetryOp(PendingOp::Join, false) == PendingOp::Join);
+			BFG_CHECK(ForGloryOnline::CoreBackend::Detail::RoomLobbySyncState::ResolveRetryOp(PendingOp::None, true) == PendingOp::Create);
+			BFG_CHECK(ForGloryOnline::CoreBackend::Detail::RoomLobbySyncState::ResolveRetryOp(PendingOp::None, false) == PendingOp::Join);
+
+			// #554: When launcher IPC `create_room` has its initial UDP kRoomCreate dropped,
+			// the 1000ms unconfirmed retry MUST retransmit kRoomCreate (NEVER kRoomJoin -> RoomNotFound!).
+			const fs::path tmpDir = fs::temp_directory_path() / "forglory_test_bug554_ipc_retry";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+
+			{
+				std::ofstream uf(tmpDir / "user.json", std::ios::out | std::ios::binary | std::ios::trunc);
+				uf << R"({"uid":"uid-554","displayName":"DATH","connectCode":"DATH#636","playKey":"pk-554","token":"tok-554"})";
+			}
+
+			SOCKET mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(mockMm != INVALID_SOCKET);
+			u_long nb = 1;
+			::ioctlsocket(mockMm, FIONBIO, &nb);
+			sockaddr_in bindAddr{};
+			bindAddr.sin_family = AF_INET;
+			bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			bindAddr.sin_port = 0;
+			BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
+			sockaddr_in boundAddr{};
+			int boundLen = sizeof(boundAddr);
+			BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&boundAddr), &boundLen) == 0);
+			const uint16_t mmPort = ntohs(boundAddr.sin_port);
+
+			auto recvMockPkt = [&](smash4_online::MmPacket& outPkt, sockaddr_in& fromAddr, int maxPolls) -> bool {
+				for (int i = 0; i < maxPolls; ++i)
+				{
+					uint8_t buf[2048]{};
+					int flen = sizeof(fromAddr);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+						reinterpret_cast<sockaddr*>(&fromAddr), &flen);
+					if (n > 0)
+					{
+						smash4_online::MmPacket p{};
+						if (smash4_online::decode_mm_packet(buf, static_cast<size_t>(n), p))
+						{
+							outPkt = std::move(p);
+							return true;
+						}
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				}
+				return false;
+			};
+
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, "https://4glory.gg", {});
+
+			{
+				std::ofstream jr(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
+				jr << R"({"kind":"create","code":"6TN6CH","maxPlayers":4,"teams":false,"private":true,"id":"req-554-create"})";
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(170));
+			BrawlOnlineCore::GameAliveBeat();
+
+			// Consume & drop initial kRoomCreate UDP datagram (simulate packet loss to 4glory-mm).
+			smash4_online::MmPacket rxInitial{};
+			sockaddr_in clientAddr{};
+			BFG_CHECK(recvMockPkt(rxInitial, clientAddr, 60));
+			BFG_CHECK(rxInitial.type == smash4_online::MmMsgType::kRoomCreate);
+			BFG_CHECK(rxInitial.room_code == "6TN6CH");
+
+			// Wait >1000ms without sending kRoomReply, pumping GameAliveBeat() until retry fires.
+			smash4_online::MmPacket rxRetry{};
+			bool gotRetry = false;
+			const auto retryStart = std::chrono::steady_clock::now();
+			while (std::chrono::duration_cast<std::chrono::milliseconds>(
+			           std::chrono::steady_clock::now() - retryStart).count() < 2600)
+			{
+				BrawlOnlineCore::GameAliveBeat();
+				if (recvMockPkt(rxRetry, clientAddr, 5))
+				{
+					if (rxRetry.type == smash4_online::MmMsgType::kRoomCreate ||
+					    rxRetry.type == smash4_online::MmMsgType::kRoomJoin)
+					{
+						gotRetry = true;
+						break;
+					}
+				}
+			}
+			BFG_CHECK(gotRetry);
+			BFG_CHECK(rxRetry.type == smash4_online::MmMsgType::kRoomCreate);
+			BFG_CHECK(rxRetry.room_code == "6TN6CH");
+
+			// Also verify IPC JoinRoom dropped initial UDP kRoomJoin retries kRoomJoin.
+			BrawlOnlineCore::RoomLeave();
+			std::this_thread::sleep_for(std::chrono::milliseconds(30));
+			// Drain any RoomLeave packet.
+			{
+				smash4_online::MmPacket drain{};
+				while (recvMockPkt(drain, clientAddr, 2)) {}
+			}
+			{
+				std::ofstream jr(tmpDir / "join-room.json", std::ios::out | std::ios::binary | std::ios::trunc);
+				jr << R"({"kind":"join","code":"7KP8WN","maxPlayers":4,"teams":false,"private":true,"id":"req-554-join"})";
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(170));
+			BrawlOnlineCore::GameAliveBeat();
+
+			smash4_online::MmPacket rxJoinInitial{};
+			BFG_CHECK(recvMockPkt(rxJoinInitial, clientAddr, 60));
+			BFG_CHECK(rxJoinInitial.type == smash4_online::MmMsgType::kRoomJoin);
+			BFG_CHECK(rxJoinInitial.room_code == "7KP8WN");
+
+			smash4_online::MmPacket rxJoinRetry{};
+			bool gotJoinRetry = false;
+			const auto joinRetryStart = std::chrono::steady_clock::now();
+			while (std::chrono::duration_cast<std::chrono::milliseconds>(
+			           std::chrono::steady_clock::now() - joinRetryStart).count() < 2600)
+			{
+				BrawlOnlineCore::GameAliveBeat();
+				if (recvMockPkt(rxJoinRetry, clientAddr, 5))
+				{
+					if (rxJoinRetry.type == smash4_online::MmMsgType::kRoomCreate ||
+					    rxJoinRetry.type == smash4_online::MmMsgType::kRoomJoin)
+					{
+						gotJoinRetry = true;
+						break;
+					}
+				}
+			}
+			BFG_CHECK(gotJoinRetry);
+			BFG_CHECK(rxJoinRetry.type == smash4_online::MmMsgType::kRoomJoin);
+			BFG_CHECK(rxJoinRetry.room_code == "7KP8WN");
+
+			BrawlOnlineCore::Shutdown();
+			::closesocket(mockMm);
+			fs::remove_all(tmpDir, ec);
+			std::printf("  [PASS] Suite 117: #554 IPC RoomCreate/RoomJoin Dropped-UDP Retry\n");
+		}
+		std::printf("[118/118] TestBug549S4msPeerAbortUdpEarlyExit...\n");
+		std::fflush(stdout);
+		{
+			// Loopback UDP test: Peer B waiting in an S4MS 12s wait loop exits in <250ms when
+			// Peer A aborts and transmits an S4DC kS4dcReasonPreMatchAbort burst (#549).
+			SOCKET sockA = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			SOCKET sockB = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(sockA != INVALID_SOCKET && sockB != INVALID_SOCKET);
+			u_long nb = 1;
+			::ioctlsocket(sockA, FIONBIO, &nb);
+			::ioctlsocket(sockB, FIONBIO, &nb);
+			sockaddr_in addrA{}, addrB{};
+			addrA.sin_family = AF_INET;
+			addrA.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			addrA.sin_port = 0;
+			addrB = addrA;
+			BFG_CHECK(::bind(sockA, reinterpret_cast<const sockaddr*>(&addrA), sizeof(addrA)) == 0);
+			BFG_CHECK(::bind(sockB, reinterpret_cast<const sockaddr*>(&addrB), sizeof(addrB)) == 0);
+			int lenB = sizeof(addrB);
+			BFG_CHECK(::getsockname(sockB, reinterpret_cast<sockaddr*>(&addrB), &lenB) == 0);
+
+			constexpr uint32_t kMatchHash = 0x83416967u;
+			std::thread peerAAbort([&]() {
+				std::this_thread::sleep_for(std::chrono::milliseconds(40));
+				for (uint32_t k = 0u; k < 3u; ++k)
+				{
+					const auto pkt = Smash4Online::MakePairedCssDisconnectPacket(
+						0u, kMatchHash, Smash4Online::kS4dcReasonPreMatchAbort, k);
+					::sendto(sockA, reinterpret_cast<const char*>(&pkt), static_cast<int>(sizeof(pkt)), 0,
+						reinterpret_cast<const sockaddr*>(&addrB), sizeof(addrB));
+				}
+			});
+
+			bool exitedOnPeerAbort = false;
+			uint8_t abortSlot = 0xFFu;
+			uint8_t abortReason = 0u;
+			const auto t0 = std::chrono::steady_clock::now();
+			while (true)
+			{
+				const uint64_t elapsedMs = static_cast<uint64_t>(
+					std::chrono::duration_cast<std::chrono::milliseconds>(
+						std::chrono::steady_clock::now() - t0).count());
+				const auto decision = Smash4Online::EvaluateS4msWaitLoopExit(
+					false, exitedOnPeerAbort, false, false, elapsedMs, 12000ull);
+				if (decision != Smash4Online::S4msWaitExitReason::Continue)
+					break;
+
+				uint8_t rxRaw[128]{};
+				sockaddr_in from{};
+				int flen = sizeof(from);
+				const int n = ::recvfrom(sockB, reinterpret_cast<char*>(rxRaw), sizeof(rxRaw), 0,
+					reinterpret_cast<sockaddr*>(&from), &flen);
+				if (Smash4Online::TryParseS4msAbortPacket(rxRaw, n, 1u, kMatchHash, abortSlot, abortReason))
+				{
+					exitedOnPeerAbort = true;
+					break;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			const auto waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now() - t0).count();
+			peerAAbort.join();
+			::closesocket(sockA);
+			::closesocket(sockB);
+
+			BFG_CHECK(exitedOnPeerAbort);
+			BFG_CHECK(abortSlot == 0u);
+			BFG_CHECK(abortReason == Smash4Online::kS4dcReasonPreMatchAbort);
+			BFG_CHECK(waitMs < 1000);
+			std::printf("  [PASS] Suite 118: #549 S4MS Peer-Abort S4DC Early Exit (%lld ms vs 12000 ms)\n",
+				static_cast<long long>(waitMs));
+		}
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 118 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

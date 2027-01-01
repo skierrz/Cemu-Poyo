@@ -1003,6 +1003,7 @@ namespace ForGloryOnline::CoreBackend
 					g_room.teamsMode = teamsRequested ? BrawlOnlineCore::RoomTeamsMode::Teams : BrawlOnlineCore::RoomTeamsMode::Ffa;
 					g_room.teamColors = teamsRequested;
 					InitRoomSlotsLocked(maxPlayers, true, g_mmClient.room_code().empty() ? roomCode : g_mmClient.room_code());
+					g_roomLobbySync.BeginPending(RoomLobbySyncState::PendingOp::Create, MonotonicNowMs());
 					g_room.rules.teamAttack = teamAttackRequested;
 					const std::string rotSlug = getStr("rotationPolicy");
 					smash4_online::RoomRotationMode parsedRot = smash4_online::RoomRotationMode::kManual;
@@ -1118,6 +1119,7 @@ namespace ForGloryOnline::CoreBackend
 					g_room.teamsMode = teamsRequested ? BrawlOnlineCore::RoomTeamsMode::Teams : BrawlOnlineCore::RoomTeamsMode::Ffa;
 					g_room.teamColors = teamsRequested;
 					InitRoomSlotsLocked(maxPlayers, false, norm);
+					g_roomLobbySync.BeginPending(RoomLobbySyncState::PendingOp::Join, MonotonicNowMs());
 					++g_room.launcherJoinSeq;
 					FlushAndPumpMmLocked();
 					EmitLog("[ForGlory:IPC] join_room(code=" + norm + ", mm=" + g_mmHost + ":" + std::to_string(g_mmPort) + ")");
