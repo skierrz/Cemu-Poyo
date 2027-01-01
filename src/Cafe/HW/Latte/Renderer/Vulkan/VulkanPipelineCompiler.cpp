@@ -385,6 +385,7 @@ void PipelineCompiler::InitVertexInputState(const LatteContextRegister& latteReg
 {
 	vertexInputAttributeDescription.reserve(16);
 	vertexInputBindingDescription.reserve(fetchShader->bufferGroups.size());
+	uint32 boundLocationsMask = 0;
 
 	for (auto& bufferGroup : fetchShader->bufferGroups)
 	{
@@ -405,6 +406,8 @@ void PipelineCompiler::InitVertexInputState(const LatteContextRegister& latteReg
 			entry.binding = attr.attributeBufferIndex;
 			entry.format = GetVertexFormat(attr.format);
 			vertexInputAttributeDescription.emplace_back(entry);
+			if (semanticId < 32)
+				boundLocationsMask |= (1u << semanticId);
 
 			if (fetchType.has_value())
 				cemu_assert_debug(fetchType == attr.fetchType);
@@ -451,6 +454,24 @@ void PipelineCompiler::InitVertexInputState(const LatteContextRegister& latteReg
 			}
 			else
 				m_vertexInputBindingDivisors.push_back({bufferIndex, instanceDivisor});
+		}
+	}
+
+	if (vertexShader && vertexShader->isStateless && !vertexInputBindingDescription.empty())
+	{
+		for (uint32 k = 0; k < vertexShader->statelessAttrCount; k++)
+		{
+			sint32 loc = vertexShader->resourceMapping.attributeMapping[vertexShader->statelessAttrSemantics[k]];
+			if (loc >= 0 && loc < 32 && (boundLocationsMask & (1u << loc)) == 0)
+			{
+				VkVertexInputAttributeDescription dummy{};
+				dummy.location = (uint32)loc;
+				dummy.binding = vertexInputBindingDescription[0].binding;
+				dummy.format = VK_FORMAT_R8_UINT;
+				dummy.offset = 0;
+				vertexInputAttributeDescription.emplace_back(dummy);
+				boundLocationsMask |= (1u << loc);
+			}
 		}
 	}
 
@@ -712,8 +733,11 @@ void PipelineCompiler::InitBlendState(const LatteContextRegister& latteRegister,
 		}
 	}
 
-	colorBlending.attachmentCount = colorBlendAttachments.size();
-	colorBlending.pAttachments = colorBlendAttachments.data();
+	if (VulkanRenderer::GetInstance()->m_featureControl.deviceExtensions.dynamic_rendering)
+		colorBlending.attachmentCount = renderPassObj->GetColorAttachmentCount();
+	else
+		colorBlending.attachmentCount = colorBlendAttachments.size();
+	colorBlending.pAttachments = colorBlending.attachmentCount ? colorBlendAttachments.data() : nullptr;
 
 	// we use VK_DYNAMIC_STATE_BLEND_CONSTANTS, the blend constants here don't matter
 	colorBlending.blendConstants[0] = 0;
@@ -1019,7 +1043,7 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 	pipelineInfo.pMultisampleState = &multisampling;
 	pipelineInfo.pColorBlendState = &colorBlending;
 	pipelineInfo.layout = m_pipelineLayout;
-	pipelineInfo.renderPass = m_renderPassObj->m_renderPass;
+	pipelineInfo.renderPass = vkRenderer->m_featureControl.deviceExtensions.dynamic_rendering ? VK_NULL_HANDLE : m_renderPassObj->m_renderPass;
 	pipelineInfo.pDepthStencilState = &depthStencilState;
 	pipelineInfo.subpass = 0;
 	pipelineInfo.basePipelineHandle = nullptr;
@@ -1028,6 +1052,19 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 		pipelineInfo.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
 
 	void* prevStruct = nullptr;
+
+	VkPipelineRenderingCreateInfoKHR pipelineRenderingInfo{};
+	if (vkRenderer->m_featureControl.deviceExtensions.dynamic_rendering)
+	{
+		pipelineRenderingInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
+		pipelineRenderingInfo.pNext = prevStruct;
+		pipelineRenderingInfo.viewMask = 0;
+		pipelineRenderingInfo.colorAttachmentCount = m_renderPassObj->GetColorAttachmentCount();
+		pipelineRenderingInfo.pColorAttachmentFormats = pipelineRenderingInfo.colorAttachmentCount ? m_renderPassObj->m_colorAttachmentFormat : nullptr;
+		pipelineRenderingInfo.depthAttachmentFormat = m_renderPassObj->GetDepthFormat();
+		pipelineRenderingInfo.stencilAttachmentFormat = m_renderPassObj->HasStencilAttachment() ? m_renderPassObj->GetDepthFormat() : VK_FORMAT_UNDEFINED;
+		prevStruct = &pipelineRenderingInfo;
+	}
 
 	VkPipelineCreationFeedbackCreateInfoEXT creationFeedbackInfo{};
 	VkPipelineCreationFeedbackEXT creationFeedback{};
@@ -1218,7 +1255,7 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 
 	VulkanRenderer* vkRenderer = VulkanRenderer::GetInstance();
 	auto gplCache = vkRenderer->AcquirePipelineLibraryCache();
-	if (!vkRenderer->IsGraphicsPipelineLibraryEnabled() || !gplCache || gplCache->IsShuttingDown())
+	if (vkRenderer->UseDynamicRendering() || !vkRenderer->IsGraphicsPipelineLibraryEnabled() || !gplCache || gplCache->IsShuttingDown())
 		return false;
 
 	const bool rasterizerDiscard = (rasterizer.rasterizerDiscardEnable == VK_TRUE);
@@ -1265,7 +1302,7 @@ bool PipelineCompiler::TryCompileWithGpl(bool forceCompile, bool isRenderThread,
 	for (size_t i = 0; i < 8; ++i)
 		rpKey.colorFormats[i] = m_renderPassObj->GetColorFormat(i);
 	rpKey.depthFormat = m_renderPassObj->GetDepthFormat();
-	rpKey.colorAttachmentCount = static_cast<uint32_t>(std::max<sint32>(0, m_renderPassObj->m_colorAttachmentCount));
+	rpKey.colorAttachmentCount = static_cast<uint32_t>(std::max<sint32>(0, m_renderPassObj->m_renderPassColorAttachmentCount));
 	rpKey.useAttachmentFeedbackLoop = vkRenderer->UseAttachmentFeedbackLoop();
 
 	auto canonicalRp = gplCache->GetOrCreateRenderPass(rpKey);

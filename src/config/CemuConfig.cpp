@@ -170,6 +170,10 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 	fullscreen_scaling = graphic.get("FullscreenScaling", kKeepAspectRatio);
 	async_compile = graphic.get("AsyncCompile", async_compile);
 	vk_accurate_barriers = graphic.get("vkAccurateBarriers", true); // this used to be "VulkanAccurateBarriers" but because we changed the default to true in 1.27.1 the option name had to be changed
+	vk_dynamic_rendering = graphic.get("vkDynamicRendering", false);
+	vk_stateless_shaders = graphic.get("vkStatelessShaders", false);
+	vk_pipeline_libraries = graphic.get("vkPipelineLibraries", true);
+	vk_spirv_translator = graphic.get("vkSpirvTranslator", true);
 #ifdef ENABLE_METAL
 	force_mesh_shaders = graphic.get("ForceMeshShaders", false);
 #endif
@@ -420,6 +424,10 @@ XMLConfigParser CemuConfig::Save(XMLConfigParser& parser)
 	graphic.set("FullscreenScaling", fullscreen_scaling);
 	graphic.set("AsyncCompile", async_compile.GetValue());
 	graphic.set("vkAccurateBarriers", vk_accurate_barriers);
+	graphic.set("vkDynamicRendering", vk_dynamic_rendering);
+	graphic.set("vkStatelessShaders", vk_stateless_shaders);
+	graphic.set("vkPipelineLibraries", vk_pipeline_libraries);
+	graphic.set("vkSpirvTranslator", vk_spirv_translator);
 
 	auto overlay_node = graphic.set("Overlay");
 	overlay_node.set("Position", overlay.position);

@@ -1165,6 +1165,8 @@ endif()
 add_subdirectory(src)
 
 if(CEMU_BUILD_TESTS)
+	add_subdirectory(tests/shader_harness)
+
 	add_executable(CemuRplUnloadEarlyShutdownTest
 		tests/rpl_unload_early_shutdown_test.cpp
 		src/Cafe/OS/RPL/rpl.cpp
