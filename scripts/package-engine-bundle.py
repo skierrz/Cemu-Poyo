@@ -214,6 +214,26 @@ def audit_linux_binary(binary: pathlib.Path, max_glibc: str) -> List[str]:
     return errors
 
 
+def scrub_macos_binary_pii(binary: pathlib.Path) -> int:
+    """In-place same-length scrub of residual /Users/... host build paths before codesign."""
+    data = bytearray(binary.read_bytes())
+    pat = re.compile(rb"/Users/(?:[^/\x00\r\n]{1,64}/?)?")
+    scrubbed = 0
+    for m in pat.finditer(data):
+        raw = bytes(data[m.start() : m.end()])
+        if raw.endswith(b"/"):
+            repl = b"/ci/" + (b"x" * (len(raw) - 5)) + b"/"
+        else:
+            repl = b"/ci/" + (b"x" * (len(raw) - 4))
+        assert len(repl) == len(raw)
+        data[m.start() : m.end()] = repl
+        scrubbed += 1
+        print(f"[INFO] Scrubbed residual macOS host path prefix in {binary.name}: {raw.decode('ascii', 'replace')}")
+    if scrubbed > 0:
+        binary.write_bytes(bytes(data))
+    return scrubbed
+
+
 def copy_tree_clean(src: pathlib.Path, dst: pathlib.Path) -> None:
     if dst.exists():
         shutil.rmtree(dst)
@@ -338,6 +358,15 @@ def main() -> int:
         for dsym in list(src.glob("*.dSYM")):
             if sym and dsym.is_dir():
                 copy_tree_clean(dsym, sym / dsym.name)
+        if sym and shutil.which("dsymutil"):
+            subprocess.run(["dsymutil", str(new_bin), "-o", str(sym / "Cemu.dSYM")], check=False)
+        if shutil.which("strip"):
+            subprocess.run(["strip", "-S", "-x", str(new_bin)], check=True)
+        scrub_macos_binary_pii(new_bin)
+        if frameworks.is_dir():
+            for fw_dylib in sorted(frameworks.glob("*.dylib")):
+                if fw_dylib.is_file() and not fw_dylib.is_symlink():
+                    scrub_macos_binary_pii(fw_dylib)
         if not args.skip_audit:
             errs = audit_macos_app(app_dst, args.min_macos)
             if errs:
