@@ -4,6 +4,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineStableCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCachePolicy.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanDeviceConfig.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanViewportDepthPolicy.h"
 #include <chrono>
 #include <condition_variable>
@@ -354,14 +355,17 @@ void PipelineCompiler::CreateDescriptorSetLayout(VulkanRenderer* vkRenderer, Lat
 
 bool PipelineCompiler::InitShaderStages(VulkanRenderer* vkRenderer, RendererShaderVk* vkVertexShader, RendererShaderVk* vkPixelShader, RendererShaderVk* vkGeometryShader)
 {
+	const bool rasterizerDiscard = (rasterizer.rasterizerDiscardEnable == VK_TRUE);
+	const bool includePixelStage = VulkanDeviceConfig::ShouldIncludeFragmentStage(vkPixelShader != nullptr, rasterizerDiscard);
+
 	// prepare shader stages
 	cemu_assert_debug(vkVertexShader == nullptr || vkVertexShader->IsCompiled());
-	cemu_assert_debug(vkPixelShader == nullptr || vkPixelShader->IsCompiled());
+	cemu_assert_debug(!includePixelStage || vkPixelShader->IsCompiled());
 	cemu_assert_debug(vkGeometryShader == nullptr || vkGeometryShader->IsCompiled());
 
 	if ((vkVertexShader && vkVertexShader->GetShaderModule() == VK_NULL_HANDLE) ||
 		(vkGeometryShader && vkGeometryShader->GetShaderModule() == VK_NULL_HANDLE) ||
-		(vkPixelShader && vkPixelShader->GetShaderModule() == VK_NULL_HANDLE))
+		(includePixelStage && vkPixelShader->GetShaderModule() == VK_NULL_HANDLE))
 	{
 		cemuLog_log(LogType::Force, "Vulkan-Info: Pipeline creation failed due to invalid shader(s)");
 		return false;
@@ -375,7 +379,9 @@ bool PipelineCompiler::InitShaderStages(VulkanRenderer* vkRenderer, RendererShad
 	else if (m_rectEmulationGS)
 		shaderStages.emplace_back(vkRenderer->CreatePipelineShaderStageCreateInfo(VK_SHADER_STAGE_GEOMETRY_BIT, m_rectEmulationGS->GetShaderModule(), "main"));
 
-	if (vkPixelShader)
+	// VUID-VkGraphicsPipelineCreateInfo-pStages-06894 & VUID-RuntimeSpirv-OpEntryPoint-08743:
+	// omit VK_SHADER_STAGE_FRAGMENT_BIT when static rasterizerDiscardEnable == VK_TRUE.
+	if (includePixelStage)
 		shaderStages.emplace_back(vkRenderer->CreatePipelineShaderStageCreateInfo(VK_SHADER_STAGE_FRAGMENT_BIT, vkPixelShader->GetShaderModule(), "main"));
 
 	return true;
@@ -884,8 +890,8 @@ void PipelineCompiler::InitDepthStencilState(const LatteContextRegister& latteRe
 
 void PipelineCompiler::InitDynamicState(PipelineInfo* pipelineInfo, bool usesBlendConstants, bool usesDepthBias)
 {
-
-	if (usesBlendConstants)
+	const bool rasterizerDiscard = (rasterizer.rasterizerDiscardEnable == VK_TRUE);
+	if (usesBlendConstants && !rasterizerDiscard)
 	{
 		dynamicStates.emplace_back(VK_DYNAMIC_STATE_BLEND_CONSTANTS);
 		pipelineInfo->usesBlendConstants = true;
@@ -999,12 +1005,13 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 	if (!vkRenderer->m_featureControl.deviceExtensions.pipeline_creation_cache_control)
 		forceCompile = true; // if VK_EXT_pipeline_creation_cache_control is not supported we always force synchronous compilation
 
+	const bool rasterizerDiscard = (rasterizer.rasterizerDiscardEnable == VK_TRUE);
 	if (!forceCompile)
 	{
 		// fail early if some shader stages are not compiled
 		if (m_vkVertexShader && m_vkVertexShader->IsCompiled() == false)
 			return false;
-		if (m_vkPixelShader && m_vkPixelShader->IsCompiled() == false)
+		if (!rasterizerDiscard && m_vkPixelShader && m_vkPixelShader->IsCompiled() == false)
 			return false;
 		if (m_vkGeometryShader && m_vkGeometryShader->IsCompiled() == false)
 			return false;
@@ -1014,7 +1021,7 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 		// if some shader stages are not compiled yet, compile them now
 		if (m_vkVertexShader && m_vkVertexShader->IsCompiled() == false)
 			m_vkVertexShader->PreponeCompilation(isRenderThread);
-		if (m_vkPixelShader && m_vkPixelShader->IsCompiled() == false)
+		if (!rasterizerDiscard && m_vkPixelShader && m_vkPixelShader->IsCompiled() == false)
 			m_vkPixelShader->PreponeCompilation(isRenderThread);
 		if (m_vkGeometryShader && m_vkGeometryShader->IsCompiled() == false)
 			m_vkGeometryShader->PreponeCompilation(isRenderThread);
@@ -1040,11 +1047,11 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 	pipelineInfo.pViewportState = &viewportState;
 	pipelineInfo.pDynamicState = &dynamicState;
 	pipelineInfo.pRasterizationState = &rasterizer;
-	pipelineInfo.pMultisampleState = &multisampling;
-	pipelineInfo.pColorBlendState = &colorBlending;
+	pipelineInfo.pMultisampleState = rasterizerDiscard ? nullptr : &multisampling;
+	pipelineInfo.pColorBlendState = rasterizerDiscard ? nullptr : &colorBlending;
 	pipelineInfo.layout = m_pipelineLayout;
 	pipelineInfo.renderPass = vkRenderer->m_featureControl.deviceExtensions.dynamic_rendering ? VK_NULL_HANDLE : m_renderPassObj->m_renderPass;
-	pipelineInfo.pDepthStencilState = &depthStencilState;
+	pipelineInfo.pDepthStencilState = rasterizerDiscard ? nullptr : &depthStencilState;
 	pipelineInfo.subpass = 0;
 	pipelineInfo.basePipelineHandle = nullptr;
 	pipelineInfo.flags = 0;

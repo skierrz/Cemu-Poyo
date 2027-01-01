@@ -2690,23 +2690,13 @@ VkDeviceCreateInfo VulkanRenderer::CreateDeviceCreateInfo(const std::vector<VkDe
 	cfg.extended_dynamic_state2 = m_featureControl.deviceExtensions.extended_dynamic_state2;
 	used_extensions = VulkanDeviceConfig::BuildDeviceExtensionNames(cfg);
 
-	VkDeviceCreateInfo createInfo{};
-	createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-	createInfo.pQueueCreateInfos = queueCreateInfos.data();
-	createInfo.queueCreateInfoCount = (uint32_t)queueCreateInfos.size();
-	createInfo.pEnabledFeatures = &deviceFeatures;
-	createInfo.enabledExtensionCount = used_extensions.size();
-	createInfo.ppEnabledExtensionNames = used_extensions.data();
-
-	createInfo.pNext = deviceExtensionStructs;
-
-	if (!m_layerNames.empty())
-	{
-		createInfo.enabledLayerCount = m_layerNames.size();
-		createInfo.ppEnabledLayerNames = m_layerNames.data();
-	}
-
-	return createInfo;
+	return VulkanDeviceConfig::BuildDeviceCreateInfoHeader(
+		queueCreateInfos.data(),
+		static_cast<uint32_t>(queueCreateInfos.size()),
+		&deviceFeatures,
+		used_extensions.data(),
+		static_cast<uint32_t>(used_extensions.size()),
+		deviceExtensionStructs);
 }
 
 RendererShader* VulkanRenderer::shader_create(RendererShader::ShaderType type, uint64 baseHash, uint64 auxHash, const std::string& source, bool isGameShader, bool isGfxPackShader)
@@ -3277,24 +3267,7 @@ struct VulkanRenderer::DecoupledPresentState
 		subpass.colorAttachmentCount = 1;
 		subpass.pColorAttachments = &colorRef;
 
-		// Ensure any prior PresentThread copy/blit reading this slot completes before LatteThread overwrites it
-		VkSubpassDependency depIn{};
-		depIn.srcSubpass = VK_SUBPASS_EXTERNAL;
-		depIn.dstSubpass = 0;
-		depIn.srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-		depIn.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-		depIn.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-		depIn.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-
-		VkSubpassDependency depOut{};
-		depOut.srcSubpass = 0;
-		depOut.dstSubpass = VK_SUBPASS_EXTERNAL;
-		depOut.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-		depOut.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-		depOut.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-		depOut.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-
-		VkSubpassDependency deps[2] = { depIn, depOut };
+		const auto deps = VulkanDeviceConfig::BuildDecoupledOffscreenSubpassDependencies();
 
 		VkRenderPassCreateInfo rpInfo{};
 		rpInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
@@ -3302,8 +3275,8 @@ struct VulkanRenderer::DecoupledPresentState
 		rpInfo.pAttachments = &colorAttachment;
 		rpInfo.subpassCount = 1;
 		rpInfo.pSubpasses = &subpass;
-		rpInfo.dependencyCount = 2;
-		rpInfo.pDependencies = deps;
+		rpInfo.dependencyCount = static_cast<uint32_t>(deps.size());
+		rpInfo.pDependencies = deps.data();
 
 		VkRenderPass rp = VK_NULL_HANDLE;
 		if (vkCreateRenderPass(device, &rpInfo, nullptr, &rp) != VK_SUCCESS)
@@ -4237,12 +4210,20 @@ void VulkanRenderer::ImguiInit()
 	subpass.colorAttachmentCount = 1;
 	subpass.pColorAttachments = &colorAttachmentRef;
 
+	const auto decoupledDeps = VulkanDeviceConfig::BuildDecoupledOffscreenSubpassDependencies();
 	VkRenderPassCreateInfo renderPassInfo = {};
 	renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
 	renderPassInfo.attachmentCount = 1;
 	renderPassInfo.pAttachments = &colorAttachment;
 	renderPassInfo.subpassCount = 1;
 	renderPassInfo.pSubpasses = &subpass;
+	// VUID-VkRenderPassBeginInfo-renderPass-00904: match DecoupledPresentState::CreateOffscreenRenderPass
+	// subpass dependencies so m_imguiRenderPass is compatible with offscreen slot framebuffers.
+	if (m_mainDecoupledPresent)
+	{
+		renderPassInfo.dependencyCount = static_cast<uint32_t>(decoupledDeps.size());
+		renderPassInfo.pDependencies = decoupledDeps.data();
+	}
 	const auto result = vkCreateRenderPass(m_logicalDevice, &renderPassInfo, nullptr, &m_imguiRenderPass);
 	if (result != VK_SUCCESS)
 		throw VkException(result, "can't create imgui renderpass");

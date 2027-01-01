@@ -13,6 +13,7 @@
 #include <vulkan/vulkan_core.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <optional>
@@ -152,6 +153,89 @@ namespace VulkanDeviceConfig
 				extended_dynamic_state2;
 		}
 	};
+
+	// Shared subpass dependencies for the decoupled offscreen present render pass
+	// and m_imguiRenderPass when decoupled present is active. Keeping both render
+	// passes on the exact same dependency array guarantees Vulkan Section 8.2
+	// render-pass compatibility (VUID-VkRenderPassBeginInfo-renderPass-00904)
+	// while synchronizing prior PresentThread transfer reads, BackbufferQuad
+	// color writes, and ImGui LOAD_OP_LOAD + color writes.
+	inline std::array<VkSubpassDependency, 2> BuildDecoupledOffscreenSubpassDependencies() noexcept
+	{
+		VkSubpassDependency depIn{};
+		depIn.srcSubpass = VK_SUBPASS_EXTERNAL;
+		depIn.dstSubpass = 0;
+		depIn.srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		depIn.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		depIn.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		depIn.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+		VkSubpassDependency depOut{};
+		depOut.srcSubpass = 0;
+		depOut.dstSubpass = VK_SUBPASS_EXTERNAL;
+		depOut.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		depOut.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		depOut.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		depOut.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+		return { depIn, depOut };
+	}
+
+	inline bool AreSubpassDependenciesCompatible(
+		const VkSubpassDependency* a, uint32_t aCount,
+		const VkSubpassDependency* b, uint32_t bCount) noexcept
+	{
+		if (aCount != bCount)
+			return false;
+		for (uint32_t i = 0; i < aCount; ++i)
+		{
+			if (a[i].srcSubpass != b[i].srcSubpass ||
+				a[i].dstSubpass != b[i].dstSubpass ||
+				a[i].srcStageMask != b[i].srcStageMask ||
+				a[i].dstStageMask != b[i].dstStageMask ||
+				a[i].srcAccessMask != b[i].srcAccessMask ||
+				a[i].dstAccessMask != b[i].dstAccessMask ||
+				a[i].dependencyFlags != b[i].dependencyFlags)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// VUID-VkGraphicsPipelineCreateInfo-pStages-06894: when static
+	// rasterizerDiscardEnable == VK_TRUE (no dynamic RASTERIZER_DISCARD_ENABLE),
+	// fragment shader state is not required and pStages must omit
+	// VK_SHADER_STAGE_FRAGMENT_BIT.
+	inline constexpr bool ShouldIncludeFragmentStage(
+		bool hasPixelShader,
+		bool staticRasterizerDiscardEnable) noexcept
+	{
+		return hasPixelShader && !staticRasterizerDiscardEnable;
+	}
+
+	inline VkDeviceCreateInfo BuildDeviceCreateInfoHeader(
+		const VkDeviceQueueCreateInfo* queueCreateInfos,
+		uint32_t queueCreateInfoCount,
+		const VkPhysicalDeviceFeatures* enabledFeatures,
+		const char* const* enabledExtensions,
+		uint32_t enabledExtensionCount,
+		const void* pNext) noexcept
+	{
+		VkDeviceCreateInfo createInfo{};
+		createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+		createInfo.pNext = pNext;
+		createInfo.queueCreateInfoCount = queueCreateInfoCount;
+		createInfo.pQueueCreateInfos = queueCreateInfos;
+		// VUID-VkDeviceCreateInfo-enabledLayerCount-12384: device layers are deprecated;
+		// enabledLayerCount must be 0 (validation layers are enabled at VkInstance creation).
+		createInfo.enabledLayerCount = 0;
+		createInfo.ppEnabledLayerNames = nullptr;
+		createInfo.enabledExtensionCount = enabledExtensionCount;
+		createInfo.ppEnabledExtensionNames = enabledExtensions;
+		createInfo.pEnabledFeatures = enabledFeatures;
+		return createInfo;
+	}
 
 	inline bool IsPipelineCreationCacheControlCore(uint32_t instanceApiVersion, uint32_t deviceApiVersion) noexcept
 	{

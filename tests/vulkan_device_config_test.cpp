@@ -848,6 +848,48 @@ namespace
 			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
 		}
 	}
+
+	void TestLiveValidationErrorGuards00904_06894_12384()
+	{
+		// 1. VUID-VkRenderPassBeginInfo-renderPass-00904: decoupled offscreen present and
+		//    ImGui render passes share identical 2-element subpass dependencies, and depIn
+		//    includes COLOR_ATTACHMENT_READ_BIT for ImGui LOAD_OP_LOAD visibility.
+		const auto offscreenDeps = VulkanDeviceConfig::BuildDecoupledOffscreenSubpassDependencies();
+		const auto imguiDeps = VulkanDeviceConfig::BuildDecoupledOffscreenSubpassDependencies();
+		EXPECT_TRUE(VulkanDeviceConfig::AreSubpassDependenciesCompatible(
+			offscreenDeps.data(), static_cast<uint32_t>(offscreenDeps.size()),
+			imguiDeps.data(), static_cast<uint32_t>(imguiDeps.size())));
+		EXPECT_FALSE(VulkanDeviceConfig::AreSubpassDependenciesCompatible(
+			offscreenDeps.data(), static_cast<uint32_t>(offscreenDeps.size()),
+			nullptr, 0u));
+		EXPECT_TRUE((offscreenDeps[0].dstAccessMask & VK_ACCESS_COLOR_ATTACHMENT_READ_BIT) != 0);
+		EXPECT_TRUE((offscreenDeps[0].dstAccessMask & VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) != 0);
+		EXPECT_EQ(offscreenDeps[0].srcSubpass, VK_SUBPASS_EXTERNAL);
+		EXPECT_EQ(offscreenDeps[0].dstSubpass, 0u);
+		EXPECT_EQ(offscreenDeps[1].srcSubpass, 0u);
+		EXPECT_EQ(offscreenDeps[1].dstSubpass, VK_SUBPASS_EXTERNAL);
+
+		// 2. VUID-VkGraphicsPipelineCreateInfo-pStages-06894 & VUID-RuntimeSpirv-OpEntryPoint-08743:
+		//    fragment stage is included iff pixel shader is present and static rasterizerDiscardEnable is false.
+		EXPECT_TRUE(VulkanDeviceConfig::ShouldIncludeFragmentStage(/*hasPixelShader=*/true, /*staticRasterizerDiscardEnable=*/false));
+		EXPECT_FALSE(VulkanDeviceConfig::ShouldIncludeFragmentStage(/*hasPixelShader=*/true, /*staticRasterizerDiscardEnable=*/true));
+		EXPECT_FALSE(VulkanDeviceConfig::ShouldIncludeFragmentStage(/*hasPixelShader=*/false, /*staticRasterizerDiscardEnable=*/false));
+		EXPECT_FALSE(VulkanDeviceConfig::ShouldIncludeFragmentStage(/*hasPixelShader=*/false, /*staticRasterizerDiscardEnable=*/true));
+
+		// 3. VUID-VkDeviceCreateInfo-enabledLayerCount-12384: device create info must always
+		//    leave deprecated enabledLayerCount == 0 and ppEnabledLayerNames == nullptr.
+		VkDeviceQueueCreateInfo queueInfo{};
+		queueInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+		VkPhysicalDeviceFeatures feats{};
+		const char* exts[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+		const VkDeviceCreateInfo devInfo = VulkanDeviceConfig::BuildDeviceCreateInfoHeader(
+			&queueInfo, 1u, &feats, exts, 1u, nullptr);
+		EXPECT_EQ(devInfo.sType, VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
+		EXPECT_EQ(devInfo.enabledLayerCount, 0u);
+		EXPECT_TRUE(devInfo.ppEnabledLayerNames == nullptr);
+		EXPECT_EQ(devInfo.enabledExtensionCount, 1u);
+		EXPECT_EQ(devInfo.queueCreateInfoCount, 1u);
+	}
 }
 
 int main()
@@ -862,6 +904,7 @@ int main()
 	TestGplLtoEnvOverrideAndSafeFallback();
 	TestStatelessGplDynamicRenderingAndAllowlistReconciliation();
 	TestPreTuringNvidiaPascalGateAndMatrix();
+	TestLiveValidationErrorGuards00904_06894_12384();
 
 	if (g_failures != 0)
 	{
