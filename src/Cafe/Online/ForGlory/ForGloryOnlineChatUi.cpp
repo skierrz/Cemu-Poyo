@@ -102,6 +102,7 @@ namespace
 	int g_cfgTextSize = 100;
 	std::string g_cfgWindow;
 	bool g_cfgDisableChat = false;
+	std::atomic<bool> g_cfgAutoCloseOnScreenChange{ false };
 	std::string g_cfgChatKey = "T";
 
 	std::string TrimAscii(std::string s)
@@ -1725,6 +1726,8 @@ namespace
 		s.refocusFrames = 0;
 		s.edit = Edit::None;
 		g_typing.store(false, std::memory_order_release);
+		if (f.typingSignalFn)
+			f.typingSignalFn(false);
 		if (f.blockKeyboardFn)
 			f.blockKeyboardFn(false);
 	}
@@ -1787,8 +1790,82 @@ void Configure(const std::filesystem::path& onlineDir)
 			g_cfgDisableChat = (std::strcmp(envDis, "1") == 0 || std::strcmp(envDis, "true") == 0 || std::strcmp(envDis, "yes") == 0);
 		else if (const char* envDis2 = std::getenv("SM4SHNET_DISABLE_CHAT"); envDis2 && envDis2[0])
 			g_cfgDisableChat = (std::strcmp(envDis2, "1") == 0 || std::strcmp(envDis2, "true") == 0 || std::strcmp(envDis2, "yes") == 0);
+		bool autoClose = false;
+		if (const char* envAuto = std::getenv("FORGLORY_CHAT_AUTO_CLOSE"); envAuto && envAuto[0])
+			autoClose = (std::strcmp(envAuto, "1") == 0 || std::strcmp(envAuto, "true") == 0 || std::strcmp(envAuto, "yes") == 0);
+		else if (const char* envAuto2 = std::getenv("SM4SHNET_CHAT_AUTO_CLOSE"); envAuto2 && envAuto2[0])
+			autoClose = (std::strcmp(envAuto2, "1") == 0 || std::strcmp(envAuto2, "true") == 0 || std::strcmp(envAuto2, "yes") == 0);
+		g_cfgAutoCloseOnScreenChange.store(autoClose, std::memory_order_release);
 	}
 	SetChatKey(keyExpr);
+}
+
+void SetAutoCloseOnScreenChange(bool enabled) noexcept
+{
+	g_cfgAutoCloseOnScreenChange.store(enabled, std::memory_order_release);
+}
+
+bool IsAutoCloseOnScreenChangeEnabled() noexcept
+{
+	return g_cfgAutoCloseOnScreenChange.load(std::memory_order_acquire);
+}
+
+bool HasNonWhitespaceInput(std::string_view text) noexcept
+{
+	for (unsigned char c : text)
+	{
+		if (c > 0x20u && c != 0x7Fu)
+			return true;
+	}
+	return false;
+}
+
+std::string FormatTypingIndicator(const std::vector<MemberInfo>& members, int dotPhase, size_t maxNameChars)
+{
+	std::vector<std::string> names;
+	std::set<std::string> seenUids;
+	for (const auto& m : members)
+	{
+		if (m.isMe || m.hidden || !m.typing)
+			continue;
+		if (!m.uid.empty() && !seenUids.insert(m.uid).second)
+			continue;
+		std::string clean = m.name;
+		if (auto sanitized = ChatText::Clean(clean))
+			clean = std::move(*sanitized);
+		if (clean.empty())
+			clean = "Player";
+		names.push_back(std::move(clean));
+	}
+	if (names.empty())
+		return {};
+
+	const int phase = ((dotPhase % 3) + 3) % 3;
+	const char* dots = (phase == 0) ? "." : ((phase == 1) ? ".." : "...");
+
+	if (names.size() == 1u)
+	{
+		const size_t cap = std::max<size_t>(1u, maxNameChars);
+		const std::string& rawName = names[0];
+		std::string truncated;
+		size_t cpCount = 0u;
+		size_t i = 0u;
+		while (i < rawName.size() && cpCount < cap)
+		{
+			const unsigned char b = static_cast<unsigned char>(rawName[i]);
+			size_t step = 1u;
+			if ((b & 0xE0u) == 0xC0u) step = 2u;
+			else if ((b & 0xF0u) == 0xE0u) step = 3u;
+			else if ((b & 0xF8u) == 0xF0u) step = 4u;
+			if (i + step > rawName.size())
+				step = rawName.size() - i;
+			truncated.append(rawName.data() + i, step);
+			i += step;
+			++cpCount;
+		}
+		return fmt::format("{} is typing{}", truncated, dots);
+	}
+	return fmt::format("{} players are typing{}", names.size(), dots);
 }
 
 bool IsDisabled() noexcept
@@ -2020,6 +2097,8 @@ CollapseStepResult StepCollapseState(CollapseState& st, const CollapseStepInput&
 		st.forceCollapsed = false;
 		st.peek = false;
 		st.stageSelectAutoCollapsed = false;
+		st.screenChangeAutoCollapsed = false;
+		st.deferredAutoClose = false;
 		st.prevActive = false;
 		st.prevOnCss = false;
 		st.prevOnStageSelect = false;
@@ -2035,13 +2114,17 @@ CollapseStepResult StepCollapseState(CollapseState& st, const CollapseStepInput&
 	const bool spectateChanged = st.initialized && st.prevActive && (in.isSpectate != st.prevIsSpectate);
 	const bool stageSelectChanged = st.initialized && st.prevActive && (in.onStageSelect != st.prevOnStageSelect);
 	const bool matchStarted = st.initialized && st.prevActive && (!st.prevInMatch && in.inMatch);
+	const bool matchEnded = st.initialized && st.prevActive && (st.prevInMatch && !in.inMatch);
 	const bool cssChanged = st.initialized && st.prevActive && (in.onCss != st.prevOnCss);
+	const bool screenChanged = matchStarted || matchEnded || stageSelectChanged || cssChanged;
 
 	// 1. Group transitions clear transient overrides & peek, and recompute all-ignored.
 	if (groupChanged)
 	{
 		st.hasForceOverride = false;
 		st.forceCollapsed = false;
+		st.screenChangeAutoCollapsed = false;
+		st.deferredAutoClose = false;
 		if (st.peek)
 		{
 			st.peek = false;
@@ -2052,6 +2135,7 @@ CollapseStepResult StepCollapseState(CollapseState& st, const CollapseStepInput&
 	else if (in.allIgnored && !st.prevAllIgnored)
 	{
 		st.ignoredAutoCollapsed = true;
+		st.deferredAutoClose = false;
 		if (st.peek)
 		{
 			st.peek = false;
@@ -2063,55 +2147,105 @@ CollapseStepResult StepCollapseState(CollapseState& st, const CollapseStepInput&
 		st.ignoredAutoCollapsed = false;
 	}
 
-	// 2. Scene / match-start / spectate transitions fold back any temporary peek without
-	//    mutating userCollapsed.
-	if (st.peek && (matchStarted || stageSelectChanged || cssChanged || spectateChanged))
+	// 2. Live disabling of Auto-Close clears any screen-change auto-collapse override immediately.
+	if (!in.autoCloseOnScreenChange)
 	{
-		st.peek = false;
-		res.clearTypingForSceneChange = true;
+		st.screenChangeAutoCollapsed = false;
+		if (!st.peek)
+			st.deferredAutoClose = false;
 	}
 
-	// 3. Stage Select temporary auto-collapse (never mutates userCollapsed; leaving SSS
-	//    naturally restores userCollapsed: stays minimized if true, opens if false).
+	// 3. Scene / match / spectate transitions fold back temporary peek or auto-close open chat
+	//    without mutating userCollapsed and without abruptly cutting off active typing.
+	if (spectateChanged)
+	{
+		st.screenChangeAutoCollapsed = false;
+		st.deferredAutoClose = false;
+		if (st.peek)
+		{
+			st.peek = false;
+			res.clearTypingForSceneChange = true;
+		}
+	}
+	else if (!in.isSpectate && screenChanged)
+	{
+		const bool effectivelyTyping = in.wasTyping && !res.clearTypingForSceneChange;
+		if (st.peek)
+		{
+			if (effectivelyTyping)
+				st.deferredAutoClose = true;
+			else
+				st.peek = false;
+		}
+		if (in.autoCloseOnScreenChange)
+		{
+			if (effectivelyTyping)
+				st.deferredAutoClose = true;
+			else if (!EffectiveCollapsed(st))
+				st.screenChangeAutoCollapsed = true;
+		}
+	}
+
+	// 4. Finish deferred auto-close as soon as the player finishes typing (send / Esc / blur).
+	if (st.deferredAutoClose && !in.wasTyping)
+	{
+		st.deferredAutoClose = false;
+		st.peek = false;
+		if (in.autoCloseOnScreenChange && !in.isSpectate)
+			st.screenChangeAutoCollapsed = true;
+		else if (!in.isSpectate && in.onStageSelect && !st.userCollapsed)
+			st.stageSelectAutoCollapsed = true;
+	}
+
+	// 5. Stage Select temporary auto-collapse (never mutates userCollapsed; leaving SSS
+	//    naturally restores userCollapsed unless screenChangeAutoCollapsed holds it closed).
 	if (in.isSpectate)
 	{
 		st.stageSelectAutoCollapsed = false;
+		st.screenChangeAutoCollapsed = false;
 	}
 	else if (in.onStageSelect && (!st.prevOnStageSelect || firstActive))
 	{
 		const bool effectivelyTyping = in.wasTyping && !res.clearTypingForSceneChange;
 		if (!effectivelyTyping && !st.peek)
 			st.stageSelectAutoCollapsed = true;
+		else if (effectivelyTyping && in.autoCloseOnScreenChange)
+			st.deferredAutoClose = true;
 	}
 	else if (!in.onStageSelect)
 	{
 		st.stageSelectAutoCollapsed = false;
 	}
 
-	// 4. Explicit pre-Begin user toggle (chevron click / spectate pill / Hide button).
+	// 6. Explicit pre-Begin user toggle (chevron click / spectate pill / Hide button).
 	if (in.userToggled)
 	{
 		ApplyExplicitUserToggle(st, in.userToggleTargetCollapsed);
 		res.userPreferenceChanged = true;
 	}
 
-	// 5. Transient programmatic SetForceOpen (never mutates userCollapsed or chat-ui.ini).
+	// 7. Transient programmatic SetForceOpen (never mutates userCollapsed or chat-ui.ini).
 	if (in.forceOpenReq != 0)
 	{
 		st.hasForceOverride = true;
 		st.forceCollapsed = (in.forceOpenReq < 0);
 		st.peek = false;
 		st.stageSelectAutoCollapsed = false;
+		st.screenChangeAutoCollapsed = false;
+		st.deferredAutoClose = false;
 		st.ignoredAutoCollapsed = false;
 		res.forceApplied = true;
 	}
 
-	// 6. Hotkey Activate (T): if currently collapsed, open as temporary peek without
+	// 8. Hotkey Activate (T): if currently collapsed, open as temporary peek without
 	//    mutating userCollapsed or chat-ui.ini.
 	if (in.activateReq)
 	{
 		if (EffectiveCollapsed(st))
+		{
 			st.peek = true;
+			st.deferredAutoClose = false;
+		}
 	}
 
 	st.initialized = true;
@@ -2360,6 +2494,7 @@ void Display(const FrameInput& f)
 	stepIn.isSpectate = f.isSpectate;
 	stepIn.allIgnored = ignoredAll;
 	stepIn.wasTyping = s.wasTyping;
+	stepIn.autoCloseOnScreenChange = g_cfgAutoCloseOnScreenChange.load(std::memory_order_acquire);
 	stepIn.groupNumber = f.groupNumber;
 	stepIn.userToggled = preUserToggle;
 	stepIn.userToggleTargetCollapsed = preUserToggleTarget;
@@ -2395,6 +2530,9 @@ void Display(const FrameInput& f)
 
 	const int unread = collapsed ? UnreadCount(f) : 0;
 	const std::string title = MakeTitle(unread);
+	const int typingDotPhase = static_cast<int>((now / 400u) % 3u);
+	const std::string typingIndicator = f.isSpectate ? std::string{} : FormatTypingIndicator(f.members, typingDotPhase);
+	const std::string typingIndicatorMax = f.isSpectate ? std::string{} : FormatTypingIndicator(f.members, 2);
 	if (existingWin != nullptr)
 		existingWin->FontWindowScale = 1.0f;
 
@@ -2556,6 +2694,38 @@ void Display(const FrameInput& f)
 	}
 	if (nowCollapsed && !s.drawnCollapsed && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))
 		ImGui::SetWindowFocus(nullptr);
+
+	if (!f.isSpectate && !nowCollapsed && !typingIndicator.empty())
+	{
+		if (ImGuiWindow* const curWin = ImGui::GetCurrentWindow(); curWin != nullptr)
+		{
+			const ImRect tbRect = curWin->TitleBarRect();
+			const float titleTextW = chatFont
+				? chatFont->CalcTextSizeA(effFontPx, FLT_MAX, 0.0f, title.c_str()).x
+				: ImGui::CalcTextSize(title.c_str()).x;
+			const float gapX = std::round(10.0f * uiScale);
+			const float padRight = ImGui::GetStyle().FramePadding.x;
+			const float startX = std::round(
+				tbRect.Min.x + ImGui::GetStyle().FramePadding.x + ImGui::GetFrameHeight() +
+				ImGui::GetStyle().ItemInnerSpacing.x + titleTextW + gapX);
+			const float availW = (tbRect.Max.x - padRight) - startX;
+			if (availW >= effFontPx * 3.0f)
+			{
+				const std::string fitted = FitSingleLineText(chatFont, effFontPx, typingIndicator, availW);
+				if (!fitted.empty())
+				{
+					const ImVec2 ts = chatFont
+						? chatFont->CalcTextSizeA(effFontPx, FLT_MAX, 0.0f, fitted.c_str())
+						: ImGui::CalcTextSize(fitted.c_str());
+					const float ty = tbRect.Min.y + (tbRect.GetHeight() - ts.y) * 0.5f;
+					const ImU32 typingCol = FadeColor(IM_COL32(204, 212, 228, 225), faded ? kFadedAlpha : 1.0f);
+					curWin->DrawList->PushClipRect(tbRect.Min, tbRect.Max, true);
+					curWin->DrawList->AddText(chatFont, effFontPx, ImVec2(startX, ty), typingCol, fitted.c_str());
+					curWin->DrawList->PopClipRect();
+				}
+			}
+		}
+	}
 
 	if (f.isSpectate && nowCollapsed)
 	{
@@ -2794,14 +2964,29 @@ void Display(const FrameInput& f)
 			}
 			else
 			{
-				if (f.sendFn && f.sendFn(*cleaned))
+				const bool sentOk = (f.sendFn && f.sendFn(*cleaned));
+				if (sentOk)
 					s.input.fill(0);
 				else
 					SetNotice("Message could not be sent.");
-				s.focusInput = true;
-				s.refocusFrames = kRefocusFrames;
-				s.edit = Edit::End;
-				typing = true;
+				if (sentOk && s.collapseState.deferredAutoClose)
+				{
+					// Screen transition occurred while typing; finish sending cleanly and release focus
+					// so deferred auto-close collapses chat without trapping gameplay input.
+					ImGui::ClearActiveID();
+					ImGui::SetWindowFocus(nullptr);
+					s.focusInput = false;
+					s.refocusFrames = 0;
+					s.edit = Edit::None;
+					typing = false;
+				}
+				else
+				{
+					s.focusInput = true;
+					s.refocusFrames = kRefocusFrames;
+					s.edit = Edit::End;
+					typing = true;
+				}
 			}
 		}
 		DrawMemberMenu(f);
@@ -2867,6 +3052,55 @@ void Display(const FrameInput& f)
 	}
 
 	ImGui::End();
+	if (!f.isSpectate && nowCollapsed && !typingIndicator.empty())
+	{
+		const float edgePad = std::round(8.0f * f.scale);
+		const float gapX = std::round(8.0f * f.scale);
+		const float padX = std::round(8.0f * f.scale);
+		const float maxTextW = chatFont
+			? chatFont->CalcTextSizeA(pillFontPx, FLT_MAX, 0.0f, typingIndicatorMax.c_str()).x
+			: ImGui::CalcTextSize(typingIndicatorMax.c_str()).x;
+		const float desiredW = std::ceil(maxTextW) + 2.0f * padX;
+		const float pillH = std::max(pillFontPx + 2.0f * pillFramePadY, g_lastRect.y1 - g_lastRect.y0);
+		const float safeLeft = f.safeX + edgePad;
+		const float safeRight = f.safeX + f.safeW - edgePad;
+		const bool placeRight = !f.onStageSelect && (safeRight - (g_lastRect.x1 + gapX) >= effFontPx * 5.0f);
+		float bx0 = 0.0f;
+		float bx1 = 0.0f;
+		if (placeRight)
+		{
+			bx0 = std::round(g_lastRect.x1 + gapX);
+			bx1 = std::min(safeRight, bx0 + desiredW);
+		}
+		else
+		{
+			bx1 = std::round(g_lastRect.x0 - gapX);
+			bx0 = std::max(safeLeft, bx1 - desiredW);
+		}
+		const float innerW = (bx1 - bx0) - 2.0f * padX;
+		if (innerW >= effFontPx * 3.0f)
+		{
+			const std::string fitted = FitSingleLineText(chatFont, pillFontPx, typingIndicator, innerW);
+			if (!fitted.empty())
+			{
+				const ImVec2 ts = chatFont
+					? chatFont->CalcTextSizeA(pillFontPx, FLT_MAX, 0.0f, fitted.c_str())
+					: ImGui::CalcTextSize(fitted.c_str());
+				const float by0 = g_lastRect.y0;
+				const float by1 = by0 + pillH;
+				const float rounding = std::round(4.0f * f.scale);
+				ImDrawList* const fg = ImGui::GetForegroundDrawList();
+				fg->AddRectFilled(ImVec2(bx0, by0), ImVec2(bx1, by1), IM_COL32(18, 20, 26, 208), rounding);
+				fg->AddRect(ImVec2(bx0, by0), ImVec2(bx1, by1), IM_COL32(255, 255, 255, 42), rounding, 0, 1.0f);
+				fg->AddText(
+					chatFont,
+					pillFontPx,
+					ImVec2(bx0 + padX, by0 + (pillH - ts.y) * 0.5f),
+					IM_COL32(214, 220, 234, 235),
+					fitted.c_str());
+			}
+		}
+	}
 	ImGui::PopStyleVar(6);
 	if (pushedSpectatePillMinSize)
 		ImGui::PopStyleVar();
@@ -2913,6 +3147,12 @@ void Display(const FrameInput& f)
 				StopTyping(f);
 			}
 		}
+	}
+	if (f.typingSignalFn)
+	{
+		const bool localActivelyTyping = !f.isSpectate && !nowCollapsed && s.wasTyping &&
+			HasNonWhitespaceInput(s.input.data());
+		f.typingSignalFn(localActivelyTyping);
 	}
 	if (f.blockKeyboardFn)
 		f.blockKeyboardFn(s.wasTyping);

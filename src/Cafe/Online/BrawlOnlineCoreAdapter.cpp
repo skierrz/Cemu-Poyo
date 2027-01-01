@@ -1975,6 +1975,12 @@ namespace BrawlOnlineCore
 #endif
 	}
 
+	void ChatSetLocalTyping(bool active)
+	{
+		FORGLORY_DELEGATE_VOID(ChatSetLocalTyping, active);
+		(void)active;
+	}
+
 	bool ChatInjectPeerMessage(const std::string& sender, const std::string& code, const std::string& text, int color)
 	{
 		FORGLORY_DELEGATE_RET(ChatInjectPeerMessage, sender, code, text, color);

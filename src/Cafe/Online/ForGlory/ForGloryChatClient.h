@@ -39,6 +39,8 @@ namespace ForGloryOnline
 	class ChatClient
 	{
 	public:
+		using Clock = std::chrono::steady_clock;
+
 		enum class SendResult : uint8_t
 		{
 			Sent = 0,
@@ -132,6 +134,10 @@ namespace ForGloryOnline
 		// Send a message to the current E2EE chat group.
 		SendResult Send(const std::string& text);
 
+		// Notify the active chat group that the local player is actively typing (throttled ~1.5s,
+		// edge-triggered stop on false, zero DB persistence).
+		void SetLocalTyping(bool active);
+
 		// Append a local grey system notice (never sent over the wire).
 		void AddNotice(std::string_view text);
 
@@ -155,15 +161,16 @@ namespace ForGloryOnline
 
 		// Deterministic test reset (stops transport, wipes state, sets onlineDir & uid without starting threads).
 		void ResetForTesting(const std::filesystem::path& onlineDir, const std::string& localUid);
-		// Deterministic test hooks for transient HTTP failure requeue, unacked chat-key retry, & pending-key wait.
+		// Deterministic test hooks for transient HTTP failure requeue, unacked chat-key retry, pending-key wait, & typing timers.
 		size_t FlushOutboxWithSenderForTest(std::function<bool(const std::string&)> sender);
 		void ExpireKeyResendTimerForTest();
 		void ExpirePostSetGraceTimerForTest();
 		void ExpirePendingKeyWaitTimerForTest();
+		void SetLocalTypingAtForTest(bool active, Clock::time_point now);
+		bool OnServerMessageAtForTest(const std::string& packet, Clock::time_point now);
+		BrawlOnlineCore::ChatViewSnapshot GetViewAtForTest(uint64_t knownSerial, bool& changedOut, Clock::time_point now);
 
 	private:
-		using Clock = std::chrono::steady_clock;
-
 		enum class GroupKind : uint8_t
 		{
 			None = 0,
@@ -184,6 +191,7 @@ namespace ForGloryOnline
 			std::vector<std::pair<ChatCrypto::Key32, uint64_t>> pastKeys;
 			double tokens = 8.0;
 			Clock::time_point refilled{};
+			std::optional<Clock::time_point> typingExpiresAt;
 		};
 
 		struct StoredLine
@@ -234,6 +242,12 @@ namespace ForGloryOnline
 		void AddLineLocked(StoredLine line);
 		void AddSystemLineLocked(std::string text);
 		void QueueOutboxLocked(const std::string& json);
+		void QueueTypingOutboxLocked(const std::string& json);
+		void PruneTypingOutboxLocked();
+		void ClearLocalTypingLocked();
+		bool OnServerMessageAt(const std::string& packet, Clock::time_point now);
+		void SetLocalTypingAt(bool active, Clock::time_point now);
+		BrawlOnlineCore::ChatViewSnapshot GetViewAt(uint64_t knownSerial, bool& changedOut, Clock::time_point now);
 		void QueueKeyLocked(Clock::time_point now);
 		void QueueRejoinLocked(Clock::time_point now);
 		void ProcessPendingLocked(Clock::time_point now);
@@ -254,6 +268,11 @@ namespace ForGloryOnline
 		std::string m_appVersion = "0.3.15-cemu-poyo";
 		std::string m_connToken;
 		bool m_streamReady = false;
+		bool m_serverSupportsTyping = false;
+
+		bool m_localTypingActive = false;
+		std::optional<Clock::time_point> m_lastTypingSentAt;
+		std::string m_lastTypingSentGroup;
 
 		std::unique_ptr<ChatCrypto::Identity> m_identity;
 		std::string m_identityHex;

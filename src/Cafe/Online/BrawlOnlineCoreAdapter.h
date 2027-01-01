@@ -526,6 +526,7 @@ namespace BrawlOnlineCore
 		bool isMe = false;
 		bool hasKey = true;
 		bool hidden = false;
+		bool typing = false;
 		int color = 0;
 		std::string staffBadge;
 	};
@@ -555,6 +556,7 @@ namespace BrawlOnlineCore
 	};
 
 	bool ChatSend(const std::string& text);
+	void ChatSetLocalTyping(bool active);
 	bool ChatInjectPeerMessage(const std::string& sender, const std::string& code, const std::string& text, int color);
 	ChatViewSnapshot ChatGetView(uint64_t knownSerial, bool& changedOut);
 	void ChatAddNotice(const std::string& text);

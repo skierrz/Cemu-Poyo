@@ -5376,6 +5376,7 @@ namespace Smash4Online
 	void SetPingCheckThresholdMs(uint32_t ms);
 	void TriggerTestDesync(bool enabled);
 	bool SendChatText(const std::string& text);
+	void NotifyChatTyping(bool active);
 	bool InjectPeerChatMessage(const std::string& sender, const std::string& code, const std::string& text, int color);
 	bool ReportChatUser(const std::string& uid, const std::string& reason = {});
 	void SetChatUserHidden(const std::string& uid, bool hidden);

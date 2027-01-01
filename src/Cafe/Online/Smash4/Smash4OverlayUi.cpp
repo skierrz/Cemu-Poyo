@@ -1142,6 +1142,7 @@ namespace
 		if (!s_callbacksInit)
 		{
 			s_fi.sendFn = [](const std::string& text) { return Smash4Online::SendChatText(text); };
+			s_fi.typingSignalFn = [](bool typing) { Smash4Online::NotifyChatTyping(typing); };
 			s_fi.setHiddenFn = [](const std::string& uid, bool hidden) {
 				Smash4Online::SetChatUserHidden(uid, hidden);
 			};
@@ -1217,6 +1218,7 @@ namespace
 			mixStr(m.code);
 			mixStr(m.staffBadge);
 			mixU64((m.isMe ? 1u : 0u) | (m.hasKey ? 2u : 0u) | (m.hidden ? 4u : 0u) |
+			       (m.typing ? 8u : 0u) |
 			       (static_cast<uint64_t>(static_cast<uint32_t>(m.color)) << 8));
 		}
 		if (!s_membersValid || s_cachedMembersCount != s4.chatMembers.size() || s_cachedMembersHash != membersHash)
@@ -1232,6 +1234,7 @@ namespace
 				dst.isMe = m.isMe;
 				dst.hasKey = m.hasKey;
 				dst.hidden = m.hidden;
+				dst.typing = m.typing;
 				dst.color = m.color;
 				dst.staffBadge = m.staffBadge;
 				s_fi.members.push_back(std::move(dst));

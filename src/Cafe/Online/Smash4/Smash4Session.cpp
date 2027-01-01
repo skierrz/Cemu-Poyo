@@ -1208,6 +1208,8 @@ namespace Smash4Online::Detail
 		ForGloryOnline::OnlineChatUi::Configure(onlineDir);
 #if defined(ENABLE_4GLORY_PLUGIN)
 		ForGloryOnline::CoreBackend::SetLocalChatDisabled(ForGloryOnline::OnlineChatUi::IsDisabled());
+		ForGloryOnline::CoreBackend::SetChatAutoCloseChangedCallback(
+			&ForGloryOnline::OnlineChatUi::SetAutoCloseOnScreenChange);
 #endif
 		BrawlOnlineCore::Init(onlineDir, mmHost, mmPort, accountsUrl, std::move(cb));
 		const auto acc = BrawlOnlineCore::GetAccountInfo();
@@ -3662,6 +3664,14 @@ namespace Smash4Online
 		g_chatCacheDirty.store(true, std::memory_order_release);
 		g_chatHasLinesOrActive.store(true, std::memory_order_release);
 		return true;
+	}
+
+	void NotifyChatTyping(bool active)
+	{
+		if (Smash4Spectate::IsStandaloneCliMode() || !BrawlOnlineCore::IsAvailable())
+			return;
+		EnsureBrawlOnlineCoreInit();
+		BrawlOnlineCore::ChatSetLocalTyping(active);
 	}
 
 	bool InjectPeerChatMessage(const std::string& sender, const std::string& code, const std::string& text, int color)

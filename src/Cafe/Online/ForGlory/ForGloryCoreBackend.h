@@ -65,6 +65,9 @@ namespace ForGloryOnline::CoreBackend
 	void SetOfflineDelayChangedCallback(OfflineDelayChangedFn cb) noexcept;
 	using MuteMusicChangedFn = void (*)(bool muted) noexcept;
 	void SetMuteMusicChangedCallback(MuteMusicChangedFn cb) noexcept;
+	using ChatAutoCloseChangedFn = void (*)(bool autoClose) noexcept;
+	void SetChatAutoCloseChangedCallback(ChatAutoCloseChangedFn cb) noexcept;
+	bool ParseChatAutoCloseIpcJson(std::string_view raw, std::string& outId, bool& outAutoClose) noexcept;
 	using ClipSavedToastFn = void (*)() noexcept;
 	void SetClipSavedToastCallback(ClipSavedToastFn cb) noexcept;
 	smash4_online::ClipHotkeyConfig GetClipHotkeyConfig() noexcept;
@@ -334,6 +337,7 @@ namespace ForGloryOnline::CoreBackend
 	BrawlOnlineCore::RankedRankInfo GetRankedRankInfo();
 
 	bool ChatSend(const std::string& text);
+	void ChatSetLocalTyping(bool active);
 	bool ChatInjectPeerMessage(const std::string& sender, const std::string& code, const std::string& text, int color);
 	BrawlOnlineCore::ChatViewSnapshot ChatGetView(uint64_t knownSerial, bool& changedOut);
 	void ChatAddNotice(const std::string& text);

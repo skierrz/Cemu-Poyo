@@ -3237,6 +3237,16 @@ namespace ForGloryOnline::CoreBackend
 		return true;
 	}
 
+	void ChatSetLocalTyping(bool active)
+	{
+		if (Detail::g_localChatDisabled.load(std::memory_order_acquire))
+			return;
+		auto& chat = ForGloryOnline::GlobalChatClient();
+		if (chat.TickPostSetGrace())
+			return;
+		chat.SetLocalTyping(active);
+	}
+
 	bool ChatInjectPeerMessage(const std::string& sender, const std::string& code, const std::string& text, int color)
 	{
 		std::lock_guard lk(Detail::g_mtx);

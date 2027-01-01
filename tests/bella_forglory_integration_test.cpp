@@ -28591,7 +28591,74 @@ int main()
 
 			std::printf("  [PASS] Suite 126: Room CSS Post-Match Return Slot Preservation & Atomic Coin/Lock Broadcast\n");
 		}
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 126 SUITES PASSED\n");
+		// =========================================================================
+		// Suite 127: Chat Auto-Close live IPC parser & hot-reload callback
+		// =========================================================================
+		{
+			std::string parsedId;
+			bool parsedAutoClose = false;
+			BFG_CHECK(ForGloryOnline::CoreBackend::ParseChatAutoCloseIpcJson(
+				R"({"version":1,"id":"req-1","autoClose":true,"createdAt":"2027-01-01T23:30:00Z"})",
+				parsedId, parsedAutoClose));
+			BFG_CHECK(parsedId == "req-1" && parsedAutoClose == true);
+
+			BFG_CHECK(ForGloryOnline::CoreBackend::ParseChatAutoCloseIpcJson(
+				R"({"version":1,"id":"req-2","autoClose":false})",
+				parsedId, parsedAutoClose));
+			BFG_CHECK(parsedId == "req-2" && parsedAutoClose == false);
+
+			// Reject malformed / wrong version / non-boolean autoClose / missing id.
+			BFG_CHECK(!ForGloryOnline::CoreBackend::ParseChatAutoCloseIpcJson("", parsedId, parsedAutoClose));
+			BFG_CHECK(!ForGloryOnline::CoreBackend::ParseChatAutoCloseIpcJson(
+				R"({"version":2,"id":"req-3","autoClose":true})", parsedId, parsedAutoClose));
+			BFG_CHECK(!ForGloryOnline::CoreBackend::ParseChatAutoCloseIpcJson(
+				R"({"version":1,"id":"","autoClose":true})", parsedId, parsedAutoClose));
+			BFG_CHECK(!ForGloryOnline::CoreBackend::ParseChatAutoCloseIpcJson(
+				R"({"version":1,"id":"req-4","autoClose":"yes"})", parsedId, parsedAutoClose));
+
+			// Live IPC hot-reload callback via online/chat-autoclose.json + dedup by id.
+			static int s_chatAutoCloseCbCalls = 0;
+			static bool s_chatAutoCloseLastVal = false;
+			s_chatAutoCloseCbCalls = 0;
+			s_chatAutoCloseLastVal = false;
+			auto onAutoClose = [](bool v) noexcept {
+				++s_chatAutoCloseCbCalls;
+				s_chatAutoCloseLastVal = v;
+			};
+
+			const fs::path ipcDir = fs::temp_directory_path() / "forglory_chat_autoclose_ipc_test";
+			std::error_code ec;
+			fs::remove_all(ipcDir, ec);
+			fs::create_directories(ipcDir, ec);
+			ForGloryOnline::CoreBackend::Init(ipcDir.string(), "127.0.0.1", 0, "http://127.0.0.1:0", {});
+			ForGloryOnline::CoreBackend::SetChatAutoCloseChangedCallback(onAutoClose);
+
+			auto writeIpc = [&](const std::string& json) {
+				std::ofstream ofs(ipcDir / "chat-autoclose.json", std::ios::binary | std::ios::trunc);
+				BFG_CHECK(ofs.is_open());
+				ofs << json;
+			};
+
+			writeIpc(R"({"version":1,"id":"ac-1","autoClose":true})");
+			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+			BFG_CHECK(s_chatAutoCloseCbCalls == 1 && s_chatAutoCloseLastVal == true);
+
+			// Duplicate id is ignored cleanly.
+			writeIpc(R"({"version":1,"id":"ac-1","autoClose":false})");
+			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+			BFG_CHECK(s_chatAutoCloseCbCalls == 1 && s_chatAutoCloseLastVal == true);
+
+			// New id hot-reloads to false.
+			writeIpc(R"({"version":1,"id":"ac-2","autoClose":false})");
+			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+			BFG_CHECK(s_chatAutoCloseCbCalls == 2 && s_chatAutoCloseLastVal == false);
+
+			ForGloryOnline::CoreBackend::SetChatAutoCloseChangedCallback(nullptr);
+			ForGloryOnline::CoreBackend::Shutdown();
+			fs::remove_all(ipcDir, ec);
+			std::printf("  [PASS] Suite 127: Chat Auto-Close live IPC parser & hot-reload callback\n");
+		}
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 127 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

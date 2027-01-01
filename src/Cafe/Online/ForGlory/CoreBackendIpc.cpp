@@ -53,6 +53,7 @@ namespace ForGloryOnline::CoreBackend
 				g_pendingIpcPopupNotice = std::move(notice);
 		}
 		std::string g_lastMusicOffIpcReqId;
+		std::string g_lastChatAutoCloseIpcReqId;
 		std::string g_lastClipHotkeyIpcReqId;
 		smash4_online::ClipHotkeyConfig g_clipHotkeyConfig{};
 		std::string g_lastInputDisplayIpcReqId;
@@ -74,6 +75,7 @@ namespace ForGloryOnline::CoreBackend
 		std::optional<int> g_lastOnlineDelayFrames{};
 		OfflineDelayChangedFn g_offlineDelayChangedCb = nullptr;
 		MuteMusicChangedFn g_muteMusicChangedCb = nullptr;
+		ChatAutoCloseChangedFn g_chatAutoCloseChangedCb = nullptr;
 		ClipSavedToastFn g_clipSavedToastCb = nullptr;
 		InputDisplayChangedFn g_inputDisplayChangedCb = nullptr;
 
@@ -120,6 +122,7 @@ namespace ForGloryOnline::CoreBackend
 		{
 			InputDelay = 0,
 			MusicOff,
+			ChatAutoClose,
 			ClipHotkey,
 			InputDisplay,
 			JoinRoom,
@@ -429,6 +432,11 @@ namespace ForGloryOnline::CoreBackend
 					std::string raw;
 					const IpcClaimStatus st = ClaimAndReadIpcFileUnlocked(dir / "music-off.json", "music-off.json", 8192u, raw);
 					pushClaimed(BackgroundIpcKind::MusicOff, false, st, std::move(raw));
+				}
+				{
+					std::string raw;
+					const IpcClaimStatus st = ClaimAndReadIpcFileUnlocked(dir / "chat-autoclose.json", "chat-autoclose.json", 8192u, raw);
+					pushClaimed(BackgroundIpcKind::ChatAutoClose, false, st, std::move(raw));
 				}
 				{
 					std::string raw;
@@ -1120,6 +1128,42 @@ namespace ForGloryOnline::CoreBackend
 			ApplyMusicOffIpcLocked(claim, raw);
 		}
 
+		void ApplyChatAutoCloseIpcLocked(IpcClaimStatus claim, const std::string& raw)
+		{
+			if (claim == IpcClaimStatus::NotFound || claim == IpcClaimStatus::RetryLater)
+				return;
+			if (claim != IpcClaimStatus::Ok)
+			{
+				EmitLog(std::string("[ForGlory:IPC] rejected chat-autoclose.json (") +
+					(claim == IpcClaimStatus::Empty ? "empty payload" : "payload exceeds 8192 B") + ")");
+				return;
+			}
+			std::string reqId;
+			bool autoClose = false;
+			if (!ParseChatAutoCloseIpcJson(raw, reqId, autoClose))
+			{
+				EmitLog("[ForGlory:IPC] rejected chat-autoclose.json (malformed payload)");
+				return;
+			}
+			if (reqId == g_lastChatAutoCloseIpcReqId)
+				return;
+			g_lastChatAutoCloseIpcReqId = reqId;
+			const ChatAutoCloseChangedFn cb = g_chatAutoCloseChangedCb;
+			if (cb)
+				cb(autoClose);
+		}
+
+		void PollChatAutoCloseIpcLocked(bool force)
+		{
+			(void)force;
+			if (g_onlineDir.empty())
+				return;
+			const std::filesystem::path ipcPath = g_onlineDir / "chat-autoclose.json";
+			std::string raw;
+			const IpcClaimStatus claim = ClaimAndReadIpcFileUnlocked(ipcPath, "chat-autoclose.json", 8192u, raw);
+			ApplyChatAutoCloseIpcLocked(claim, raw);
+		}
+
 		void ApplyClipHotkeyIpcLocked(IpcClaimStatus claim, const std::string& raw)
 		{
 			if (claim == IpcClaimStatus::NotFound || claim == IpcClaimStatus::RetryLater)
@@ -1243,6 +1287,9 @@ namespace ForGloryOnline::CoreBackend
 				case BackgroundIpcKind::MusicOff:
 					ApplyMusicOffIpcLocked(item.status, item.raw);
 					break;
+				case BackgroundIpcKind::ChatAutoClose:
+					ApplyChatAutoCloseIpcLocked(item.status, item.raw);
+					break;
 				case BackgroundIpcKind::ClipHotkey:
 					ApplyClipHotkeyIpcLocked(item.status, item.raw);
 					break;
@@ -1274,6 +1321,7 @@ namespace ForGloryOnline::CoreBackend
 			g_lastIpcPollMs = now;
 			PollInputDelayIpcLocked(force);
 			PollMusicOffIpcLocked(force);
+			PollChatAutoCloseIpcLocked(force);
 			PollClipHotkeyIpcLocked(force);
 			PollInputDisplayIpcLocked(force);
 			if (g_offlineOnlyLaunch || g_trainingModpackLaunch ||

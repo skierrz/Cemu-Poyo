@@ -2381,33 +2381,83 @@ namespace
 			}
 		}
 
-		// I6: Minimized -> T peek -> Match start / Stage Select / Spectate / Group change always folds back!
+		// I6: Minimized -> T peek:
+		//   - When NOT typing (wasTyping=false), Match start / Stage Select / Spectate / Group / Session end folds back!
+		//   - When actively typing (wasTyping=true), Match start / Stage Select NEVER cuts off typing mid-message
+		//     (arms deferredAutoClose and folds cleanly as soon as typing finishes); hard context switches
+		//     (Spectate / Group change / Session end) still fold immediately.
 		for (int transitionKind = 0; transitionKind < 5; ++transitionKind)
 		{
-			CollapseState st{};
-			ApplyExplicitUserToggle(st, true);
-			CollapseStepInput css{};
-			css.active = true; css.onCss = true; css.groupNumber = 1u;
-			CHAT_CHECK(StepCollapseState(st, css).collapsed == true);
+			// (a) Not actively typing -> always folds immediately.
+			{
+				CollapseState st{};
+				ApplyExplicitUserToggle(st, true);
+				CollapseStepInput css{};
+				css.active = true; css.onCss = true; css.groupNumber = 1u;
+				CHAT_CHECK(StepCollapseState(st, css).collapsed == true);
 
-			CollapseStepInput act = css;
-			act.activateReq = true;
-			CHAT_CHECK(StepCollapseState(st, act).collapsed == false);
-			CHAT_CHECK(st.peek && st.userCollapsed);
+				CollapseStepInput act = css;
+				act.activateReq = true;
+				CHAT_CHECK(StepCollapseState(st, act).collapsed == false);
+				CHAT_CHECK(st.peek && st.userCollapsed);
 
-			CollapseStepInput next = css;
-			next.wasTyping = true;
-			if (transitionKind == 0)      { next.onCss = false; next.inMatch = true; }        // Match start
-			else if (transitionKind == 1) { next.onCss = false; next.onStageSelect = true; }  // Stage Select
-			else if (transitionKind == 2) { next.isSpectate = true; }                         // Enter Spectate
-			else if (transitionKind == 3) { next.groupNumber = 2u; }                          // Group change
-			else                          { next.active = false; }                            // Session end
-			const CollapseStepResult res = StepCollapseState(st, next);
-			CHAT_CHECK(!st.peek);
-			CHAT_CHECK(st.userCollapsed == true);
-			CHAT_CHECK(res.collapsed == true);
-			if (transitionKind < 4)
-				CHAT_CHECK(res.clearTypingForSceneChange);
+				CollapseStepInput next = css;
+				next.wasTyping = false;
+				if (transitionKind == 0)      { next.onCss = false; next.inMatch = true; }        // Match start
+				else if (transitionKind == 1) { next.onCss = false; next.onStageSelect = true; }  // Stage Select
+				else if (transitionKind == 2) { next.isSpectate = true; }                         // Enter Spectate
+				else if (transitionKind == 3) { next.groupNumber = 2u; }                          // Group change
+				else                          { next.active = false; }                            // Session end
+				const CollapseStepResult res = StepCollapseState(st, next);
+				CHAT_CHECK(!st.peek);
+				CHAT_CHECK(st.userCollapsed == true);
+				CHAT_CHECK(res.collapsed == true);
+			}
+
+			// (b) Actively typing -> same-session Match start / Stage Select preserves typing focus and defers fold!
+			{
+				CollapseState st{};
+				ApplyExplicitUserToggle(st, true);
+				CollapseStepInput css{};
+				css.active = true; css.onCss = true; css.groupNumber = 1u;
+				CHAT_CHECK(StepCollapseState(st, css).collapsed == true);
+
+				CollapseStepInput act = css;
+				act.activateReq = true;
+				CHAT_CHECK(StepCollapseState(st, act).collapsed == false);
+
+				CollapseStepInput next = css;
+				next.wasTyping = true;
+				if (transitionKind == 0)      { next.onCss = false; next.inMatch = true; }
+				else if (transitionKind == 1) { next.onCss = false; next.onStageSelect = true; }
+				else if (transitionKind == 2) { next.isSpectate = true; }
+				else if (transitionKind == 3) { next.groupNumber = 2u; }
+				else                          { next.active = false; }
+				const CollapseStepResult res = StepCollapseState(st, next);
+				CHAT_CHECK(st.userCollapsed == true);
+				if (transitionKind < 2)
+				{
+					CHAT_CHECK(st.peek);
+					CHAT_CHECK(st.deferredAutoClose);
+					CHAT_CHECK(res.collapsed == false);
+					CHAT_CHECK(!res.clearTypingForSceneChange);
+
+					// Finishing typing immediately folds chat cleanly.
+					CollapseStepInput done = next;
+					done.wasTyping = false;
+					const CollapseStepResult doneRes = StepCollapseState(st, done);
+					CHAT_CHECK(!st.peek);
+					CHAT_CHECK(!st.deferredAutoClose);
+					CHAT_CHECK(doneRes.collapsed == true);
+				}
+				else
+				{
+					CHAT_CHECK(!st.peek);
+					CHAT_CHECK(res.collapsed == true);
+					if (transitionKind < 4)
+						CHAT_CHECK(res.clearTypingForSceneChange);
+				}
+			}
 			++reachedPeekFoldOnMatchStart;
 		}
 
@@ -2696,6 +2746,243 @@ namespace
 		std::filesystem::remove_all(dir, ec);
 		std::printf("[PASS] TestResizeWithoutMoveOptionsResetPositionAnd4KScale\n");
 	}
+	void TestTypingIndicatorFormatterAndLocalSignal()
+	{
+		using namespace ForGloryOnline::OnlineChatUi;
+
+		// 1. Pure formatter: 0 peers, 1 peer (animated dots 0/1/2), 2+ peers, ignores self/hidden, deduplicates UIDs.
+		std::vector<MemberInfo> members;
+		members.push_back({ "me", "Clark", "CLRK#111", true, true, false, true, 0 });
+		members.push_back({ "u1", "Alice", "ALIC#101", false, true, false, false, 1 });
+		CHAT_CHECK(FormatTypingIndicator(members, 0).empty()); // self typing is never shown
+
+		members[1].typing = true;
+		CHAT_CHECK(FormatTypingIndicator(members, 0) == "Alice is typing.");
+		CHAT_CHECK(FormatTypingIndicator(members, 1) == "Alice is typing..");
+		CHAT_CHECK(FormatTypingIndicator(members, 2) == "Alice is typing...");
+		CHAT_CHECK(FormatTypingIndicator(members, 5) == "Alice is typing...");
+
+		// Duplicate UID is deduplicated.
+		members.push_back({ "u1", "Alice", "ALIC#101", false, true, false, true, 1 });
+		CHAT_CHECK(FormatTypingIndicator(members, 2) == "Alice is typing...");
+
+		// Hidden peer is never shown.
+		members.push_back({ "u2", "HiddenPeer", "HID#999", false, true, true, true, 2 });
+		CHAT_CHECK(FormatTypingIndicator(members, 2) == "Alice is typing...");
+
+		// Second visible peer switches to multi-peer format.
+		members.push_back({ "u3", "Bob", "BOB#202", false, true, false, true, 3 });
+		CHAT_CHECK(FormatTypingIndicator(members, 0) == "2 players are typing.");
+		CHAT_CHECK(FormatTypingIndicator(members, 1) == "2 players are typing..");
+		CHAT_CHECK(FormatTypingIndicator(members, 2) == "2 players are typing...");
+
+		// Third visible peer -> "3 players are typing..."
+		members.push_back({ "u4", "Charlie", "CHAR#303", false, true, false, true, 0 });
+		CHAT_CHECK(FormatTypingIndicator(members, 2) == "3 players are typing...");
+
+		// Long name is cleanly truncated without double ellipses.
+		std::vector<MemberInfo> longMembers;
+		longMembers.push_back({ "u9", "SuperLongPlayerTagNameBeyondTwentyChars", "LONG#999", false, true, false, true, 1 });
+		CHAT_CHECK(FormatTypingIndicator(longMembers, 2, 12u) == "SuperLongPla is typing...");
+
+		// Whitespace check.
+		CHAT_CHECK(!HasNonWhitespaceInput(""));
+		CHAT_CHECK(!HasNonWhitespaceInput("   \t\r\n  "));
+		CHAT_CHECK(HasNonWhitespaceInput(" g "));
+
+		// 2. Live ImGui Display(): local typingSignalFn fires true ONLY when focused + non-empty,
+		//    false on whitespace-only, false on send, and false on Esc/blur; peer typing renders cleanly
+		//    in both collapsed and expanded states.
+		Harness h;
+		bool lastTypingSignal = false;
+		int trueCount = 0;
+		h.frame.typingSignalFn = [&](bool t) {
+			lastTypingSignal = t;
+			if (t) ++trueCount;
+		};
+		h.frame.members[1].typing = true; // peer actively typing
+
+		// Collapsed state renders peer typing badge beside "> Chat (T)" cleanly.
+		h.StepFrame();
+		CHAT_CHECK(h.ChatWindow() != nullptr && h.ChatWindow()->Collapsed);
+		CHAT_CHECK(!lastTypingSignal);
+
+		// Press T -> focused but empty input -> typingSignal must remain false!
+		Activate();
+		h.StepFrame();
+		h.StepFrame();
+		CHAT_CHECK(IsTyping());
+		CHAT_CHECK(!lastTypingSignal);
+
+		// Type whitespace only -> still false!
+		ImGui::GetIO().AddInputCharacter(' ');
+		h.StepFrame();
+		CHAT_CHECK(!lastTypingSignal);
+
+		// Type real text -> typingSignal becomes true!
+		ImGui::GetIO().AddInputCharacter('g');
+		ImGui::GetIO().AddInputCharacter('g');
+		h.StepFrame();
+		CHAT_CHECK(IsTyping());
+		CHAT_CHECK(lastTypingSignal);
+		CHAT_CHECK(trueCount >= 1);
+
+		// Press Enter -> sends message, clears input -> typingSignal immediately drops to false!
+		ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, true);
+		h.StepFrame();
+		ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, false);
+		h.StepFrame();
+		CHAT_CHECK(h.sentMessages.size() == 1u && h.sentMessages[0] == "gg");
+		CHAT_CHECK(!lastTypingSignal);
+
+			// Type again then press Esc -> blur drops typingSignal to false!
+		h.StepFrame();
+		ImGui::GetIO().AddInputCharacter('h');
+		h.StepFrame();
+		CHAT_CHECK(lastTypingSignal);
+		ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, true);
+		h.StepFrame();
+		ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, false);
+		h.StepFrame();
+		CHAT_CHECK(!IsTyping());
+		CHAT_CHECK(!lastTypingSignal);
+
+		std::printf("[PASS] TestTypingIndicatorFormatterAndLocalSignal\n");
+	}
+
+	void TestChatAutoClosePolicyAndTypingFocusGuard()
+	{
+		using namespace ForGloryOnline::OnlineChatUi;
+
+		// 1. Pure state machine tests for autoCloseOnScreenChange = true.
+		{
+			CollapseState st{};
+			ApplyExplicitUserToggle(st, false); // player expanded chat
+
+			CollapseStepInput css{};
+			css.active = true;
+			css.onCss = true;
+			css.groupNumber = 1u;
+			css.autoCloseOnScreenChange = true;
+			CHAT_CHECK(StepCollapseState(st, css).collapsed == false);
+
+			// CSS -> Match (not typing) -> auto-collapses without mutating userCollapsed!
+			CollapseStepInput match = css;
+			match.onCss = false;
+			match.inMatch = true;
+			const auto rMatch = StepCollapseState(st, match);
+			CHAT_CHECK(rMatch.collapsed == true);
+			CHAT_CHECK(st.screenChangeAutoCollapsed == true);
+			CHAT_CHECK(st.userCollapsed == false); // I1 preserved!
+
+			// Player expands during match -> opens cleanly.
+			CollapseStepInput reopen = match;
+			reopen.userToggled = true;
+			reopen.userToggleTargetCollapsed = false;
+			CHAT_CHECK(StepCollapseState(st, reopen).collapsed == false);
+			CHAT_CHECK(!st.screenChangeAutoCollapsed);
+
+			// Match -> CSS while actively typing -> NEVER cuts off typing!
+			CollapseStepInput backCss = match;
+			backCss.inMatch = false;
+			backCss.onCss = true;
+			backCss.wasTyping = true;
+			const auto rTyping = StepCollapseState(st, backCss);
+			CHAT_CHECK(rTyping.collapsed == false);
+			CHAT_CHECK(!rTyping.clearTypingForSceneChange);
+			CHAT_CHECK(st.deferredAutoClose == true);
+
+			// As soon as typing finishes (send/Esc/blur), deferred auto-close collapses cleanly!
+			CollapseStepInput afterTyping = backCss;
+			afterTyping.wasTyping = false;
+			const auto rDone = StepCollapseState(st, afterTyping);
+			CHAT_CHECK(rDone.collapsed == true);
+			CHAT_CHECK(!st.deferredAutoClose);
+			CHAT_CHECK(st.screenChangeAutoCollapsed == true);
+
+			// Toggling autoCloseOnScreenChange OFF live restores expanded preference immediately!
+			CollapseStepInput disableLive = afterTyping;
+			disableLive.autoCloseOnScreenChange = false;
+			const auto rLiveOff = StepCollapseState(st, disableLive);
+			CHAT_CHECK(rLiveOff.collapsed == false);
+			CHAT_CHECK(!st.screenChangeAutoCollapsed);
+		}
+
+		// 2. CSS -> Stage Select -> Match with autoCloseOnScreenChange=true stays collapsed on Match!
+		{
+			CollapseState st{};
+			ApplyExplicitUserToggle(st, false);
+			CollapseStepInput css{};
+			css.active = true; css.onCss = true; css.groupNumber = 1u; css.autoCloseOnScreenChange = true;
+			CHAT_CHECK(StepCollapseState(st, css).collapsed == false);
+
+			CollapseStepInput sss = css;
+			sss.onCss = false; sss.onStageSelect = true;
+			CHAT_CHECK(StepCollapseState(st, sss).collapsed == true);
+
+			CollapseStepInput match = sss;
+			match.onStageSelect = false; match.inMatch = true;
+			CHAT_CHECK(StepCollapseState(st, match).collapsed == true);
+			CHAT_CHECK(st.userCollapsed == false);
+		}
+
+		// 3. Full ImGui Harness integration test: autoCloseOnScreenChange live toggle + mid-message send!
+		{
+			Harness h;
+			SetAutoCloseOnScreenChange(true);
+			CHAT_CHECK(IsAutoCloseOnScreenChangeEnabled());
+
+			h.frame.onCss = true;
+			h.frame.inMatch = false;
+			h.StepFrame();
+			h.StepFrame();
+			ImGuiWindow* win = h.ChatWindow();
+			CHAT_CHECK(win != nullptr && win->Collapsed);
+
+			// Expand chat explicitly on CSS, focus input, and start typing mid-message.
+			h.ClickAt(h.CollapseButtonCenter(win));
+			h.StepFrame();
+			h.StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+			Activate();
+			h.StepFrame();
+			h.StepFrame();
+			ImGui::GetIO().AddInputCharacter('g');
+			ImGui::GetIO().AddInputCharacter('l');
+			h.StepFrame();
+			CHAT_CHECK(IsTyping());
+			CHAT_CHECK(!win->Collapsed);
+
+			// Match starts mid-message! Must NOT cut off typing or collapse yet!
+			h.frame.onCss = false;
+			h.frame.inMatch = true;
+			h.StepFrame();
+			CHAT_CHECK(IsTyping());
+			CHAT_CHECK(!win->Collapsed);
+
+			// Player finishes typing "hf" and presses Enter -> sends "glhf", releases focus, and auto-collapses!
+			ImGui::GetIO().AddInputCharacter('h');
+			ImGui::GetIO().AddInputCharacter('f');
+			h.StepFrame();
+			ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, true);
+			h.StepFrame();
+			ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, false);
+			h.StepFrame();
+			h.StepFrame();
+			CHAT_CHECK(h.sentMessages.size() == 1u && h.sentMessages[0] == "glhf");
+			CHAT_CHECK(!IsTyping());
+			CHAT_CHECK(win->Collapsed);
+
+			// Live toggle OFF restores expanded preference on next frame!
+			SetAutoCloseOnScreenChange(false);
+			CHAT_CHECK(!IsAutoCloseOnScreenChangeEnabled());
+			h.StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+		}
+
+		std::printf("[PASS] TestChatAutoClosePolicyAndTypingFocusGuard\n");
+	}
+
 } // namespace
 
 int main()
@@ -2723,6 +3010,8 @@ int main()
 	TestStringBufDynamicGrowthAndShrink();
 	TestChatKeyHotkeysAndFunctionKeys();
 	TestResizeWithoutMoveOptionsResetPositionAnd4KScale();
-	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (23/23)\n");
+	TestTypingIndicatorFormatterAndLocalSignal();
+	TestChatAutoClosePolicyAndTypingFocusGuard();
+	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (25/25)\n");
 	return 0;
 }

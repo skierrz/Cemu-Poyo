@@ -4942,6 +4942,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_lastOnlineDelayFrames.reset();
 		Detail::g_lastDelayIpcReqId.clear();
 		Detail::g_lastMusicOffIpcReqId.clear();
+		Detail::g_lastChatAutoCloseIpcReqId.clear();
 		Detail::g_lastClipHotkeyIpcReqId.clear();
 		Detail::g_clipHotkeyConfig = smash4_online::ClipHotkeyConfig{};
 		if (const char* clipEnv = Detail::LookupEnv4Glory("CLIP_HOTKEY"); clipEnv && clipEnv[0])

@@ -3138,6 +3138,42 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_muteMusicChangedCb = cb;
 	}
 
+	void SetChatAutoCloseChangedCallback(ChatAutoCloseChangedFn cb) noexcept
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_chatAutoCloseChangedCb = cb;
+	}
+
+	bool ParseChatAutoCloseIpcJson(std::string_view raw, std::string& outId, bool& outAutoClose) noexcept
+	{
+		outId.clear();
+		outAutoClose = false;
+		if (raw.empty() || raw.size() > 8192u)
+			return false;
+		if (!Hygiene::ValidateJsonNestingDepth(raw))
+			return false;
+		picojson::value root;
+		const std::string parseErr = picojson::parse(root, raw.data(), raw.data() + raw.size(), nullptr);
+		if (!parseErr.empty() || !root.is<picojson::object>())
+			return false;
+		const auto& obj = root.get<picojson::object>();
+		const auto itVer = obj.find("version");
+		const auto itId = obj.find("id");
+		const auto itVal = obj.find("autoClose");
+		if (itVer == obj.end() || !itVer->second.is<double>() || itVer->second.get<double>() != 1.0 ||
+		    itId == obj.end() || !itId->second.is<std::string>() ||
+		    itVal == obj.end() || !itVal->second.is<bool>())
+		{
+			return false;
+		}
+		const std::string& id = itId->second.get<std::string>();
+		if (id.empty() || id.size() > 128u)
+			return false;
+		outId = id;
+		outAutoClose = itVal->second.get<bool>();
+		return true;
+	}
+
 	void SetClipSavedToastCallback(ClipSavedToastFn cb) noexcept
 	{
 		std::lock_guard lk(Detail::g_mtx);
