@@ -118,6 +118,7 @@ namespace Smash4Online::Detail
 		    next == MatchLifecyclePhase::LaunchingMatch ||
 		    next == MatchLifecyclePhase::InMatchActive ||
 		    next == MatchLifecyclePhase::MatchEndedPendingExit ||
+		    next == MatchLifecyclePhase::ViewingResults ||
 		    next == MatchLifecyclePhase::ReturningToCss)
 		{
 			g_onCssLive = false;
@@ -125,6 +126,9 @@ namespace Smash4Online::Detail
 		}
 		if (next == MatchLifecyclePhase::LaunchingMatch)
 		{
+			g_viewingResultsFrames = 0u;
+			g_viewingResultsBo3 = false;
+			g_viewingResultsPendingRoomReturn = false;
 			g_recordedResultForGame = 0u;
 			g_finalizeWinnerSeen = false;
 			g_matchEndedSeen = false;
@@ -140,6 +144,14 @@ namespace Smash4Online::Detail
 		}
 		else if (next == MatchLifecyclePhase::MatchEndedPendingExit)
 		{
+			g_peerDisconnectedLatched = false;
+			g_remoteLrasAbortLatched = false;
+			g_disconnectCountdownFrames = 0;
+			g_lrasHoldFrames = 0;
+		}
+		else if (next == MatchLifecyclePhase::ViewingResults)
+		{
+			g_viewingResultsFrames = 0u;
 			g_peerDisconnectedLatched = false;
 			g_remoteLrasAbortLatched = false;
 			g_disconnectCountdownFrames = 0;
@@ -175,6 +187,7 @@ namespace Smash4Online::Detail
 		    next == MatchLifecyclePhase::LaunchingMatch ||
 		    next == MatchLifecyclePhase::InMatchActive ||
 		    next == MatchLifecyclePhase::MatchEndedPendingExit ||
+		    next == MatchLifecyclePhase::ViewingResults ||
 		    next == MatchLifecyclePhase::ReturningToCss ||
 		    next == MatchLifecyclePhase::RoomWatching)
 		{
@@ -234,6 +247,12 @@ namespace Smash4Online::Detail
 	bool g_hasHomeButtonSetLock = false;
 	bool g_hasPopupManagerForceClose = false;
 	bool g_hasBattleHudClosePause = false;
+	bool g_hasApplyCustomSlotEquipment = false;
+	bool g_hasResultIsPerPlayerReadyHook = false;
+	bool g_hasResultCanSaveReplayHook = false;
+	uint32_t g_viewingResultsFrames = 0u;
+	bool g_viewingResultsBo3 = false;
+	bool g_viewingResultsPendingRoomReturn = false;
 	bool g_hasOsSleepMsWrapper = false;
 	std::atomic<bool> g_bootToOnlinePending{ false };
 	std::atomic<bool> g_bootToOnlineWantWifiView{ false };
@@ -427,6 +446,12 @@ namespace Smash4Online::Detail
 	smash4_online::CssMiiSpecialsOverride g_cssMiiSpecialsOverride{};
 	smash4_online::MiiSpecialsPrefs g_miiSpecialsPrefs{};
 	bool g_miiSpecialsPrefsLoaded = false;
+	smash4_online::FighterLoadoutsStore g_fighterLoadoutsStore{};
+	bool g_fighterLoadoutsLoaded = false;
+	smash4_online::CssFighterLoadoutOverride g_cssFighterLoadoutOverride{};
+	bool g_cssLoadoutGuestWritePending = false;
+	std::atomic<bool> g_roomRulesCasualBtnHovered{ false };
+	NativeRuleModalEditTracker g_nativeRuleModalEdits{};
 	bool g_cssMiiSpecialsBaselineLoaded = false;
 	std::string g_cssMiiSpecialsActiveCreateIdHex;
 	CssMiiSpecialsPickerState g_cssMiiSpecialsPicker{};

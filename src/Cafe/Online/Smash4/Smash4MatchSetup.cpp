@@ -499,7 +499,7 @@ namespace Smash4Online::Detail
 	void WriteCssRuleBlock(bool writeTeamBattle, bool teamBattle, uint8_t stockCount, uint8_t timeMinutes,
 	                       bool teamAttack, bool pauseEnabled, uint8_t style, uint8_t damageRatio,
 	                       bool scoreDisplay, bool damageGauge, uint8_t handicapMode,
-	                       bool customFighters) noexcept
+	                       bool customFighters, bool sdPenalty2) noexcept
 	{
 		if (writeTeamBattle)
 			WriteU8(kVaCssSelectionBlock + 0x458u, teamBattle ? 1u : 0u);
@@ -513,7 +513,7 @@ namespace Smash4Online::Detail
 		WriteU8(kVaCssSelectionBlock + 0x469u, pauseEnabled ? 1u : 0u);
 		WriteU8(kVaCssSelectionBlock + 0x46Au, scoreDisplay ? 1u : 0u);
 		WriteU8(kVaCssSelectionBlock + 0x46Bu, damageGauge ? 1u : 0u);
-		WriteU8(kVaCssSelectionBlock + 0x46Cu, 0xFFu); // sdPenalty = -1
+		WriteU8(kVaCssSelectionBlock + 0x46Cu, sdPenalty2 ? 0xFEu : 0xFFu); // sdPenalty: -1 or -2
 	}
 
 
@@ -546,13 +546,34 @@ namespace Smash4Online::Detail
 			WriteU8(r + 0x0Cu, pauseEnabled ? 1u : 0u);
 			WriteU8(r + 0x0Du, scoreDisplay ? 1u : 0u);
 			WriteU8(r + 0x0Fu, damageGauge ? 1u : 0u);
-			WriteU8(r + 0x10u, 0xFFu); // SD penalty -1
-			const size_t tailLen = (off == kAppRuleLiveOff) ? 0x1Bu : 0x18u;
+			WriteU8(r + 0x10u, setup.casual.sd_penalty_2 ? 0xFEu : 0xFFu); // SD penalty -1 or -2
+			const size_t tailLen = 0x1Bu;
 			if (IsGuestWritable(r, static_cast<uint32_t>(tailLen)))
 			{
 				uint8_t* rPtr = memory_getPointerFromVirtualOffset(r);
 				Rollback::EnsureWritable(rPtr, tailLen);
 				CanonicalizePreBuildAppStateTailBytes(rPtr, tailLen);
+				if (setup.casual.special_smash.is_active())
+				{
+					const auto spBytes = setup.casual.special_smash.to_app_state_bytes();
+					for (uint32_t i = 0u; i < 9u; ++i)
+						rPtr[0x12u + i] = spBytes[i];
+				}
+			}
+		}
+		if (setup.casual.special_smash.is_active() &&
+		    setup.casual.special_smash.vital == static_cast<uint8_t>(smash4_online::SpecialVital::kStamina))
+		{
+			const uint32_t hp = std::clamp<uint32_t>(
+				setup.casual.special_smash.stamina_hp,
+				smash4_online::kMinStaminaHp,
+				smash4_online::kMaxStaminaHp);
+			if (IsGuestWritable(kVaAppStateStaminaHpBase, 32u))
+			{
+				uint8_t* hpPtr = memory_getPointerFromVirtualOffset(kVaAppStateStaminaHpBase);
+				Rollback::EnsureWritable(hpPtr, 32u);
+				for (uint32_t slot = 0u; slot < 8u; ++slot)
+					WriteBE32(kVaAppStateStaminaHpBase + slot * 4u, hp);
 			}
 		}
 		// Items (canonical 96-bit item switch mask: fail-closed zeroed default unless room/replay enables items)
@@ -584,7 +605,7 @@ namespace Smash4Online::Detail
 		WriteBE32(kVaGlobalModeId, globalMode);
 		WriteCssRuleBlock(true, setup.teamBattle, setup.stockCount, setup.timeMinutes, setup.teamAttack,
 			pauseEnabled, style, damageRatio, scoreDisplay, damageGauge, handicapMode,
-			setup.customSpecialsEnabled);
+			setup.customSpecialsEnabled, setup.casual.sd_penalty_2);
 		uint32_t rememberedMiiSlot = ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
 		int localMatchSlot = 0;
 		{
@@ -920,12 +941,27 @@ namespace Smash4Online::Detail
 		padscore::CanonicalizeVirtualKpadStateForMatchStart(activeVirtualChMask);
 	}
 
-	// Patch post-build MatchPlayerSetup[8] nametags, resolved costumes, and PRNG inside LaunchMelee.
-	void ApplyPostBuildMatchSetup(const MatchSetup& setup) noexcept
+	// Patch post-build MatchPlayerSetup[8] nametags, resolved costumes, equipment, Special Smash, and PRNG inside LaunchMelee.
+	void ApplyPostBuildMatchSetup(const MatchSetup& setup, PoyoBridge::GuestHookContext* ctx) noexcept
 	{
 		uint8_t style = 1u, damageRatio = 10u, itemFreq = 0u;
 		bool scoreDisp = false, damageGauge = true, pauseNorm = setup.pauseEnabled;
 		(void)GetRoomRuleOverridesForMatch(style, damageRatio, itemFreq, scoreDisp, damageGauge, pauseNorm);
+		const bool specialActive = setup.casual.special_smash.is_active();
+		const bool staminaActive =
+			specialActive && setup.casual.special_smash.vital == static_cast<uint8_t>(smash4_online::SpecialVital::kStamina);
+		const bool damage300Active =
+			specialActive && setup.casual.special_smash.vital == static_cast<uint8_t>(smash4_online::SpecialVital::kDamage300);
+		const uint16_t staminaHp = static_cast<uint16_t>(std::clamp<uint16_t>(
+			setup.casual.special_smash.stamina_hp,
+			smash4_online::kMinStaminaHp,
+			smash4_online::kMaxStaminaHp));
+		if (setup.casual.sudden_death_mode == static_cast<uint8_t>(smash4_online::SuddenDeathMode::kOff) &&
+		    IsGuestWritable(0x10470D44u, 4u))
+		{
+			const uint32_t curBits = ReadBE32(0x10470D44u);
+			WriteBE32(0x10470D44u, curBits | kMatchRuleSetupNoSuddenDeathBit);
+		}
 		const bool onlineSubColorEnabled =
 			setup.startNetSession || Rollback::IsReplayPlaybackActive() || Rollback::IsSpectatePlaybackActive();
 		const auto postBuildSubColors = ResolveMatchSetupSameSkinSubColors(
@@ -945,13 +981,28 @@ namespace Smash4Online::Detail
 			}
 			if (!isActive)
 				continue;
-			WriteU8(mpBase + 0x05u, (style == 1u) ? setup.stockCount : 0u); // MatchPlayerSetup +0x05 = per-player stockCount (0=Time/Coin, >0=Stock)
+			if (staminaActive)
+			{
+				WriteU8(mpBase + 0x05u, 1u); // Stamina mode is always 1 stock with staminaHp at +0x34
+				WriteBE16(mpBase + 0x34u, staminaHp);
+			}
+			else
+			{
+				WriteU8(mpBase + 0x05u, (style == 1u) ? setup.stockCount : 0u); // MatchPlayerSetup +0x05 = per-player stockCount (0=Time/Coin, >0=Stock)
+			}
 			WriteU8(mpBase + 0x06u, p.costumeId);
 			WriteU8(mpBase + kMpSubColorOff, postBuildSubColors[slot]);
 			WriteU8(mpBase + 0x08u, p.costumeId);
 			if (!p.isCpu && p.padSlot >= 0)
 				WriteU8(mpBase + 0x09u, static_cast<uint8_t>(p.padSlot));
 			WriteU8(mpBase + 0x26u, 120u); // default keyconfig idx so sub_030195F8 never dereferences stale local SaveData before HookSetSlotKeyConfig
+			if (damage300Active)
+			{
+				// Preserve retail Special Smash 300% starting damage against handicap canonicalizer.
+				WriteBE16(mpBase + 0x32u, 300u);
+				WriteBE16(mpBase + 0x36u, 300u);
+			}
+			else
 			{
 				const EffectiveHandicapPolicy hcPol = GetActiveOnlineHandicapPolicy();
 				if (IsGuestWritable(mpBase, kMatchPlayerSetupStride))
@@ -979,13 +1030,14 @@ namespace Smash4Online::Detail
 			}
 			WriteUtf16BeNametag(mpBase, p.nametag);
 
-			// Unconditionally enforce neutral equipment (zero stat buffs/bonuses online) and
-			// deterministic custom specials (+0x1D0..+0x1D3).
+			// Deterministic custom specials (+0x1D0..+0x1D3) & equipment (strictly neutral outside Rooms
+			// or when equipment_mode == Off; SLAJ/SLHG zero-stat fast path; full retail 0x03012270 for stats).
 			const bool allowSpecialsForSlot = setup.customSpecialsEnabled || IsMiiUiFighterId(p.fighterId);
+			std::array<uint8_t, 4> resolvedSp{ 0u, 0u, 0u, 0u };
 			for (uint32_t i = 0u; i < 4u; ++i)
 			{
-				const uint8_t sp = allowSpecialsForSlot ? std::min<uint8_t>(p.customSpecials[i], 2u) : 0u;
-				WriteU8(mpBase + 0x1D0u + i, sp);
+				resolvedSp[i] = allowSpecialsForSlot ? std::min<uint8_t>(p.customSpecials[i], 2u) : 0u;
+				WriteU8(mpBase + 0x1D0u + i, resolvedSp[i]);
 			}
 			WriteU8(mpBase + 0x1D4u, 0xFFu);
 			WriteU8(mpBase + 0x1D5u, 0xFFu);
@@ -1003,6 +1055,54 @@ namespace Smash4Online::Detail
 				WriteBE16(mpBase + 0x2C6u, 0u);
 				WriteBE16(mpBase + 0x2C8u, 0u);
 				WriteBE16(mpBase + 0x2CAu, 0u);
+			}
+			const auto resolvedEq = setup.casual.resolve_slot_equipment(
+				setup.casual.equipment_mode != 0u, p.equipment);
+			if (!resolvedEq.is_neutral())
+			{
+				if (resolvedEq.is_zero_stats())
+				{
+					// Zero-stat fast path (SLAJ, SLHG, Smooth Lander, Bonus-Only rooms):
+					// all 50 f32 stat multipliers are identically 1.0f; write bonus IDs directly.
+					WriteU8(mpBase + 0x1D4u, resolvedEq.bonus_ids[0]);
+					WriteU8(mpBase + 0x1D5u, resolvedEq.bonus_ids[1]);
+					WriteU8(mpBase + 0x1D6u, resolvedEq.bonus_ids[2]);
+				}
+				else
+				{
+					const uint32_t scratchVa = VaEquipSlotScratch();
+					if (ctx != nullptr && g_hasApplyCustomSlotEquipment &&
+					    scratchVa != 0u && IsGuestWritable(scratchVa, kEquipSlotScratchBytes))
+					{
+						uint8_t* sc = memory_getPointerFromVirtualOffset(scratchVa);
+						Rollback::EnsureWritable(sc, kEquipSlotScratchBytes);
+						std::memset(sc, 0, kEquipSlotScratchBytes);
+						// Retail 0x03012270 reads r29 = r4 + 0x24:
+						// +0x24..+0x27 specials[4], +0x28..+0x2D BE16 atk/def/spd, +0x2E..+0x30 bonus_ids[3].
+						for (uint32_t i = 0u; i < 4u; ++i)
+							sc[0x24u + i] = resolvedSp[i];
+						WriteBE16(scratchVa + 0x28u, static_cast<uint16_t>(resolvedEq.attack));
+						WriteBE16(scratchVa + 0x2Au, static_cast<uint16_t>(resolvedEq.defense));
+						WriteBE16(scratchVa + 0x2Cu, static_cast<uint16_t>(resolvedEq.speed));
+						sc[0x2Eu] = resolvedEq.bonus_ids[0];
+						sc[0x2Fu] = resolvedEq.bonus_ids[1];
+						sc[0x30u] = resolvedEq.bonus_ids[2];
+						const uint32_t savedR3 = ctx->gpr[3];
+						const uint32_t savedR4 = ctx->gpr[4];
+						PoyoBridge::CallGuest(*ctx, kVaApplyCustomSlotEquipment, slot, scratchVa);
+						ctx->gpr[3] = savedR3;
+						ctx->gpr[4] = savedR4;
+					}
+					else
+					{
+						WriteU8(mpBase + 0x1D4u, resolvedEq.bonus_ids[0]);
+						WriteU8(mpBase + 0x1D5u, resolvedEq.bonus_ids[1]);
+						WriteU8(mpBase + 0x1D6u, resolvedEq.bonus_ids[2]);
+						WriteBE16(mpBase + 0x2C6u, static_cast<uint16_t>(resolvedEq.attack));
+						WriteBE16(mpBase + 0x2C8u, static_cast<uint16_t>(resolvedEq.defense));
+						WriteBE16(mpBase + 0x2CAu, static_cast<uint16_t>(resolvedEq.speed));
+					}
+				}
 			}
 
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -1888,7 +1988,9 @@ namespace Smash4Online::Detail
 		{
 			s.pauseEnabled = defPause;
 		}
-		s.autoSkipResults = ResolveDefaultAutoSkipResults();
+		s.casual = rules.casual;
+		s.casual.enforce_competitive_firewall(inRoom);
+		s.autoSkipResults = inRoom ? !s.casual.show_results : ResolveDefaultAutoSkipResults();
 		s.saltyRunback = false;
 		s.rankedMode = (!inRoom && ho.mode == BrawlOnlineCore::SearchMode::Ranked);
 		{
@@ -1909,7 +2011,8 @@ namespace Smash4Online::Detail
 				isCompetitiveQueueOrDirect,
 				roomBestOf,
 				s.teamBattle,
-				activeSlotCount);
+				activeSlotCount,
+				s.casual.sudden_death_mode);
 		}
 		s.startNetSession = true;
 		s.allowCustomMiiSize = GetActiveOnlineCustomMiiSize();
@@ -2051,8 +2154,31 @@ namespace Smash4Online::Detail
 						}
 						dst.customSpecials = ResolveS4cpLockedNonMiiCustomSpecials(
 							true, dst.fighterId, hasLiveSp, rawSp);
+						dst.hasCustomSpecials = true;
 					}
 				}
+				if (inRoom)
+				{
+					std::array<uint8_t, 4> loadoutSp{};
+					smash4_online::EquipmentLoadout loadoutEq{};
+					if (ReadLocalCssFighterLoadout(dst.fighterId, loadoutSp, loadoutEq))
+					{
+						if (s.customSpecialsEnabled && !IsMiiUiFighterId(dst.fighterId))
+						{
+							dst.customSpecials = loadoutSp;
+							dst.hasCustomSpecials = true;
+						}
+						dst.equipment = s.casual.resolve_slot_equipment(true, loadoutEq);
+					}
+					else
+					{
+						dst.equipment = s.casual.resolve_slot_equipment(true, smash4_online::EquipmentLoadout{});
+					}
+				}
+			}
+			else if (inRoom && s.casual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal))
+			{
+				dst.equipment = s.casual.resolve_slot_equipment(true, smash4_online::EquipmentLoadout{});
 			}
 			if (p.isLocal && hasLiveKc)
 			{

@@ -25,7 +25,7 @@ namespace Smash4Online::Detail
 			lastTickMs = 0u;
 		}
 
-		bool TickAndShouldAbort(bool peerTimerExpiredNow) noexcept
+		bool TickAndShouldAbort(bool peerTimerExpiredNow, int64_t extraGraceMs = 0) noexcept
 		{
 			const uint64_t nowMs = Smash4Online::HostDisplayMonotonicNowMs();
 			const uint64_t frameGapMs = (lastTickMs > 0u && nowMs >= lastTickMs) ? (nowMs - lastTickMs) : 0u;
@@ -52,7 +52,7 @@ namespace Smash4Online::Detail
 				expiredSince = now;
 				return false;
 			}
-			return std::chrono::duration_cast<std::chrono::milliseconds>(now - expiredSince).count() >= kGraceMs;
+			return std::chrono::duration_cast<std::chrono::milliseconds>(now - expiredSince).count() >= (kGraceMs + extraGraceMs);
 		}
 	};
 
@@ -2012,7 +2012,13 @@ namespace Smash4Online::Detail
 		}
 		else if (!awaitingTurnAckRegular && !ss.anyonePicks && !ss.myTurn && ss.seconds == 0)
 		{
-			if (s_sssPeerTimeout.TickAndShouldAbort(true))
+			int64_t extraGraceMs = 0;
+			{
+				std::lock_guard lk(g_mtx);
+				if (g_inRoomSessionMode && g_roomRules.casual.show_results)
+					extraGraceMs = static_cast<int64_t>(smash4_online::kViewingResultsS4ssExtraGraceMs);
+			}
+			if (s_sssPeerTimeout.TickAndShouldAbort(true, extraGraceMs))
 			{
 				AbortStageStrikeOnPeerTimeoutToCss(ctx);
 				return PoyoBridge::GuestHookAction::Return;

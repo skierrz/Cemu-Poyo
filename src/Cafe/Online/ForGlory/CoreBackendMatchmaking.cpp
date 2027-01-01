@@ -1919,6 +1919,148 @@ namespace ForGloryOnline::CoreBackend
 				def.rules.handicapMaxPercent = def.handicapMaxPercent;
 				def.rules.hasExplicitHandicap = hasExplicitHc;
 
+				// Hydrate Smash 4 Casual Room Suite fields (Show Results, SD Penalty, Sudden Death,
+				// Equipment Policy + Global Loadout, Special Smash) from staged/published ruleset JSON.
+				{
+					bool fShowRes = false;
+					bool showRes = getBoolFrom(rulesObj, "showResults", false, &fShowRes);
+					if (!fShowRes) showRes = getBoolFrom(rulesObj, "show_results", false, &fShowRes);
+					def.rules.showResults = showRes;
+
+					auto getIntFrom = [](const picojson::object* o, const char* k, int64_t fb, bool* found) -> int64_t {
+						if (!o) return fb;
+						auto it = o->find(k);
+						if (it != o->end() && it->second.is<double>())
+						{
+							if (found) *found = true;
+							return static_cast<int64_t>(std::llround(it->second.get<double>()));
+						}
+						return fb;
+					};
+					auto getStrFrom = [](const picojson::object* o, const char* k) -> std::string {
+						if (!o) return {};
+						auto it = o->find(k);
+						if (it != o->end() && it->second.is<std::string>())
+							return ToLowerAscii(it->second.get<std::string>());
+						return {};
+					};
+
+					bool fSdPen = false;
+					int64_t sdPen = getIntFrom(rulesObj, "sdPenalty", -1, &fSdPen);
+					if (!fSdPen) sdPen = getIntFrom(rulesObj, "sd_penalty", -1, &fSdPen);
+					def.rules.sdPenalty2 = (sdPen == -2);
+
+					std::string sdMode = getStrFrom(rulesObj, "suddenDeath");
+					if (sdMode.empty()) sdMode = getStrFrom(rulesObj, "sudden_death");
+					if (sdMode == "classic") def.rules.suddenDeathMode = 1u;
+					else if (sdMode == "off") def.rules.suddenDeathMode = 2u;
+					else def.rules.suddenDeathMode = 0u;
+
+					std::string eqMode = getStrFrom(rulesObj, "equipmentMode");
+					if (eqMode.empty()) eqMode = getStrFrom(rulesObj, "equipment_mode");
+					if (eqMode == "custom") def.rules.equipmentMode = 1u;
+					else if (eqMode == "global") def.rules.equipmentMode = 2u;
+					else def.rules.equipmentMode = 0u;
+
+					bool fCap = false;
+					int64_t cap = getIntFrom(rulesObj, "equipStatCap", 200, &fCap);
+					if (!fCap) cap = getIntFrom(rulesObj, "equip_stat_cap", 200, &fCap);
+					def.rules.equipStatCap = static_cast<uint8_t>(std::clamp<int64_t>(cap, 0, 200));
+
+					const picojson::object* geqObj = nullptr;
+					if (rulesObj)
+					{
+						if (auto it = rulesObj->find("globalEquipment"); it != rulesObj->end() && it->second.is<picojson::object>())
+							geqObj = &it->second.get<picojson::object>();
+						else if (auto it2 = rulesObj->find("global_equipment"); it2 != rulesObj->end() && it2->second.is<picojson::object>())
+							geqObj = &it2->second.get<picojson::object>();
+					}
+					if (geqObj)
+					{
+						smash4_online::EquipmentLoadout eq{};
+						eq.attack = static_cast<int16_t>(std::clamp<int64_t>(getIntFrom(geqObj, "attack", 0, nullptr), -200, 200));
+						eq.defense = static_cast<int16_t>(std::clamp<int64_t>(getIntFrom(geqObj, "defense", 0, nullptr), -200, 200));
+						eq.speed = static_cast<int16_t>(std::clamp<int64_t>(getIntFrom(geqObj, "speed", 0, nullptr), -200, 200));
+						if (auto bit = geqObj->find("bonuses"); bit != geqObj->end() && bit->second.is<picojson::array>())
+						{
+							const auto& arr = bit->second.get<picojson::array>();
+							for (size_t bi = 0u; bi < std::min<size_t>(arr.size(), 3u); ++bi)
+							{
+								if (arr[bi].is<double>())
+								{
+									const int64_t bid = static_cast<int64_t>(std::llround(arr[bi].get<double>()));
+									if (bid >= 0 && bid <= smash4_online::kMaxEquipBonusId)
+										eq.bonus_ids[bi] = static_cast<uint8_t>(bid);
+								}
+							}
+						}
+						eq.canonicalize(smash4_online::kMaxEquipStatCap);
+						def.rules.globalEquipAttack = eq.attack;
+						def.rules.globalEquipDefense = eq.defense;
+						def.rules.globalEquipSpeed = eq.speed;
+						def.rules.globalEquipBonuses = eq.bonus_ids;
+					}
+
+					const picojson::object* spObj = nullptr;
+					if (rulesObj)
+					{
+						if (auto it = rulesObj->find("specialSmash"); it != rulesObj->end() && it->second.is<picojson::object>())
+							spObj = &it->second.get<picojson::object>();
+						else if (auto it2 = rulesObj->find("special_smash"); it2 != rulesObj->end() && it2->second.is<picojson::object>())
+							spObj = &it2->second.get<picojson::object>();
+					}
+					if (spObj)
+					{
+						smash4_online::SpecialSmashConfig sp{};
+						bool fEn = false;
+						sp.enabled = getBoolFrom(spObj, "enabled", false, &fEn);
+						const std::string vit = getStrFrom(spObj, "vital");
+						if (vit == "300") sp.vital = 1u;
+						else if (vit == "stamina") sp.vital = 2u;
+						const std::string sz = getStrFrom(spObj, "size");
+						if (sz == "mega") sp.size = 1u;
+						else if (sz == "mini") sp.size = 2u;
+						const std::string hd = getStrFrom(spObj, "head");
+						if (hd == "flower") sp.head = 1u;
+						else if (hd == "bunny") sp.head = 2u;
+						const std::string bd = getStrFrom(spObj, "body");
+						if (bd == "metal") sp.body = 1u;
+						else if (bd == "clear") sp.body = 2u;
+						else if (bd == "tail") sp.body = 3u;
+						else if (bd == "rocket" || bd == "rocketbelt") sp.body = 4u;
+						else if (bd == "screw") sp.body = 5u;
+						else if (bd == "backshield") sp.body = 6u;
+						const std::string st = getStrFrom(spObj, "status");
+						if (st == "curry") sp.status = 1u;
+						else if (st == "reflect") sp.status = 2u;
+						const std::string wt = getStrFrom(spObj, "weight");
+						if (wt == "light") sp.weight = 1u;
+						else if (wt == "heavy") sp.weight = 2u;
+						const std::string spd = getStrFrom(spObj, "speed");
+						if (spd == "slow") sp.speed = 1u;
+						else if (spd == "fast") sp.speed = 2u;
+						const std::string cam = getStrFrom(spObj, "camera");
+						if (cam == "fixed") sp.camera = 1u;
+						else if (cam == "angled") sp.camera = 2u;
+						bool fHp = false;
+						int64_t hp = getIntFrom(spObj, "staminaHp", smash4_online::kDefaultStaminaHp, &fHp);
+						if (!fHp) hp = getIntFrom(spObj, "stamina_hp", smash4_online::kDefaultStaminaHp, &fHp);
+						sp.stamina_hp = static_cast<uint16_t>(std::clamp<int64_t>(hp, 1, 999));
+						if (!fEn && sp.has_any_modifier()) sp.enabled = true;
+						sp.canonicalize();
+						def.rules.specialSmashEnabled = sp.enabled;
+						def.rules.specialVital = sp.vital;
+						def.rules.specialSize = sp.size;
+						def.rules.specialHead = sp.head;
+						def.rules.specialBody = sp.body;
+						def.rules.specialStatus = sp.status;
+						def.rules.specialWeight = sp.weight;
+						def.rules.specialSpeed = sp.speed;
+						def.rules.specialCamera = sp.camera;
+						def.rules.specialStaminaHp = sp.stamina_hp;
+					}
+				}
+
 				if (outParsed)
 					*outParsed = def;
 
@@ -2744,6 +2886,26 @@ namespace ForGloryOnline::CoreBackend
 			w.linked_stages = g_room.ruleset.linkedStages;
 			w.ruleset_code = g_room.ruleset.code;
 			w.ruleset_name = g_room.ruleset.name;
+			w.casual.show_results = g_room.rules.showResults;
+			w.casual.sd_penalty_2 = g_room.rules.sdPenalty2;
+			w.casual.sudden_death_mode = g_room.rules.suddenDeathMode;
+			w.casual.equipment_mode = g_room.rules.equipmentMode;
+			w.casual.equip_stat_cap = g_room.rules.equipStatCap;
+			w.casual.global_equipment.attack = g_room.rules.globalEquipAttack;
+			w.casual.global_equipment.defense = g_room.rules.globalEquipDefense;
+			w.casual.global_equipment.speed = g_room.rules.globalEquipSpeed;
+			w.casual.global_equipment.bonus_ids = g_room.rules.globalEquipBonuses;
+			w.casual.special_smash.enabled = g_room.rules.specialSmashEnabled;
+			w.casual.special_smash.vital = g_room.rules.specialVital;
+			w.casual.special_smash.size = g_room.rules.specialSize;
+			w.casual.special_smash.head = g_room.rules.specialHead;
+			w.casual.special_smash.body = g_room.rules.specialBody;
+			w.casual.special_smash.status = g_room.rules.specialStatus;
+			w.casual.special_smash.weight = g_room.rules.specialWeight;
+			w.casual.special_smash.speed = g_room.rules.specialSpeed;
+			w.casual.special_smash.camera = g_room.rules.specialCamera;
+			w.casual.special_smash.stamina_hp = g_room.rules.specialStaminaHp;
+			w.casual.canonicalize();
 			return w;
 		}
 
@@ -2913,6 +3075,25 @@ namespace ForGloryOnline::CoreBackend
 			g_room.rules.hasExplicitHandicap = decoded.has_explicit_handicap;
 			g_room.rules.hasCustomMiiSizeOverride = decoded.has_custom_mii_size_override;
 			g_room.rules.customMiiSize = decoded.custom_mii_size;
+			g_room.rules.showResults = decoded.casual.show_results;
+			g_room.rules.sdPenalty2 = decoded.casual.sd_penalty_2;
+			g_room.rules.suddenDeathMode = decoded.casual.sudden_death_mode;
+			g_room.rules.equipmentMode = decoded.casual.equipment_mode;
+			g_room.rules.equipStatCap = decoded.casual.equip_stat_cap;
+			g_room.rules.globalEquipAttack = decoded.casual.global_equipment.attack;
+			g_room.rules.globalEquipDefense = decoded.casual.global_equipment.defense;
+			g_room.rules.globalEquipSpeed = decoded.casual.global_equipment.speed;
+			g_room.rules.globalEquipBonuses = decoded.casual.global_equipment.bonus_ids;
+			g_room.rules.specialSmashEnabled = decoded.casual.special_smash.enabled;
+			g_room.rules.specialVital = decoded.casual.special_smash.vital;
+			g_room.rules.specialSize = decoded.casual.special_smash.size;
+			g_room.rules.specialHead = decoded.casual.special_smash.head;
+			g_room.rules.specialBody = decoded.casual.special_smash.body;
+			g_room.rules.specialStatus = decoded.casual.special_smash.status;
+			g_room.rules.specialWeight = decoded.casual.special_smash.weight;
+			g_room.rules.specialSpeed = decoded.casual.special_smash.speed;
+			g_room.rules.specialCamera = decoded.casual.special_smash.camera;
+			g_room.rules.specialStaminaHp = decoded.casual.special_smash.stamina_hp;
 
 			g_room.ruleset.stageChoice = StageChoiceU8ToWire(decoded.stage_choice);
 			g_room.ruleset.bestOf = (decoded.best_of == 3u || decoded.best_of == 5u || decoded.best_of == 7u)
@@ -2967,7 +3148,9 @@ namespace ForGloryOnline::CoreBackend
 				: 0u;
 			s4rr.launch_rate_x10 = std::clamp<uint8_t>(g_room.rules.damageRatio, 5u, 20u);
 			s4rr.best_of = g_room.ruleset.bestOf;
-			s4rr.extra_ruleset_bits = smash4_online::kRuleSkipResults;
+			s4rr.extra_ruleset_bits = g_room.rules.showResults ? 0u : smash4_online::kRuleSkipResults;
+			if (g_room.rules.sdPenalty2)
+				s4rr.extra_ruleset_bits |= smash4_online::kRuleSdPenalty2;
 			if (g_room.rules.pauseNormal)
 				s4rr.extra_ruleset_bits |= smash4_online::kRulePauseAllowed;
 			if (g_room.rules.hazards)
@@ -3876,6 +4059,8 @@ namespace ForGloryOnline::CoreBackend
 							g_room.rules.pauseNormal = (s4rr.extra_ruleset_bits & smash4_online::kRulePauseAllowed) != 0u;
 							g_room.rules.hazards = (s4rr.extra_ruleset_bits & smash4_online::kRuleHazardsOn) != 0u;
 							g_room.rules.stockControl = (s4rr.extra_ruleset_bits & smash4_online::kRuleStockControl) != 0u;
+							g_room.rules.showResults = (s4rr.extra_ruleset_bits & smash4_online::kRuleSkipResults) == 0u;
+							g_room.rules.sdPenalty2 = (s4rr.extra_ruleset_bits & smash4_online::kRuleSdPenalty2) != 0u;
 							g_room.rules.customFighters = s4rr.custom_specials;
 							g_room.ruleset.bestOf = (s4rr.best_of == 3u || s4rr.best_of == 5u || s4rr.best_of == 7u)
 								? s4rr.best_of
@@ -3887,6 +4072,25 @@ namespace ForGloryOnline::CoreBackend
 								g_room.rules.scoreDisplay = s4rxCfg.score_display;
 								g_room.rules.damageGauge = s4rxCfg.damage_gauge;
 								g_room.rules.customFighters = s4rxCfg.custom_specials;
+								g_room.rules.showResults = s4rxCfg.casual.show_results;
+								g_room.rules.sdPenalty2 = s4rxCfg.casual.sd_penalty_2;
+								g_room.rules.suddenDeathMode = s4rxCfg.casual.sudden_death_mode;
+								g_room.rules.equipmentMode = s4rxCfg.casual.equipment_mode;
+								g_room.rules.equipStatCap = s4rxCfg.casual.equip_stat_cap;
+								g_room.rules.globalEquipAttack = s4rxCfg.casual.global_equipment.attack;
+								g_room.rules.globalEquipDefense = s4rxCfg.casual.global_equipment.defense;
+								g_room.rules.globalEquipSpeed = s4rxCfg.casual.global_equipment.speed;
+								g_room.rules.globalEquipBonuses = s4rxCfg.casual.global_equipment.bonus_ids;
+								g_room.rules.specialSmashEnabled = s4rxCfg.casual.special_smash.enabled;
+								g_room.rules.specialVital = s4rxCfg.casual.special_smash.vital;
+								g_room.rules.specialSize = s4rxCfg.casual.special_smash.size;
+								g_room.rules.specialHead = s4rxCfg.casual.special_smash.head;
+								g_room.rules.specialBody = s4rxCfg.casual.special_smash.body;
+								g_room.rules.specialStatus = s4rxCfg.casual.special_smash.status;
+								g_room.rules.specialWeight = s4rxCfg.casual.special_smash.weight;
+								g_room.rules.specialSpeed = s4rxCfg.casual.special_smash.speed;
+								g_room.rules.specialCamera = s4rxCfg.casual.special_smash.camera;
+								g_room.rules.specialStaminaHp = s4rxCfg.casual.special_smash.stamina_hp;
 								g_room.ruleset.bans = s4rxCfg.bans;
 								g_room.ruleset.dsr = s4rxCfg.dsr;
 								if (!s4rxCfg.starters.empty())

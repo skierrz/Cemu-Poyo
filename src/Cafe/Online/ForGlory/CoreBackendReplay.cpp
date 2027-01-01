@@ -749,6 +749,8 @@ namespace ForGloryOnline::CoreBackend
 					ms.ruleset_bits |= smash4_online::kRuleCustomMiiSize;
 				if (bl("customSpecialsEnabled", false))
 					ms.ruleset_bits |= smash4_online::kRuleCustomsOn;
+				if (bl("sdPenalty2", false))
+					ms.ruleset_bits |= smash4_online::kRuleSdPenalty2;
 				const bool allowCustomMiiSize = (ms.ruleset_bits & smash4_online::kRuleCustomMiiSize) != 0u;
 				ms.match_index = meta.gameNumber;
 				ms.set_game_number = static_cast<uint8_t>(
