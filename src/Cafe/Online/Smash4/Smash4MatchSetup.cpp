@@ -1031,7 +1031,7 @@ namespace Smash4Online::Detail
 			WriteUtf16BeNametag(mpBase, p.nametag);
 
 			// Deterministic custom specials (+0x1D0..+0x1D3) & equipment (strictly neutral outside Rooms
-			// or when equipment_mode == Off; SLAJ/SLHG zero-stat fast path; full retail 0x03012270 for stats).
+			// or when equipment_mode == Off; SLHG/Smooth Lander zero-stat fast path; full retail 0x03012270 for stats).
 			const bool allowSpecialsForSlot = setup.customSpecialsEnabled || IsMiiUiFighterId(p.fighterId);
 			std::array<uint8_t, 4> resolvedSp{ 0u, 0u, 0u, 0u };
 			for (uint32_t i = 0u; i < 4u; ++i)

@@ -1698,7 +1698,7 @@ namespace Smash4Online
 							std::lock_guard lk(g_mtx);
 							tab = std::clamp(g_roomRulesTab, 0, 2);
 						}
-						const int maxRows = (tab == 0) ? 6 : ((tab == 1) ? 9 : 10);
+						const int maxRows = (tab == 0) ? 6 : 10;
 						int cur = 0;
 						{
 							std::lock_guard lk(g_mtx);

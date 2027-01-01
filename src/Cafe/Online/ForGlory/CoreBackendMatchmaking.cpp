@@ -1962,10 +1962,18 @@ namespace ForGloryOnline::CoreBackend
 					else if (eqMode == "global") def.rules.equipmentMode = 2u;
 					else def.rules.equipmentMode = 0u;
 
+					bool fAllowEq = false;
+					bool allowEqVal = getBoolFrom(rulesObj, "allowEquipStats", false, &fAllowEq);
+					if (!fAllowEq) allowEqVal = getBoolFrom(rulesObj, "allow_equip_stats", false, &fAllowEq);
+
 					bool fCap = false;
-					int64_t cap = getIntFrom(rulesObj, "equipStatCap", 200, &fCap);
-					if (!fCap) cap = getIntFrom(rulesObj, "equip_stat_cap", 200, &fCap);
-					def.rules.equipStatCap = static_cast<uint8_t>(std::clamp<int64_t>(cap, 0, 200));
+					int64_t cap = getIntFrom(rulesObj, "equipStatCap", 0, &fCap);
+					if (!fCap) cap = getIntFrom(rulesObj, "equip_stat_cap", 0, &fCap);
+					const uint8_t parsedCap = static_cast<uint8_t>(std::clamp<int64_t>(cap, 0, 200));
+
+					smash4_online::RoomCasualRules parsedCasual{};
+					parsedCasual.equipment_mode = def.rules.equipmentMode;
+					parsedCasual.equip_stat_cap = parsedCap;
 
 					const picojson::object* geqObj = nullptr;
 					if (rulesObj)
@@ -1995,11 +2003,42 @@ namespace ForGloryOnline::CoreBackend
 							}
 						}
 						eq.canonicalize(smash4_online::kMaxEquipStatCap);
-						def.rules.globalEquipAttack = eq.attack;
-						def.rules.globalEquipDefense = eq.defense;
-						def.rules.globalEquipSpeed = eq.speed;
-						def.rules.globalEquipBonuses = eq.bonus_ids;
+						parsedCasual.global_equipment = eq;
 					}
+					if (parsedCasual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kPlayerCustom))
+					{
+						if (fAllowEq)
+						{
+							parsedCasual.allow_equip_stats = allowEqVal;
+							if (!allowEqVal)
+								parsedCasual.equip_stat_cap = 0u;
+							else if (!fCap)
+								parsedCasual.equip_stat_cap = smash4_online::kDefaultEnabledEquipStatCap;
+						}
+						else if (fCap && parsedCap > 0u)
+						{
+							parsedCasual.allow_equip_stats = true;
+						}
+						else
+						{
+							parsedCasual.allow_equip_stats = false;
+							parsedCasual.equip_stat_cap = 0u;
+						}
+					}
+					else if (parsedCasual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal))
+					{
+						parsedCasual.allow_equip_stats = fAllowEq
+							? allowEqVal
+							: !smash4_online::is_retail_default_global_stats(parsedCasual.global_equipment);
+					}
+					parsedCasual.canonicalize();
+					def.rules.equipmentMode = parsedCasual.equipment_mode;
+					def.rules.allowEquipStats = parsedCasual.allow_equip_stats;
+					def.rules.equipStatCap = parsedCasual.equip_stat_cap;
+					def.rules.globalEquipAttack = parsedCasual.global_equipment.attack;
+					def.rules.globalEquipDefense = parsedCasual.global_equipment.defense;
+					def.rules.globalEquipSpeed = parsedCasual.global_equipment.speed;
+					def.rules.globalEquipBonuses = parsedCasual.global_equipment.bonus_ids;
 
 					const picojson::object* spObj = nullptr;
 					if (rulesObj)
@@ -2892,6 +2931,7 @@ namespace ForGloryOnline::CoreBackend
 			w.casual.sd_penalty_2 = g_room.rules.sdPenalty2;
 			w.casual.sudden_death_mode = g_room.rules.suddenDeathMode;
 			w.casual.equipment_mode = g_room.rules.equipmentMode;
+			w.casual.allow_equip_stats = g_room.rules.allowEquipStats;
 			w.casual.equip_stat_cap = g_room.rules.equipStatCap;
 			w.casual.global_equipment.attack = g_room.rules.globalEquipAttack;
 			w.casual.global_equipment.defense = g_room.rules.globalEquipDefense;
@@ -3081,6 +3121,7 @@ namespace ForGloryOnline::CoreBackend
 			g_room.rules.sdPenalty2 = decoded.casual.sd_penalty_2;
 			g_room.rules.suddenDeathMode = decoded.casual.sudden_death_mode;
 			g_room.rules.equipmentMode = decoded.casual.equipment_mode;
+			g_room.rules.allowEquipStats = decoded.casual.allow_equip_stats;
 			g_room.rules.equipStatCap = decoded.casual.equip_stat_cap;
 			g_room.rules.globalEquipAttack = decoded.casual.global_equipment.attack;
 			g_room.rules.globalEquipDefense = decoded.casual.global_equipment.defense;
@@ -4078,6 +4119,7 @@ namespace ForGloryOnline::CoreBackend
 								g_room.rules.sdPenalty2 = s4rxCfg.casual.sd_penalty_2;
 								g_room.rules.suddenDeathMode = s4rxCfg.casual.sudden_death_mode;
 								g_room.rules.equipmentMode = s4rxCfg.casual.equipment_mode;
+								g_room.rules.allowEquipStats = s4rxCfg.casual.allow_equip_stats;
 								g_room.rules.equipStatCap = s4rxCfg.casual.equip_stat_cap;
 								g_room.rules.globalEquipAttack = s4rxCfg.casual.global_equipment.attack;
 								g_room.rules.globalEquipDefense = s4rxCfg.casual.global_equipment.defense;

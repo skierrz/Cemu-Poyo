@@ -7999,6 +7999,7 @@ namespace Smash4Online
 		wr.sdPenalty2 = casual.sd_penalty_2;
 		wr.suddenDeathMode = casual.sudden_death_mode;
 		wr.equipmentMode = casual.equipment_mode;
+		wr.allowEquipStats = casual.allow_equip_stats;
 		wr.equipStatCap = casual.equip_stat_cap;
 		wr.globalEquipAttack = casual.global_equipment.attack;
 		wr.globalEquipDefense = casual.global_equipment.defense;

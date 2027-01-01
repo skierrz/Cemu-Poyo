@@ -111,6 +111,7 @@ namespace Smash4Online::Detail
 		     std::to_string(room.rules.sdPenalty2 ? 1 : 0) + ":" +
 		     std::to_string(room.rules.suddenDeathMode) + ":" +
 		     std::to_string(room.rules.equipmentMode) + ":" +
+		     std::to_string(room.rules.allowEquipStats ? 1 : 0) + ":" +
 		     std::to_string(room.rules.equipStatCap) + ":" +
 		     std::to_string(room.rules.globalEquipAttack) + "," +
 		     std::to_string(room.rules.globalEquipDefense) + "," +
@@ -227,6 +228,7 @@ namespace Smash4Online::Detail
 				g_roomRules.casual.sd_penalty_2 = room.rules.sdPenalty2;
 				g_roomRules.casual.sudden_death_mode = room.rules.suddenDeathMode;
 				g_roomRules.casual.equipment_mode = room.rules.equipmentMode;
+				g_roomRules.casual.allow_equip_stats = room.rules.allowEquipStats;
 				g_roomRules.casual.equip_stat_cap = room.rules.equipStatCap;
 				g_roomRules.casual.global_equipment.attack = room.rules.globalEquipAttack;
 				g_roomRules.casual.global_equipment.defense = room.rules.globalEquipDefense;
@@ -377,6 +379,7 @@ namespace Smash4Online::Detail
 		wr.sdPenalty2 = cleanCasual.sd_penalty_2;
 		wr.suddenDeathMode = cleanCasual.sudden_death_mode;
 		wr.equipmentMode = cleanCasual.equipment_mode;
+		wr.allowEquipStats = cleanCasual.allow_equip_stats;
 		wr.equipStatCap = cleanCasual.equip_stat_cap;
 		wr.globalEquipAttack = cleanCasual.global_equipment.attack;
 		wr.globalEquipDefense = cleanCasual.global_equipment.defense;
@@ -845,7 +848,7 @@ namespace Smash4Online
 	void SetRoomRulesModalCursor(int row) noexcept
 	{
 		std::lock_guard lk(g_mtx);
-		const int maxRows = (g_roomRulesTab == 0) ? 6 : ((g_roomRulesTab == 1) ? 9 : 10);
+		const int maxRows = (g_roomRulesTab == 0) ? 6 : 10;
 		g_roomRulesCursor = std::clamp(row, 0, maxRows - 1);
 	}
 
@@ -1129,7 +1132,20 @@ namespace Smash4Online
 		else if (tab == 1) // EQUIPMENT tab
 		{
 			if (row == 0) // Equipment Mode: 0=Off, 1=Player Custom, 2=Host Global
+			{
 				cfg.casual.equipment_mode = static_cast<uint8_t>((static_cast<int>(cfg.casual.equipment_mode) + dir + 3) % 3);
+				if (cfg.casual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kOff))
+				{
+					cfg.casual.allow_equip_stats = false;
+					cfg.casual.equip_stat_cap = 0u;
+				}
+				else if (cfg.casual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kPlayerCustom))
+				{
+					cfg.casual.equip_stat_cap = cfg.casual.allow_equip_stats
+						? (cfg.casual.equip_stat_cap > 0u ? cfg.casual.equip_stat_cap : smash4_online::kDefaultEnabledEquipStatCap)
+						: 0u;
+				}
+			}
 			else if (row == 1) // 1-Click Host Presets: None -> SLAJ -> SLHG -> Smooth Lander -> None
 			{
 				static constexpr smash4_online::HostEquipmentPresetKind kCycle[] = {
@@ -1151,11 +1167,32 @@ namespace Smash4Online
 				const int nextIdx = (curIdx + dir + 4) % 4;
 				smash4_online::apply_host_equipment_preset(cfg.casual, kCycle[nextIdx]);
 			}
-			else if (row == 2) // Stat Cap: 0, 50, 100, 120, 150, 200
+			else if (row == 2) // Allow Stat Changes: Off (default) / On
 			{
-				static constexpr uint8_t kCaps[] = { 0u, 50u, 100u, 120u, 150u, 200u };
-				int idx = 5;
-				for (int i = 0; i < 6; ++i)
+				if (cfg.casual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kOff))
+				{
+					g_pendingCssSfx.store(3u, std::memory_order_release);
+					return;
+				}
+				cfg.casual.allow_equip_stats = !cfg.casual.allow_equip_stats;
+				if (cfg.casual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kPlayerCustom))
+				{
+					cfg.casual.equip_stat_cap = cfg.casual.allow_equip_stats
+						? (cfg.casual.equip_stat_cap > 0u ? cfg.casual.equip_stat_cap : smash4_online::kDefaultEnabledEquipStatCap)
+						: 0u;
+				}
+			}
+			else if (row == 3) // Stat Limit (Each Player): locked unless Allow Stat Changes is On
+			{
+				if (cfg.casual.equipment_mode != static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kPlayerCustom) ||
+				    !cfg.casual.allow_equip_stats)
+				{
+					g_pendingCssSfx.store(3u, std::memory_order_release);
+					return;
+				}
+				static constexpr uint8_t kCaps[] = { 50u, 100u, 120u, 150u, 200u };
+				int idx = 0;
+				for (int i = 0; i < 5; ++i)
 				{
 					if (kCaps[i] == cfg.casual.equip_stat_cap)
 					{
@@ -1163,32 +1200,44 @@ namespace Smash4Online
 						break;
 					}
 				}
-				cfg.casual.equip_stat_cap = kCaps[(idx + dir + 6) % 6];
+				cfg.casual.equip_stat_cap = kCaps[(idx + dir + 5) % 5];
 			}
-			else if (row == 3) // Global Attack
+			else if (row == 4) // Global Attack: locked unless Room-Wide + Allow Stat Changes is On
 			{
+				if (cfg.casual.equipment_mode != static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal) ||
+				    !cfg.casual.allow_equip_stats)
+				{
+					g_pendingCssSfx.store(3u, std::memory_order_release);
+					return;
+				}
 				cfg.casual.global_equipment.attack = static_cast<int16_t>(
 					std::clamp<int>(static_cast<int>(cfg.casual.global_equipment.attack) + dir * 10, -200, 200));
-				if (cfg.casual.global_equipment.attack != 0)
-					cfg.casual.equipment_mode = static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal);
 			}
-			else if (row == 4) // Global Defense
+			else if (row == 5) // Global Defense: locked unless Room-Wide + Allow Stat Changes is On
 			{
+				if (cfg.casual.equipment_mode != static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal) ||
+				    !cfg.casual.allow_equip_stats)
+				{
+					g_pendingCssSfx.store(3u, std::memory_order_release);
+					return;
+				}
 				cfg.casual.global_equipment.defense = static_cast<int16_t>(
 					std::clamp<int>(static_cast<int>(cfg.casual.global_equipment.defense) + dir * 10, -200, 200));
-				if (cfg.casual.global_equipment.defense != 0)
-					cfg.casual.equipment_mode = static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal);
 			}
-			else if (row == 5) // Global Speed
+			else if (row == 6) // Global Speed: locked unless Room-Wide + Allow Stat Changes is On
 			{
+				if (cfg.casual.equipment_mode != static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal) ||
+				    !cfg.casual.allow_equip_stats)
+				{
+					g_pendingCssSfx.store(3u, std::memory_order_release);
+					return;
+				}
 				cfg.casual.global_equipment.speed = static_cast<int16_t>(
 					std::clamp<int>(static_cast<int>(cfg.casual.global_equipment.speed) + dir * 10, -200, 200));
-				if (cfg.casual.global_equipment.speed != 0)
-					cfg.casual.equipment_mode = static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal);
 			}
-			else if (row >= 6 && row <= 8) // Global Bonus 1..3
+			else if (row >= 7 && row <= 9) // Global Bonus 1..3
 			{
-				cycleBonusSlot(static_cast<uint8_t>(row - 6));
+				cycleBonusSlot(static_cast<uint8_t>(row - 7));
 			}
 		}
 		else if (tab == 2) // SPECIAL SMASH tab

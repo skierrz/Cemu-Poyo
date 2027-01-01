@@ -148,15 +148,35 @@ namespace
 		const uint64_t kSlhg = ComputeMatchSetupKeyPure(slhg, 0x03u, manifest, 1u, 10u, 0u, false, true, false, noHc);
 		CHECK(kSlhg != kDefault && kSlhg != kSlaj);
 
-		// PlayerCustom equipment: 1-stat or 1-bonus difference MUST diverge S4SK
+		// PlayerCustom equipment with Allow Stat Changes ON: 1-stat or 1-bonus difference MUST diverge S4SK
 		MatchSetup customA = base;
 		customA.casual.equipment_mode = static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kPlayerCustom);
+		customA.casual.allow_equip_stats = true;
+		customA.casual.equip_stat_cap = smash4_online::kMaxEquipStatCap;
 		customA.players[0].equipment.attack = 40;
 		customA.players[0].equipment.bonus_ids = { smash4_online::kEquipBonusSmoothLander, 0xFFu, 0xFFu };
 		MatchSetup customB = customA;
 		customB.players[0].equipment.attack = 41;
 		CHECK(ComputeMatchSetupKeyPure(customA, 0x03u, manifest, 1u, 10u, 0u, false, true, false, noHc) !=
 		      ComputeMatchSetupKeyPure(customB, 0x03u, manifest, 1u, 10u, 0u, false, true, false, noHc));
+
+		// PlayerCustom equipment with Allow Stat Changes OFF (default): tampered player stats clamp to 0/0/0 -> identical S4SK!
+		MatchSetup customLockedA = base;
+		customLockedA.casual.equipment_mode = static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kPlayerCustom);
+		customLockedA.casual.allow_equip_stats = false;
+		customLockedA.casual.equip_stat_cap = 150u;
+		customLockedA.players[0].equipment.attack = 40;
+		customLockedA.players[0].equipment.bonus_ids = { smash4_online::kEquipBonusSmoothLander, 0xFFu, 0xFFu };
+		MatchSetup customLockedB = customLockedA;
+		customLockedB.players[0].equipment.attack = 120;
+		CHECK(ComputeMatchSetupKeyPure(customLockedA, 0x03u, manifest, 1u, 10u, 0u, false, true, false, noHc) ==
+		      ComputeMatchSetupKeyPure(customLockedB, 0x03u, manifest, 1u, 10u, 0u, false, true, false, noHc));
+
+		// SLAJ preset uses authentic retail Wii U 0 / 0 / +23 speed with allow_equip_stats == false.
+		CHECK(!slaj.casual.allow_equip_stats);
+		CHECK(slaj.casual.global_equipment.attack == 0 &&
+		      slaj.casual.global_equipment.defense == 0 &&
+		      slaj.casual.global_equipment.speed == smash4_online::kSlajRetailSpeedStat);
 
 		// Special Smash Stamina HP difference MUST diverge S4SK
 		MatchSetup stam150 = base;
@@ -302,6 +322,7 @@ namespace
 			rxCasual.sd_penalty_2 = true;
 			rxCasual.sudden_death_mode = 1u;
 			rxCasual.equipment_mode = static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal);
+			rxCasual.allow_equip_stats = true;
 			rxCasual.equip_stat_cap = 150u;
 			rxCasual.global_equipment.attack = 40;
 			rxCasual.global_equipment.defense = -10;
@@ -333,6 +354,7 @@ namespace
 			CHECK(afterS4rm.sdPenalty2 == true);
 			CHECK(afterS4rm.suddenDeathMode == 1u);
 			CHECK(afterS4rm.equipmentMode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal));
+			CHECK(afterS4rm.allowEquipStats == true);
 			CHECK(afterS4rm.equipStatCap == 150u);
 			CHECK(afterS4rm.globalEquipAttack == 40);
 			CHECK(afterS4rm.globalEquipDefense == -10);
@@ -357,6 +379,7 @@ namespace
 
 			smash4_online::RoomCasualRules hostCasual{};
 			hostCasual.equipment_mode = static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kPlayerCustom);
+			hostCasual.allow_equip_stats = true;
 			hostCasual.equip_stat_cap = 120u;
 			hostCasual.show_results = true;
 

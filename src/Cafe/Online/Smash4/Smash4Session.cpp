@@ -3316,7 +3316,9 @@ namespace Smash4Online
 				out.cssLoadoutSpecialsAllowed = canSp;
 				out.cssLoadoutEquipTabVisible = hasEqTab;
 				out.cssLoadoutEquipReadOnly = eqReadOnly;
-				out.cssLoadoutEquipStatCap = out.roomRules.casual.equip_stat_cap;
+				out.cssLoadoutEquipStatCap = out.roomRules.casual.allow_equip_stats
+					? out.roomRules.casual.equip_stat_cap
+					: 0u;
 				out.cssLoadoutActiveTab = static_cast<uint8_t>(ovSnap.active_tab);
 				out.cssLoadoutFocusedRow = ovSnap.focused_row;
 				out.cssLoadoutEquipment = out.roomRules.casual.resolve_slot_equipment(

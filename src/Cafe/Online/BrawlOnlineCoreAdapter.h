@@ -232,7 +232,8 @@ namespace BrawlOnlineCore
 		bool sdPenalty2 = false;
 		uint8_t suddenDeathMode = 0u;  // 0=CompetitiveTiebreak, 1=Classic300, 2=Off
 		uint8_t equipmentMode = 0u;    // 0=Off, 1=PlayerCustom, 2=HostGlobal
-		uint8_t equipStatCap = 200u;   // 0..200
+		bool allowEquipStats = false;  // Explicit opt-in toggle unlocking stat edits (default OFF)
+		uint8_t equipStatCap = 0u;     // 0..200 (0 = Bonuses Only default)
 		int16_t globalEquipAttack = 0;
 		int16_t globalEquipDefense = 0;
 		int16_t globalEquipSpeed = 0;

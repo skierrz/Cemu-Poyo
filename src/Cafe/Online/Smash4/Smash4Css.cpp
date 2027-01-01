@@ -173,18 +173,28 @@ namespace Smash4Online::Detail
 				{
 					isRoomAllFighterActive = true;
 					EnsureFighterLoadoutsLoadedLocked();
+					const uint8_t effStatCap = g_roomRules.casual.allow_equip_stats
+						? g_roomRules.casual.equip_stat_cap
+						: 0u;
 					const bool prevFidChanged = (g_cssFighterLoadoutOverride.fighter_id != liveFid);
 					const bool synced = g_cssFighterLoadoutOverride.sync_selection(
-						true, liveFid, &g_fighterLoadoutsStore, g_roomRules.casual.equip_stat_cap);
+						true, liveFid, &g_fighterLoadoutsStore, effStatCap);
 					const bool canSp = smash4_online::CssFighterLoadoutOverride::can_edit_specials(
 						true, g_roomRules.customFighters, liveFid, false);
 					const bool hasEq = smash4_online::CssFighterLoadoutOverride::has_equipment_tab(
 						true, g_roomRules.casual);
 					// Ensure active_tab lands on an enabled tab.
 					if (g_cssFighterLoadoutOverride.active_tab == smash4_online::CssLoadoutEditorTab::kSpecials && !canSp && hasEq)
+					{
 						g_cssFighterLoadoutOverride.active_tab = smash4_online::CssLoadoutEditorTab::kEquipment;
+						if (effStatCap == 0u && g_cssFighterLoadoutOverride.focused_row < 3u)
+							g_cssFighterLoadoutOverride.focused_row = 3u;
+					}
 					else if (g_cssFighterLoadoutOverride.active_tab == smash4_online::CssLoadoutEditorTab::kEquipment && !hasEq && canSp)
 						g_cssFighterLoadoutOverride.active_tab = smash4_online::CssLoadoutEditorTab::kSpecials;
+					else if (g_cssFighterLoadoutOverride.active_tab == smash4_online::CssLoadoutEditorTab::kEquipment &&
+					         effStatCap == 0u && g_cssFighterLoadoutOverride.focused_row < 3u)
+						g_cssFighterLoadoutOverride.focused_row = 3u;
 					if (prevFidChanged)
 					{
 						g_cssMiiSpecialsPicker.Reset();
@@ -420,15 +430,17 @@ namespace Smash4Online::Detail
 				std::lock_guard lk(g_mtx);
 				EnsureFighterLoadoutsLoadedLocked();
 				auto& ov = g_cssFighterLoadoutOverride;
+				const uint8_t statCap = g_roomRules.casual.allow_equip_stats
+					? g_roomRules.casual.equip_stat_cap
+					: 0u;
 				if (!ov.active || ov.fighter_id != localLiveFid)
-					(void)ov.sync_selection(true, localLiveFid, &g_fighterLoadoutsStore, g_roomRules.casual.equip_stat_cap);
+					(void)ov.sync_selection(true, localLiveFid, &g_fighterLoadoutsStore, statCap);
 				const bool canSp = smash4_online::CssFighterLoadoutOverride::can_edit_specials(
 					true, g_roomRules.customFighters, localLiveFid, false);
 				const bool hasEq = smash4_online::CssFighterLoadoutOverride::has_equipment_tab(
 					true, g_roomRules.casual);
 				const bool canEditEq =
 					(g_roomRules.casual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kPlayerCustom));
-				const uint8_t statCap = g_roomRules.casual.equip_stat_cap;
 				const int delta = (ev.delta >= 0) ? 1 : -1;
 
 				switch (ev.kind)
@@ -455,7 +467,7 @@ namespace Smash4Online::Detail
 					if ((tab == 0u && canSp) || (tab == 1u && hasEq) || tab == 2u)
 					{
 						ov.active_tab = static_cast<smash4_online::CssLoadoutEditorTab>(tab);
-						ov.focused_row = 0u;
+						ov.focused_row = (tab == 1u && canEditEq && statCap == 0u) ? 3u : 0u;
 						sfx = static_cast<int>(kPracticeCancelTickSeCode);
 					}
 					break;
@@ -485,7 +497,7 @@ namespace Smash4Online::Detail
 						needSave = true;
 						sfx = static_cast<int>(kPracticeCancelTickSeCode);
 					}
-					else if (!canEditEq)
+					else if (!canEditEq || statCap == 0u)
 					{
 						sfx = 3;
 					}
@@ -878,6 +890,7 @@ namespace Smash4Online::Detail
 
 			smash4_online::CssLoadoutEditorTab tabNow = smash4_online::CssLoadoutEditorTab::kSpecials;
 			uint8_t curRow = 0u;
+			uint8_t minRow = 0u;
 			uint8_t maxRows = 4u;
 			{
 				std::lock_guard lk(g_mtx);
@@ -885,21 +898,31 @@ namespace Smash4Online::Detail
 				if (tabNow == smash4_online::CssLoadoutEditorTab::kSpecials)
 					maxRows = 4u;
 				else if (tabNow == smash4_online::CssLoadoutEditorTab::kEquipment)
+				{
 					maxRows = 6u;
+					const bool customNoStats =
+						(g_roomRules.casual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kPlayerCustom)) &&
+						(!g_roomRules.casual.allow_equip_stats || g_roomRules.casual.equip_stat_cap == 0u);
+					if (customNoStats)
+						minRow = 3u;
+				}
 				else
 				{
 					const auto* entry = smash4_online::find_fighter_loadouts_entry(g_fighterLoadoutsStore, localLiveFid);
 					maxRows = static_cast<uint8_t>(2u + (entry ? entry->presets.size() : 0u));
 				}
 				if (maxRows == 0u) maxRows = 1u;
-				curRow = std::min<uint8_t>(g_cssFighterLoadoutOverride.focused_row, static_cast<uint8_t>(maxRows - 1u));
+				if (minRow >= maxRows) minRow = 0u;
+				curRow = std::clamp<uint8_t>(g_cssFighterLoadoutOverride.focused_row, minRow, static_cast<uint8_t>(maxRows - 1u));
 			}
 
 			if ((dirStep & (kBtnUp | kBtnDown)) != 0u)
 			{
-				const uint8_t nextRow = (dirStep & kBtnDown)
-					? static_cast<uint8_t>((curRow + 1u) % maxRows)
-					: static_cast<uint8_t>((curRow + maxRows - 1u) % maxRows);
+				const uint8_t span = static_cast<uint8_t>(maxRows - minRow);
+				const uint8_t rel = static_cast<uint8_t>(curRow - minRow);
+				const uint8_t nextRow = static_cast<uint8_t>(minRow + ((dirStep & kBtnDown)
+					? static_cast<uint8_t>((rel + 1u) % span)
+					: static_cast<uint8_t>((rel + span - 1u) % span)));
 				ApplyAllFighterLoadoutUiEvent(localSlot, localLiveFid,
 					PendingCssMiiSpecialsUiEvent{ CssMiiSpecialsUiEventKind::SelectRow, nextRow, 0 });
 				return step;

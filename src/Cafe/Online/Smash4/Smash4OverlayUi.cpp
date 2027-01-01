@@ -2658,6 +2658,7 @@ namespace
 			const char* desc;
 			bool accent = false;
 			bool dimmed = false;
+			bool locked = false;
 		};
 		std::vector<RuleRowView> rows;
 		const auto& rr = s4.roomRules;
@@ -2691,34 +2692,49 @@ namespace
 		{
 			const bool isCustomCap = (cas.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kPlayerCustom));
 			const bool isHostGlobal = (cas.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal));
+			const bool allowStats = cas.allow_equip_stats;
+			const bool canEditCap = isCustomCap && allowStats;
+			const bool canEditGlobalStats = isHostGlobal && allowStats;
+			const uint8_t effectiveCap = canEditCap ? cas.equip_stat_cap : 0u;
 			const auto preset = smash4_online::detect_host_equipment_preset(cas);
 			rows.push_back({ "Equipment", smash4_online::equipment_policy_mode_label(cas.equipment_mode),
 				"Off: none. Each Player: pick on Character Select. Room-Wide: same setup for all.",
-				cas.equipment_mode != 0u, false });
+				cas.equipment_mode != 0u, false, false });
 			rows.push_back({ "Preset", smash4_online::host_equipment_preset_label(preset),
 				"One-click Room-Wide preset (including Smooth Lander + Anchor Jump).",
-				preset != smash4_online::HostEquipmentPresetKind::kNone, false });
-			rows.push_back({ "Stat Limit", cas.equip_stat_cap == 0u ? "0 (Bonuses Only)" : ("+/-" + std::to_string(cas.equip_stat_cap)),
-				"Max Attack, Defense, and Speed per fighter in Each Player mode.",
-				isCustomCap, !isCustomCap });
+				preset != smash4_online::HostEquipmentPresetKind::kNone, false, false });
+			rows.push_back({ "Allow Stat Changes", allowStats ? "On" : "Off",
+				"Off uses retail Wii U preset values only. Turn on to edit Attack, Defense, and Speed.",
+				allowStats, cas.equipment_mode == 0u, cas.equipment_mode == 0u });
+			rows.push_back({ "Stat Limit", effectiveCap == 0u ? "0 (Bonuses Only)" : ("+/-" + std::to_string(effectiveCap)),
+				canEditCap
+					? "Max Attack, Defense, and Speed per fighter in Each Player mode."
+					: "Turn on Allow Stat Changes above to edit per-fighter Stat Limit.",
+				canEditCap, !canEditCap, !canEditCap });
 			rows.push_back({ "Attack", fmtStat(cas.global_equipment.attack),
-				"Attack stat applied to every fighter in Room-Wide mode.",
-				isHostGlobal && cas.global_equipment.attack != 0, !isHostGlobal });
+				canEditGlobalStats
+					? "Attack stat applied to every fighter in Room-Wide mode."
+					: "Turn on Allow Stat Changes above to edit Attack.",
+				canEditGlobalStats && cas.global_equipment.attack != 0, !canEditGlobalStats, !canEditGlobalStats });
 			rows.push_back({ "Defense", fmtStat(cas.global_equipment.defense),
-				"Defense stat applied to every fighter in Room-Wide mode.",
-				isHostGlobal && cas.global_equipment.defense != 0, !isHostGlobal });
+				canEditGlobalStats
+					? "Defense stat applied to every fighter in Room-Wide mode."
+					: "Turn on Allow Stat Changes above to edit Defense.",
+				canEditGlobalStats && cas.global_equipment.defense != 0, !canEditGlobalStats, !canEditGlobalStats });
 			rows.push_back({ "Speed", fmtStat(cas.global_equipment.speed),
-				"Speed stat applied to every fighter in Room-Wide mode.",
-				isHostGlobal && cas.global_equipment.speed != 0, !isHostGlobal });
+				canEditGlobalStats
+					? "Speed stat applied to every fighter in Room-Wide mode."
+					: "Prefilled from the active preset. Turn on Allow Stat Changes above to edit Speed.",
+				canEditGlobalStats && cas.global_equipment.speed != 0, !canEditGlobalStats, !canEditGlobalStats });
 			rows.push_back({ "Bonus Effect 1", smash4_online::equipment_bonus_name(cas.global_equipment.bonus_ids[0]),
 				"First bonus effect applied to every fighter in Room-Wide mode.",
-				isHostGlobal && cas.global_equipment.bonus_ids[0] != smash4_online::kEquipBonusNone, !isHostGlobal });
+				isHostGlobal && cas.global_equipment.bonus_ids[0] != smash4_online::kEquipBonusNone, !isHostGlobal, false });
 			rows.push_back({ "Bonus Effect 2", smash4_online::equipment_bonus_name(cas.global_equipment.bonus_ids[1]),
 				"Second bonus effect applied to every fighter in Room-Wide mode.",
-				isHostGlobal && cas.global_equipment.bonus_ids[1] != smash4_online::kEquipBonusNone, !isHostGlobal });
+				isHostGlobal && cas.global_equipment.bonus_ids[1] != smash4_online::kEquipBonusNone, !isHostGlobal, false });
 			rows.push_back({ "Bonus Effect 3", smash4_online::equipment_bonus_name(cas.global_equipment.bonus_ids[2]),
 				"Third bonus effect applied to every fighter in Room-Wide mode.",
-				isHostGlobal && cas.global_equipment.bonus_ids[2] != smash4_online::kEquipBonusNone, !isHostGlobal });
+				isHostGlobal && cas.global_equipment.bonus_ids[2] != smash4_online::kEquipBonusNone, !isHostGlobal, false });
 		}
 		else
 		{
@@ -2878,7 +2894,7 @@ namespace
 			const float pillY0 = std::round(rCy - pillH * 0.5f);
 			const float pillRad = pillH * 0.5f;
 
-			if (hov && allowMouse && isHost)
+			if (hov && allowMouse && isHost && !rows[i].locked)
 			{
 				if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
 				{
@@ -2892,12 +2908,13 @@ namespace
 			}
 
 			const bool dimmed = rows[i].dimmed;
+			const bool locked = rows[i].locked;
 			const ImU32 rowFill = sel
-				? IM_COL32(52, 56, 70, 255)
-				: (hov ? IM_COL32(41, 45, 56, 246) : (dimmed ? IM_COL32(28, 31, 39, 232) : IM_COL32(32, 35, 44, 244)));
+				? (locked ? IM_COL32(36, 39, 49, 240) : IM_COL32(52, 56, 70, 255))
+				: (hov && !locked ? IM_COL32(41, 45, 56, 246) : (dimmed ? IM_COL32(28, 31, 39, 232) : IM_COL32(32, 35, 44, 244)));
 			const float rRad = std::round(6.0f * v.sc);
 			v.dl->AddRectFilled(ImVec2(rx0, ry0), ImVec2(rx1, ry1), rowFill, rRad);
-			v.dl->AddRect(ImVec2(rx0, ry0), ImVec2(rx1, ry1), sel ? kSmashGold : kInkBlack, rRad, 0, sel ? std::max(2.0f, 2.2f * v.sc) : 1.3f);
+			v.dl->AddRect(ImVec2(rx0, ry0), ImVec2(rx1, ry1), sel ? (locked ? IM_COL32(150, 156, 170, 165) : kSmashGold) : kInkBlack, rRad, 0, sel ? std::max(2.0f, 2.2f * v.sc) : 1.3f);
 
 			const ImU32 kDimText = IM_COL32(148, 154, 168, 224);
 			const ImU32 lblCol = dimmed ? kDimText : (sel ? IM_COL32(255, 255, 255, 255) : pal.textPrimary);
@@ -2910,14 +2927,14 @@ namespace
 			const ImU32 pillFill = dimmed
 				? IM_COL32(22, 24, 31, 212)
 				: (rows[i].accent ? IM_COL32(54, 48, 28, 250) : IM_COL32(20, 22, 29, 248));
-			const ImU32 pillRim = sel
+			const ImU32 pillRim = sel && !locked
 				? kSmashGold
 				: (dimmed ? IM_COL32(118, 124, 138, 72)
 				          : (rows[i].accent ? FadeColor(kSmashGold, 0.65f) : IM_COL32(180, 188, 204, 96)));
 			v.dl->AddRectFilled(ImVec2(pillX0, pillY0), ImVec2(pillX1, pillY0 + pillH), pillFill, pillRad);
-			v.dl->AddRect(ImVec2(pillX0, pillY0), ImVec2(pillX1, pillY0 + pillH), pillRim, pillRad, 0, sel ? 1.8f : 1.2f);
+			v.dl->AddRect(ImVec2(pillX0, pillY0), ImVec2(pillX1, pillY0 + pillH), pillRim, pillRad, 0, (sel && !locked) ? 1.8f : 1.2f);
 
-			if (isHost)
+			if (isHost && !locked)
 			{
 				const float triH = std::max(4.0f, pillH * 0.21f);
 				const float triW = std::max(4.5f, pillH * 0.23f);
@@ -4268,13 +4285,16 @@ namespace
 			const float fSz = std::clamp(rowH * 0.56f, 9.0f, 17.0f);
 			ImFont* const lFont = v.pickFolk(fSz);
 			ImFont* const vFont = v.pickGothic(fSz);
+			const bool statsLocked = !s4.cssLoadoutEquipReadOnly && (s4.cssLoadoutEquipStatCap == 0u);
 			for (uint8_t r = 0u; r < 6u; ++r)
 			{
 				const float ry0 = std::round(bodyY0 + static_cast<float>(r) * (rowH + gapY));
 				const float ry1 = ry0 + rowH;
 				const float rCy = (ry0 + ry1) * 0.5f;
-				const bool isFoc = (!s4.cssLoadoutEquipReadOnly && s4.cssLoadoutFocusedRow == r);
-				const bool hov = !s4.cssLoadoutEquipReadOnly && allowMouse &&
+				const bool rowLocked = s4.cssLoadoutEquipReadOnly || (r < 3u && statsLocked);
+				const bool rowDimmed = (r < 3u && statsLocked);
+				const bool isFoc = (!rowLocked && s4.cssLoadoutFocusedRow == r);
+				const bool hov = !rowLocked && allowMouse &&
 					(mp.x >= innerX0 && mp.x <= innerX1 && mp.y >= ry0 && mp.y <= ry1);
 				if (hov && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
 				{
@@ -4287,17 +4307,21 @@ namespace
 					if (r < 3u) enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::AdjustStat, r, -1);
 					else enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::CycleBonus, static_cast<uint8_t>(r - 3u), -1);
 				}
-				v.dl->AddRectFilled(ImVec2(innerX0, ry0), ImVec2(innerX1, ry1),
-					isFoc ? IM_COL32(48, 52, 66, 255) : IM_COL32(30, 33, 42, 244), std::round(3.5f * v.sc));
+				const ImU32 rFill = rowDimmed
+					? IM_COL32(22, 24, 31, 220)
+					: (isFoc ? IM_COL32(48, 52, 66, 255) : IM_COL32(30, 33, 42, 244));
+				v.dl->AddRectFilled(ImVec2(innerX0, ry0), ImVec2(innerX1, ry1), rFill, std::round(3.5f * v.sc));
 				v.dl->AddRect(ImVec2(innerX0, ry0), ImVec2(innerX1, ry1),
-					isFoc ? kSmashGold : kInkBlack, std::round(3.5f * v.sc), 0, isFoc ? 1.6f : 1.0f);
+					isFoc ? kSmashGold : (rowDimmed ? IM_COL32(58, 62, 74, 150) : kInkBlack),
+					std::round(3.5f * v.sc), 0, isFoc ? 1.6f : 1.0f);
 				const ImVec2 lsz = lFont->CalcTextSizeA(fSz, FLT_MAX, 0.0f, labels[r]);
 				AddShadowText(v.dl, lFont, fSz, ImVec2(innerX0 + 6.0f * v.sc, std::round(rCy - lsz.y * 0.5f)),
-					isFoc ? kSmashGold : IM_COL32(180, 186, 200, 238), labels[r], nullptr, 200);
+					rowDimmed ? IM_COL32(124, 130, 144, 195) : (isFoc ? kSmashGold : IM_COL32(180, 186, 200, 238)),
+					labels[r], nullptr, 200);
 
 				float vx0 = innerX0 + 68.0f * v.sc;
 				float vx1 = innerX1 - 8.0f * v.sc;
-				if (!s4.cssLoadoutEquipReadOnly && (isFoc || hov))
+				if (!rowLocked && (isFoc || hov))
 				{
 					const float triH = std::max(3.0f, rowH * 0.22f);
 					const float triW = std::max(3.5f, rowH * 0.24f);
@@ -4313,7 +4337,9 @@ namespace
 				v.dl->PushClipRect(ImVec2(vx0, ry0), ImVec2(vx1, ry1), true);
 				AddShadowText(v.dl, vFont, fSz,
 					ImVec2(std::max(vx0, std::round(vx1 - vsz.x)), std::round(rCy - vsz.y * 0.5f)),
-					s4.cssLoadoutEquipReadOnly ? IM_COL32(255, 220, 118, 245) : (isFoc ? kSmashGold : IM_COL32(246, 248, 252, 255)),
+					rowDimmed
+						? IM_COL32(130, 136, 150, 195)
+						: (s4.cssLoadoutEquipReadOnly ? IM_COL32(255, 220, 118, 245) : (isFoc ? kSmashGold : IM_COL32(246, 248, 252, 255))),
 					vals[r].c_str(), nullptr, 210);
 				v.dl->PopClipRect();
 			}

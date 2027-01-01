@@ -2600,7 +2600,7 @@ namespace Smash4Spectate
 									dst.equipment.bonus_ids[bi] = static_cast<uint8_t>(SafeIntFromDouble(barr[bi].get<double>(), 0, 255, 255));
 							}
 						}
-						dst.equipment.canonicalize(outSetup.casual.equip_stat_cap);
+						dst.equipment = outSetup.casual.resolve_slot_equipment(/*in_room=*/true, dst.equipment);
 					}
 				}
 			}
