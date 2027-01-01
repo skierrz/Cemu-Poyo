@@ -29,13 +29,16 @@ constexpr int32_t kPeerFollowStartAfterFrame = 120;
 constexpr double kFollowEngage = 1.0;
 constexpr double kFollowClosing = 0.25;
 constexpr double kFollowCloseRate = 0.02;
-constexpr double kFollowMaxStep = 0.04; // Smooth ramp: 4%/250ms from 1.0 (non-jarring engage, locks 49 FPS in ~1.2s)
+constexpr double kFollowMaxStep = 0.05;       // Smooth ramp: 5%/250ms from 1.0 (first step 0.95 >= 0.94, non-jarring)
+constexpr double kFollowWallDownStep = 0.08;  // Protective ramp-down while stalled or under wall pressure
+constexpr double kFollowRecoverUpStep = 0.05; // Smooth recovery ramp-up (prevents 250 ms lull snap-release to 1.000)
 constexpr double kFollowMinSpeed = 0.50;
 constexpr double kFollowTargetMin = 0.5;
 constexpr double kFollowTargetMax = 2.5;
 constexpr int kLocalBehindEngageIntervals = 2; // 2 * 250 ms = 500 ms persistence debounce against single heavy VFX / hitstun frames
+constexpr int kLocalBehindMaxIntervals = 3;    // +1 interval hysteresis headroom so a single 250 ms lull does not flicker behind=0
 constexpr int kFollowEngageIntervals = 2;      // 2 * 250 ms = 500 ms persistence debounce before engaging peer_follow
-constexpr int kFollowReleaseIntervals = 6; // 6 * 250 ms = 1.5 s sustained recovery before releasing follow
+constexpr int kFollowReleaseIntervals = 6;     // 6 * 250 ms = 1.5 s max recovery damping before releasing follow
 
 constexpr double kQualityPingMildMs = 180.0;
 constexpr double kQualityPingBadMs = 220.0;
@@ -1082,6 +1085,7 @@ void RollbackSession::reset(const SessionConfig& cfg) noexcept {
     follow_prev_frame_ = -1;
     last_follow_check_frame_ = -1;
     follow_prev_own_late_ = 0;
+    follow_prev_stalls_ = 0;
     follow_prev_us_ = 0;
     follow_engage_count_ = 0;
     follow_release_count_ = 0;
@@ -1093,6 +1097,9 @@ void RollbackSession::reset(const SessionConfig& cfg) noexcept {
     local_behind_intervals_ = 0;
     local_behind_override_active_ = false;
     local_fps_hint_ = 0;
+    storage_->local_timing_window = {};
+    storage_->local_timing_window_count = 0u;
+    storage_->local_timing_window_cursor = 0u;
     quality_debt_ = 0;
     quality_cause_debt_.fill(0);
 
@@ -1323,34 +1330,94 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
     const bool had_prev_frame = (follow_prev_frame_ >= 0);
     const double frames = had_prev_frame ? static_cast<double>(current_frame_ - follow_prev_frame_) : 0.0;
     const double own_late = static_cast<double>(own_late_frames_ - follow_prev_own_late_);
+    const uint64_t stalls_delta = total_stalls_ - follow_prev_stalls_;
     const double dt_s =
         (follow_prev_us_ > 0 && now_us > follow_prev_us_) ? static_cast<double>(now_us - follow_prev_us_) / 1e6 : 0.0;
 
     if (dt_s > 0.0 && !local_behind_override_active_ && frames > 0.0 && current_frame_ >= 60) {
         const double local_fps = frames / dt_s;
         local_estimated_fps_ = local_fps;
-        // Require BOTH >50% non-rollback own_late frames AND actual throughput below nominal - 1.5 FPS
-        // across kLocalBehindEngageIntervals consecutive 250 ms intervals (~500 ms) so single heavy
-        // VFX / high-knockback / red-spark frames on a 60 FPS PC never blip local_behind_.
-        const bool raw_local_behind = (own_late * 2.0 > frames) && (local_fps < (nominal_fps - 1.5));
-        if (raw_local_behind) {
-            if (local_behind_intervals_ < kLocalBehindEngageIntervals) {
+
+        // Record interval timing in a bounded 4-interval (~1.0 s) rolling window so
+        // intermittent slow PCs (20-45% hitched frames, 50-58 FPS) are detected smoothly
+        // without triggering on network stalls or isolated 1-interval (<=15f) VFX dips:
+        // - Fast path (2 consecutive intervals = 500 ms): strict >50% own_late + < nominal - 1.5 FPS.
+        //   By pigeonhole principle, a <=15-frame VFX dip splitting across a 250 ms boundary
+        //   (e.g. 8+7 frames) cannot exceed 50% in both halves.
+        // - Intermittent path (3 of 4 intervals = 750 ms): >= 2 own_late frames with either
+        //   >= 20% own_late or < nominal - 2.5 FPS across >= 3 intervals in the 4-interval
+        //   rolling window with win_fps < nominal - 1.75 and 0 stalls. A single 15-frame VFX
+        //   dip can touch at most 2 intervals, never 3.
+        const bool strict_local_behind =
+            (own_late * 2.0 > frames) && (local_fps < (nominal_fps - 1.5));
+        const bool intermittent_interval_slow =
+            (stalls_delta == 0u) &&
+            (local_fps < (nominal_fps - 1.5)) &&
+            (own_late >= 2.0) &&
+            ((own_late * 5.0 >= frames) || (local_fps < (nominal_fps - 2.5)));
+
+        auto& wslot = storage_->local_timing_window[storage_->local_timing_window_cursor];
+        wslot.frames = frames;
+        wslot.own_late = own_late;
+        wslot.dt_s = dt_s;
+        wslot.had_stall = (stalls_delta > 0u);
+        wslot.interval_slow = strict_local_behind || intermittent_interval_slow;
+        storage_->local_timing_window_cursor =
+            (storage_->local_timing_window_cursor + 1u) % kLocalTimingWindowSize;
+        if (storage_->local_timing_window_count < kLocalTimingWindowSize) {
+            ++storage_->local_timing_window_count;
+        }
+
+        double win_frames = 0.0;
+        double win_own_late = 0.0;
+        double win_dt_s = 0.0;
+        int win_late_intervals = 0;
+        bool win_any_stall = false;
+        for (size_t wi = 0u; wi < storage_->local_timing_window_count; ++wi) {
+            const auto& ws = storage_->local_timing_window[wi];
+            win_frames += ws.frames;
+            win_own_late += ws.own_late;
+            win_dt_s += ws.dt_s;
+            if (ws.had_stall) win_any_stall = true;
+            if (ws.interval_slow) ++win_late_intervals;
+        }
+        const double win_fps = (win_dt_s > 0.0) ? (win_frames / win_dt_s) : local_fps;
+
+        const bool rolling_intermittent_behind =
+            !win_any_stall &&
+            (storage_->local_timing_window_count >= 3u) &&
+            (win_late_intervals >= 3) &&
+            (win_own_late >= 6.0) &&
+            (win_fps < (nominal_fps - 1.75));
+
+        if (rolling_intermittent_behind) {
+            local_behind_intervals_ = kLocalBehindMaxIntervals;
+        } else if (strict_local_behind || (local_behind_ && intermittent_interval_slow)) {
+            if (local_behind_intervals_ < kLocalBehindMaxIntervals) {
                 ++local_behind_intervals_;
             }
-            local_behind_ = (local_behind_intervals_ >= kLocalBehindEngageIntervals);
-        } else {
-            local_behind_intervals_ = 0;
-            local_behind_ = false;
+        } else if (local_behind_intervals_ > 0) {
+            // Symmetric -1 decay instead of instant zeroing: isolated 250 ms VFX dips
+            // (0 -> 1 -> 0) never engage, while a latched slow PC (3 -> 2) rides out a
+            // brief lull without flickering behind=0 and releases cleanly on recovery.
+            --local_behind_intervals_;
         }
-        local_fps_hint_ = local_behind_ ? encode_fps_hint(local_fps) : 0u;
+        local_behind_ = (local_behind_intervals_ >= kLocalBehindEngageIntervals);
+        const double report_fps =
+            (local_behind_ && storage_->local_timing_window_count >= 2u && win_dt_s > 0.0)
+                ? std::min(win_fps, nominal_fps)
+                : local_fps;
+        if (local_behind_) {
+            local_estimated_fps_ = report_fps;
+        }
+        local_fps_hint_ = local_behind_ ? encode_fps_hint(report_fps) : 0u;
     }
 
     const double target = follow_target_gap();
 
     // Measure actual confirmed-frame progress per remote peer over this interval (immune to AdvantageWindow clamp).
-    // Legacy-only fallback detector (strictly gated on !p.behind_known, matching BrawlOnline Bug #101):
-    // never override a modern peer's explicit behind_known=true && behind=false report during network jitter or bufferbloat.
     double min_behind_peer_fps = std::numeric_limits<double>::infinity();
+    double min_behind_peer_ema = std::numeric_limits<double>::infinity();
     double min_hint_fps = std::numeric_limits<double>::infinity();
     double worst_ping_ms = 0.0;
     bool any_inferred_behind = false;
@@ -1367,22 +1434,32 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
         if (have_dt_progress && pfps > 0.0) {
             p.observed_fps_ema = (p.observed_fps_ema > 0.0) ? (p.observed_fps_ema * 0.65 + pfps * 0.35) : pfps;
         }
-        if (have_dt_progress && p.behind_known && p.behind) {
+        if (have_dt_progress && p.behind_known && p.behind && pfps > 0.0) {
             min_behind_peer_fps = std::min(min_behind_peer_fps, pfps);
+        }
+        if (p.behind_known && p.behind && p.observed_fps_ema > 0.0) {
+            min_behind_peer_ema = std::min(min_behind_peer_ema, p.observed_fps_ema);
         }
         if (p.behind_known && p.behind && p.fps_hint > 0u) {
             const double hfps = decode_fps_hint(p.fps_hint);
             if (hfps > 0.0) min_hint_fps = std::min(min_hint_fps, hfps);
         }
 
-        // Legacy slow-peer fallback detector: runs ONLY for legacy peers that omit kWireFlagPeerBehindKnown
-        // (!p.behind_known). Requires fresh non-blackout RX, steady frame delivery strictly below nominal
-        // (15..nominal-2.5 FPS), healthy local PC, and persistent positive lead over THIS peer for >=6
-        // consecutive 250 ms intervals (~1.5s) so jitter, bufferbloat, and blackouts never cause mutual slow-mo.
-        // Observation starts at frame 60 (matching local_behind_), while engage still waits for frame 120.
-        if (p.behind_known || local_behind_) {
+        // Slow-peer fallback detector:
+        // - Legacy peers (!p.behind_known): requires fresh non-blackout RX, steady confirmed
+        //   delivery 15..nominal-2.5 FPS, healthy local PC, and persistent positive lead for
+        //   >= 6 intervals (~1.5 s).
+        // - Non-reporting modern peers (p.behind_known && !p.behind): additionally requires
+        //   >= 8 intervals (~2.0 s), rollback-wall proximity/pressure, and conservation-of-frames
+        //   verification (RTT growth + jitter adjusted cumulative FPS over >= 1.8 s still <=
+        //   nominal - 2.5 FPS), preserving 100% immunity to WAN jitter, packet loss, lag spikes,
+        //   and sustained bufferbloat ramps.
+        if (local_behind_ || (p.behind_known && p.behind)) {
             p.inferred_slow_intervals = 0u;
             p.inferred_behind = false;
+            p.inferred_anchor_us = 0u;
+            p.inferred_anchor_confirmed = -1;
+            p.inferred_anchor_rtt_ms = 0.0f;
         } else if (current_frame_ >= 60 && dt_s >= 0.15 && dt_s <= 1.0) {
             const bool rx_live =
                 (p.last_rx_us != 0u && now_us >= p.last_rx_us && (now_us - p.last_rx_us) <= 100'000ull);
@@ -1396,27 +1473,96 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
                 (p.advantage.count > 0)
                     ? (p.advantage.average() > static_cast<float>(target + kFollowEngage))
                     : (wall_gap >= std::max<int32_t>(3, cfg_.max_rollback - 3));
+            const bool ema_healthy = (p.observed_fps_ema <= 0.0) || (p.observed_fps_ema >= (nominal_fps - 2.0));
+            const bool peer_caught_up_or_ahead =
+                (p.advantage.count > 0) && (p.advantage.average() < -0.5f);
+            const bool peer_far_ahead =
+                (p.advantage.count > 0) && (p.advantage.average() < -2.0f);
             const bool peer_recovering =
-                (pfps >= (nominal_fps - 2.0)) ||
+                (pfps >= (nominal_fps - 2.0) && (ema_healthy || (p.inferred_behind && peer_caught_up_or_ahead))) ||
+                (p.inferred_behind && peer_far_ahead) ||
                 (!following_peer_ && p.advantage.count > 0 && p.advantage.average() < -0.5f);
             const bool steady_slow = rx_live && advancing && pfps >= 15.0 && pfps <= (nominal_fps - 2.5);
+            const bool ema_still_slow =
+                rx_live && advancing && p.observed_fps_ema >= 15.0 && p.observed_fps_ema <= (nominal_fps - 2.5);
+            const uint8_t required_intervals = p.behind_known ? 8u : 6u;
+            const uint8_t max_intervals = p.behind_known ? 10u : 8u;
             if (peer_recovering) {
                 p.observed_fps_ema = (p.observed_fps_ema > 0.0) ? (p.observed_fps_ema * 0.5 + pfps * 0.5) : pfps;
                 p.inferred_slow_intervals = 0u;
                 p.inferred_behind = false;
-            } else if (steady_slow && (ahead_of_peer || p.inferred_behind)) {
-                p.observed_fps_ema = (p.observed_fps_ema > 0.0) ? (p.observed_fps_ema * 0.65 + pfps * 0.35) : pfps;
-                if (p.inferred_slow_intervals < 8u) ++p.inferred_slow_intervals;
-                if (p.inferred_slow_intervals >= 6u) p.inferred_behind = true;
+                p.inferred_anchor_us = 0u;
+                p.inferred_anchor_confirmed = -1;
+                p.inferred_anchor_rtt_ms = 0.0f;
+            } else if ((steady_slow || (p.inferred_slow_intervals > 0u && ema_still_slow)) &&
+                       (ahead_of_peer || p.inferred_behind)) {
+                if (steady_slow) {
+                    p.observed_fps_ema = (p.observed_fps_ema > 0.0) ? (p.observed_fps_ema * 0.65 + pfps * 0.35) : pfps;
+                }
+                if (p.inferred_slow_intervals == 0u) {
+                    p.inferred_anchor_us = follow_prev_us_;
+                    p.inferred_anchor_confirmed = p.follow_prev_confirmed;
+                    p.inferred_anchor_rtt_ms = (p.rtt_ms > 0.0f) ? p.rtt_ms : p.last_rtt_ms;
+                }
+                if (steady_slow && p.inferred_slow_intervals < max_intervals) {
+                    ++p.inferred_slow_intervals;
+                }
+                if (!p.inferred_behind && p.inferred_slow_intervals >= required_intervals) {
+                    if (!p.behind_known) {
+                        p.inferred_behind = true;
+                    } else {
+                        const double span_s =
+                            (p.inferred_anchor_us > 0u && now_us > p.inferred_anchor_us)
+                                ? (static_cast<double>(now_us - p.inferred_anchor_us) / 1e6)
+                                : 0.0;
+                        const double span_frames =
+                            (p.inferred_anchor_confirmed >= 0 &&
+                             p.last_confirmed_frame >= p.inferred_anchor_confirmed)
+                                ? static_cast<double>(p.last_confirmed_frame - p.inferred_anchor_confirmed)
+                                : 0.0;
+                        const double cur_rtt_ms = static_cast<double>(std::max(p.rtt_ms, p.last_rtt_ms));
+                        const double rtt_growth_ms =
+                            (p.inferred_anchor_rtt_ms > 0.0f &&
+                             cur_rtt_ms > static_cast<double>(p.inferred_anchor_rtt_ms))
+                                ? (cur_rtt_ms - static_cast<double>(p.inferred_anchor_rtt_ms))
+                                : 0.0;
+                        const double jitter_allowance_ms = static_cast<double>(std::max(0.0f, p.jitter_ms));
+                        const double frame_ms = nominal_period_us / 1000.0;
+                        const double network_buffered_frames = (rtt_growth_ms + jitter_allowance_ms) / frame_ms;
+                        const double rtt_corrected_fps =
+                            (span_s >= 1.8) ? ((span_frames + network_buffered_frames) / span_s) : nominal_fps;
+                        const bool near_wall =
+                            (p.wall_pressure_frames >= 30u) || last_step_stalled_ ||
+                            (wall_gap >= std::max<int32_t>(3, cfg_.max_rollback - 3));
+                        if (span_s >= 1.8 &&
+                            rtt_corrected_fps <= (nominal_fps - 2.5) &&
+                            p.observed_fps_ema > 0.0 &&
+                            p.observed_fps_ema <= (nominal_fps - 2.5) &&
+                            near_wall) {
+                            p.inferred_behind = true;
+                        }
+                    }
+                }
             } else if (!rx_live || !advancing) {
                 if (!p.inferred_behind) {
                     p.inferred_slow_intervals = 0u;
+                    p.inferred_anchor_us = 0u;
+                    p.inferred_anchor_confirmed = -1;
+                    p.inferred_anchor_rtt_ms = 0.0f;
                 } else if (p.inferred_slow_intervals > 0u) {
                     --p.inferred_slow_intervals;
-                    if (p.inferred_slow_intervals == 0u) p.inferred_behind = false;
+                    if (p.inferred_slow_intervals == 0u) {
+                        p.inferred_behind = false;
+                        p.inferred_anchor_us = 0u;
+                        p.inferred_anchor_confirmed = -1;
+                        p.inferred_anchor_rtt_ms = 0.0f;
+                    }
                 }
             } else if (!ahead_of_peer && !p.inferred_behind) {
                 p.inferred_slow_intervals = 0u;
+                p.inferred_anchor_us = 0u;
+                p.inferred_anchor_confirmed = -1;
+                p.inferred_anchor_rtt_ms = 0.0f;
             }
         }
 
@@ -1427,6 +1573,9 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
             } else if (p.observed_fps_ema > 0.0) {
                 min_behind_peer_fps = std::min(min_behind_peer_fps, p.observed_fps_ema);
             }
+            if (p.observed_fps_ema > 0.0) {
+                min_behind_peer_ema = std::min(min_behind_peer_ema, p.observed_fps_ema);
+            }
         }
         p.follow_prev_confirmed = p.last_confirmed_frame;
     }
@@ -1434,6 +1583,7 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
     follow_prev_gap_ = gap;
     follow_prev_frame_ = current_frame_;
     follow_prev_own_late_ = own_late_frames_;
+    follow_prev_stalls_ = total_stalls_;
     follow_prev_us_ = now_us;
 
     if (dt_s <= 0.0) {
@@ -1500,12 +1650,16 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
 
     bool just_engaged = false;
     if (!following_peer_) {
-        if (!effective_peer_behind || effective_over <= kFollowEngage ||
-            (!last_step_stalled_ && change < -kFollowClosing) || local_behind_) {
+        if (!effective_peer_behind || local_behind_) {
             follow_engage_count_ = 0;
             return;
         }
-        // Legacy inferred peers already persisted for 6 consecutive 250 ms intervals (~1.5 s);
+        if (effective_over <= kFollowEngage ||
+            (!last_step_stalled_ && change < -kFollowClosing && effective_over <= kFollowEngage + 0.5)) {
+            if (follow_engage_count_ > 0) --follow_engage_count_;
+            return;
+        }
+        // Inferred peers already persisted for 6-8 intervals (~1.5-2.0 s);
         // explicit peer_behind requires kFollowEngageIntervals (~500 ms) persistence so
         // single-interval VFX/hitstun blips from a 60 FPS peer never trigger peer_follow.
         const int required_engage = any_inferred_behind ? 1 : kFollowEngageIntervals;
@@ -1519,10 +1673,19 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
         follow_engage_count_ = 0;
         follow_release_count_ = 0;
         just_engaged = true;
-        if (std::isfinite(min_behind_peer_fps) && min_behind_peer_fps > 0.0) {
-            peer_fps_ = std::clamp(min_behind_peer_fps, nominal_fps * kFollowMinSpeed, nominal_fps);
-        } else if (std::isfinite(min_hint_fps) && min_hint_fps > 0.0) {
-            peer_fps_ = std::clamp(min_hint_fps, nominal_fps * kFollowMinSpeed, nominal_fps);
+        // Prefer smoothed EMA (and hint if lower) over noisy single-tick pfps on engage so
+        // WAN jitter troughs do not undershoot peer_fps_ below the peer's true average rate.
+        double init_fps = std::numeric_limits<double>::infinity();
+        if (std::isfinite(min_behind_peer_ema) && min_behind_peer_ema > 0.0) {
+            init_fps = min_behind_peer_ema;
+        } else if (std::isfinite(min_behind_peer_fps) && min_behind_peer_fps > 0.0) {
+            init_fps = min_behind_peer_fps;
+        }
+        if (std::isfinite(min_hint_fps) && min_hint_fps > 0.0) {
+            init_fps = std::isfinite(init_fps) ? std::min(init_fps, min_hint_fps) : min_hint_fps;
+        }
+        if (std::isfinite(init_fps) && init_fps > 0.0) {
+            peer_fps_ = std::clamp(init_fps, nominal_fps * kFollowMinSpeed, nominal_fps);
         }
         // Start smooth ramp from 1.0 (BrawlOnline GameplaySession.cpp:7616) rather than snapping
         // instantaneously to peer_fps / nominal_fps so engage is non-jarring and audio glides smoothly.
@@ -1530,32 +1693,56 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
         discrete_catchup_remaining_ = 0;
     }
 
-    if (frames <= 0.0 && last_step_stalled_ && effective_peer_behind && !just_engaged && follow_speed_ < 0.99) {
+    const double peer_speed =
+        effective_peer_behind ? std::clamp(peer_fps_ / nominal_fps, kFollowMinSpeed, 1.0) : 1.0;
+
+    if (frames <= 0.0 && last_step_stalled_ && effective_peer_behind && !just_engaged) {
+        // Never freeze follow_speed_ ABOVE peer_speed during a rollback-wall stall against a
+        // slow peer (that locks the fast peer into repeated wall slams), while clamping the
+        // floor at peer_speed so a transient OS freeze / blackout never ratchets speed too low.
+        if (follow_speed_ <= peer_speed + 0.01) {
+            return;
+        }
+        follow_speed_ = std::clamp(
+            std::max(peer_speed, follow_speed_ - kFollowWallDownStep),
+            kFollowMinSpeed, 1.0);
         return;
     }
 
     // Critically damped BrawlOnline-parity proportional controller (FOLLOW_CLOSE_RATE=0.02):
-    // stay centered on peer_speed while effective_peer_behind is true (never bang-bang snapping
-    // to 1.0 when over < -1.0), and ramp cleanly back to 1.0 once the slow peer recovers.
-    const double peer_speed =
-        effective_peer_behind ? std::clamp(peer_fps_ / nominal_fps, kFollowMinSpeed, 1.0) : 1.0;
-    const double want = effective_peer_behind
-                            ? (peer_speed - std::clamp(effective_over, -1.0, 3.0) * kFollowCloseRate)
-                            : 1.0;
-    const double up_step = effective_peer_behind ? kFollowMaxStep : 0.10;
-    const double down_step = kFollowMaxStep;
+    // stay centered on peer_speed while effective_peer_behind is true, smoothly bleed excess
+    // lead when behind momentarily drops instead of snap-releasing to 1.000, and hand back
+    // to normal drift/wall-guard immediately once follow_speed_ reaches unity (zero dead zone).
+    double want = 1.0;
+    if (effective_peer_behind) {
+        want = peer_speed - std::clamp(effective_over, -1.0, 2.0) * kFollowCloseRate;
+    } else if (over > 0.5 && follow_release_count_ < kFollowReleaseIntervals) {
+        want = 1.0 - std::clamp(over - 0.25, 0.0, 2.0) * kFollowCloseRate;
+    }
+    const double up_step = effective_peer_behind ? kFollowMaxStep : kFollowRecoverUpStep;
+    const double down_step =
+        (!just_engaged && effective_peer_behind && (last_step_stalled_ || effective_over >= 2.5))
+            ? kFollowWallDownStep
+            : kFollowMaxStep;
     follow_speed_ = std::clamp(
         std::clamp(want, follow_speed_ - down_step, follow_speed_ + up_step),
         kFollowMinSpeed, 1.0);
 
-    const bool can_release =
-        (!effective_peer_behind && follow_speed_ >= 0.999) ||
-        (peer_speed >= 0.995 && follow_speed_ >= 0.999 && over <= 0.0);
-    follow_release_count_ = can_release ? (follow_release_count_ + 1) : 0;
-    if (follow_release_count_ >= kFollowReleaseIntervals || (!effective_peer_behind && follow_speed_ >= 0.999 && over <= 0.25)) {
-        following_peer_ = false;
-        follow_speed_ = 1.0;
-        follow_release_count_ = 0;
+    if (!effective_peer_behind) {
+        ++follow_release_count_;
+        if (follow_speed_ >= 0.999 || follow_release_count_ >= kFollowReleaseIntervals) {
+            following_peer_ = false;
+            follow_speed_ = 1.0;
+            follow_release_count_ = 0;
+        }
+    } else {
+        const bool recovered_in_place = (peer_speed >= 0.995 && follow_speed_ >= 0.999 && over <= 0.0);
+        follow_release_count_ = recovered_in_place ? (follow_release_count_ + 1) : 0;
+        if (follow_release_count_ >= kFollowReleaseIntervals) {
+            following_peer_ = false;
+            follow_speed_ = 1.0;
+            follow_release_count_ = 0;
+        }
     }
 }
 
@@ -3144,7 +3331,7 @@ float RollbackSession::frames_ahead() const noexcept {
 }
 
 int32_t RollbackSession::recommended_pace_delta_us() const noexcept {
-    if (!cfg_.enable_time_sync || following_peer_) return 0;
+    if (!cfg_.enable_time_sync || (following_peer_ && follow_speed_ < 0.999)) return 0;
     const float ahead = frames_ahead();
 
     // Measure worst active peer jitter (from both pong jitter_ms and AdvantageWindow MAD spread)

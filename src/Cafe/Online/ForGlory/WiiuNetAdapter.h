@@ -1135,11 +1135,9 @@ namespace Rollback
 		{
 			return 0ull;
 		}
-		if (followingPeer)
+		if (followingPeer && std::isfinite(speedScale) && speedScale > 0.0 && speedScale < 0.999)
 		{
-			const double safeScale = (std::isfinite(speedScale) && speedScale > 0.0)
-				? std::clamp(speedScale, 0.50, 1.0)
-				: 1.0;
+			const double safeScale = std::clamp(speedScale, 0.50, 1.0);
 			const double scaled = static_cast<double>(clampedBase) / safeScale;
 			return std::clamp<uint64_t>(static_cast<uint64_t>(std::llround(scaled)),
 			                            clampedBase,

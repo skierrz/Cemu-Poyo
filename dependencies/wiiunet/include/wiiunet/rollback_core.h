@@ -49,7 +49,7 @@ inline constexpr size_t kChecksumHistorySize = 256;
 
 // Backward-compatible flags carried in S4NT header byte [7] (legacy peers send 0):
 //   bit 0: sender reports local behind/schedule status
-//   bit 1: sender is currently falling behind real time (>50% own_late)
+//   bit 1: sender is currently falling behind real time (sustained own_late + sub-nominal FPS)
 //   bit 2: kInput payload is XOR-delta (stride input_size+1) + bounded RLE compressed
 //   bit 3: handshake capability - peer supports XOR-delta + RLE compressed kInput
 //   bit 4: handshake capability - peer supports kBundle multi-message datagrams
@@ -722,6 +722,9 @@ private:
         uint8_t inferred_slow_intervals = 0;
         bool inferred_behind = false;
         double observed_fps_ema = 0.0;
+        uint64_t inferred_anchor_us = 0;
+        int32_t inferred_anchor_confirmed = -1;
+        float inferred_anchor_rtt_ms = 0.0f;
 
         AdvantageWindow advantage{};
         float rtt_ms = 0.0f;
@@ -807,6 +810,7 @@ private:
     int32_t follow_prev_frame_ = -1;
     int32_t last_follow_check_frame_ = -1;
     uint64_t follow_prev_own_late_ = 0;
+    uint64_t follow_prev_stalls_ = 0;
     uint64_t follow_prev_us_ = 0;
     int follow_engage_count_ = 0;
     int follow_release_count_ = 0;
@@ -821,10 +825,22 @@ private:
     int quality_debt_ = 0;
     std::array<int, 3> quality_cause_debt_{};
 
+    struct LocalTimingSample {
+        double frames = 0.0;
+        double own_late = 0.0;
+        double dt_s = 0.0;
+        bool had_stall = false;
+        bool interval_slow = false;
+    };
+    static constexpr size_t kLocalTimingWindowSize = 4u;
+
     struct Storage {
         std::array<PeerState, kMaxPlayers> peers{};
         std::array<ChecksumEntry, kChecksumHistorySize> local_checksums{};
         FixedRing<FixedDatagram, kOutboxCapacity> outbox_ring{};
+        std::array<LocalTimingSample, kLocalTimingWindowSize> local_timing_window{};
+        size_t local_timing_window_count = 0u;
+        size_t local_timing_window_cursor = 0u;
     };
     // Allocated once at construction so sizeof(RollbackSession) stays small (~240B,
     // safe for std::array<RollbackSession, 8> on 1 MB stacks) while reset() and all
