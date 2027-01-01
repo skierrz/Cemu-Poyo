@@ -24484,7 +24484,14 @@ namespace
 				::sendto(mockMm, reinterpret_cast<const char*>(strayRoster.data()),
 					static_cast<int>(strayRoster.size()), 0,
 					reinterpret_cast<const sockaddr*>(&rejoinAddr), sizeof(rejoinAddr));
-				(void)BrawlOnlineCore::GetRoomSnapshot();
+				for (int waitIter = 0; waitIter < 25; ++waitIter)
+				{
+					(void)BrawlOnlineCore::GetRoomSnapshot();
+					std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+					if (ForGloryOnline::CoreBackend::Detail::g_lastRoomRosterSeq == 1u)
+						break;
+					std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				}
 				std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
 				BFG_CHECK(ForGloryOnline::CoreBackend::Detail::g_roomRejoin.rejoining);
 				// P1 Finding #5b: Lower post-restart roster_seq (1 < 50) MUST be accepted cleanly!
@@ -24494,7 +24501,14 @@ namespace
 			// "Restarted" mm answers RoomJoin with exact slot 0 -> client recovers cleanly!
 			replyOk.detail = "rejoined room";
 			sendPkt(replyOk, rejoinAddr);
-			const auto snapRecovered = BrawlOnlineCore::GetRoomSnapshot();
+			BrawlOnlineCore::RoomSnapshot snapRecovered{};
+			for (int waitIter = 0; waitIter < 25; ++waitIter)
+			{
+				snapRecovered = BrawlOnlineCore::GetRoomSnapshot();
+				if (snapRecovered.inRoom && !snapRecovered.joining)
+					break;
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			}
 			BFG_CHECK(snapRecovered.inRoom);
 			BFG_CHECK(!snapRecovered.joining);
 			BFG_CHECK(!snapRecovered.error);
@@ -24513,7 +24527,14 @@ namespace
 			kickReply.room_code = createdCode;
 			kickReply.detail = "Removed by host";
 			sendPkt(kickReply, rejoinAddr);
-			const auto snapKicked = BrawlOnlineCore::GetRoomSnapshot();
+			BrawlOnlineCore::RoomSnapshot snapKicked{};
+			for (int waitIter = 0; waitIter < 25; ++waitIter)
+			{
+				snapKicked = BrawlOnlineCore::GetRoomSnapshot();
+				if (!snapKicked.inRoom && snapKicked.error)
+					break;
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			}
 			BFG_CHECK(!snapKicked.inRoom);
 			BFG_CHECK(snapKicked.error);
 			{
@@ -24526,7 +24547,13 @@ namespace
 			BFG_CHECK(recvAnyPkt(rxCreate, cliAddr, 500));
 			replyOk.room_code = rxCreate.room_code;
 			sendPkt(replyOk, cliAddr);
-			(void)BrawlOnlineCore::GetRoomSnapshot();
+			for (int waitIter = 0; waitIter < 25; ++waitIter)
+			{
+				const auto snapRe = BrawlOnlineCore::GetRoomSnapshot();
+				if (snapRe.inRoom && !snapRe.joining)
+					break;
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			}
 			BFG_CHECK(BrawlOnlineCore::RoomLeave());
 			{
 				std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
