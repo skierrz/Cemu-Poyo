@@ -201,6 +201,61 @@ namespace
 		PC_CHECK(VulkanPipelineCachePolicy::SelectPipelineCacheTarget(/*isRenderThread=*/true, /*showInOverlay=*/true, /*hasWorkerCache=*/true) == PipelineCacheTarget::Main);
 		PC_CHECK(VulkanPipelineCachePolicy::SelectPipelineCacheTarget(/*isRenderThread=*/true, /*showInOverlay=*/false, /*hasWorkerCache=*/true) == PipelineCacheTarget::Main);
 		PC_CHECK(VulkanPipelineCachePolicy::SelectPipelineCacheTarget(/*isRenderThread=*/false, /*showInOverlay=*/false, /*hasWorkerCache=*/true) == PipelineCacheTarget::Main);
+
+		// Stateless Vulkan GPL stage workers MUST target Main (disk-loaded VkPipelineCache)
+		// so warm boots hit cached driver stage libraries immediately instead of recompiling
+		// every VS/PS cold against an unseeded empty worker cache.
+		PC_CHECK(VulkanPipelineCachePolicy::SelectGplStageCacheTarget(/*isRenderThread=*/false, /*hasWorkerCache=*/true) == PipelineCacheTarget::Main);
+		PC_CHECK(VulkanPipelineCachePolicy::SelectGplStageCacheTarget(/*isRenderThread=*/false, /*hasWorkerCache=*/false) == PipelineCacheTarget::Main);
+		PC_CHECK(VulkanPipelineCachePolicy::SelectGplStageCacheTarget(/*isRenderThread=*/true, /*hasWorkerCache=*/true) == PipelineCacheTarget::Main);
+
+		// GPL worker thread scaling and Intel Windows cap.
+		PC_CHECK(VulkanPipelineCachePolicy::ComputeGplWorkerThreadCount(24, false, false) == 8u);
+		PC_CHECK(VulkanPipelineCachePolicy::ComputeGplWorkerThreadCount(12, false, false) == 6u);
+		PC_CHECK(VulkanPipelineCachePolicy::ComputeGplWorkerThreadCount(4, false, false) == 2u);
+		PC_CHECK(VulkanPipelineCachePolicy::ComputeGplWorkerThreadCount(2, false, false) == 2u);
+		PC_CHECK(VulkanPipelineCachePolicy::ComputeGplWorkerThreadCount(24, false, true) == 2u);
+		PC_CHECK(VulkanPipelineCachePolicy::ComputeGplWorkerThreadCount(24, true, false) == 1u);
+	}
+
+	void TestGplShaderObservabilityMatchSummary()
+	{
+		VulkanRenderer_ResetMatchStats();
+
+		// Background worker warm cache hit -> increments pipelinesCacheHit, NOT misses/stalls.
+		VulkanShaderObs::RecordGplStageCompile(/*isRenderThread=*/false, /*isCacheHit=*/true, 350u);
+		// Background worker cold compile -> increments pipelinesCacheMiss + pipelinesAsyncCompiled.
+		VulkanShaderObs::RecordGplStageCompile(/*isRenderThread=*/false, /*isCacheHit=*/false, 12'000u);
+		// Render-thread inline compile inside CompileStageInternal is a no-op (accounted once by RecordGplSyncWait).
+		VulkanShaderObs::RecordGplStageCompile(/*isRenderThread=*/true, /*isCacheHit=*/false, 25'000u);
+		// Async draw skip during in-flight stage compile.
+		VulkanShaderObs::RecordAsyncDrawSkip();
+		VulkanShaderObs::RecordAsyncDrawSkip();
+
+		// Blocking render-thread syncWait BEFORE GO! (combat window false): counts syncCompileStalls, NOT syncCompileStallsInMatch.
+		VulkanShaderObs::SetInMatchCombatWindow(false);
+		VulkanShaderObs::RecordGplSyncWait(/*allStagesCacheHit=*/false, 18'000u);
+
+		// Blocking render-thread syncWait DURING post-GO! combat (combat window true): counts syncCompileStallsInMatch!
+		VulkanShaderObs::SetInMatchCombatWindow(true);
+		VulkanShaderObs::RecordGplSyncWait(/*allStagesCacheHit=*/false, 42'000u);
+
+		// Fast syncWait where all stages hit disk cache: counts hit, zero sync stalls.
+		VulkanShaderObs::RecordGplSyncWait(/*allStagesCacheHit=*/true, 400u);
+
+		// Unexpected >= 4 ms wait even on cache hit still trips renderProbeStalls / maxCompileUs.
+		VulkanShaderObs::RecordGplSyncWait(/*allStagesCacheHit=*/true, 55'000u);
+
+		const VulkanShaderObsStats snap = VulkanRenderer_SnapshotAndResetMatchStats();
+		PC_CHECK(snap.pipelinesCacheHit == 3u);
+		PC_CHECK(snap.pipelinesCacheMiss == 3u);
+		PC_CHECK(snap.pipelinesAsyncCompiled == 1u);
+		PC_CHECK(snap.asyncDrawSkips == 2u);
+		PC_CHECK(snap.syncCompileStalls == 2u);
+		PC_CHECK(snap.syncCompileStallsInMatch == 1u);
+		PC_CHECK(snap.syncCompileTotalUs == 60'000u);
+		PC_CHECK(snap.renderProbeStalls == 1u);
+		PC_CHECK(snap.maxCompileUs == 55'000u);
 	}
 
 	void TestRenderThreadProbeStallObservability()
@@ -263,6 +318,36 @@ namespace
 		PC_CHECK(compileBody.find("const bool measureCompile = (forceCompile && showInOverlay);") == std::string::npos);
 		PC_CHECK(compileBody.find("RecordRenderThreadProbeLatency") != std::string::npos);
 		PC_CHECK(compileBody.find("m_worker_pipeline_cache") != std::string::npos);
+
+		// P1 regression: VulkanGplCache must route stage compiles through SelectGplStageCacheTarget
+		// (hitting disk-loaded m_pipeline_cache on boot), stop workers before pipeline save thread
+		// join in ~VulkanRenderer(), lower non-urgent worker priority on Windows, and feed
+		// VulkanShaderObs match-summary telemetry (RecordAsyncDrawSkip / RecordGplSyncWait /
+		// RecordGplStageCompile / RecordPipelineCacheHit).
+		const size_t stopGplPos = dtorBody.find("m_gplCache->StopWorkers()");
+		PC_CHECK(stopGplPos != std::string::npos && stopGplPos < joinSavePos);
+
+		const std::string gplSrc = ReadWholeFile(repoRoot / "src/Cafe/HW/Latte/Renderer/Vulkan/VulkanGplCache.cpp");
+		const std::string gplCompileBody = ExtractFunctionBody(gplSrc, "void VulkanGplCache::CompileStageInternal(");
+		PC_CHECK(!gplCompileBody.empty());
+		PC_CHECK(gplCompileBody.find("SelectGplStageCacheTarget") != std::string::npos);
+		PC_CHECK(gplCompileBody.find("RecordGplStageCompile") != std::string::npos);
+		PC_CHECK(gplCompileBody.find("VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO_EXT") != std::string::npos);
+
+		const std::string gplLinkBody = ExtractFunctionBody(gplSrc, "PipelineInfo* VulkanGplCache::GetOrLinkPipeline(");
+		PC_CHECK(!gplLinkBody.empty());
+		PC_CHECK(gplLinkBody.find("RecordAsyncDrawSkip") != std::string::npos);
+		PC_CHECK(gplLinkBody.find("RecordGplSyncWait") != std::string::npos);
+		PC_CHECK(gplLinkBody.find("RecordPipelineCacheHit") != std::string::npos);
+
+		const std::string gplWorkerBody = ExtractFunctionBody(gplSrc, "void VulkanGplCache::WorkerThreadFunc(");
+		PC_CHECK(!gplWorkerBody.empty());
+		PC_CHECK(gplWorkerBody.find("THREAD_PRIORITY_BELOW_NORMAL") != std::string::npos);
+
+		const std::string shaderVkSrc = ReadWholeFile(repoRoot / "src/Cafe/HW/Latte/Renderer/Vulkan/RendererShaderVk.cpp");
+		const std::string spirvCtorBody = ExtractFunctionBody(shaderVkSrc, "std::span<const uint32> spirvBinary)");
+		PC_CHECK(!spirvCtorBody.empty());
+		PC_CHECK(spirvCtorBody.find("RecordRuntimeShaderCompiled") != std::string::npos);
 	}
 }
 
@@ -273,6 +358,7 @@ int main()
 	TestSchedulerMenuBurstCoalescingAndCooldown();
 	TestPersistentScratchBufferReuse();
 	TestWorkerCacheRoutingAndIntelThreadCap();
+	TestGplShaderObservabilityMatchSummary();
 	TestRenderThreadProbeStallObservability();
 	TestSourceLevelInvariants(CEMU_REPO_ROOT_DIR);
 

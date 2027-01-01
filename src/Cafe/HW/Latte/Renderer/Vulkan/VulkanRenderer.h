@@ -8,6 +8,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/CachedFBOVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VKRBackbufferBlitDescriptorCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VKRDeferredImguiDelete.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanGplCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VKRMemoryManager.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/SwapchainInfoVk.h"
 #include "util/math/vector2.h"
@@ -123,6 +124,7 @@ public:
 
 	bool usesBlendConstants{ false };
 	bool usesDepthBias{ false };
+	bool isGplPipeline{ false };
 
 	struct
 	{
@@ -151,6 +153,7 @@ class VulkanRenderer : public Renderer
 	friend class LatteTextureReadbackInfoVk;
 	friend class PipelineCompiler;
 	friend class VulkanPipelineLibraryCache;
+	friend class VulkanGplCache;
 
 	using VSync = SwapchainInfoVk::VSync;
 
@@ -366,6 +369,7 @@ public:
 	void buffer_bindUniformBuffer(LatteConst::ShaderType shaderType, uint32 bufferIndex, uint32 offset, uint32 size) override;
 
 	RendererShader* shader_create(RendererShader::ShaderType type, uint64 baseHash, uint64 auxHash, const std::string& source, bool isGameShader, bool isGfxPackShader) override;
+	RendererShader* shader_create_spirv(RendererShader::ShaderType type, uint64 baseHash, uint64 auxHash, std::span<const uint32> spirvBinary) override;
 
 	IndexAllocation indexData_reserveIndexMemory(uint32 size) override;
 	void indexData_releaseIndexMemory(IndexAllocation& allocation) override;
@@ -425,12 +429,31 @@ private:
 		uint32 prevPolygonFrontScaleU32{ 0xFFFFFFFF };
 		uint32 prevPolygonFrontClampU32{ 0xFFFFFFFF };
 
+		// GPL dynamic state tracking (EDS1/EDS2 + core stencil)
+		bool currentPipelineIsGpl{ false };
+		bool gplDynValid{ false };
+		VkPrimitiveTopology gplTopology{ VK_PRIMITIVE_TOPOLOGY_MAX_ENUM };
+		VkBool32 gplPrimRestart{ VK_FALSE };
+		VkBool32 gplRasterDiscard{ VK_FALSE };
+		VkCullModeFlags gplCullMode{ 0xFFFFFFFF };
+		VkFrontFace gplFrontFace{ VK_FRONT_FACE_MAX_ENUM };
+		VkBool32 gplDepthBiasEnable{ VK_FALSE };
+		VkBool32 gplDepthTestEnable{ VK_FALSE };
+		VkBool32 gplDepthWriteEnable{ VK_FALSE };
+		VkCompareOp gplDepthCompareOp{ VK_COMPARE_OP_MAX_ENUM };
+		VkBool32 gplStencilTestEnable{ VK_FALSE };
+		uint32 gplDepthControlRaw{ 0xFFFFFFFF };
+		uint32 gplStencilMaskFrontRaw{ 0xFFFFFFFF };
+		uint32 gplStencilMaskBackRaw{ 0xFFFFFFFF };
+
 		void resetCommandBufferState()
 		{
 			prevPolygonFrontOffsetU32 = 0xFFFFFFFF;
 			prevPolygonFrontScaleU32 = 0xFFFFFFFF;
 			prevPolygonFrontClampU32 = 0xFFFFFFFF;
 			currentPipeline = VK_NULL_HANDLE;
+			currentPipelineIsGpl = false;
+			gplDynValid = false;
 			for (auto& itr : currentVertexBinding)
 			{
 				itr.offset = 0xFFFFFFFF;
@@ -524,7 +547,10 @@ private:
 			bool attachment_feedback_loop_layout = false; // VK_EXT_attachment_feedback_loop_layout
 			bool attachment_feedback_loop_dynamic_state = false; // VK_EXT_attachment_feedback_loop_dynamic_state (this is forced to false if VK_EXT_attachment_feedback_loop_layout is not supported)
 			bool pipeline_library = false; // VK_KHR_pipeline_library
-			bool graphics_pipeline_library = false; // VK_EXT_graphics_pipeline_library (requires pipeline_library + feature + fastLinking unless disabled via CEMU_VK_GPL=0)
+			bool graphics_pipeline_library = false; // VK_EXT_graphics_pipeline_library (stateless EDS 1/2 + dynamic rendering path)
+			bool legacy_graphics_pipeline_library = false; // VK_EXT_graphics_pipeline_library (legacy VkRenderPass 4-part fallback)
+			bool extended_dynamic_state = false; // VK_EXT_extended_dynamic_state
+			bool extended_dynamic_state2 = false; // VK_EXT_extended_dynamic_state2
 		}deviceExtensions;
 
 		struct
@@ -614,6 +640,7 @@ private:
 
 	void draw_updateVkBlendConstants();
 	void draw_updateDepthBias(bool forceUpdate);
+	void draw_updateGplDynamicState();
 
 	void draw_setRenderPass();
 	void draw_endRenderPass();
@@ -664,6 +691,7 @@ private:
 	void occlusionQuery_updateState() override;
 	void occlusionQuery_notifyEndCommandBuffer();
 	void occlusionQuery_notifyBeginCommandBuffer();
+	bool HasActiveOcclusionQuery() const { return m_occlusionQueries.activeQueryCount > 0; }
 
 private:
 	std::vector<const char*> m_layerNames;
@@ -684,9 +712,11 @@ private:
 	std::thread m_pipeline_cache_save_thread;
 	VkPipelineCache m_pipeline_cache{ nullptr };
 	VkPipelineCache m_worker_pipeline_cache{ VK_NULL_HANDLE };
-	mutable std::mutex m_gplCacheMutex;
-	std::shared_ptr<VulkanPipelineLibraryCache> m_gplCache;
+	mutable std::mutex m_legacyGplCacheMutex;
+	std::shared_ptr<VulkanPipelineLibraryCache> m_legacyGplCache;
 	void ShutdownPipelineLibraryCache();
+	std::unique_ptr<VulkanGplCache> m_gplCache;
+	uint64 m_gplStatsFrameCounter{ 0 };
 	VKRBackbufferBlit::PipelineCache<VkPipeline> m_backbufferBlitPipelineCache;
 	VKRBackbufferBlit::DescriptorCache<VKRObjectDescriptorSet*> m_backbufferBlitDescriptorSetCache;
 	void releaseBackbufferBlitDescriptorSet(VKRObjectDescriptorSet* vkObjDS);
@@ -726,8 +756,12 @@ private:
 
 	NullTexture nullTexture1D{};
 	NullTexture nullTexture2D{};
+	NullTexture nullTexture2DArray{};
+	NullTexture nullTextureCubeArray{};
+	NullTexture nullTexture3D{};
 
-	void CreateNullTexture(NullTexture& nullTex, VkImageType imageType);
+	void CreateNullTexture(NullTexture& nullTex, VkImageType imageType, VkImageViewType viewType);
+	const NullTexture& GetNullTextureForDim(Latte::E_DIM dim) const;
 	void CreateNullObjects();
 	void DeleteNullTexture(NullTexture& nullTex);
 	void DeleteNullObjects();
@@ -804,6 +838,7 @@ private:
 		VkDeviceMemory memoryQueryResults;
 		uint64* ptrQueryResults;
 		std::vector<uint16> list_availableQueryIndices;
+		uint32 activeQueryCount{};
 	}m_occlusionQueries;
 
 	// barrier
@@ -1050,12 +1085,15 @@ public:
 	bool IsDebugMarkersEnabled() const { return m_featureControl.usingDebugMarkerTool; }
 	bool IsTracingToolEnabled() const { return m_featureControl.usingTracingTool; }
 	bool UseAttachmentFeedbackLoop() const { return m_featureControl.deviceExtensions.attachment_feedback_loop_dynamic_state; }
-	bool IsGraphicsPipelineLibraryEnabled() const { return m_featureControl.deviceExtensions.graphics_pipeline_library; }
+	bool UseDynamicRendering() const { return m_featureControl.deviceExtensions.dynamic_rendering; }
+	bool UsePipelineLibraries() const { return m_featureControl.deviceExtensions.graphics_pipeline_library; }
+	VulkanGplCache* GetGplCache() const { return m_gplCache.get(); }
+	bool IsGraphicsPipelineLibraryEnabled() const { return m_featureControl.deviceExtensions.legacy_graphics_pipeline_library; }
 	bool IsGraphicsPipelineLibraryLtoEnabled() const { return IsGraphicsPipelineLibraryEnabled() && m_featureControl.graphicsPipelineLibrary.ltoEnabled; }
 	std::shared_ptr<VulkanPipelineLibraryCache> AcquirePipelineLibraryCache() const
 	{
-		std::lock_guard lock(m_gplCacheMutex);
-		return m_gplCache;
+		std::lock_guard lock(m_legacyGplCacheMutex);
+		return m_legacyGplCache;
 	}
 
 private:

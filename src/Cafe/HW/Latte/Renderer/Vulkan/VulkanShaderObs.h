@@ -197,6 +197,37 @@ namespace VulkanShaderObs
 		return isStall;
 	}
 
+	// Records a background stateless Vulkan GPL stage library compile (hit vs async miss).
+	// Render-thread synchronous waits are recorded once at the GetOrLinkPipeline syncWait
+	// site via RecordGplSyncWait so waited and inline compiles are never double-counted.
+	inline void RecordGplStageCompile(bool isRenderThread, bool isCacheHit, uint64_t elapsedUs) noexcept
+	{
+		if (isRenderThread)
+			return;
+		if (isCacheHit)
+			RecordPipelineCacheHit();
+		else
+			RecordPipelineCacheMiss(/*isRenderThread=*/false, elapsedUs);
+	}
+
+	// Records a blocking render-thread GPL stage sync wait (allowAsyncCompile == false).
+	// When any waited stage missed the driver pipeline cache, counts a synchronous compile
+	// stall (and syncCompileStallsInMatch when inside post-GO! combat). When all waited
+	// stages hit the driver cache, counts a cache hit and still flags unexpected >= 4 ms waits.
+	inline void RecordGplSyncWait(bool allStagesCacheHit, uint64_t waitUs) noexcept
+	{
+		if (allStagesCacheHit)
+		{
+			RecordPipelineCacheHit();
+			if (waitUs >= kRenderProbeStallThresholdUs)
+				RecordRenderThreadProbeLatency(waitUs, 0u);
+		}
+		else
+		{
+			RecordPipelineCacheMiss(/*isRenderThread=*/true, waitUs);
+		}
+	}
+
 	inline void RecordRenderThreadLockWait(uint64_t lockWaitUs) noexcept
 	{
 		AtomicMaxRelaxed(g_matchCounters.renderProbeLockWaitMaxUs, lockWaitUs);

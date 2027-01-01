@@ -34,6 +34,7 @@ namespace VulkanDeviceConfig
 		bool driver_properties = false;
 		bool external_memory_host = false;
 		bool synchronization2 = false;
+		bool dynamic_rendering = false;
 		bool shader_float_controls = false;
 		bool present_wait = false; // requires both VK_KHR_present_wait and VK_KHR_present_id
 		bool depth_clip_enable = false;
@@ -43,6 +44,8 @@ namespace VulkanDeviceConfig
 		bool attachment_feedback_loop_dynamic_state = false;
 		bool pipeline_library = false;
 		bool graphics_pipeline_library = false;
+		bool extended_dynamic_state = false;
+		bool extended_dynamic_state2 = false;
 	};
 
 	struct QueriedFeatureSupport
@@ -54,6 +57,9 @@ namespace VulkanDeviceConfig
 		bool runningUnderWine = false;
 		const char* gplEnvValue = nullptr;
 		const char* gplLtoEnvValue = nullptr;
+		bool requestStatelessGpl = false;
+		bool forceStatelessGplEnv = false;
+		bool explicitDynamicRendering = false;
 
 		bool pipelineCreationCacheControlFeature = false;
 		bool customBorderColorsFeature = false;
@@ -67,6 +73,11 @@ namespace VulkanDeviceConfig
 		uint32_t maxVertexAttribDivisor = 0;
 		bool attachmentFeedbackLoopLayoutFeature = false;
 		bool attachmentFeedbackLoopDynamicStateFeature = false;
+		bool dynamicRenderingFeature = false;
+		bool extendedDynamicStateFeature = false;
+		bool extendedDynamicState2Feature = false;
+		uint32_t maxVertexOutputComponents = 0;
+		uint32_t maxFragmentInputComponents = 0;
 		bool graphicsPipelineLibraryFeature = false;
 		bool graphicsPipelineLibraryFastLinkingProp = false;
 		bool graphicsPipelineLibraryIndependentInterpProp = false;
@@ -96,6 +107,10 @@ namespace VulkanDeviceConfig
 		bool attachment_feedback_loop_dynamic_state = false;
 		bool pipeline_library = false;
 		bool graphics_pipeline_library = false;
+		bool extended_dynamic_state = false;
+		bool extended_dynamic_state2 = false;
+		bool stateless_gpl = false;
+		bool legacy_gpl = false;
 		VulkanGpl::CapabilityResult gplCap{};
 
 		bool UseAttachmentFeedbackLoop() const noexcept
@@ -122,7 +137,9 @@ namespace VulkanDeviceConfig
 				pipeline_robustness ||
 				vertex_attribute_divisor ||
 				UseAttachmentFeedbackLoop() ||
-				graphics_pipeline_library;
+				graphics_pipeline_library ||
+				extended_dynamic_state ||
+				extended_dynamic_state2;
 		}
 	};
 
@@ -166,7 +183,9 @@ namespace VulkanDeviceConfig
 		out.cubic_filter = ext.cubic_filter;
 		out.external_memory_host = ext.external_memory_host;
 		out.synchronization2 = false;
-		out.dynamic_rendering = false;
+		out.dynamic_rendering = ext.dynamic_rendering && q.dynamicRenderingFeature;
+		out.extended_dynamic_state = ext.extended_dynamic_state && q.extendedDynamicStateFeature;
+		out.extended_dynamic_state2 = ext.extended_dynamic_state2 && q.extendedDynamicState2Feature;
 
 		const bool pccCore = IsPipelineCreationCacheControlCore(q.instanceApiVersion, q.deviceApiVersion);
 		const bool pccQueryable = CanQueryPipelineCreationCacheControl(ext, q.instanceApiVersion, q.deviceApiVersion);
@@ -216,8 +235,38 @@ namespace VulkanDeviceConfig
 			q.gplLtoEnvValue,
 			q.driverVersion,
 			q.runningUnderWine);
-		out.graphics_pipeline_library = out.gplCap.enabled;
-		out.pipeline_library = out.gplCap.enabled;
+
+		const bool hasVaryingBudget =
+			q.maxVertexOutputComponents >= 128u &&
+			q.maxFragmentInputComponents >= 128u;
+		const bool statelessGplAllowed =
+			(out.gplCap.envToggle != VulkanGpl::EnvToggle::ForceOff) &&
+			(q.forceStatelessGplEnv || out.gplCap.envToggle == VulkanGpl::EnvToggle::ForceOn || out.gplCap.driverAllowed);
+		const bool statelessGplOk =
+			q.requestStatelessGpl &&
+			out.dynamic_rendering &&
+			out.extended_dynamic_state &&
+			out.extended_dynamic_state2 &&
+			gplExtSupported &&
+			q.graphicsPipelineLibraryFeature &&
+			q.graphicsPipelineLibraryFastLinkingProp &&
+			q.graphicsPipelineLibraryIndependentInterpProp &&
+			hasVaryingBudget &&
+			statelessGplAllowed;
+
+		out.stateless_gpl = statelessGplOk;
+		if (!statelessGplOk)
+		{
+			if (!q.explicitDynamicRendering)
+				out.dynamic_rendering = false;
+			out.extended_dynamic_state = false;
+			out.extended_dynamic_state2 = false;
+		}
+		// Legacy 4-part VkRenderPass GPL stays active only when stateless GPL is inactive
+		// and VK_KHR_dynamic_rendering is off (e.g. unit tests or older drivers without EDS 1/2).
+		out.legacy_gpl = !statelessGplOk && !out.dynamic_rendering && out.gplCap.enabled;
+		out.graphics_pipeline_library = out.stateless_gpl || out.legacy_gpl;
+		out.pipeline_library = out.graphics_pipeline_library;
 
 		return out;
 	}
@@ -293,11 +342,17 @@ namespace VulkanDeviceConfig
 			extensions.emplace_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
 			extensions.emplace_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
 		}
+		if (cfg.dynamic_rendering)
+			extensions.emplace_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
 		if (cfg.graphics_pipeline_library)
 		{
 			extensions.emplace_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
 			extensions.emplace_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
 		}
+		if (cfg.extended_dynamic_state)
+			extensions.emplace_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+		if (cfg.extended_dynamic_state2)
+			extensions.emplace_back(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
 		return extensions;
 	}
 
@@ -324,8 +379,14 @@ namespace VulkanDeviceConfig
 		}
 		if (cfg.vertex_attribute_divisor)
 			names.emplace_back("vertexAttributeInstanceRateDivisor");
+		if (cfg.dynamic_rendering)
+			names.emplace_back("dynamicRendering");
 		if (cfg.graphics_pipeline_library)
 			names.emplace_back("graphicsPipelineLibrary");
+		if (cfg.extended_dynamic_state)
+			names.emplace_back("extendedDynamicState");
+		if (cfg.extended_dynamic_state2)
+			names.emplace_back("extendedDynamicState2");
 		return names;
 	}
 
@@ -342,7 +403,10 @@ namespace VulkanDeviceConfig
 		VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT attachmentFeedbackLoopLayoutFeature{};
 		VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT attachmentFeedbackLoopDynamicStateFeature{};
 		VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR vertexAttributeDivisorFeature{};
+		VkPhysicalDeviceDynamicRenderingFeaturesKHR dynamicRenderingFeature{};
 		VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gplDeviceFeature{};
+		VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds1Feature{};
+		VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2Feature{};
 
 		DeviceFeatureChain() = default;
 		DeviceFeatureChain(const DeviceFeatureChain&) = delete;
@@ -361,7 +425,10 @@ namespace VulkanDeviceConfig
 			attachmentFeedbackLoopLayoutFeature = {};
 			attachmentFeedbackLoopDynamicStateFeature = {};
 			vertexAttributeDivisorFeature = {};
+			dynamicRenderingFeature = {};
 			gplDeviceFeature = {};
+			eds1Feature = {};
+			eds2Feature = {};
 
 			void* head = nullptr;
 
@@ -425,12 +492,33 @@ namespace VulkanDeviceConfig
 				vertexAttributeDivisorFeature.vertexAttributeInstanceRateDivisor = VK_TRUE;
 				head = &vertexAttributeDivisorFeature;
 			}
+			if (cfg.dynamic_rendering)
+			{
+				dynamicRenderingFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR;
+				dynamicRenderingFeature.pNext = head;
+				dynamicRenderingFeature.dynamicRendering = VK_TRUE;
+				head = &dynamicRenderingFeature;
+			}
 			if (cfg.graphics_pipeline_library)
 			{
 				gplDeviceFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT;
 				gplDeviceFeature.pNext = head;
 				gplDeviceFeature.graphicsPipelineLibrary = VK_TRUE;
 				head = &gplDeviceFeature;
+			}
+			if (cfg.extended_dynamic_state)
+			{
+				eds1Feature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT;
+				eds1Feature.pNext = head;
+				eds1Feature.extendedDynamicState = VK_TRUE;
+				head = &eds1Feature;
+			}
+			if (cfg.extended_dynamic_state2)
+			{
+				eds2Feature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT;
+				eds2Feature.pNext = head;
+				eds2Feature.extendedDynamicState2 = VK_TRUE;
+				head = &eds2Feature;
 			}
 
 			return head;

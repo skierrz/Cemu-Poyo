@@ -7,6 +7,9 @@
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.h"
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerInternal.h"
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerInstructions.h"
+#ifdef ENABLE_VULKAN
+#include "Cafe/HW/Latte/SpirvTranslator/LatteSpirvTranslator.h"
+#endif
 #include "Cafe/HW/Latte/Core/FetchShader.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
@@ -1077,7 +1080,22 @@ void _LatteDecompiler_Process(LatteDecompilerShaderContext* shaderContext, uint8
 	// emit code
 	if (shaderContext->shader->hasError == false)
 	{
-		if (g_renderer->GetType() == RendererAPI::OpenGL || g_renderer->GetType() == RendererAPI::Vulkan)
+		bool emittedDirectSpirv = false;
+#ifdef ENABLE_VULKAN
+		if (g_renderer->GetType() == RendererAPI::Vulkan && shaderContext->options->useDirectSpirv)
+		{
+			const char* rejectReason = nullptr;
+			if (LatteSpirv::TranslateToSpirv(shaderContext, shaderContext->shader, shaderContext->shader->spirvBinary, &rejectReason))
+			{
+				emittedDirectSpirv = true;
+			}
+			else if (rejectReason)
+			{
+				cemuLog_logDebug(LogType::Force, "LatteSpirv: fallback to GLSL for {:016x} ({})", shaderContext->shaderBaseHash, rejectReason);
+			}
+		}
+#endif
+		if (!emittedDirectSpirv && (g_renderer->GetType() == RendererAPI::OpenGL || g_renderer->GetType() == RendererAPI::Vulkan))
 		{
 #if defined(ENABLE_OPENGL) || defined(ENABLE_VULKAN)
 			LatteDecompiler_emitGLSLShader(shaderContext, shaderContext->shader);
@@ -1108,15 +1126,17 @@ void LatteDecompiler_InitContext(LatteDecompilerShaderContext& dCtx, const Latte
 
 void LatteDecompiler_DecompileVertexShader(uint64 shaderBaseHash, uint32* contextRegisters, uint8* programData, uint32 programSize, struct LatteFetchShader* fetchShader, LatteDecompilerOptions& options, LatteDecompilerOutput_t* output)
 {
-	cemu_assert_debug(fetchShader);
+	cemu_assert_debug(fetchShader || options.stateIndependentMode);
 	cemu_assert_debug((programSize & 3) == 0);
-	performanceMonitor.gpuTime_shaderCreate.beginMeasuring();
+	if (!options.stateIndependentMode)
+		performanceMonitor.gpuTime_shaderCreate.beginMeasuring();
 	// prepare decompiler context
 	LatteDecompilerShaderContext shaderContext = { 0 };
 	LatteDecompiler_InitContext(shaderContext, options, output, LatteConst::ShaderType::Vertex, shaderBaseHash, contextRegisters);
-	shaderContext.fetchShader = fetchShader;
+	shaderContext.fetchShader = options.stateIndependentMode ? nullptr : fetchShader;
 	// prepare shader (deprecated)
 	LatteDecompilerShader* shader = new LatteDecompilerShader(LatteConst::ShaderType::Vertex);
+	shader->isStateless = options.stateIndependentMode;
 	shader->compatibleFetchShader = shaderContext.fetchShader;
 	output->shaderType = LatteConst::ShaderType::Vertex;
 	shaderContext.shader = shader;
@@ -1128,7 +1148,8 @@ void LatteDecompiler_DecompileVertexShader(uint64 shaderBaseHash, uint32* contex
 	}
 	// parse & compile
 	_LatteDecompiler_Process(&shaderContext, programData, programSize);
-	performanceMonitor.gpuTime_shaderCreate.endMeasuring();
+	if (!options.stateIndependentMode)
+		performanceMonitor.gpuTime_shaderCreate.endMeasuring();
 }
 
 void LatteDecompiler_DecompileGeometryShader(uint64 shaderBaseHash, uint32* contextRegisters, uint8* programData, uint32 programSize, uint8* gsCopyProgramData, uint32 gsCopyProgramSize, uint32 vsRingParameterCount, LatteDecompilerOptions& options, LatteDecompilerOutput_t* output)
@@ -1168,13 +1189,20 @@ void LatteDecompiler_DecompileGeometryShader(uint64 shaderBaseHash, uint32* cont
 void LatteDecompiler_DecompilePixelShader(uint64 shaderBaseHash, uint32* contextRegisters, uint8* programData, uint32 programSize, LatteDecompilerOptions& options, LatteDecompilerOutput_t* output)
 {
 	cemu_assert_debug((programSize & 3) == 0);
-	performanceMonitor.gpuTime_shaderCreate.beginMeasuring();
+	if (!options.stateIndependentMode)
+		performanceMonitor.gpuTime_shaderCreate.beginMeasuring();
 	// prepare decompiler context
 	LatteDecompilerShaderContext shaderContext = { 0 };
 	LatteDecompiler_InitContext(shaderContext, options, output, LatteConst::ShaderType::Pixel, shaderBaseHash, contextRegisters);
 	shaderContext.contextRegisters = contextRegisters;
 	// prepare shader
 	LatteDecompilerShader* shader = new LatteDecompilerShader(LatteConst::ShaderType::Pixel);
+	shader->isStateless = options.stateIndependentMode;
+	if (options.stateIndependentMode)
+	{
+		LatteShader_CreatePSInputTable(&shaderContext.analyzer.localPsInputTable, contextRegisters);
+		shaderContext.analyzer.useLocalPsInputTable = true;
+	}
 	output->shaderType = LatteConst::ShaderType::Pixel;
 	shaderContext.shader = shader;
 	output->shader = shader;
@@ -1185,7 +1213,8 @@ void LatteDecompiler_DecompilePixelShader(uint64 shaderBaseHash, uint32* context
 	}
 	// parse & compile
 	_LatteDecompiler_Process(&shaderContext, programData, programSize);
-	performanceMonitor.gpuTime_shaderCreate.endMeasuring();
+	if (!options.stateIndependentMode)
+		performanceMonitor.gpuTime_shaderCreate.endMeasuring();
 }
 
 void LatteDecompiler_cleanup(LatteDecompilerShaderContext* shaderContext)
