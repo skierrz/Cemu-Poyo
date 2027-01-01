@@ -2292,8 +2292,7 @@ namespace Smash4Online::Detail
 		g_pairedRematchState = PairedRematchState::Idle;
 		g_pendingClearHandoverOnReturn = true;
 
-		if (g_activeSetup.rankedMode && validWinner && BrawlOnlineCore::IsAvailable() && g_coreInited)
-		{
+		auto buildReportedGameResult = [&]() -> BrawlOnlineCore::ReportedGameResult {
 			BrawlOnlineCore::ReportedGameResult rep{};
 			rep.end = 0u;
 			rep.game = gameNum;
@@ -2312,7 +2311,12 @@ namespace Smash4Online::Detail
 					rep.place[s] = mr.players[s].rank;
 				}
 			}
-			BrawlOnlineCore::RankedOnGameResult(rep);
+			return rep;
+		};
+
+		if (g_activeSetup.rankedMode && validWinner && BrawlOnlineCore::IsAvailable() && g_coreInited)
+		{
+			BrawlOnlineCore::RankedOnGameResult(buildReportedGameResult());
 			BrawlOnlineCore::StageSetupOnGameResult(mr.winnerSlot, g_activeSetup.stageId);
 			if (!BrawlOnlineCore::StageSetupSetDone())
 			{
@@ -2450,13 +2454,31 @@ namespace Smash4Online::Detail
 				}
 			}
 		}
-		else if (ShouldStayPairedAfterMatch(g_activeSetup.rankedMode, g_inRoomSessionMode,
-		                                    g_activeHandover.mode, g_hasActiveHandover,
-		                                    g_peerDisconnectedLatched, g_desyncDetectedInGame))
+		else
 		{
-			g_pairedRematchState = PairedRematchState::StayAfterGameEnd;
-			g_pendingClearHandoverOnReturn = false;
-			g_pairedLastStageId = g_activeSetup.stageId;
+			if (ShouldReportPublicCasualGameResult(
+			        g_activeSetup.startNetSession,
+			        g_activeSetup.rankedMode,
+			        g_inRoomSessionMode,
+			        g_mockRoomActive,
+			        g_hasActiveHandover,
+			        g_activeHandover.mode,
+			        validWinner,
+			        endReason,
+			        Rollback::IsReplayPlaybackActive(),
+			        Rollback::IsSpectatePlaybackActive()) &&
+			    BrawlOnlineCore::IsAvailable() && g_coreInited)
+			{
+				BrawlOnlineCore::PublicCasualOnGameResult(g_activeHandover, buildReportedGameResult());
+			}
+			if (ShouldStayPairedAfterMatch(g_activeSetup.rankedMode, g_inRoomSessionMode,
+			                               g_activeHandover.mode, g_hasActiveHandover,
+			                               g_peerDisconnectedLatched, g_desyncDetectedInGame))
+			{
+				g_pairedRematchState = PairedRematchState::StayAfterGameEnd;
+				g_pendingClearHandoverOnReturn = false;
+				g_pairedLastStageId = g_activeSetup.stageId;
+			}
 		}
 
 		// Phase B Room Rotation: report authoritative outcome when a Free-Play match or completed

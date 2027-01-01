@@ -815,6 +815,35 @@ if(CEMU_BUILD_TESTS AND WIN32 AND ENABLE_4GLORY_PLUGIN)
 	add_test(NAME CemuRankedActiveSidecar COMMAND CemuRankedActiveSidecarTest)
 	set_tests_properties(CemuRankedActiveSidecar PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
 
+	add_executable(CemuPublicCasualGameReportTest
+		tests/public_casual_game_report_test.cpp
+		$<TARGET_OBJECTS:CemuTestCoreBackendObj>
+	)
+	target_compile_definitions(CemuPublicCasualGameReportTest PRIVATE
+		ENABLE_4GLORY_PLUGIN=1
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
+	target_include_directories(CemuPublicCasualGameReportTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuPublicCasualGameReportTest PRIVATE
+		smash4_online::all
+		wiiunet::rollback_core
+		wiiunet::transport
+		wiiunet::smash4_compat
+		brawlonline::picojson
+		brawlonline::monocypher
+		ws2_32
+		winhttp
+		bcrypt
+		advapi32
+	)
+	if(MSVC)
+		set_property(TARGET CemuPublicCasualGameReportTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuPublicCasualGameReport COMMAND CemuPublicCasualGameReportTest)
+	set_tests_properties(CemuPublicCasualGameReport PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
+
 	add_executable(CemuEarlyShutdownAndSettingsRegressionTest
 		tests/early_shutdown_and_settings_regression_test.cpp
 	)

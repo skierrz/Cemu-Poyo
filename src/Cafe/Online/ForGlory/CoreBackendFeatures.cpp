@@ -178,6 +178,8 @@ namespace ForGloryOnline::CoreBackend
 #endif
 			std::mutex g_telemetryTestSinkMtx;
 			MatchTelemetryTestSinkFn g_telemetryTestSink;
+			std::mutex g_publicCasualReportTestSinkMtx;
+			PublicCasualReportTestSinkFn g_publicCasualReportTestSink;
 
 			smash4_online::OfficialRulesetsBundle g_officialRulesets =
 				smash4_online::default_official_rulesets_bundle();
@@ -2529,6 +2531,252 @@ namespace ForGloryOnline::CoreBackend
 			[baseUrl, matchId, uid, playKey, getHeaders, pollGen](smash4_online::HttpPostResponse resp) {
 				Detail::HandleRankedReportResponse(baseUrl, matchId, uid, playKey, getHeaders, resp,
 					pollGen, /*isLeaveReport=*/false, /*isPingDeclined=*/false);
+			});
+	}
+
+	void SetPublicCasualReportSinkForTest(PublicCasualReportTestSinkFn sink)
+	{
+		std::lock_guard lk(Detail::g_publicCasualReportTestSinkMtx);
+		Detail::g_publicCasualReportTestSink = std::move(sink);
+	}
+
+	std::string BuildPublicCasualReportGameJson(
+		const BrawlOnlineCore::MatchHandover& handover,
+		const BrawlOnlineCore::ReportedGameResult& res,
+		std::string_view canonicalMatchId,
+		std::string_view localUid,
+		std::string_view playKey)
+	{
+		const bool isUnranked = (handover.mode == BrawlOnlineCore::SearchMode::Unranked);
+		const bool isTwos = (handover.mode == BrawlOnlineCore::SearchMode::Twos);
+		if (!isUnranked && !isTwos)
+			return {};
+		if (res.end != 0u || res.cancelled)
+			return {};
+		const uint32_t gameIndex = (res.game == 0u) ? 1u : res.game;
+		if (gameIndex == 0u || gameIndex > kMaxCasualReportGameIndex)
+			return {};
+		const std::string matchId = Detail::TrimAscii(canonicalMatchId);
+		if (matchId.empty() || matchId.size() > 128u)
+			return {};
+		const int localSlot = handover.localSlot;
+		if (localSlot < 0 || localSlot >= 4)
+			return {};
+
+		const std::string uidStr = Detail::TrimAscii(localUid);
+		const std::string playKeyStr = Detail::TrimAscii(playKey);
+
+		bool localWon = false;
+		bool opponentWon = false;
+		if (isTwos)
+		{
+			const bool localPresent = (res.presentMask & static_cast<uint8_t>(1u << localSlot)) != 0u;
+			const bool winnerPresent = (res.winner < 4u) &&
+				((res.presentMask & static_cast<uint8_t>(1u << res.winner)) != 0u);
+			if (!localPresent || !winnerPresent)
+				return {};
+			localWon = (res.team[res.winner] == res.team[static_cast<size_t>(localSlot)]);
+			opponentWon = !localWon;
+		}
+		else
+		{
+			if (localSlot >= 2 || res.winner >= 2u)
+				return {};
+			if (res.presentMask != 0u &&
+			    (res.presentMask & static_cast<uint8_t>(1u << res.winner)) == 0u)
+			{
+				return {};
+			}
+			localWon = (res.winner == static_cast<uint8_t>(localSlot));
+			opponentWon = !localWon;
+		}
+
+		picojson::object o;
+		if (!uidStr.empty())
+			o["uid"] = picojson::value(uidStr);
+		if (!playKeyStr.empty())
+			o["playKey"] = picojson::value(playKeyStr);
+		o["matchId"] = picojson::value(matchId);
+		o["gameIndex"] = picojson::value(static_cast<double>(gameIndex));
+		if (localWon)
+		{
+			if (IsValidUuid36(uidStr))
+				o["winner"] = picojson::value(uidStr);
+			o["winnerIsOpponent"] = picojson::value(false);
+		}
+		else if (opponentWon)
+		{
+			o["winnerIsOpponent"] = picojson::value(true);
+		}
+		o["stageId"] = picojson::value(static_cast<double>(res.stageId));
+
+		picojson::array chars;
+		for (int s = 0; s < 4; ++s)
+		{
+			if ((res.presentMask & static_cast<uint8_t>(1u << s)) != 0u)
+				chars.emplace_back(static_cast<double>(res.fighterId[static_cast<size_t>(s)]));
+		}
+		if (!chars.empty())
+			o["characters"] = picojson::value(std::move(chars));
+
+		// For 2v2 Doubles, include explicit ReportedTwosPlayer entries (uid, team, left, eliminated)
+		// whenever all 4 seats have valid distinct UUIDs and a balanced 2v2 team split (0/1).
+		// Otherwise omit "players" so accounts resolves seats cleanly from mm_matches.teams/pairs.
+		if (isTwos)
+		{
+			std::array<std::string, 4> seatUids{};
+			std::array<uint8_t, 4> seatTeams{ 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+			for (const auto& hp : handover.players)
+			{
+				if (hp.slot < 0 || hp.slot >= 4)
+					continue;
+				const size_t idx = static_cast<size_t>(hp.slot);
+				const std::string pUid = Detail::TrimAscii(hp.uid);
+				if (IsValidUuid36(pUid))
+					seatUids[idx] = pUid;
+				if (hp.team <= 1u)
+					seatTeams[idx] = hp.team;
+			}
+			if (seatUids[static_cast<size_t>(localSlot)].empty() && IsValidUuid36(uidStr))
+				seatUids[static_cast<size_t>(localSlot)] = uidStr;
+			for (int s = 0; s < 4; ++s)
+			{
+				if ((res.presentMask & static_cast<uint8_t>(1u << s)) != 0u &&
+				    res.team[static_cast<size_t>(s)] <= 1u)
+				{
+					seatTeams[static_cast<size_t>(s)] = res.team[static_cast<size_t>(s)];
+				}
+			}
+			bool allSeatsValid = true;
+			int team0Count = 0;
+			int team1Count = 0;
+			for (int s = 0; s < 4; ++s)
+			{
+				const size_t idx = static_cast<size_t>(s);
+				if (!IsValidUuid36(seatUids[idx]) || seatTeams[idx] > 1u)
+				{
+					allSeatsValid = false;
+					break;
+				}
+				for (int prev = 0; prev < s; ++prev)
+				{
+					if (seatUids[static_cast<size_t>(prev)] == seatUids[idx])
+					{
+						allSeatsValid = false;
+						break;
+					}
+				}
+				if (!allSeatsValid)
+					break;
+				if (seatTeams[idx] == 0u)
+					++team0Count;
+				else
+					++team1Count;
+			}
+			if (allSeatsValid && team0Count == 2 && team1Count == 2)
+			{
+				picojson::array playersArr;
+				for (int s = 0; s < 4; ++s)
+				{
+					const size_t idx = static_cast<size_t>(s);
+					const bool seatLeft = (res.quitter == static_cast<uint8_t>(s)) ||
+					                      ((res.presentMask & static_cast<uint8_t>(1u << s)) == 0u);
+					const bool seatEliminated = seatLeft && (res.stocks[idx] <= 0);
+					picojson::object po;
+					po["uid"] = picojson::value(seatUids[idx]);
+					po["team"] = picojson::value(static_cast<double>(seatTeams[idx]));
+					po["left"] = picojson::value(seatLeft);
+					po["eliminated"] = picojson::value(seatEliminated);
+					playersArr.emplace_back(std::move(po));
+				}
+				o["players"] = picojson::value(std::move(playersArr));
+			}
+		}
+
+		return picojson::value(o).serialize();
+	}
+
+	void PublicCasualOnGameResult(const BrawlOnlineCore::MatchHandover& handover,
+	                              const BrawlOnlineCore::ReportedGameResult& res)
+	{
+		const bool isUnranked = (handover.mode == BrawlOnlineCore::SearchMode::Unranked);
+		const bool isTwos = (handover.mode == BrawlOnlineCore::SearchMode::Twos);
+		if (!isUnranked && !isTwos)
+			return;
+		if (res.end != 0u || res.cancelled)
+			return;
+		if (Detail::g_httpStoppingFast.load(std::memory_order_acquire))
+			return;
+
+		std::string baseUrl;
+		std::string matchId;
+		std::string uid;
+		std::string playKey;
+		std::vector<std::pair<std::string, std::string>> postHeaders;
+		{
+			// Strictly read-only lock: never mutate Ranked Bo3/set/sidecar/poll state.
+			std::lock_guard lk(Detail::g_mtx);
+			Detail::ParseUserJsonFileLocked(false);
+			baseUrl = Detail::ResolveRankedApiBaseUrlLocked();
+			matchId = ResolveCanonicalPublicMatchId(
+				handover.matchId,
+				Detail::g_hasStoredAssignment,
+				Detail::g_storedAssignment.match_id,
+				Detail::g_storedAssignment.canonical_match_id,
+				Detail::g_storedAssignment.session_seed);
+			uid = Detail::g_userIdentity.uid_str;
+			playKey = Detail::g_userIdentity.play_key;
+			postHeaders = Detail::BuildRankedHeadersLocked(true);
+		}
+
+		const std::string modeTag = isTwos ? "twos" : "unranked";
+		if (baseUrl.empty() || matchId.empty())
+		{
+			Detail::EmitLog("[ForGlory:Unranked] PublicCasualOnGameResult skipped (mode=" + modeTag +
+				" baseUrlEmpty=" + std::to_string(baseUrl.empty() ? 1 : 0) +
+				" matchIdEmpty=" + std::to_string(matchId.empty() ? 1 : 0) + ")");
+			return;
+		}
+
+		const std::string bodyJson = BuildPublicCasualReportGameJson(handover, res, matchId, uid, playKey);
+		if (bodyJson.empty())
+		{
+			Detail::EmitLog("[ForGlory:Unranked] PublicCasualOnGameResult skipped (mode=" + modeTag +
+				" matchId=" + matchId + " game=" + std::to_string(std::max<uint32_t>(1u, res.game)) +
+				" winner=" + std::to_string(res.winner) + ")");
+			return;
+		}
+
+		const std::string url = baseUrl + "/v1/ranked/report-game";
+		const uint32_t gameIdx = std::max<uint32_t>(1u, res.game);
+
+		PublicCasualReportTestSinkFn testSink;
+		{
+			std::lock_guard lk(Detail::g_publicCasualReportTestSinkMtx);
+			testSink = Detail::g_publicCasualReportTestSink;
+		}
+		if (testSink)
+		{
+			testSink(url, bodyJson, postHeaders);
+			return;
+		}
+
+		Detail::EmitLog("[ForGlory:Unranked] POST " + url + " (mode=" + modeTag +
+			" matchId=" + matchId + " game=" + std::to_string(gameIdx) +
+			" winner=" + std::to_string(res.winner) + ")");
+		Detail::EnqueueHttpRequestAsync(
+			"POST",
+			url,
+			bodyJson,
+			std::move(postHeaders),
+			[modeTag, matchId, gameIdx](smash4_online::HttpPostResponse resp) {
+				if (!resp.transport_ok || resp.http_status < 200 || resp.http_status >= 300)
+				{
+					Detail::EmitLog("[ForGlory:Unranked] POST /v1/ranked/report-game failed (mode=" + modeTag +
+						" matchId=" + matchId + " game=" + std::to_string(gameIdx) +
+						" status=" + std::to_string(resp.http_status) +
+						(resp.error.empty() ? std::string{} : (" err=" + resp.error)) + ")");
+				}
 			});
 	}
 
