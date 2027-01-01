@@ -662,7 +662,63 @@ namespace Smash4Online::Detail
 			return ForGloryOnline::CoreBackend::ResolveMatchTelemetryPerfMode(
 				std::getenv("FORGLORY_PERF_MODE"), activePacks);
 		}
+
+		std::atomic<bool> g_modActivationDiagChecked{ false };
+		std::mutex g_modActivationDiagMtx;
+		ForGloryOnline::Hygiene::ModGraphicPackActivationDiagnostic g_modActivationDiag{};
 	} // namespace
+
+	void ResetModGraphicPackActivationDiagnostic() noexcept
+	{
+		g_modActivationDiagChecked.store(false, std::memory_order_release);
+		std::lock_guard lk(g_modActivationDiagMtx);
+		g_modActivationDiag = {};
+	}
+
+	void CheckAndLogModGraphicPackActivationOnce() noexcept
+	{
+		if (g_modActivationDiagChecked.load(std::memory_order_acquire))
+			return;
+		if (!g_modActivationDiagChecked.exchange(true, std::memory_order_acq_rel))
+		{
+			std::vector<std::string> activeRelPaths;
+			const auto& packs = GraphicPack2::GetActiveGraphicPacks();
+			activeRelPaths.reserve(packs.size());
+			for (const auto& gp : packs)
+			{
+				if (!gp)
+					continue;
+				activeRelPaths.emplace_back(gp->GetNormalizedPathString());
+			}
+			const auto diag = ForGloryOnline::Hygiene::EvaluateActiveModGraphicPackDiagnostic(
+				std::getenv("FORGLORY_MOD_ACTIVE"),
+				std::getenv("FORGLORY_MOD_KEY"),
+				std::getenv("FORGLORY_MOD_LABEL"),
+				activeRelPaths);
+			{
+				std::lock_guard lk(g_modActivationDiagMtx);
+				g_modActivationDiag = diag;
+			}
+			if (diag.activationMismatch)
+			{
+				const size_t totalLoaded = GraphicPack2::GetGraphicPacks().size();
+				cemuLog_log(LogType::Force,
+					"[Smash4Online] WARNING: Expected active mod (FORGLORY_MOD_ACTIVE=1, modKey='{}', modLabel='{}') but 0 mod graphic packs activated (activePacks={}, loadedPacks={})! Game may boot Vanilla; check graphicPacks folder casing and settings.xml.",
+					diag.expectedModKey.empty() ? "<unset>" : diag.expectedModKey,
+					diag.expectedModLabel.empty() ? "<unset>" : diag.expectedModLabel,
+					diag.totalActivePacks,
+					totalLoaded);
+			}
+			else if (diag.expectedModActive)
+			{
+				cemuLog_log(LogType::Force,
+					"[Smash4Online] Verified active mod graphic packs: activeModPacks={} (totalActivePacks={}, modKey='{}')",
+					diag.activeModPacks,
+					diag.totalActivePacks,
+					diag.expectedModKey.empty() ? "<unset>" : diag.expectedModKey);
+			}
+		}
+	}
 
 	void EmitPostMatchTelemetryOnce(bool preMatchTimedOut) noexcept
 	{
@@ -4527,6 +4583,20 @@ namespace Smash4Online
 			out["offline_rules_saved"] = picojson::value(g_savedOfflineRules.saved);
 			out["app_rule_stocks"] = picojson::value(static_cast<double>(ReadU8(kVaAppState + kAppRuleLiveOff + 0x02u)));
 			out["app_rule_minutes"] = picojson::value(static_cast<double>(ReadU8(kVaAppState + kAppRuleLiveOff + 0x01u)));
+			{
+				ForGloryOnline::Hygiene::ModGraphicPackActivationDiagnostic modDiag{};
+				const bool modDiagChecked = g_modActivationDiagChecked.load(std::memory_order_acquire);
+				{
+					std::lock_guard diagLk(g_modActivationDiagMtx);
+					modDiag = g_modActivationDiag;
+				}
+				out["mod_activation_diag_checked"] = picojson::value(modDiagChecked);
+				out["mod_expected_active"] = picojson::value(modDiag.expectedModActive);
+				out["active_mod_graphic_pack_count"] = picojson::value(static_cast<double>(modDiag.activeModPacks));
+				out["active_graphic_pack_count"] = picojson::value(static_cast<double>(modDiag.totalActivePacks));
+				out["mod_activation_mismatch"] = picojson::value(modDiag.activationMismatch);
+				out["expected_mod_key"] = picojson::value(modDiag.expectedModKey);
+			}
 			out["ping_check_active"] = picojson::value(g_pingCheckActive);
 			out["ping_check_rtt_ms"] = picojson::value(static_cast<double>(g_pingCheckMeasuredMs));
 			out["char_pick_active"] = picojson::value(g_charPickActive);

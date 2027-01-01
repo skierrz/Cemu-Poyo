@@ -1398,6 +1398,27 @@ if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 	endif()
 	add_test(NAME CemuInputPacingUx COMMAND CemuInputPacingUxTest)
 	set_tests_properties(CemuInputPacingUx PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
+
+	add_executable(CemuLiveTriageAndCorpusBugsTest
+		tests/live_triage_and_corpus_bugs_test.cpp
+	)
+	target_compile_definitions(CemuLiveTriageAndCorpusBugsTest PRIVATE
+		ENABLE_4GLORY_PLUGIN=1
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
+	target_include_directories(CemuLiveTriageAndCorpusBugsTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuLiveTriageAndCorpusBugsTest PRIVATE
+		smash4_online::core
+	)
+	if(WIN32)
+		target_link_libraries(CemuLiveTriageAndCorpusBugsTest PRIVATE ole32)
+	endif()
+	if(MSVC)
+		set_property(TARGET CemuLiveTriageAndCorpusBugsTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuLiveTriageAndCorpusBugs COMMAND CemuLiveTriageAndCorpusBugsTest)
 endif()
 
 if(CEMU_BUILD_TESTS AND ENABLE_SDL)

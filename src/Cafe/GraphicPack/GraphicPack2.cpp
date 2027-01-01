@@ -1,6 +1,7 @@
 #include "Cafe/GraphicPack/GraphicPack2.h"
 #include "Cafe/Filesystem/fsc.h"
 #include "config/CemuConfig.h"
+#include "config/GraphicPackConfigXml.h"
 #include "config/ActiveSettings.h"
 #include "openssl/sha.h"
 #include "boost/algorithm/string.hpp"
@@ -134,14 +135,10 @@ bool GraphicPack2::LoadGraphicPack(const fs::path& rulesPath, IniParser& rules)
 		// check if enabled and preset set
 		const auto& config_entries = GetConfigHandle().data().graphic_pack_entries;
 
-		// legacy absolute path checking for not breaking compatibility
+		// Check legacy absolute path, then relative path, with Windows case-insensitive fallback (#527).
 		auto file = gp->GetRulesPath();
-		auto it = config_entries.find(file.lexically_normal());
-		if (it == config_entries.cend())
-		{
-			// check for relative path
-			it = config_entries.find(_utf8ToPath(gp->GetNormalizedPathString()));
-		}
+		auto it = CemuConfigGraphicPackXml::FindGraphicPackEntry(
+			config_entries, file, _utf8ToPath(gp->GetNormalizedPathString()));
 
 		if (it != config_entries.cend())
 		{

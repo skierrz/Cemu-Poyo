@@ -10,6 +10,7 @@
 #endif
 
 #include "XAudio2API.h"
+#include "audio/ScopedComInit.h"
 #include "util/helpers/helpers.h"
 
 #include <WbemCli.h>
@@ -205,6 +206,13 @@ const std::vector<XAudio2API::DeviceDescriptionPtr>& XAudio2API::RefreshDevices(
 {
 	s_devices.clear();
 
+	ScopedComInit comGuard(COINIT_MULTITHREADED);
+	if (!comGuard.IsComUsable())
+	{
+		cemuLog_log(LogType::Force, "XAudio2API::RefreshDevices: CoInitializeEx failed (code: 0x{:08x})", static_cast<uint32>(comGuard.Result()));
+		return s_devices;
+	}
+
 	try
 	{
 		Microsoft::WRL::ComPtr<IWbemLocator> wbem_locator;
@@ -283,7 +291,6 @@ const std::vector<XAudio2API::DeviceDescriptionPtr>& XAudio2API::RefreshDevices(
 		cemuLog_log(LogType::Force, "XAudio2API::RefreshDevices: error while refreshing device list ({} - code: 0x{:08x})", ex.what(), ex.code().value());
 	}
 
-	CoUninitialize();
 	return s_devices;
 }
 

@@ -70,6 +70,12 @@ namespace Rollback
 	// Advance virtual clock by executed guest cycles after a timeslice on coreIndex.
 	void AdvanceExecutedCycles(uint64_t coreCycles);
 
+	// Rollback-free / host-wall-clock audio thread cycle-accounting guards:
+	// prevent wall-clock-paced audio threads from drifting g_virtualCycles or deterministic core LCGs.
+	bool IsExcludedAudioThread(uint32_t threadGuestVa) noexcept;
+	bool ShouldAdvanceVirtualCyclesForThread(uint32_t threadGuestVa, bool parallelCore2, uint32_t assignedCoreIndex) noexcept;
+	bool ShouldUseAudioTimesliceLcg(uint32_t threadGuestVa, bool parallelCore2, uint32_t assignedCoreIndex) noexcept;
+
 	// Called from __OSThreadCoreIdle on the single scheduler thread when all 3 cores are idle.
 	// Advances virtual clock directly to the next scheduled event (VSync / AX / Alarm).
 	void AdvanceIdleToNextEvent(uint64_t soonestAlarmTimerTick);

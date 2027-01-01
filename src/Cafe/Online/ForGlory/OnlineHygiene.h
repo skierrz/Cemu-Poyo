@@ -2698,6 +2698,88 @@ namespace ForGloryOnline::Hygiene
 		}
 	}
 
+	// Resolves canonical Room time limit (minutes, 0..99) from Smash 4 native AppState rule bytes:
+	// Stock mode (style == 1) stores its "More Rules -> Time Limit" at offset +0x0A, while Time (0)
+	// and Coin (2) modes store their timer at offset +0x01 (#529).
+	inline uint8_t ResolveTimeMinutesFromNativeRuleBytes(uint8_t style,
+	                                                     uint8_t timeModeByte,
+	                                                     uint8_t stockModeTimeLimitByte) noexcept
+	{
+		const uint8_t raw = ((style % 3u) == 1u) ? stockModeTimeLimitByte : timeModeByte;
+		return std::min<uint8_t>(raw, 99u);
+	}
+
+	// Classifies whether an active Cemu GraphicPack normalized relative path belongs to a built-in
+	// non-mod display/performance/visual pack (rather than a gameplay/content mod pack) (#527).
+	inline bool IsBuiltInNonModGraphicPackPath(std::string_view normalizedRelPath)
+	{
+		std::string lower;
+		lower.reserve(normalizedRelPath.size());
+		for (unsigned char ch : normalizedRelPath)
+		{
+			if (ch == '\\')
+				lower.push_back('/');
+			else
+				lower.push_back(static_cast<char>(std::tolower(ch)));
+		}
+		while (!lower.empty() && lower.front() == '/')
+			lower.erase(lower.begin());
+
+		constexpr std::string_view kBuiltInExactPaths[] = {
+			"graphicpacks/4glorydisplay/rules.txt",
+			"graphicpacks/4gloryresolutionscale/rules.txt",
+			"graphicpacks/4glorylowspecvisuals/rules.txt",
+			"graphicpacks/4glorycleanfdbackground/rules.txt",
+			"graphicpacks/4glorynoboxingringscreen/rules.txt",
+			"graphicpacks/4glorycontrasty/rules.txt",
+		};
+		for (std::string_view exact : kBuiltInExactPaths)
+		{
+			if (lower == exact)
+				return true;
+		}
+		constexpr std::string_view kDownloadedPrefix = "graphicpacks/downloadedgraphicpacks/";
+		if (lower.rfind(kDownloadedPrefix, 0u) == 0u)
+		{
+			// Community downloaded Mods/ packs are gameplay mods; visual/resolution/graphics/enhancements are not.
+			if (lower.find("/mods/") == std::string::npos)
+				return true;
+		}
+		return false;
+	}
+
+	struct ModGraphicPackActivationDiagnostic
+	{
+		bool expectedModActive = false;
+		bool activationMismatch = false;
+		uint32_t totalActivePacks = 0u;
+		uint32_t activeModPacks = 0u;
+		std::string expectedModKey;
+		std::string expectedModLabel;
+	};
+
+	inline ModGraphicPackActivationDiagnostic EvaluateActiveModGraphicPackDiagnostic(
+		const char* envModActive,
+		const char* envModKey,
+		const char* envModLabel,
+		const std::vector<std::string>& activePackNormalizedPaths)
+	{
+		ModGraphicPackActivationDiagnostic out{};
+		out.expectedModActive = (envModActive && envModActive[0] == '1' && envModActive[1] == '\0');
+		if (envModKey && envModKey[0] != '\0')
+			out.expectedModKey = envModKey;
+		if (envModLabel && envModLabel[0] != '\0')
+			out.expectedModLabel = envModLabel;
+		out.totalActivePacks = static_cast<uint32_t>(activePackNormalizedPaths.size());
+		for (const std::string& relPath : activePackNormalizedPaths)
+		{
+			if (!IsBuiltInNonModGraphicPackPath(relPath))
+				++out.activeModPacks;
+		}
+		out.activationMismatch = out.expectedModActive && (out.activeModPacks == 0u);
+		return out;
+	}
+
 	inline std::filesystem::path ResolveReplayDirectory(const std::filesystem::path& onlineDir,
 	                                                    const std::filesystem::path& explicitReplayDir,
 	                                                    const char* envReplayDir)

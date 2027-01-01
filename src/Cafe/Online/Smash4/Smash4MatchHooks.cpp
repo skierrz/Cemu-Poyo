@@ -1206,6 +1206,7 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookMainLoopSeam(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
+		CheckAndLogModGraphicPackActivationOnce();
 		HookMainLoopSeamPre(ctx);
 		return RunMainLoopSeamOriginalWithStepPin(ctx);
 	}
@@ -4369,6 +4370,7 @@ namespace Smash4Online
 		g_baseSnapshotBootFrame.store(0u, std::memory_order_release);
 		g_visitedOffline3dBeforeBaseSnapshot.store(false, std::memory_order_release);
 		ResetActiveReplaySimVersion();
+		ResetModGraphicPackActivationDiagnostic();
 		{
 			std::lock_guard lk(g_mtx);
 			g_preFrame0Forensics = {};

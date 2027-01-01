@@ -4632,6 +4632,9 @@ namespace Smash4Online
 		case 56: return "Cloud";
 		case 57: return "Bayonetta";
 		case 58: return "Corrin";
+		case 219: return "Giga Bowser";
+		case 220: return "Wario-Man";
+		case 221: return "Giga Mac";
 		default: return "Fighter";
 		}
 	}

@@ -567,7 +567,8 @@ namespace Smash4Online::Detail
 				{
 					const uint32_t r = kVaAppState + kAppRuleLiveOff;
 					cfg.style = static_cast<uint8_t>(ReadU8(r + 0x00u) % 3u);
-					cfg.timeMinutes = std::min<uint8_t>(ReadU8(r + 0x01u), 99u);
+					cfg.timeMinutes = ForGloryOnline::Hygiene::ResolveTimeMinutesFromNativeRuleBytes(
+						cfg.style, ReadU8(r + 0x01u), ReadU8(r + 0x0Au));
 					cfg.stocks = std::clamp<uint8_t>(ReadU8(r + 0x02u), 1u, 99u);
 					// Preserve +0x03 as Handicap / 4xM Input Buffer row (never overwrite Best-Of!).
 					const uint8_t hcRow = ReadU8(r + 0x03u);
@@ -589,13 +590,16 @@ namespace Smash4Online::Detail
 				g_cssMsbtRefreshPending = true;
 				g_cssNativeRulesDirty.store(true, std::memory_order_release);
 			}
-			// Keep +0x03 (Handicap / 4xM Input Buffer) and +0x06 (Custom Fighters) intact;
+			// Mirror resolved timeMinutes back to both Time (+0x01) and Stock More Rules (+0x0A),
+			// keep +0x03 (Handicap / 4xM Input Buffer) and +0x06 (Custom Fighters) intact, and
 			// clear only the repurposed StageChoice row (+0x05).
 			for (const uint32_t off : { kAppRuleLiveOff, kAppRuleBackupOff })
 			{
+				WriteU8(kVaAppState + off + 0x01u, cfg.timeMinutes);
 				WriteU8(kVaAppState + off + 0x03u, keepHandicapRow);
 				WriteU8(kVaAppState + off + 0x05u, 0u);
 				WriteU8(kVaAppState + off + 0x06u, keepCustomRow);
+				WriteU8(kVaAppState + off + 0x0Au, cfg.timeMinutes);
 			}
 			PushRoomRulesToWire(cfg, false, true);
 		}
@@ -603,17 +607,21 @@ namespace Smash4Online::Detail
 		{
 			uint8_t keepHandicapRow = 0u;
 			uint8_t keepCustomRow = 0u;
+			uint8_t keepTimeMinutes = 0u;
 			{
 				std::lock_guard lk(g_mtx);
 				keepHandicapRow = (g_roomRules.handicap || g_roomRules.handicapMaxPercent > 0u) ? 2u : 0u;
 				keepCustomRow = g_roomRules.customFighters ? 1u : 0u;
+				keepTimeMinutes = g_roomRules.timeMinutes;
 				g_cssMsbtRefreshPending = true;
 			}
 			for (const uint32_t off : { kAppRuleLiveOff, kAppRuleBackupOff })
 			{
+				WriteU8(kVaAppState + off + 0x01u, keepTimeMinutes);
 				WriteU8(kVaAppState + off + 0x03u, keepHandicapRow);
 				WriteU8(kVaAppState + off + 0x05u, 0u);
 				WriteU8(kVaAppState + off + 0x06u, keepCustomRow);
+				WriteU8(kVaAppState + off + 0x0Au, keepTimeMinutes);
 			}
 		}
 		if (!stayingInRuleSubmenu)

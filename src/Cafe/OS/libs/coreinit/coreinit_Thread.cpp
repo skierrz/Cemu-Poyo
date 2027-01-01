@@ -1392,7 +1392,9 @@ namespace coreinit
 		else
 			executedCycles -= hCPU->skippedCycles;
 		thread->totalCycles += (uint64)executedCycles;
-		if (Rollback::IsActive() && (!g_parallelCore2 || GetAssignedCoreIndex() != 2))
+		const uint32_t threadGuestVa = MMU_IsInPPCMemorySpace(thread)
+			? memory_getVirtualOffsetFromPointer(thread) : 0u;
+		if (Rollback::ShouldAdvanceVirtualCyclesForThread(threadGuestVa, g_parallelCore2, GetAssignedCoreIndex()))
 		{
 			const uint64 adv = (uint64)std::max<sint64>(100, executedCycles) * 2ULL;
 			Rollback::AdvanceExecutedCycles(adv);
@@ -1432,7 +1434,10 @@ namespace coreinit
 		hCPU->skippedCycles = 0;
 		// we add a slight randomized variance to the thread quantum to avoid getting stuck in repeated code sequences where one or multiple threads always unload inside a lock
 		// this was seen in Mario Party 10 during early boot where several OSLockMutex operations would align in such a way that one thread would never successfully acquire the lock
-		uint32& lcg = (g_parallelCore2 && GetAssignedCoreIndex() == 2) ? s_lehmer_lcg_audio : s_lehmer_lcg[coreIndex];
+		const uint32_t threadGuestVa = (thread && MMU_IsInPPCMemorySpace(thread))
+			? memory_getVirtualOffsetFromPointer(thread) : 0u;
+		const bool useAudioLcg = Rollback::ShouldUseAudioTimesliceLcg(threadGuestVa, g_parallelCore2, GetAssignedCoreIndex());
+		uint32& lcg = useAudioLcg ? s_lehmer_lcg_audio : s_lehmer_lcg[coreIndex];
 		if (lcg == 0)
 			lcg = 12345;
 		hCPU->remainingCycles += (lcg & 0x7F);
