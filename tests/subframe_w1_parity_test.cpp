@@ -712,7 +712,15 @@ namespace
 					p0.PollNetwork(now, false);
 					(void)p0.StepSession(neutral, now, okLoad, ops0, false);
 				}
-				const bool gotF6 = p0.GetConfirmedFrameButtons(6, confirmedBtns);
+				bool gotF6 = p0.GetConfirmedFrameButtons(6, confirmedBtns);
+				for (int retry = 0; retry < 40 && !gotF6; ++retry)
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(2));
+					const uint64_t now = Rollback::WiiuNetAdapter::NowUs();
+					p1.PollNetwork(now, false);
+					p0.PollNetwork(now, false);
+					gotF6 = p0.GetConfirmedFrameButtons(6, confirmedBtns);
+				}
 				W1_CHECK(gotF6 && confirmedBtns[0] == GameCube::BTN_Z);
 
 				// Case B: Arm prepaid rollback and fail onLoad -> MUST fail closed (IsDisconnected() == true)

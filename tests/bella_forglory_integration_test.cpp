@@ -18532,6 +18532,21 @@ namespace
 				BFG_CHECK(s.slots[2].occupied && s.slots[2].watching && !s.slots[2].ready);
 			}
 
+			// Drain any initial handshake/heartbeat packets before asserting fresh state transitions
+			// so async loopback delivery (macOS XNU lo0 netisr) cannot return a stale pre-lock packet.
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				std::array<uint8_t, 2048> drainBuf{};
+				sockaddr_in drainFrom{};
+				wiiunet::udp::SockLen drainLen = sizeof(drainFrom);
+				while (::recvfrom(mockMm, reinterpret_cast<char*>(drainBuf.data()),
+				                  static_cast<int>(drainBuf.size()), 0,
+				                  reinterpret_cast<sockaddr*>(&drainFrom), &drainLen) > 0)
+				{
+					drainLen = sizeof(drainFrom);
+				}
+			}
+
 			// Ready up then sit out -> ready MUST clear immediately on wire & snapshot!
 			BrawlOnlineCore::RoomSetLocalLock(true, 1u, 4u, 0u);
 			RoomMemberStatePacket rxMs{};
