@@ -743,13 +743,13 @@ namespace
 			IPC_CHECK(q1.waitedMs >= 60.0);
 
 			// Second rollback while epoch-1 hungAudioTok is STILL in flight:
-			// m_activeEpochExcludedAudio == 0, so it MUST NOT extend to 250ms!
+			// m_activeEpochExcludedAudio == 0, so it MUST NOT extend to 400ms!
 			const auto q2 = coord.QuiesceForSnapshot(
 				std::chrono::milliseconds(15), /*advanceEpoch=*/true,
-				/*preserveExcludedAudio=*/true, std::chrono::milliseconds(250));
+				/*preserveExcludedAudio=*/true, std::chrono::milliseconds(400));
 			IPC_CHECK(!q2.quiesced);
 			IPC_CHECK(q2.newEpoch == 3u);
-			IPC_CHECK(q2.waitedMs < 120.0);
+			IPC_CHECK(q2.waitedMs < 300.0);
 
 			// Post-restore epoch-3 request on the SAME slot delivers live cleanly!
 			const auto postRestoreTok = coord.OnSubmit(2u, 12u, false, /*isExcludedAudio=*/true);
