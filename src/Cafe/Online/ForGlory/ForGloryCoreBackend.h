@@ -304,6 +304,20 @@ namespace ForGloryOnline::CoreBackend
 	void RankedOnStageSelect();
 	void RankedOnLiveSimFrame(uint64_t simFrame);
 	void RankedOnGameResult(const BrawlOnlineCore::ReportedGameResult& res);
+	inline constexpr uint32_t kMaxCasualReportGameIndex = 256u;
+	std::string BuildPublicCasualReportGameJson(
+		const BrawlOnlineCore::MatchHandover& handover,
+		const BrawlOnlineCore::ReportedGameResult& res,
+		std::string_view canonicalMatchId,
+		std::string_view localUid,
+		std::string_view playKey);
+	void PublicCasualOnGameResult(const BrawlOnlineCore::MatchHandover& handover,
+	                              const BrawlOnlineCore::ReportedGameResult& res);
+	using PublicCasualReportTestSinkFn = std::function<void(
+		const std::string& url,
+		const std::string& bodyJson,
+		const std::vector<std::pair<std::string, std::string>>& headers)>;
+	void SetPublicCasualReportSinkForTest(PublicCasualReportTestSinkFn sink);
 	void RankedOnPeerGone(bool early);
 	void RankedOnMatchAbort(bool isDesyncAbort, bool isPeerDiscAbort, bool isLocalLrasAbort,
 	                        bool replayStage, uint32_t gameNumber, uint16_t stageId,

@@ -1202,6 +1202,33 @@ namespace Smash4Online
 		       mode == BrawlOnlineCore::SearchMode::Direct;
 	}
 
+	// Authoritative gate for posting completed public casual games (Unranked 1v1 and 2v2 Doubles)
+	// to POST /v1/ranked/report-game for hidden matchmaking MMR.
+	// Strictly excludes Ranked (owned by RankedOnGameResult), Rooms, Direct, Offline/Training,
+	// Replays, Spectate, and No-Contest / invalid-winner endings.
+	inline constexpr bool ShouldReportPublicCasualGameResult(
+		bool startNetSession,
+		bool rankedMode,
+		bool inRoomMode,
+		bool mockRoomActive,
+		bool hasActiveHandover,
+		BrawlOnlineCore::SearchMode mode,
+		bool validWinner,
+		uint8_t endReason,
+		bool replayPlaybackActive,
+		bool spectatePlaybackActive) noexcept
+	{
+		if (!startNetSession || rankedMode || inRoomMode || mockRoomActive ||
+		    !hasActiveHandover || !validWinner ||
+		    replayPlaybackActive || spectatePlaybackActive ||
+		    endReason == kEndReasonNoContest)
+		{
+			return false;
+		}
+		return mode == BrawlOnlineCore::SearchMode::Unranked ||
+		       mode == BrawlOnlineCore::SearchMode::Twos;
+	}
+
 	// Authoritative Return-to-CSS handover preservation helper shared across 1c-bis (Results net detach)
 	// and step 5 (g_pendingReturnToCss disengage). When 1c-bis already transitioned StayAfterGameEnd ->
 	// PendingCssEntry (or pendingBo3NextGame -> pendingReenterStageSelectAfterCss) on the same or
