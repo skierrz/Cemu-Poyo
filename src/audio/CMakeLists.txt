@@ -1,5 +1,7 @@
 add_library(CemuAudio
 	AudioLatencyRing.h
+	ClipRenderAudioAPI.cpp
+	ClipRenderAudioAPI.h
 	IAudioAPI.cpp
 	IAudioAPI.h
 	IAudioInputAPI.cpp

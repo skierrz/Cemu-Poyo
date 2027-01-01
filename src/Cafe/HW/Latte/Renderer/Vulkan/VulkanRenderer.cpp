@@ -34,6 +34,7 @@
 
 #include "config/ActiveSettings.h"
 #include "config/CemuConfig.h"
+#include "config/LaunchSettings.h"
 #include "WindowSystem.h"
 
 #include "imgui/imgui_extension.h"
@@ -44,6 +45,9 @@
 #include "Cafe/HW/Latte/Core/LatteTiming.h" // vsync control
 #include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/Rollback/Rollback.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "smash4_online/clip_recorder.h"
+#endif
 
 #include <array>
 #include <condition_variable>
@@ -1384,6 +1388,14 @@ VulkanRenderer::~VulkanRenderer()
 
 	try
 	{
+		ShutdownClipReadbackRing();
+	}
+	catch (...)
+	{
+	}
+
+	try
+	{
 		ShutdownDecoupledPresent();
 	}
 	catch (const std::exception& ex)
@@ -2035,6 +2047,343 @@ void VulkanRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool pad
 
 	if (formatValid)
 		SaveScreenshot(rgb_data, width, height, !padView);
+}
+
+struct VulkanRenderer::ClipReadbackRingState
+{
+	static constexpr size_t kRingSize = 3;
+	struct Slot
+	{
+		VkImage blitImage = VK_NULL_HANDLE;
+		VkDeviceMemory blitMemory = VK_NULL_HANDLE;
+		VkBuffer stagingBuffer = VK_NULL_HANDLE;
+		VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
+		void* mappedPtr = nullptr;
+		uint64 cmdBufId = 0;
+		uint64 emulatedTicks = 0;
+		bool inFlight = false;
+	};
+	std::array<Slot, kRingSize> slots{};
+	size_t nextSlot = 0;
+	int width = 0;
+	int height = 0;
+	VkFormat blitFormat = VK_FORMAT_UNDEFINED;
+	bool isBgra = true;
+};
+
+void VulkanRenderer::ShutdownClipReadbackRing()
+{
+	if (!m_clipReadbackRing)
+		return;
+	auto owned = std::move(m_clipReadbackRing);
+	if (m_logicalDevice == VK_NULL_HANDLE)
+		return;
+	if (!m_deviceLost.load(std::memory_order_acquire))
+	{
+		try
+		{
+			WaitDeviceIdle();
+		}
+		catch (...)
+		{
+		}
+	}
+	for (auto& s : owned->slots)
+	{
+		if (s.mappedPtr && s.stagingMemory != VK_NULL_HANDLE)
+		{
+			vkUnmapMemory(m_logicalDevice, s.stagingMemory);
+			s.mappedPtr = nullptr;
+		}
+		if (s.stagingBuffer != VK_NULL_HANDLE)
+		{
+			vkDestroyBuffer(m_logicalDevice, s.stagingBuffer, nullptr);
+			s.stagingBuffer = VK_NULL_HANDLE;
+		}
+		if (s.stagingMemory != VK_NULL_HANDLE)
+		{
+			vkFreeMemory(m_logicalDevice, s.stagingMemory, nullptr);
+			s.stagingMemory = VK_NULL_HANDLE;
+		}
+		if (s.blitImage != VK_NULL_HANDLE)
+		{
+			vkDestroyImage(m_logicalDevice, s.blitImage, nullptr);
+			s.blitImage = VK_NULL_HANDLE;
+		}
+		if (s.blitMemory != VK_NULL_HANDLE)
+		{
+			vkFreeMemory(m_logicalDevice, s.blitMemory, nullptr);
+			s.blitMemory = VK_NULL_HANDLE;
+		}
+		s.inFlight = false;
+	}
+}
+
+void VulkanRenderer::DrainClipReadbackRing(bool waitAll)
+{
+#if defined(ENABLE_4GLORY_PLUGIN)
+	if (!m_clipReadbackRing)
+		return;
+	auto& ring = *m_clipReadbackRing;
+	auto& rec = smash4_online::global_clip_recorder();
+
+	// Drain slots in chronological submission order (oldest first).
+	for (size_t offset = 0; offset < ClipReadbackRingState::kRingSize; ++offset)
+	{
+		const size_t idx = (ring.nextSlot + offset) % ClipReadbackRingState::kRingSize;
+		auto& slot = ring.slots[idx];
+		if (!slot.inFlight)
+			continue;
+		if (waitAll)
+		{
+			if (slot.cmdBufId == GetCurrentCommandBufferId() && m_cmdBufferRecording)
+				SubmitCommandBuffer();
+			WaitCommandBufferFinished(slot.cmdBufId);
+		}
+		else if (!HasCommandBufferFinished(slot.cmdBufId))
+		{
+			continue;
+		}
+		slot.inFlight = false;
+		if (slot.mappedPtr && rec.wants_frames())
+		{
+			if (ring.isBgra)
+				rec.add_video_frame_bgra(static_cast<const uint8_t*>(slot.mappedPtr), ring.width, ring.height, ring.width * 4, slot.emulatedTicks);
+			else
+				rec.add_video_frame_rgba(static_cast<const uint8_t*>(slot.mappedPtr), ring.width, ring.height, ring.width * 4, slot.emulatedTicks);
+		}
+	}
+#else
+	(void)waitAll;
+#endif
+}
+
+void VulkanRenderer::FlushClipReadback()
+{
+	if (!m_clipReadbackRing)
+		return;
+	DrainClipReadbackRing(/*waitAll=*/true);
+}
+
+void VulkanRenderer::HandleClipReadback(LatteTextureView* texView, bool padView)
+{
+#if defined(ENABLE_4GLORY_PLUGIN)
+	if (padView || !texView)
+		return;
+
+	// Always drain completed readbacks even after WantsFrames() turns false so trailing frames finish.
+	if (m_clipReadbackRing)
+		DrainClipReadbackRing(/*waitAll=*/false);
+
+	auto& rec = smash4_online::global_clip_recorder();
+	if (!rec.wants_frames())
+		return;
+
+	auto* texViewVk = static_cast<LatteTextureViewVk*>(texView);
+	auto* baseImageTex = texViewVk->GetBaseImage();
+	if (!baseImageTex || texViewVk->firstMip != 0)
+		return;
+
+	int srcW = 0, srcH = 0;
+	baseImageTex->GetEffectiveSize(srcW, srcH, 0);
+	if (srcW <= 0 || srcH <= 0)
+		return;
+
+	const int dstW = rec.width();
+	const int dstH = rec.height();
+	if (dstW <= 0 || dstH <= 0)
+		return;
+
+	const VkFormat srcFmt = baseImageTex->GetFormat();
+	const bool srcSrgb = (srcFmt == VK_FORMAT_R8G8B8A8_SRGB || srcFmt == VK_FORMAT_B8G8R8A8_SRGB);
+
+	// Prefer BGRA dst (matching sRGB/UNORM of source to preserve exact gamma without dark-clip shift).
+	VkFormat chosenFmt = srcSrgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM;
+	bool chosenBgra = true;
+	VkFormatProperties srcProps{};
+	vkGetPhysicalDeviceFormatProperties(m_physicalDevice, srcFmt, &srcProps);
+	if ((srcProps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) == 0)
+		return;
+
+	VkFormatProperties dstProps{};
+	vkGetPhysicalDeviceFormatProperties(m_physicalDevice, chosenFmt, &dstProps);
+	if ((dstProps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) == 0)
+	{
+		chosenFmt = srcSrgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+		chosenBgra = false;
+		vkGetPhysicalDeviceFormatProperties(m_physicalDevice, chosenFmt, &dstProps);
+		if ((dstProps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) == 0)
+			return;
+	}
+
+	// Lazily initialize or recreate ring if output resolution or sRGB format changed.
+	if (!m_clipReadbackRing || m_clipReadbackRing->width != dstW || m_clipReadbackRing->height != dstH || m_clipReadbackRing->blitFormat != chosenFmt)
+	{
+		if (m_clipReadbackRing)
+		{
+			DrainClipReadbackRing(/*waitAll=*/true);
+			ShutdownClipReadbackRing();
+		}
+		auto ring = std::make_unique<ClipReadbackRingState>();
+		ring->width = dstW;
+		ring->height = dstH;
+		ring->blitFormat = chosenFmt;
+		ring->isBgra = chosenBgra;
+
+		const VkDeviceSize byteSize = static_cast<VkDeviceSize>(dstW) * static_cast<VkDeviceSize>(dstH) * 4u;
+		bool allOk = true;
+		for (auto& slot : ring->slots)
+		{
+			VkImageCreateInfo imgInfo{};
+			imgInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+			imgInfo.imageType = VK_IMAGE_TYPE_2D;
+			imgInfo.format = chosenFmt;
+			imgInfo.extent = { static_cast<uint32>(dstW), static_cast<uint32>(dstH), 1u };
+			imgInfo.mipLevels = 1;
+			imgInfo.arrayLayers = 1;
+			imgInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+			imgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+			imgInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+			imgInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+			imgInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			if (vkCreateImage(m_logicalDevice, &imgInfo, nullptr, &slot.blitImage) != VK_SUCCESS)
+			{
+				allOk = false;
+				break;
+			}
+			VkMemoryRequirements memReq{};
+			vkGetImageMemoryRequirements(m_logicalDevice, slot.blitImage, &memReq);
+			uint32 memIdx = 0;
+			if (!memoryManager->FindMemoryType(memReq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, memIdx))
+			{
+				allOk = false;
+				break;
+			}
+			VkMemoryAllocateInfo allocInfo{};
+			allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+			allocInfo.allocationSize = memReq.size;
+			allocInfo.memoryTypeIndex = memIdx;
+			if (vkAllocateMemory(m_logicalDevice, &allocInfo, nullptr, &slot.blitMemory) != VK_SUCCESS ||
+			    vkBindImageMemory(m_logicalDevice, slot.blitImage, slot.blitMemory, 0) != VK_SUCCESS)
+			{
+				allOk = false;
+				break;
+			}
+			memoryManager->CreateBuffer(
+				byteSize,
+				VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+				slot.stagingBuffer,
+				slot.stagingMemory);
+			if (slot.stagingBuffer == VK_NULL_HANDLE ||
+			    vkMapMemory(m_logicalDevice, slot.stagingMemory, 0, VK_WHOLE_SIZE, 0, &slot.mappedPtr) != VK_SUCCESS)
+			{
+				allOk = false;
+				break;
+			}
+		}
+		m_clipReadbackRing = std::move(ring);
+		if (!allOk)
+		{
+			cemuLog_log(LogType::Force, "[VulkanClipReadback] Failed to allocate 3-slot readback ring ({}x{})", dstW, dstH);
+			ShutdownClipReadbackRing();
+			return;
+		}
+	}
+
+	auto& ring = *m_clipReadbackRing;
+	auto& slot = ring.slots[ring.nextSlot];
+	if (slot.inFlight)
+	{
+		if (slot.cmdBufId == GetCurrentCommandBufferId() && m_cmdBufferRecording)
+			SubmitCommandBuffer();
+		WaitCommandBufferFinished(slot.cmdBufId);
+		slot.inFlight = false;
+		if (slot.mappedPtr && rec.wants_frames())
+		{
+			if (ring.isBgra)
+				rec.add_video_frame_bgra(static_cast<const uint8_t*>(slot.mappedPtr), ring.width, ring.height, ring.width * 4, slot.emulatedTicks);
+			else
+				rec.add_video_frame_rgba(static_cast<const uint8_t*>(slot.mappedPtr), ring.width, ring.height, ring.width * 4, slot.emulatedTicks);
+		}
+	}
+
+	auto* textureVk = baseImageTex->GetImageObj();
+	textureVk->flagForCurrentCommandBuffer();
+
+	int fitW = dstW, fitH = dstH;
+	rec.fit_size(srcW, srcH, &fitW, &fitH);
+	const int x0 = (dstW - fitW) / 2;
+	const int y0 = (dstH - fitH) / 2;
+
+	VkImageSubresourceRange dstRange{};
+	dstRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	dstRange.baseMipLevel = 0;
+	dstRange.levelCount = 1;
+	dstRange.baseArrayLayer = 0;
+	dstRange.layerCount = 1;
+
+	barrier_image<TRANSFER_READ, TRANSFER_WRITE>(slot.blitImage, dstRange, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	if (fitW != dstW || fitH != dstH)
+	{
+		VkClearColorValue black{};
+		black.float32[3] = 1.0f;
+		vkCmdClearColorImage(m_state.currentCommandBuffer, slot.blitImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &dstRange);
+	}
+
+	VkImageSubresourceLayers srcLayers{};
+	srcLayers.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	srcLayers.mipLevel = 0;
+	srcLayers.baseArrayLayer = texViewVk->firstSlice;
+	srcLayers.layerCount = 1;
+	barrier_image<IMAGE_WRITE | TRANSFER_WRITE, SYNC_OP::TRANSFER_READ>(baseImageTex, srcLayers, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+
+	VkImageBlit blitRegion{};
+	blitRegion.srcSubresource = srcLayers;
+	blitRegion.srcOffsets[0] = { 0, 0, 0 };
+	blitRegion.srcOffsets[1] = { srcW, srcH, 1 };
+	blitRegion.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	blitRegion.dstSubresource.mipLevel = 0;
+	blitRegion.dstSubresource.baseArrayLayer = 0;
+	blitRegion.dstSubresource.layerCount = 1;
+	blitRegion.dstOffsets[0] = { x0, y0, 0 };
+	blitRegion.dstOffsets[1] = { x0 + fitW, y0 + fitH, 1 };
+
+	vkCmdBlitImage(
+		m_state.currentCommandBuffer,
+		textureVk->m_image,
+		VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		slot.blitImage,
+		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		1,
+		&blitRegion,
+		VK_FILTER_LINEAR);
+
+	barrier_image<TRANSFER_READ, TRANSFER_WRITE | IMAGE_WRITE>(baseImageTex, srcLayers, baseImageTex->GetDefaultLayout());
+	barrier_image<TRANSFER_WRITE, TRANSFER_READ>(slot.blitImage, dstRange, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+
+	VkBufferImageCopy copyRegion{};
+	copyRegion.bufferOffset = 0;
+	copyRegion.bufferRowLength = static_cast<uint32>(dstW);
+	copyRegion.bufferImageHeight = static_cast<uint32>(dstH);
+	copyRegion.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	copyRegion.imageSubresource.mipLevel = 0;
+	copyRegion.imageSubresource.baseArrayLayer = 0;
+	copyRegion.imageSubresource.layerCount = 1;
+	copyRegion.imageOffset = { 0, 0, 0 };
+	copyRegion.imageExtent = { static_cast<uint32>(dstW), static_cast<uint32>(dstH), 1u };
+
+	vkCmdCopyImageToBuffer(m_state.currentCommandBuffer, slot.blitImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, slot.stagingBuffer, 1, &copyRegion);
+
+	slot.cmdBufId = GetCurrentCommandBufferId();
+	slot.emulatedTicks = Rollback::ConsumeReplayRenderVideoTick();
+	slot.inFlight = true;
+	ring.nextSlot = (ring.nextSlot + 1u) % ClipReadbackRingState::kRingSize;
+	m_submitOnIdle = true;
+#else
+	(void)texView;
+	(void)padView;
+#endif
 }
 
 void VulkanRenderer::HandleOverlayScreenshotRequest(bool padView)
@@ -2802,6 +3151,8 @@ bool VulkanRenderer::ShouldUseDecoupledPresent() const
 {
 	if (!m_mainSwapchainInfo || !m_mainSwapchainInfo->IsValid())
 		return false;
+	if (LaunchSettings::RenderModeEnabled())
+		return true;
 	if (const char* env = std::getenv("CEMU_VK_PRESENT_THREAD"); env && env[0])
 		return env[0] != '0';
 	return Rollback::IsEnabled();
@@ -2815,6 +3166,8 @@ void VulkanRenderer::InitDecoupledPresent()
 	auto state = std::make_unique<DecoupledPresentState>();
 	state->format = m_mainSwapchainInfo->m_surfaceFormat.format;
 	state->desiredSwapchainFormat.store(state->format, std::memory_order_release);
+	if (LaunchSettings::RenderModeEnabled())
+		state->nullPresent = true;
 	if (const char* np = std::getenv("CEMU_VK_NULL_PRESENT"); np && np[0] && np[0] != '0')
 		state->nullPresent = true;
 
@@ -3776,6 +4129,14 @@ void VulkanRenderer::Initialize()
 
 void VulkanRenderer::Shutdown()
 {
+	try
+	{
+		ShutdownClipReadbackRing();
+	}
+	catch (...)
+	{
+	}
+
 	try
 	{
 		ShutdownDecoupledPresent();
@@ -5495,12 +5856,16 @@ void VulkanRenderer::Flush(bool waitIdle)
 		SubmitCommandBuffer();
 	if (waitIdle)
 		WaitCommandBufferFinished(GetCurrentCommandBufferId());
+	if (m_clipReadbackRing)
+		DrainClipReadbackRing(waitIdle);
 }
 
 void VulkanRenderer::NotifyLatteCommandProcessorIdle()
 {
 	if (m_submitOnIdle)
 		SubmitCommandBuffer();
+	if (m_clipReadbackRing)
+		DrainClipReadbackRing(false);
 }
 
 void VulkanBenchmarkPrintResults();

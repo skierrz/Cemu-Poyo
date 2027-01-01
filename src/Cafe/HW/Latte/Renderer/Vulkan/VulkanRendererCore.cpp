@@ -1,4 +1,5 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
+#include "config/LaunchSettings.h"
 #include "Cafe/CafeSystem.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
@@ -315,7 +316,7 @@ PipelineInfo* VulkanRenderer::draw_createGraphicsPipeline(uint32 indexCount)
 
 	// use heuristics based on parameter patterns to determine if the current drawcall is essential (non-skipable)
 	bool allowAsyncCompile = false;
-	if (GetConfig().async_compile)
+	if (GetConfig().async_compile && !LaunchSettings::RenderModeEnabled())
 		allowAsyncCompile = IsAsyncPipelineAllowed(indexCount);
 
 	if (allowAsyncCompile)

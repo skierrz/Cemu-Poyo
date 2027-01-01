@@ -453,7 +453,8 @@ bool CemuApp::OnInit()
 	HotkeySettings::Init(m_mainFrame);
 
 	SetTopWindow(m_mainFrame);
-	m_mainFrame->Show();
+	if (!LaunchSettings::RenderModeEnabled())
+		m_mainFrame->Show();
 
 #if ( BOOST_OS_LINUX || BOOST_OS_BSD ) && HAS_WAYLAND
 	if (wxWlIsWaylandWindow(m_mainFrame))

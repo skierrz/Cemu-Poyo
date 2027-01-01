@@ -501,8 +501,10 @@ namespace Rollback
 		uint8_t netplayMode = 0;
 		int32_t startFrame = 0;
 		int32_t endFrame = -1; // -1 = play to end of file
+		int32_t playbackStopFrame = -1; // -1 = no interactive clip-mode stop boundary
 		bool exitOnEnd = false;
 		bool isCliReplay = false;
+		bool renderMode = false;
 		std::vector<ReplaySyncDigestPoint> syncDigests;
 	};
 
@@ -510,6 +512,8 @@ namespace Rollback
 	{
 		bool active = false;
 		bool isCliReplay = false;
+		bool renderMode = false;
+		bool renderSegmentDone = false;
 		bool paused = false;
 		bool seeking = false;
 		bool reachedEnd = false;
@@ -519,6 +523,8 @@ namespace Rollback
 		uint32_t totalFrames = 0;
 		int32_t startFrame = 0;
 		int32_t endFrame = -1;
+		int32_t seekFromFrame = -1;
+		int32_t playbackStopFrame = -1;
 		float speed = 1.0f;
 		uint32_t driftCount = 0;
 		size_t keyframeCount = 0;
@@ -526,6 +532,10 @@ namespace Rollback
 		std::string replayPath;
 		std::string modLabel;
 	};
+
+	inline constexpr uint64_t kClipRenderTicksPerSecond = 60'000'000ULL;
+	inline constexpr uint64_t kClipRenderFrameTicks = 1'000'000ULL;
+	inline constexpr int32_t kReplayRenderWarmupFrames = 4;
 
 	struct ReplaySeekPresentDecision
 	{
@@ -685,7 +695,13 @@ namespace Rollback
 	void ReplayControlSetSpeed(float speed);
 	void ReplayControlSeekToFrame(int32_t targetFrame);
 	void ReplayControlSeekRelative(int32_t deltaFrames);
+	void ReplayControlSetPlaybackStop(int32_t stopFrame);
+	void ReplayControlStartRenderSegment(int32_t startFrame, int32_t endFrame);
 	void ReplayControlRequestExit();
+	void RegisterReplayHostTickCallback(void (*fn)()) noexcept;
+	uint64_t ConsumeReplayRenderVideoTick() noexcept;
+	uint64_t GetCurrentReplayRenderAudioTick() noexcept;
+	bool IsReplayRenderSegmentDone() noexcept;
 	void ResetReplayPlaybackAudioMute() noexcept;
 	void FlushReplayRecording();
 	void ClearReplayRecording();

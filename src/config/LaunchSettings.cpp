@@ -150,6 +150,12 @@ std::optional<int> LaunchSettings::HandleCommandline(const std::vector<std::wstr
 		("replay-start-frame", po::value<int>(), "Optional starting frame for replay playback")
 		("replay-end-frame", po::value<int>(), "Optional ending frame for replay playback")
 		("replay-exit-on-end", po::value<bool>()->implicit_value(true), "Exit automatically when replay playback finishes")
+		("replay-comm", po::wvalue<std::wstring>(), "Path to replay-comm.json for launcher-driven replay/highlight/render sessions")
+		("render", po::value<bool>()->implicit_value(true), "Headless deterministic MP4 video rendering mode")
+		("render-start", po::value<int>(), "Starting frame for headless clip video rendering")
+		("render-end", po::value<int>(), "Ending frame for headless clip video rendering")
+		("render-out", po::wvalue<std::wstring>(), "Output MP4 file path for headless clip video rendering")
+		("render-preset", po::value<std::string>(), "Video quality or size preset (480p, 720p, 1080p, 1440p, discord-10mb, discord-25mb)")
 		("spectate", po::wvalue<std::wstring>(), "Path to a live spectate comm.json file or stream target")
 		("convert-wua", po::value<bool>()->implicit_value(true), "Headlessly convert title inputs to a .wua archive and exit")
 		("wua-input", po::wvalue<std::vector<std::wstring>>()->composing(), "Input title.tmd, unpacked title directory, or WUD/WUX path (repeatable)")
@@ -470,6 +476,77 @@ std::optional<int> LaunchSettings::HandleCommandline(const std::vector<std::wstr
 		else
 			s_replay_exit_on_end = ParseEnvFlag("FORGLORY_REPLAY_EXIT_ON_END", nullptr, false);
 
+		if (vm.count("replay-comm"))
+		{
+			std::wstring tmp = vm["replay-comm"].as<std::wstring>();
+			if (!tmp.empty() && tmp.front() == L'=')
+				tmp.erase(tmp.begin());
+			if (!tmp.empty())
+				s_replay_comm_file = tmp;
+		}
+		else if (auto envComm = GetEnvPath("FORGLORY_REPLAY_COMM", "SM4SHNET_REPLAY_COMM"))
+		{
+			s_replay_comm_file = std::move(envComm);
+		}
+
+		if (vm.count("render"))
+			s_render_mode = vm["render"].as<bool>();
+		else
+			s_render_mode = ParseEnvFlag("FORGLORY_RENDER_MODE", nullptr, false);
+
+		if (vm.count("render-start"))
+		{
+			const int frame = vm["render-start"].as<int>();
+			if (frame >= 0)
+			{
+				s_render_start_frame = static_cast<uint32>(frame);
+				if (!s_replay_start_frame.has_value())
+					s_replay_start_frame = static_cast<uint32>(frame);
+			}
+		}
+
+		if (vm.count("render-end"))
+		{
+			const int frame = vm["render-end"].as<int>();
+			if (frame >= 0)
+			{
+				s_render_end_frame = static_cast<uint32>(frame);
+				if (!s_replay_end_frame.has_value())
+					s_replay_end_frame = static_cast<uint32>(frame);
+			}
+		}
+
+		if (vm.count("render-out"))
+		{
+			std::wstring tmp = vm["render-out"].as<std::wstring>();
+			if (!tmp.empty() && tmp.front() == L'=')
+				tmp.erase(tmp.begin());
+			if (!tmp.empty())
+				s_render_output_path = tmp;
+		}
+		else if (auto envOut = GetEnvPath("FORGLORY_RENDER_OUT", nullptr))
+		{
+			s_render_output_path = std::move(envOut);
+		}
+
+		if (vm.count("render-preset"))
+		{
+			std::string tmp = vm["render-preset"].as<std::string>();
+			if (!tmp.empty() && tmp.front() == '=')
+				tmp.erase(tmp.begin());
+			if (!tmp.empty())
+				s_render_preset = std::move(tmp);
+		}
+		else if (const char* envPreset = std::getenv("FORGLORY_RENDER_PRESET"); envPreset && envPreset[0])
+		{
+			s_render_preset = envPreset;
+		}
+
+		if (s_render_mode && s_render_output_path.has_value() && !s_replay_comm_file.has_value())
+		{
+			s_replay_exit_on_end = true;
+		}
+
 		if (vm.count("spectate"))
 		{
 			std::wstring tmp = vm["spectate"].as<std::wstring>();
@@ -488,6 +565,9 @@ std::optional<int> LaunchSettings::HandleCommandline(const std::vector<std::wstr
 		if (IsTrainingModpackLaunch())
 		{
 			s_replay_file.reset();
+			s_replay_comm_file.reset();
+			s_render_mode = false;
+			s_render_output_path.reset();
 			s_spectate_file.reset();
 			s_mods_room_json.reset();
 			s_machine_session_json.reset();
@@ -627,7 +707,7 @@ bool LaunchSettings::IsForGloryEnabled()
 {
 	if (IsTrainingModpackLaunch())
 		return true;
-	if (s_forglory_mode || s_replay_file.has_value() || s_spectate_file.has_value())
+	if (s_forglory_mode || s_replay_file.has_value() || s_replay_comm_file.has_value() || s_render_mode || s_spectate_file.has_value())
 		return true;
 	const char* envOnline = std::getenv("FORGLORY_ONLINE");
 	if (envOnline && envOnline[0] && envOnline[0] != '0')
@@ -641,7 +721,7 @@ bool LaunchSettings::IsForGloryEnabled()
 bool LaunchSettings::IsForGloryOfflineOnlyLaunch()
 {
 	return ForGloryOnline::Hygiene::IsExplicitOfflineOnlyLaunchEnv(
-		s_replay_file.has_value() || s_spectate_file.has_value(),
+		s_replay_file.has_value() || s_replay_comm_file.has_value() || s_render_mode || s_spectate_file.has_value(),
 		std::getenv("FORGLORY_ONLINE"),
 		std::getenv("FORGLORY_MATCHMAKING"),
 		std::getenv("FORGLORY_BOOT_TO_ONLINE"),
@@ -653,7 +733,7 @@ bool LaunchSettings::ShouldPinOnlineConsoleLanguage()
 {
 	return ForGloryOnline::Hygiene::ShouldPinOnlineConsoleLanguageToEnglish(
 		IsForGloryEnabled(),
-		s_replay_file.has_value() || s_spectate_file.has_value(),
+		s_replay_file.has_value() || s_replay_comm_file.has_value() || s_render_mode || s_spectate_file.has_value(),
 		std::getenv("FORGLORY_ONLINE"),
 		std::getenv("FORGLORY_MATCHMAKING"),
 		std::getenv("FORGLORY_BOOT_TO_ONLINE"),
@@ -666,6 +746,13 @@ std::optional<fs::path> LaunchSettings::GetReplayFile()
 	if (IsTrainingModpackLaunch())
 		return std::nullopt;
 	return s_replay_file;
+}
+
+std::optional<fs::path> LaunchSettings::GetReplayCommFile()
+{
+	if (IsTrainingModpackLaunch())
+		return std::nullopt;
+	return s_replay_comm_file;
 }
 
 std::optional<fs::path> LaunchSettings::GetSpectateFile()

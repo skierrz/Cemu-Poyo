@@ -1,5 +1,6 @@
 #include "IAudioAPI.h"
 #include "BackgroundAudioPolicy.h"
+#include "ClipRenderAudioAPI.h"
 #include <cstdlib>
 
 #if BOOST_OS_WINDOWS
@@ -111,6 +112,16 @@ AudioAPIPtr IAudioAPI::CreateDeviceFromConfig(AudioType type, sint32 rate, sint3
 
 AudioAPIPtr IAudioAPI::CreateDeviceFromConfig(AudioType type, sint32 rate, sint32 channels, sint32 samples_per_block, sint32 bits_per_sample)
 {
+	if (LaunchSettings::RenderModeEnabled())
+	{
+		// Headless clip rendering captures native 48 kHz stereo PCM directly from snd_core
+		// without opening any host speaker device (zero host audio output, zero snd_core edits).
+		const sint32 renderChannels = (type == TV) ? 2 : channels;
+		auto dev = std::make_unique<ClipRenderAudioAPI>(type == TV, rate, renderChannels, samples_per_block, bits_per_sample);
+		dev->SetVolume(100);
+		return dev;
+	}
+
 	if (LaunchSettings::MuteAudioEnabled())
 		return {};
 
