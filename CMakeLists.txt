@@ -1451,6 +1451,23 @@ if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 	)
 	add_test(NAME CemuReplayKeyframeOom COMMAND CemuReplayKeyframeOomTest)
 
+	add_executable(CemuReplaySeekFreezeRegressionTest
+		tests/replay_seek_freeze_regression_test.cpp
+	)
+	if(MSVC)
+		set_property(TARGET CemuReplaySeekFreezeRegressionTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	target_compile_definitions(CemuReplaySeekFreezeRegressionTest PRIVATE
+		CEMU_REPO_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+	)
+	target_include_directories(CemuReplaySeekFreezeRegressionTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuReplaySeekFreezeRegressionTest PRIVATE
+		zstd::zstd
+	)
+	add_test(NAME CemuReplaySeekFreezeRegression COMMAND CemuReplaySeekFreezeRegressionTest)
+
 	add_executable(CemuInputPacingUxTest
 		tests/input_pacing_ux_test.cpp
 		$<TARGET_OBJECTS:CemuTestCoreBackendObj>

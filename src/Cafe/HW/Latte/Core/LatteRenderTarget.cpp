@@ -1052,19 +1052,17 @@ void LatteRenderTarget_RePresentLastTvFrame()
 {
 	if (!s_lastTvScanbuffer.valid || !g_renderer || Latte_GetStopSignal())
 		return;
-	LatteTextureView* texView = LatteTC_GetTextureSliceViewOrTryCreate(
+	// Cache-only lookup: never fall through to LatteTexture_CreateMapping() on guest RAM
+	// so async overlay repaints during replay seek fast-forward (Rollback::IsResimulating())
+	// stay 100% GPU-side and race-free with PPCThread.
+	LatteTextureView* texView = LatteTextureViewLookupCache::lookupSliceMinSize(
 		s_lastTvScanbuffer.colorBufferPtr,
-		MPTR_NULL,
-		(Latte::E_GX2SURFFMT)s_lastTvScanbuffer.colorBufferFormat,
-		s_lastTvScanbuffer.colorBufferTilemode,
 		s_lastTvScanbuffer.colorBufferWidth,
 		s_lastTvScanbuffer.colorBufferHeight,
-		1,
 		s_lastTvScanbuffer.colorBufferPitch,
-		s_lastTvScanbuffer.colorBufferSwizzle,
 		0,
 		0,
-		false);
+		(Latte::E_GX2SURFFMT)s_lastTvScanbuffer.colorBufferFormat);
 	if (!texView)
 		return;
 	LatteRenderTarget_copyToBackbuffer(texView, false);
