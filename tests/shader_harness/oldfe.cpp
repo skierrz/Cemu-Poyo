@@ -11,6 +11,7 @@
 #include <glslang/Public/ShaderLang.h>
 #include <glslang/Public/ResourceLimits.h>
 #include <glslang/SPIRV/GlslangToSpv.h>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -19,6 +20,8 @@
 #include <random>
 #if !defined(_WIN32)
 #include <dlfcn.h>
+#else
+#include <windows.h>
 #endif
 
 void LatteShader_UpdatePSInputs(uint32* contextRegisters);
@@ -27,6 +30,9 @@ void LatteShader_UpdatePSInputs(uint32* contextRegisters);
 std::atomic_bool g_isGPUInitFinished = false;
 void HandlePostUpdate() {}
 void CemuCommonInit() {}
+#if defined(_WIN32)
+void requireConsole() {}
+#endif
 
 struct E
 {
@@ -109,7 +115,7 @@ int main(int argc, char** argv)
 		for (size_t o = 8; o + 4 <= sizeof(fake.mem) && !ok; o += 4)
 		{
 			memcpy(fake.mem + o, &vk, 4);
-			asm volatile("" : : "r"(fake.mem) : "memory");
+			std::atomic_signal_fence(std::memory_order_seq_cst);
 			if (r->GetType() == RendererAPI::Vulkan)
 			{
 				ok = true;
@@ -182,6 +188,20 @@ int main(int argc, char** argv)
 			auto fnCreate = (FnCreateCtx)dlsym(spvToolsLib, "spvContextCreate");
 			fnValidate = (FnValidate)dlsym(spvToolsLib, "spvValidateBinary");
 			fnDestroyDiag = (FnDestroyDiag)dlsym(spvToolsLib, "spvDiagnosticDestroy");
+			if (fnCreate && fnValidate && fnDestroyDiag)
+				spvToolsCtx = fnCreate(18); // SPV_ENV_VULKAN_1_1 (SPIR-V 1.3)
+		}
+	}
+#else
+	if (directSpirvMode || auditAbiMode)
+	{
+		HMODULE spvMod = LoadLibraryA("SPIRV-Tools-shared.dll");
+		if (spvMod)
+		{
+			spvToolsLib = spvMod;
+			auto fnCreate = (FnCreateCtx)GetProcAddress(spvMod, "spvContextCreate");
+			fnValidate = (FnValidate)GetProcAddress(spvMod, "spvValidateBinary");
+			fnDestroyDiag = (FnDestroyDiag)GetProcAddress(spvMod, "spvDiagnosticDestroy");
 			if (fnCreate && fnValidate && fnDestroyDiag)
 				spvToolsCtx = fnCreate(18); // SPV_ENV_VULKAN_1_1 (SPIR-V 1.3)
 		}

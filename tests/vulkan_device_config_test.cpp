@@ -135,6 +135,27 @@ namespace
 			EXPECT_TRUE(HasExtension(exts, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME));
 			EXPECT_EQ(chain.gplDeviceFeature.graphicsPipelineLibrary, VK_TRUE);
 		}
+		if (HasSType(sTypes, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR) ||
+			HasExtension(exts, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME))
+		{
+			EXPECT_TRUE(HasSType(sTypes, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR));
+			EXPECT_TRUE(HasExtension(exts, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME));
+			EXPECT_EQ(chain.dynamicRenderingFeature.dynamicRendering, VK_TRUE);
+		}
+		if (HasSType(sTypes, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT) ||
+			HasExtension(exts, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME))
+		{
+			EXPECT_TRUE(HasSType(sTypes, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT));
+			EXPECT_TRUE(HasExtension(exts, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME));
+			EXPECT_EQ(chain.eds1Feature.extendedDynamicState, VK_TRUE);
+		}
+		if (HasSType(sTypes, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT) ||
+			HasExtension(exts, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME))
+		{
+			EXPECT_TRUE(HasSType(sTypes, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT));
+			EXPECT_TRUE(HasExtension(exts, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME));
+			EXPECT_EQ(chain.eds2Feature.extendedDynamicState2, VK_TRUE);
+		}
 	}
 
 	void TestBug406IntelIrisXePresentWaitAndGplGating()
@@ -543,6 +564,111 @@ namespace
 		EXPECT_FALSE(fallback.gplCap.ltoEnabled);
 		EXPECT_EQ(fallback.gplCap.ltoEnvToggle, VulkanGpl::EnvToggle::Auto);
 	}
+
+	void TestStatelessGplDynamicRenderingAndAllowlistReconciliation()
+	{
+		VulkanDeviceConfig::ExtensionAvailability ext{};
+		ext.dynamic_rendering = true;
+		ext.pipeline_library = true;
+		ext.graphics_pipeline_library = true;
+		ext.extended_dynamic_state = true;
+		ext.extended_dynamic_state2 = true;
+
+		VulkanDeviceConfig::QueriedFeatureSupport baseQ{};
+		baseQ.instanceApiVersion = VK_API_VERSION_1_4;
+		baseQ.deviceApiVersion = VK_API_VERSION_1_4;
+		baseQ.requestStatelessGpl = true;
+		baseQ.dynamicRenderingFeature = true;
+		baseQ.extendedDynamicStateFeature = true;
+		baseQ.extendedDynamicState2Feature = true;
+		baseQ.maxVertexOutputComponents = 128;
+		baseQ.maxFragmentInputComponents = 128;
+		baseQ.graphicsPipelineLibraryFeature = true;
+		baseQ.graphicsPipelineLibraryFastLinkingProp = true;
+		baseQ.graphicsPipelineLibraryIndependentInterpProp = true;
+
+		// NVIDIA proprietary native -> stateless GPL + dynamic rendering + EDS1/2 enabled, legacy GPL off.
+		{
+			auto q = baseQ;
+			q.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_TRUE(cfg.stateless_gpl);
+			EXPECT_FALSE(cfg.legacy_gpl);
+			EXPECT_TRUE(cfg.dynamic_rendering);
+			EXPECT_TRUE(cfg.extended_dynamic_state);
+			EXPECT_TRUE(cfg.extended_dynamic_state2);
+			EXPECT_TRUE(cfg.graphics_pipeline_library);
+			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
+		}
+
+		// Mesa RADV 26.0.5+ native -> stateless GPL enabled.
+		{
+			auto q = baseQ;
+			q.driverId = VK_DRIVER_ID_MESA_RADV;
+			q.driverVersion = VK_MAKE_API_VERSION(0, 26, 0, 5);
+			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_TRUE(cfg.stateless_gpl);
+			EXPECT_TRUE(cfg.dynamic_rendering);
+			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
+		}
+
+		// Mesa RADV broken window 25.3.0..26.0.4 -> stateless GPL + legacy GPL blocked, dynamic rendering stripped.
+		{
+			auto q = baseQ;
+			q.driverId = VK_DRIVER_ID_MESA_RADV;
+			q.driverVersion = VK_MAKE_API_VERSION(0, 26, 0, 4);
+			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_FALSE(cfg.stateless_gpl);
+			EXPECT_FALSE(cfg.legacy_gpl);
+			EXPECT_FALSE(cfg.dynamic_rendering);
+			EXPECT_FALSE(cfg.extended_dynamic_state);
+			EXPECT_FALSE(cfg.extended_dynamic_state2);
+			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
+		}
+
+		// Windows-under-Wine (even with RADV/NVIDIA) -> blocked under auto, allowed with explicit CEMU_VK_PIPELINE_LIBRARIES=1.
+		{
+			auto q = baseQ;
+			q.driverId = VK_DRIVER_ID_MESA_RADV;
+			q.driverVersion = VK_MAKE_API_VERSION(0, 26, 0, 5);
+			q.runningUnderWine = true;
+			const auto cfgAuto = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_FALSE(cfgAuto.stateless_gpl);
+			EXPECT_FALSE(cfgAuto.legacy_gpl);
+			EXPECT_FALSE(cfgAuto.dynamic_rendering);
+			VerifyVuidConsistency(cfgAuto, q.instanceApiVersion, q.deviceApiVersion);
+
+			q.forceStatelessGplEnv = true;
+			const auto cfgForced = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_TRUE(cfgForced.stateless_gpl);
+			EXPECT_TRUE(cfgForced.dynamic_rendering);
+			VerifyVuidConsistency(cfgForced, q.instanceApiVersion, q.deviceApiVersion);
+		}
+
+		// CEMU_VK_GPL=0 disables both stateless and legacy GPL even if requestStatelessGpl=true.
+		{
+			auto q = baseQ;
+			q.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+			q.gplEnvValue = "0";
+			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_FALSE(cfg.stateless_gpl);
+			EXPECT_FALSE(cfg.legacy_gpl);
+			EXPECT_FALSE(cfg.graphics_pipeline_library);
+			EXPECT_FALSE(cfg.dynamic_rendering);
+			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
+		}
+
+		// Insufficient varying budget (<128) disables stateless GPL cleanly.
+		{
+			auto q = baseQ;
+			q.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+			q.maxVertexOutputComponents = 64;
+			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
+			EXPECT_FALSE(cfg.stateless_gpl);
+			EXPECT_FALSE(cfg.dynamic_rendering);
+			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
+		}
+	}
 }
 
 int main()
@@ -555,6 +681,7 @@ int main()
 	TestStagedRecoveryStateMachineAndLayerDisableEnv();
 	TestExhaustiveFeatureMatrixVuidInvariants();
 	TestGplLtoEnvOverrideAndSafeFallback();
+	TestStatelessGplDynamicRenderingAndAllowlistReconciliation();
 
 	if (g_failures != 0)
 	{

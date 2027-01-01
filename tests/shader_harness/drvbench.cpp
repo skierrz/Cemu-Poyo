@@ -1,6 +1,5 @@
 // CPU-only driver compile timing: monolithic pipelines vs GPL libraries + fast link vs unlinked shader objects. No queue submission.
-#undef VK_NO_PROTOTYPES
-#include <vulkan/vulkan.h>
+#include "vk_dynamic_loader.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -327,9 +326,11 @@ int main(int argc, char** argv)
 		tags.push_back(t);
 	const std::string sfx = argv[7];
 
+	vkHarnessLoadGlobal();
 	VkApplicationInfo ai{ VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "bench", 1, "bench", 1, VK_API_VERSION_1_3 };
 	VkInstanceCreateInfo ii{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &ai };
 	VKC(vkCreateInstance(&ii, nullptr, &inst));
+	vkHarnessLoadInstance(inst);
 	uint32_t n = 8;
 	VkPhysicalDevice pds[8];
 	vkEnumeratePhysicalDevices(inst, &n, pds);
@@ -359,6 +360,7 @@ int main(int argc, char** argv)
 	const char* ex[] = { "VK_KHR_pipeline_library", "VK_EXT_graphics_pipeline_library", "VK_EXT_shader_object", "VK_KHR_pipeline_executable_properties" };
 	VkDeviceCreateInfo di{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f, 0, 1, &qi, 0, nullptr, 4, ex };
 	VKC(vkCreateDevice(pd, &di, nullptr, &dev));
+	vkHarnessLoadDevice(dev);
 #define GP(v, nm) v = (PFN_##nm)vkGetDeviceProcAddr(dev, #nm)
 	GP(pCreateShaders, vkCreateShadersEXT);
 	GP(pDestroyShader, vkDestroyShaderEXT);

@@ -1,8 +1,7 @@
 // Headless Vulkan GPU differential oracle: executes legacy GLSL-compiled SPIR-V vs direct SPIR-V
 // on the real GPU with identical deterministic inputs and diffs every VS varying/position/streamout
 // and every PS MRT color/depth/discard output across the full shader corpus.
-#undef VK_NO_PROTOTYPES
-#include <vulkan/vulkan.h>
+#include "vk_dynamic_loader.h"
 #include <glslang/Public/ShaderLang.h>
 #include <glslang/Public/ResourceLimits.h>
 #include <glslang/SPIRV/GlslangToSpv.h>
@@ -423,12 +422,14 @@ struct VkCtx
 
 	void init()
 	{
+		vkHarnessLoadGlobal();
 		VkApplicationInfo ai{ VK_STRUCTURE_TYPE_APPLICATION_INFO };
 		ai.pApplicationName = "shader_oracle";
 		ai.apiVersion = VK_API_VERSION_1_3;
 		VkInstanceCreateInfo ici{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
 		ici.pApplicationInfo = &ai;
 		VKC(vkCreateInstance(&ici, nullptr, &inst));
+		vkHarnessLoadInstance(inst);
 
 		uint32_t n = 0;
 		VKC(vkEnumeratePhysicalDevices(inst, &n, nullptr));
@@ -489,6 +490,7 @@ struct VkCtx
 		dci.ppEnabledExtensionNames = exts;
 		dci.pEnabledFeatures = &feats;
 		VKC(vkCreateDevice(pd, &dci, nullptr, &dev));
+		vkHarnessLoadDevice(dev);
 		vkGetDeviceQueue(dev, qFam, 0, &queue);
 
 		VkCommandPoolCreateInfo cpci{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
