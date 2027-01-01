@@ -136,17 +136,40 @@ namespace VulkanDeviceConfig
 		return (rawVersion >> 22) & 0x3FFu;
 	}
 
-	// Returns true for NVIDIA proprietary R580-branch drivers (580.00..589.99,
-	// Vulkan 1.4.312), which exhibit single-color CSS corruption under
-	// stateless_gpl+spirv across Maxwell, Pascal, and Ampere GPUs while running
-	// legacy_gpl cleanly (536.xx and 590.xx+ are unaffected).
-	inline constexpr bool IsBrokenNvidiaR580Driver(
+	// Returns true for NVIDIA proprietary R570..R589-branch drivers (570.00..589.99,
+	// early Vulkan 1.4.303/1.4.312 branches), which exhibit solid-color / blank-CSS
+	// corruption under stateless_gpl+spirv across Maxwell, Pascal, Ampere, Ada, and
+	// Blackwell GPUs (#596-#599, #604, #609, #613, #614 RTX 5070 Laptop 576.76) while
+	// running legacy_gpl cleanly (536..569 and 590+ are unaffected).
+	inline constexpr bool IsBrokenNvidiaR570ToR589Driver(
 		VkDriverId driverId,
 		uint32_t rawVersion,
 		uint32_t vendorId = 0u) noexcept
 	{
 		const uint32_t major = DecodeNvidiaDriverMajor(driverId, rawVersion, vendorId);
-		return major >= 580u && major < 590u;
+		return major >= 570u && major < 590u;
+	}
+
+	// Formats a human-readable error message when required Vulkan instance extensions
+	// are missing (fixing upstream empty stringstream throw in VulkanRenderer).
+	inline std::string FormatMissingInstanceExtensionsError(
+		const std::vector<const char*>& missingExtensions)
+	{
+		std::string msg = "Missing required Vulkan instance extensions: ";
+		bool first = true;
+		for (const char* ext : missingExtensions)
+		{
+			if (!ext || ext[0] == '\0')
+				continue;
+			if (!first)
+				msg += ", ";
+			msg += ext;
+			first = false;
+		}
+		if (first)
+			msg += "(none reported)";
+		msg += ". Please update your graphics card driver or verify Vulkan support.";
+		return msg;
 	}
 
 	// Returns the filesystem-safe mode partition tag for shaderCache/driver/vk/
@@ -278,7 +301,7 @@ namespace VulkanDeviceConfig
 		bool stateless_gpl = false;
 		bool legacy_gpl = false;
 		bool pre_turing_nvidia = false;
-		bool nvidia_r580_driver = false;
+		bool nvidia_r570_r589_driver = false;
 		VulkanGpl::CapabilityResult gplCap{};
 
 		bool UseLto() const noexcept
@@ -527,13 +550,13 @@ namespace VulkanDeviceConfig
 
 		const bool preTuringNvidia = IsPreTuringNvidia(ext, q);
 		out.pre_turing_nvidia = preTuringNvidia;
-		const bool nvidiaR580Driver = IsBrokenNvidiaR580Driver(q.driverId, q.driverVersion, q.vendorId);
-		out.nvidia_r580_driver = nvidiaR580Driver;
+		const bool nvidiaR570ToR589Driver = IsBrokenNvidiaR570ToR589Driver(q.driverId, q.driverVersion, q.vendorId);
+		out.nvidia_r570_r589_driver = nvidiaR570ToR589Driver;
 
 		const bool hasVaryingBudget =
 			q.maxVertexOutputComponents >= 128u &&
 			q.maxFragmentInputComponents >= 128u;
-		const bool statelessGplAutoAllowed = out.gplCap.driverAllowed && !preTuringNvidia && !nvidiaR580Driver;
+		const bool statelessGplAutoAllowed = out.gplCap.driverAllowed && !preTuringNvidia && !nvidiaR570ToR589Driver;
 		const bool statelessGplAllowed =
 			(out.gplCap.envToggle != VulkanGpl::EnvToggle::ForceOff) &&
 			(q.forceStatelessGplEnv || out.gplCap.envToggle == VulkanGpl::EnvToggle::ForceOn || statelessGplAutoAllowed);

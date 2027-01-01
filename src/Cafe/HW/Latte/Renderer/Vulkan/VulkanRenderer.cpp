@@ -803,7 +803,7 @@ void VulkanRenderer::GetDeviceFeatures()
 		cemuLog_log(LogType::Force, "VK_EXT_attachment_feedback_loop_layout(_dynamic_state) not supported");
 
 	cemuLog_log(LogType::Force,
-		"Vulkan: VK_EXT_graphics_pipeline_library: {} (stateless={}, legacy={}, dynRend={}, eds1={}, eds2={}, ext={}, feature={}, fastLinking={}, independentInterp={}, varyings={}/{}, lto={}, shaderFloat16={}, preTuringNv={}, nvR580={}, driverId={}, driverVersion={} (0x{:08x}), wine={}, driverAllowed={}, CEMU_VK_GPL={}, CEMU_VK_GPL_LTO={})",
+		"Vulkan: VK_EXT_graphics_pipeline_library: {} (stateless={}, legacy={}, dynRend={}, eds1={}, eds2={}, ext={}, feature={}, fastLinking={}, independentInterp={}, varyings={}/{}, lto={}, shaderFloat16={}, preTuringNv={}, nvR570_589={}, driverId={}, driverVersion={} (0x{:08x}), wine={}, driverAllowed={}, CEMU_VK_GPL={}, CEMU_VK_GPL_LTO={})",
 		resolved.graphics_pipeline_library ? "enabled" : "disabled",
 		resolved.stateless_gpl ? 1 : 0,
 		resolved.legacy_gpl ? 1 : 0,
@@ -819,7 +819,7 @@ void VulkanRenderer::GetDeviceFeatures()
 		resolved.UseLto() ? 1 : 0,
 		queried.shaderFloat16Feature ? 1 : 0,
 		resolved.pre_turing_nvidia ? 1 : 0,
-		resolved.nvidia_r580_driver ? 1 : 0,
+		resolved.nvidia_r570_r589_driver ? 1 : 0,
 		static_cast<uint32_t>(m_featureControl.driverId),
 		m_featureControl.formattedDriverVersion,
 		m_featureControl.driverVersion,
@@ -2942,12 +2942,10 @@ std::vector<const char*> VulkanRenderer::CheckInstanceExtensionSupport(FeatureCo
 	if (!requiredInstanceExtensions.empty())
 	{
 		cemuLog_log(LogType::Force, "The following required Vulkan instance extensions are not supported:");
-
-		std::stringstream ss;
 		for (const auto& extension : requiredInstanceExtensions)
 			cemuLog_log(LogType::Force, "{}", extension);
 		cemuLog_waitForFlush();
-		throw std::runtime_error(ss.str());
+		throw std::runtime_error(VulkanDeviceConfig::FormatMissingInstanceExtensionsError(requiredInstanceExtensions));
 	}
 
 	// check for optional extensions

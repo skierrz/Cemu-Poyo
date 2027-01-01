@@ -806,7 +806,7 @@ namespace
 			q.gplEnvValue = "auto";
 			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
 			EXPECT_FALSE(cfg.pre_turing_nvidia);
-			EXPECT_FALSE(cfg.nvidia_r580_driver);
+			EXPECT_FALSE(cfg.nvidia_r570_r589_driver);
 			EXPECT_TRUE(cfg.stateless_gpl);
 			EXPECT_FALSE(cfg.legacy_gpl);
 			EXPECT_TRUE(cfg.dynamic_rendering);
@@ -826,7 +826,7 @@ namespace
 			q.gplEnvValue = "auto";
 			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
 			EXPECT_FALSE(cfg.pre_turing_nvidia);
-			EXPECT_FALSE(cfg.nvidia_r580_driver);
+			EXPECT_FALSE(cfg.nvidia_r570_r589_driver);
 			EXPECT_TRUE(cfg.stateless_gpl);
 			EXPECT_FALSE(cfg.legacy_gpl);
 			EXPECT_FALSE(cfg.UseLto());
@@ -842,7 +842,7 @@ namespace
 			q.gplEnvValue = "auto";
 			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
 			EXPECT_FALSE(cfg.pre_turing_nvidia);
-			EXPECT_FALSE(cfg.nvidia_r580_driver);
+			EXPECT_FALSE(cfg.nvidia_r570_r589_driver);
 			EXPECT_FALSE(cfg.stateless_gpl);
 			EXPECT_FALSE(cfg.legacy_gpl);
 			EXPECT_FALSE(cfg.graphics_pipeline_library);
@@ -851,24 +851,25 @@ namespace
 			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
 		}
 
-		// 9. NVIDIA Ampere/Turing+ on R580-branch drivers (580.00..589.99, e.g. #609 RTX 3070 Ti 581.57) ->
-		//    must route off stateless_gpl to legacy_gpl under auto, while 536.48 / 579.99 / 590.00 / 591.86 / 621.47
-		//    remain on stateless_gpl, and explicit CEMU_VK_GPL=1 / CEMU_VK_STATELESS_GPL=1 overrides still work.
+		// 9. NVIDIA Turing+ on R570..R589-branch drivers (570.00..589.99, e.g. #614 RTX 5070 Laptop 576.76
+		//    and #609 RTX 3070 Ti 581.57) -> must route off stateless_gpl to legacy_gpl under auto, while
+		//    536.48 / 560.94 / 569.99 / 590.00 / 591.86 / 621.47 remain on stateless_gpl, and explicit
+		//    CEMU_VK_GPL=1 / CEMU_VK_STATELESS_GPL=1 overrides still work.
 		auto makeNvVer = [](uint32_t major, uint32_t minor) -> uint32_t {
 			return (major << 22) | (minor << 14);
 		};
-		for (uint32_t brokenVer : { makeNvVer(580, 0), 0x914E4000u /* 581.57 #609 */, makeNvVer(581, 80), makeNvVer(582, 66), 0x91938000u /* 582.78 */, makeNvVer(589, 99) })
+		for (uint32_t brokenVer : { makeNvVer(570, 0), 0x90130000u /* 576.76 #614 */, makeNvVer(579, 99), makeNvVer(580, 0), 0x914E4000u /* 581.57 #609 */, makeNvVer(581, 80), makeNvVer(582, 66), 0x91938000u /* 582.78 */, makeNvVer(589, 99) })
 		{
 			auto q = baseQ;
 			q.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
 			q.driverVersion = brokenVer;
 			q.vendorId = 0x10DEu;
-			q.deviceId = 0x24A0u; // RTX 3070 Ti Laptop GPU (Ampere, shaderFloat16=true)
+			q.deviceId = (brokenVer == 0x90130000u) ? 0x2D18u : 0x24A0u; // #614 RTX 5070 Laptop Blackwell / #609 RTX 3070 Ti Ampere
 			q.shaderFloat16Feature = true;
 			q.gplEnvValue = "auto";
 			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
 			EXPECT_FALSE(cfg.pre_turing_nvidia);
-			EXPECT_TRUE(cfg.nvidia_r580_driver);
+			EXPECT_TRUE(cfg.nvidia_r570_r589_driver);
 			EXPECT_FALSE(cfg.stateless_gpl);
 			EXPECT_TRUE(cfg.legacy_gpl);
 			EXPECT_TRUE(cfg.graphics_pipeline_library);
@@ -878,7 +879,7 @@ namespace
 			EXPECT_TRUE(cfg.UseLto());
 			VerifyVuidConsistency(cfg, q.instanceApiVersion, q.deviceApiVersion);
 
-			// Explicit CEMU_VK_STATELESS_GPL=1 override still allows stateless_gpl testing on R580.
+			// Explicit CEMU_VK_STATELESS_GPL=1 override still allows stateless_gpl testing on R570..R589.
 			auto qForce = q;
 			qForce.forceStatelessGplEnv = true;
 			const auto cfgForce = VulkanDeviceConfig::ResolveDeviceConfig(ext, qForce);
@@ -886,7 +887,7 @@ namespace
 			EXPECT_FALSE(cfgForce.legacy_gpl);
 			VerifyVuidConsistency(cfgForce, qForce.instanceApiVersion, qForce.deviceApiVersion);
 		}
-		for (uint32_t cleanVer : { makeNvVer(536, 48), makeNvVer(579, 99), makeNvVer(590, 0), makeNvVer(591, 86), makeNvVer(621, 47) })
+		for (uint32_t cleanVer : { makeNvVer(536, 48), makeNvVer(560, 94), makeNvVer(569, 99), makeNvVer(590, 0), makeNvVer(591, 86), makeNvVer(621, 47) })
 		{
 			auto q = baseQ;
 			q.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
@@ -897,7 +898,7 @@ namespace
 			q.gplEnvValue = "auto";
 			const auto cfg = VulkanDeviceConfig::ResolveDeviceConfig(ext, q);
 			EXPECT_FALSE(cfg.pre_turing_nvidia);
-			EXPECT_FALSE(cfg.nvidia_r580_driver);
+			EXPECT_FALSE(cfg.nvidia_r570_r589_driver);
 			EXPECT_TRUE(cfg.stateless_gpl);
 			EXPECT_FALSE(cfg.legacy_gpl);
 			EXPECT_TRUE(cfg.dynamic_rendering);
@@ -1014,23 +1015,37 @@ namespace
 		EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeLogName(VulkanDeviceConfig::ShaderPipelineMode::Unknown)), std::string("unknown"));
 		EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeTelemetryName(VulkanDeviceConfig::ShaderPipelineMode::Unknown)), std::string("unknown"));
 
-		// NVIDIA R580 driver major decoding & gate (580.xx..589.xx only, never non-NVIDIA or 536/579/590/591/621)
+		// NVIDIA R570..R589 driver major decoding & gate (570.xx..589.xx only, never non-NVIDIA or 536/560/569/590/591/621)
+		EXPECT_EQ(VulkanDeviceConfig::DecodeNvidiaDriverMajor(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x90130000u), 576u);
 		EXPECT_EQ(VulkanDeviceConfig::DecodeNvidiaDriverMajor(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x914E4000u), 581u);
 		EXPECT_EQ(VulkanDeviceConfig::DecodeNvidiaDriverMajor(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x91938000u), 582u);
 		EXPECT_EQ(VulkanDeviceConfig::DecodeNvidiaDriverMajor(static_cast<VkDriverId>(0), 0x914E4000u, 0x10DEu), 581u);
 		EXPECT_EQ(VulkanDeviceConfig::DecodeNvidiaDriverMajor(VK_DRIVER_ID_AMD_PROPRIETARY, 0x914E4000u, 0x1002u), 0u);
 		EXPECT_EQ(VulkanDeviceConfig::DecodeNvidiaDriverMajor(VK_DRIVER_ID_MESA_RADV, 0x914E4000u, 0x1002u), 0u);
-		EXPECT_TRUE(VulkanDeviceConfig::IsBrokenNvidiaR580Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, (580u << 22)));
-		EXPECT_TRUE(VulkanDeviceConfig::IsBrokenNvidiaR580Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x914E4000u));
-		EXPECT_TRUE(VulkanDeviceConfig::IsBrokenNvidiaR580Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x91938000u));
-		EXPECT_TRUE(VulkanDeviceConfig::IsBrokenNvidiaR580Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, (589u << 22) | (99u << 14)));
-		EXPECT_FALSE(VulkanDeviceConfig::IsBrokenNvidiaR580Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, (536u << 22) | (48u << 14)));
-		EXPECT_FALSE(VulkanDeviceConfig::IsBrokenNvidiaR580Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, (579u << 22) | (99u << 14)));
-		EXPECT_FALSE(VulkanDeviceConfig::IsBrokenNvidiaR580Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, (590u << 22)));
-		EXPECT_FALSE(VulkanDeviceConfig::IsBrokenNvidiaR580Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, (591u << 22) | (86u << 14)));
-		EXPECT_FALSE(VulkanDeviceConfig::IsBrokenNvidiaR580Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, (621u << 22) | (47u << 14)));
-		EXPECT_FALSE(VulkanDeviceConfig::IsBrokenNvidiaR580Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0u));
-		EXPECT_FALSE(VulkanDeviceConfig::IsBrokenNvidiaR580Driver(VK_DRIVER_ID_MESA_RADV, 0x914E4000u, 0x1002u));
+		EXPECT_TRUE(VulkanDeviceConfig::IsBrokenNvidiaR570ToR589Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, (570u << 22)));
+		EXPECT_TRUE(VulkanDeviceConfig::IsBrokenNvidiaR570ToR589Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x90130000u));
+		EXPECT_TRUE(VulkanDeviceConfig::IsBrokenNvidiaR570ToR589Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, (579u << 22) | (99u << 14)));
+		EXPECT_TRUE(VulkanDeviceConfig::IsBrokenNvidiaR570ToR589Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, (580u << 22)));
+		EXPECT_TRUE(VulkanDeviceConfig::IsBrokenNvidiaR570ToR589Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x914E4000u));
+		EXPECT_TRUE(VulkanDeviceConfig::IsBrokenNvidiaR570ToR589Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x91938000u));
+		EXPECT_TRUE(VulkanDeviceConfig::IsBrokenNvidiaR570ToR589Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, (589u << 22) | (99u << 14)));
+		EXPECT_FALSE(VulkanDeviceConfig::IsBrokenNvidiaR570ToR589Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, (536u << 22) | (48u << 14)));
+		EXPECT_FALSE(VulkanDeviceConfig::IsBrokenNvidiaR570ToR589Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, (560u << 22) | (94u << 14)));
+		EXPECT_FALSE(VulkanDeviceConfig::IsBrokenNvidiaR570ToR589Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, (569u << 22) | (99u << 14)));
+		EXPECT_FALSE(VulkanDeviceConfig::IsBrokenNvidiaR570ToR589Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, (590u << 22)));
+		EXPECT_FALSE(VulkanDeviceConfig::IsBrokenNvidiaR570ToR589Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, (591u << 22) | (86u << 14)));
+		EXPECT_FALSE(VulkanDeviceConfig::IsBrokenNvidiaR570ToR589Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, (621u << 22) | (47u << 14)));
+		EXPECT_FALSE(VulkanDeviceConfig::IsBrokenNvidiaR570ToR589Driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0u));
+		EXPECT_FALSE(VulkanDeviceConfig::IsBrokenNvidiaR570ToR589Driver(VK_DRIVER_ID_MESA_RADV, 0x914E4000u, 0x1002u));
+
+		// Missing Vulkan instance extensions error message MUST never be blank
+		{
+			const std::string err = VulkanDeviceConfig::FormatMissingInstanceExtensionsError(
+				{ VK_KHR_SURFACE_EXTENSION_NAME, "VK_KHR_win32_surface" });
+			EXPECT_EQ(
+				err,
+				std::string("Missing required Vulkan instance extensions: VK_KHR_surface, VK_KHR_win32_surface. Please update your graphics card driver or verify Vulkan support."));
+		}
 
 		// Mode-partitioned shaderCache/driver/vk/ tags
 		EXPECT_EQ(std::string(VulkanDeviceConfig::DriverPipelineCacheModeTag(VulkanDeviceConfig::ShaderPipelineMode::StatelessGplSpirv, false)), std::string("stateless_gpl_spirv"));
