@@ -503,6 +503,8 @@ namespace ForGloryOnline::CoreBackend
 		uint32_t g_lastRoomRosterSeq = 0u;
 		std::string g_lastRoomRosterCode;
 		bool g_hasRoomRosterSnapshot = false;
+		int g_roomRosterMatchedLocalSlot = -1;
+		bool g_roomOptimisticSlotMutationPending = false;
 		bool g_roomReplyCountNewerThanRoster = false;
 		uint64_t g_lastRoomRosterCatchupReqMs = 0u;
 		uint8_t g_hostDesiredRoomMaxPlayers = 0u;
@@ -637,6 +639,8 @@ namespace ForGloryOnline::CoreBackend
 			g_lastRoomRosterSeq = 0u;
 			g_lastRoomRosterCode.clear();
 			g_hasRoomRosterSnapshot = false;
+			g_roomRosterMatchedLocalSlot = -1;
+			g_roomOptimisticSlotMutationPending = false;
 			g_roomReplyCountNewerThanRoster = false;
 			g_lastRoomRosterCatchupReqMs = 0u;
 			g_hostDesiredRoomMaxPlayers = 0u;
@@ -1101,10 +1105,15 @@ namespace ForGloryOnline::CoreBackend
 				return false;
 			if (!g_room.code.empty() && ToUpperAscii(g_room.code) != normRosterCode)
 				return false;
-			if (g_hasRoomRosterSnapshot && g_lastRoomRosterCode == normRosterCode &&
-			    roster.rosterSeq <= g_lastRoomRosterSeq)
+			const bool sameRosterRoom = (g_lastRoomRosterCode == normRosterCode);
+			if (!ForGloryOnline::Hygiene::ShouldAcceptRoomRosterPacket(
+				    g_hasRoomRosterSnapshot,
+				    sameRosterRoom,
+				    roster.rosterSeq,
+				    g_lastRoomRosterSeq,
+				    g_roomOptimisticSlotMutationPending))
 			{
-				if (roster.rosterSeq == g_lastRoomRosterSeq)
+				if (sameRosterRoom && roster.rosterSeq == g_lastRoomRosterSeq)
 					g_roomReplyCountNewerThanRoster = false;
 				return false;
 			}
@@ -1123,6 +1132,7 @@ namespace ForGloryOnline::CoreBackend
 			g_lastRoomRosterSeq = roster.rosterSeq;
 			g_lastRoomRosterCode = normRosterCode;
 			g_hasRoomRosterSnapshot = true;
+			g_roomOptimisticSlotMutationPending = false;
 			g_roomReplyCountNewerThanRoster = false;
 			g_lastRoomRosterCatchupReqMs = 0u;
 			g_room.joining = false;
@@ -1145,13 +1155,18 @@ namespace ForGloryOnline::CoreBackend
 
 			const std::string localTag = g_userIdentity.effective_player_tag();
 			const std::string localCode = g_userIdentity.connect_code;
-			if (!localCode.empty())
+			const std::string normLocalCode = ToUpperAscii(localCode);
+			g_roomRosterMatchedLocalSlot = -1;
+			if (!normLocalCode.empty())
 			{
 				for (const auto& m : roster.members)
 				{
-					if ((m.flags & kMmRosterFlagOccupied) != 0u && m.connectCode == localCode)
+					if ((m.flags & kMmRosterFlagOccupied) != 0u &&
+					    ToUpperAscii(m.connectCode) == normLocalCode)
 					{
+						g_roomRosterMatchedLocalSlot = static_cast<int>(m.slot);
 						g_room.localSlot = static_cast<int>(m.slot);
+						(void)g_mmClient.sync_room_local_slot_from_roster(m.slot);
 						break;
 					}
 				}
@@ -1217,7 +1232,7 @@ namespace ForGloryOnline::CoreBackend
 					// Defensive anti-self-clone guard: once localSlot is known, a remote slot never
 					// displays the local identity.
 					if (g_room.localSlot >= 0 && !localTag.empty() && sl.name == localTag &&
-					    (localCode.empty() || sl.code == localCode))
+					    (normLocalCode.empty() || ToUpperAscii(sl.code) == normLocalCode))
 					{
 						sl.name.clear();
 						sl.code.clear();
@@ -3443,9 +3458,17 @@ namespace ForGloryOnline::CoreBackend
 						g_room.inRoom = true;
 						g_room.joining = false;
 						g_room.error = false;
-						const int newLocalSlot = static_cast<int>(g_mmClient.room_local_slot());
+						const int newLocalSlot = ForGloryOnline::Hygiene::ResolveAuthoritativeRoomLocalSlot(
+							true,
+							g_roomRosterMatchedLocalSlot,
+							static_cast<int>(g_mmClient.room_local_slot()),
+							static_cast<int>(wiiunet::kMaxPlayers));
 						if (newLocalSlot >= 0 && newLocalSlot < static_cast<int>(wiiunet::kMaxPlayers))
+						{
 							g_room.localSlot = newLocalSlot;
+							if (g_roomRosterMatchedLocalSlot == newLocalSlot)
+								(void)g_mmClient.sync_room_local_slot_from_roster(static_cast<uint8_t>(newLocalSlot));
+						}
 						g_room.isHost = (g_room.localSlot >= 0 && g_room.localSlot == g_room.hostSlot);
 						const size_t slotCount = std::max<size_t>({ 4u, g_room.slots.size(), static_cast<size_t>(maxP) });
 						if (g_room.slots.size() < slotCount)
@@ -4043,6 +4066,8 @@ namespace ForGloryOnline::CoreBackend
 					g_lastRoomRosterSeq = 0u;
 					g_lastRoomRosterCode.clear();
 					g_hasRoomRosterSnapshot = false;
+					g_roomRosterMatchedLocalSlot = -1;
+					g_roomOptimisticSlotMutationPending = false;
 					const std::string targetCode = g_roomRejoin.rejoinRoomCode;
 					g_mmClient.reset();
 					ConfigureMmClientLocked();
@@ -5558,6 +5583,7 @@ namespace ForGloryOnline::CoreBackend
 		if (slot0to7 == Detail::g_room.localSlot)
 		{
 			sl.sittingOut = sitOut;
+			Detail::g_roomOptimisticSlotMutationPending = true;
 			if (sitOut)
 			{
 				sl.ready = false;
@@ -5572,6 +5598,7 @@ namespace ForGloryOnline::CoreBackend
 		if (!Detail::g_room.isHost)
 			return false;
 		sl.sittingOut = sitOut;
+		Detail::g_roomOptimisticSlotMutationPending = true;
 		if (sitOut)
 			sl.ready = false;
 		const auto action = sitOut

@@ -3283,4 +3283,43 @@ namespace ForGloryOnline::Hygiene
 		}
 		return pool;
 	}
+
+	// Resolve the authoritative local room slot once a RoomRoster snapshot has been received:
+	// - When the latest RoomRoster matched our own connectCode (rosterMatchedLocalSlot in [0, maxPlayers)),
+	//   that slot is strictly authoritative over g_mmClient.room_local_slot(), whose value comes from
+	//   unacknowledged UDP RoomReply packets that can be dropped, reordered, or rate-limited on
+	//   slot compaction (e.g. a peer leaves and slot 2 compacts to slot 1).
+	// - Otherwise fall back to mmReplyLocalSlot when valid, or -1 if unknown.
+	inline constexpr int ResolveAuthoritativeRoomLocalSlot(
+		bool hasAuthoritativeRoster,
+		int rosterMatchedLocalSlot,
+		int mmReplyLocalSlot,
+		int maxPlayers = 8) noexcept
+	{
+		if (hasAuthoritativeRoster && rosterMatchedLocalSlot >= 0 && rosterMatchedLocalSlot < maxPlayers)
+			return rosterMatchedLocalSlot;
+		if (mmReplyLocalSlot >= 0 && mmReplyLocalSlot < maxPlayers)
+			return mmReplyLocalSlot;
+		return -1;
+	}
+
+	// Accept strictly newer RoomRoster packets (incomingSeq > lastSeq) as well as equal-seq
+	// RoomRoster packets (incomingSeq == lastSeq) when an optimistic local/host slot mutation
+	// (e.g. RoomSetSitOut) is awaiting server reconciliation so a rejected/ignored action snaps
+	// back to server-authoritative state in 1 RTT instead of lingering until an unrelated seq++.
+	inline constexpr bool ShouldAcceptRoomRosterPacket(
+		bool hasSnapshot,
+		bool sameRoomCode,
+		uint32_t incomingSeq,
+		uint32_t lastSeq,
+		bool optimisticSlotMutationPending) noexcept
+	{
+		if (incomingSeq == 0u)
+			return false;
+		if (!hasSnapshot || !sameRoomCode)
+			return true;
+		if (incomingSeq > lastSeq)
+			return true;
+		return optimisticSlotMutationPending && incomingSeq == lastSeq;
+	}
 } // namespace ForGloryOnline::Hygiene

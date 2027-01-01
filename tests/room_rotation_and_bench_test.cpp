@@ -466,6 +466,249 @@ namespace
 		wiiunet::udp::close_sock(mockMm);
 		std::filesystem::remove_all(tmpDir, ec);
 	}
+
+	void TestRoomRosterLocalSlotCompactionAndOptimisticSitOutReconcile()
+	{
+		using namespace ForGloryOnline::CoreBackend::Detail;
+		wiiunet::udp::ensure_wsa();
+
+		const auto tmpDir = std::filesystem::temp_directory_path() / "4glory_room_547_loopback_test";
+		std::error_code ec;
+		std::filesystem::remove_all(tmpDir, ec);
+		std::filesystem::create_directories(tmpDir, ec);
+
+		wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		CHECK(mockMm != wiiunet::udp::kBadSock);
+		wiiunet::udp::set_nonblocking(mockMm);
+		sockaddr_in bindAddr{};
+		bindAddr.sin_family = AF_INET;
+		bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		bindAddr.sin_port = 0;
+		CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
+		sockaddr_in bound{};
+		wiiunet::udp::SockLen blen = sizeof(bound);
+		CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&bound), &blen) == 0);
+		const uint16_t mmPort = ntohs(bound.sin_port);
+		CHECK(mmPort != 0u);
+
+		sockaddr_in clientAddr{};
+		bool haveClientAddr = false;
+		uint64_t clientId = 0ull;
+		std::string roomCode;
+
+		auto pumpMockMm = [&](int polls, int sleepMs) {
+			std::array<uint8_t, 2048> buf{};
+			for (int i = 0; i < polls; ++i)
+			{
+				(void)ForGloryOnline::CoreBackend::GetRoomSnapshot();
+				for (;;)
+				{
+					sockaddr_in from{};
+					wiiunet::udp::SockLen flen = sizeof(from);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()),
+						static_cast<int>(buf.size()), 0, reinterpret_cast<sockaddr*>(&from), &flen);
+					if (n <= 0)
+						break;
+					smash4_online::MmPacket pkt{};
+					if (smash4_online::decode_mm_packet(buf.data(), static_cast<size_t>(n), pkt))
+					{
+						if (pkt.type == smash4_online::MmMsgType::kRoomCreate ||
+						    pkt.type == smash4_online::MmMsgType::kRoomJoin)
+						{
+							clientAddr = from;
+							haveClientAddr = true;
+							clientId = pkt.client_id;
+							if (!pkt.room_code.empty())
+								roomCode = pkt.room_code;
+						}
+					}
+				}
+				if (sleepMs > 0)
+					std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
+			}
+		};
+
+		auto sendRoomReply = [&](uint8_t localSlot, uint8_t curP, uint8_t maxP) {
+			CHECK(haveClientAddr);
+			smash4_online::MmPacket rep{};
+			rep.type = smash4_online::MmMsgType::kRoomReply;
+			rep.status = smash4_online::MatchmakingError::kOk;
+			rep.client_id = clientId;
+			rep.room_code = roomCode;
+			rep.local_slot = localSlot;
+			rep.current_players = curP;
+			rep.max_players = maxP;
+			std::vector<uint8_t> wire;
+			CHECK(smash4_online::encode_mm_packet(rep, wire));
+			::sendto(mockMm, reinterpret_cast<const char*>(wire.data()),
+				static_cast<int>(wire.size()), 0, reinterpret_cast<const sockaddr*>(&clientAddr), sizeof(clientAddr));
+		};
+
+		auto send3pRoster = [&](uint32_t seq, uint8_t hostSlot,
+		                        const std::array<std::string, 3>& codes,
+		                        const std::array<bool, 3>& sittingOut) {
+			CHECK(haveClientAddr);
+			RoomRosterPacket rp{};
+			rp.roomCode = roomCode;
+			rp.hostSlot = hostSlot;
+			rp.rosterSeq = seq;
+			rp.members.resize(3u);
+			for (uint8_t s = 0u; s < 3u; ++s)
+			{
+				rp.members[s].slot = s;
+				rp.members[s].flags = kMmRosterFlagOccupied |
+					(s == hostSlot ? kMmRosterFlagIsHost : 0u) |
+					(sittingOut[s] ? kMmRosterFlagSittingOut : 0u);
+				rp.members[s].displayName = "P" + std::to_string(s + 1u);
+				rp.members[s].connectCode = codes[s];
+			}
+			std::vector<uint8_t> wire;
+			CHECK(EncodeRoomRoster(rp, wire));
+			::sendto(mockMm, reinterpret_cast<const char*>(wire.data()),
+				static_cast<int>(wire.size()), 0, reinterpret_cast<const sockaddr*>(&clientAddr), sizeof(clientAddr));
+		};
+
+		_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+		std::array<uint8_t, 32> testManifest{};
+		testManifest.fill(0x54u);
+		ForGloryOnline::CoreBackend::SetActive(true);
+		ForGloryOnline::CoreBackend::SetActiveManifestSha256(testManifest);
+		ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", mmPort, "", {});
+		{
+			std::lock_guard lk(g_mtx);
+			g_userIdentity.connect_code = "NOVA#202";
+			g_userIdentity.display_name = "novA";
+		}
+
+		// 1. Join 3P room at initial slot 2 (P3).
+		CHECK(ForGloryOnline::CoreBackend::RoomJoin("KFDAG6"));
+		pumpMockMm(20, 5);
+		CHECK(haveClientAddr && roomCode == "KFDAG6");
+		sendRoomReply(2u, 3u, 3u);
+		pumpMockMm(10, 5);
+		CHECK(ForGloryOnline::CoreBackend::GetRoomSnapshot().localSlot == 2);
+
+		// 2. Peer leaves and slots compact so NOVA#202 is now slot 1 (P2), while UDP RoomReply(slot=1)
+		//    is dropped. RoomRoster(seq=10) carries mixed-case "nova#202" at slot 1.
+		//    Authoritative RoomRoster localSlot MUST win and MUST NOT be stomped back to 2 by PollMm!
+		send3pRoster(10u, 0u, { "HOST#101", "nova#202", "CHAR#303" }, { false, false, false });
+		pumpMockMm(10, 5);
+		{
+			const auto snap = ForGloryOnline::CoreBackend::GetRoomSnapshot();
+			CHECK(snap.localSlot == 1);
+			CHECK(!snap.isHost);
+		}
+
+		// 3. Even if an out-of-order stale RoomReply(localSlot=2) arrives later, localSlot MUST stay 1!
+		sendRoomReply(2u, 3u, 3u);
+		pumpMockMm(10, 5);
+		CHECK(ForGloryOnline::CoreBackend::GetRoomSnapshot().localSlot == 1);
+
+		// 4. Host leaves and NOVA#202 is promoted to slot 0 (hostSlot=0) via RoomRoster(seq=11)
+		//    without any RoomReply: localSlot MUST move to 0 and isHost MUST flip to true!
+		send3pRoster(11u, 0u, { "NOVA#202", "CHAR#303", "NEWP#404" }, { false, false, false });
+		pumpMockMm(10, 5);
+		{
+			const auto snap = ForGloryOnline::CoreBackend::GetRoomSnapshot();
+			CHECK(snap.localSlot == 0);
+			CHECK(snap.isHost);
+		}
+
+		// 5. Host optimistically calls RoomSetSitOut(2, true), server rejects/ignores and replies with
+		//    equal-seq RoomRoster(seq=11, slot2.sittingOut=false). Client MUST reconcile immediately
+		//    instead of dropping seq == lastSeq and leaving slot 2 stuck visually sitting out!
+		CHECK(ForGloryOnline::CoreBackend::RoomSetSitOut(2, true));
+		CHECK(ForGloryOnline::CoreBackend::GetRoomSnapshot().slots[2].sittingOut);
+		send3pRoster(11u, 0u, { "NOVA#202", "CHAR#303", "NEWP#404" }, { false, false, false });
+		pumpMockMm(10, 5);
+		CHECK(!ForGloryOnline::CoreBackend::GetRoomSnapshot().slots[2].sittingOut);
+
+		ForGloryOnline::CoreBackend::RoomLeave();
+		ForGloryOnline::CoreBackend::Shutdown();
+		wiiunet::udp::close_sock(mockMm);
+		std::filesystem::remove_all(tmpDir, ec);
+	}
+
+	void TestRoomCssCursorGuardAndPerSlotCharPickIsolation()
+	{
+		// 1. ResolveAuthoritativeRoomLocalSlot + ShouldAcceptRoomRosterPacket edge cases.
+		using namespace ForGloryOnline::Hygiene;
+		CHECK(ResolveAuthoritativeRoomLocalSlot(true, 1, 2, 8) == 1);
+		CHECK(ResolveAuthoritativeRoomLocalSlot(true, -1, 2, 8) == 2); // guest without connectCode
+		CHECK(ResolveAuthoritativeRoomLocalSlot(false, 1, 2, 8) == 2); // before roster snapshot
+		CHECK(ResolveAuthoritativeRoomLocalSlot(true, 8, 2, 8) == 2);  // OOB roster slot ignored
+		CHECK(ResolveAuthoritativeRoomLocalSlot(true, -1, -1, 8) == -1);
+
+		CHECK(!ShouldAcceptRoomRosterPacket(true, true, 0u, 10u, true));
+		CHECK(ShouldAcceptRoomRosterPacket(true, true, 11u, 10u, false));
+		CHECK(!ShouldAcceptRoomRosterPacket(true, true, 10u, 10u, false));
+		CHECK(ShouldAcceptRoomRosterPacket(true, true, 10u, 10u, true));  // equal-seq reconciliation
+		CHECK(!ShouldAcceptRoomRosterPacket(true, true, 9u, 10u, true));  // older seq still rejected
+		CHECK(ShouldAcceptRoomRosterPacket(true, false, 1u, 10u, false)); // new room code accepted
+
+		// 2. ShouldGuardRoomCssCursorActivation covers pre-frame-1 onEnter / CursorManager::Init.
+		CHECK(Smash4Online::ShouldGuardRoomCssCursorActivation(true, true, false, 0x10123456u));
+		CHECK(Smash4Online::ShouldGuardRoomCssCursorActivation(true, true, true, 0u));
+		CHECK(!Smash4Online::ShouldGuardRoomCssCursorActivation(true, true, false, 0u));
+		CHECK(!Smash4Online::ShouldGuardRoomCssCursorActivation(false, true, true, 0x10123456u));
+		CHECK(!Smash4Online::ShouldGuardRoomCssCursorActivation(true, false, true, 0x10123456u));
+
+		// 3. Per-participant CharPick resolution in a 3P room (P1 local vs P2 in CharPick; P3 NOT in match).
+		BrawlOnlineCore::MatchHandover ho2p{};
+		ho2p.localSlot = 0;
+		{
+			BrawlOnlineCore::MatchedPlayer p0{};
+			p0.slot = 0;
+			p0.isLocal = true;
+			p0.displayName = "dath";
+			p0.connectCode = "DATH#636";
+			BrawlOnlineCore::MatchedPlayer p1{};
+			p1.slot = 1;
+			p1.isLocal = false;
+			p1.displayName = "novA";
+			p1.connectCode = "NOVA#202";
+			ho2p.players = { p0, p1 };
+		}
+		std::array<bool, 8> peerLocked{};
+		std::array<uint8_t, 8> peerFid{};
+		peerFid.fill(0xFFu);
+		std::array<uint8_t, 8> peerCid{};
+		peerLocked[1] = true;
+		peerFid[1] = 17u;
+		peerCid[1] = 3u;
+
+		BrawlOnlineCore::RoomSlotInfo slotP2{};
+		slotP2.occupied = true;
+		slotP2.name = "novA";
+		slotP2.code = "nova#202";
+		BrawlOnlineCore::RoomSlotInfo slotP3{};
+		slotP3.occupied = true;
+		slotP3.name = "BZCharon";
+		slotP3.code = "CHAR#303";
+
+		const auto resP2 = Smash4Online::ResolveRoomCharPickPanelState(slotP2, ho2p, peerLocked, peerFid, peerCid, 2);
+		CHECK(resP2.inCharPickMatch && resP2.locked && resP2.fighterId == 17u && resP2.costumeId == 3u && resP2.matchSlot == 1);
+
+		// P3 is NOT in the 2P CharPick match -> MUST NOT clone P2's fighter (17)!
+		const auto resP3 = Smash4Online::ResolveRoomCharPickPanelState(slotP3, ho2p, peerLocked, peerFid, peerCid, 2);
+		CHECK(!resP3.inCharPickMatch);
+
+		// 4. 3P CharPick match where P2 locked fid=17 while P3 is still picking (unlocked):
+		//    P3 MUST stay unlocked/0xFF and NEVER mirror P2's fid=17!
+		BrawlOnlineCore::MatchHandover ho3p = ho2p;
+		{
+			BrawlOnlineCore::MatchedPlayer p2{};
+			p2.slot = 2;
+			p2.isLocal = false;
+			p2.displayName = "BZCharon";
+			p2.connectCode = "CHAR#303";
+			ho3p.players.push_back(p2);
+		}
+		const auto res3pP2 = Smash4Online::ResolveRoomCharPickPanelState(slotP2, ho3p, peerLocked, peerFid, peerCid, 2);
+		const auto res3pP3 = Smash4Online::ResolveRoomCharPickPanelState(slotP3, ho3p, peerLocked, peerFid, peerCid, 2);
+		CHECK(res3pP2.inCharPickMatch && res3pP2.locked && res3pP2.fighterId == 17u && res3pP2.costumeId == 3u);
+		CHECK(res3pP3.inCharPickMatch && !res3pP3.locked && res3pP3.fighterId == 0xFFu && res3pP3.matchSlot == 2);
+	}
 } // namespace
 
 int main()
@@ -475,6 +718,8 @@ int main()
 	TestOutcomeResolutionAndWireCodecs();
 	TestBenchedHostPanelClickNoAlias();
 	TestCoreBackendLoopbackBenchedHostRetryAndLegacyDowngrade();
+	TestRoomRosterLocalSlotCompactionAndOptimisticSitOutReconcile();
+	TestRoomCssCursorGuardAndPerSlotCharPickIsolation();
 	std::printf("CemuRoomRotationAndBenchTest: ALL PASSED\n");
 	return 0;
 }

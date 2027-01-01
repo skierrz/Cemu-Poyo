@@ -6178,6 +6178,111 @@ namespace Smash4Online
 		       requestedCursorIdx == static_cast<uint32_t>(roomLocalSlot);
 	}
 
+	// Guard CursorManager::tryJoinPad / CursorManager::activateCursor across the entire
+	// online Room CSS scene lifecycle, including CharacterSelectNormalScene::onEnter /
+	// CursorManager::Init before frame 1 sets g_onCssLive (g_cssSceneThis != 0).
+	inline constexpr bool ShouldGuardRoomCssCursorActivation(
+		bool inRoomSessionMode,
+		bool onlineCssSession,
+		bool onCssLive,
+		uint32_t cssSceneThis) noexcept
+	{
+		return inRoomSessionMode && onlineCssSession && (onCssLive || cssSceneThis != 0u);
+	}
+
+	struct RoomCharPickPanelResolution
+	{
+		bool inCharPickMatch = false;
+		bool locked = false;
+		uint8_t fighterId = 0xFFu;
+		uint8_t costumeId = 0u;
+		int matchSlot = -1;
+	};
+
+	// Resolve a remote Room CSS panel's CharPick state strictly from its own participant entry
+	// in MatchHandover + per-match-slot peer picks (g_charPickPeerSlots), preventing P2's pick
+	// from ever bleeding onto P3/P4 in 3P+ rooms or onto non-participating room members.
+	inline RoomCharPickPanelResolution ResolveRoomCharPickPanelState(
+		const BrawlOnlineCore::RoomSlotInfo& roomSlot,
+		const BrawlOnlineCore::MatchHandover& handover,
+		const std::array<bool, 8>& peerLocked,
+		const std::array<uint8_t, 8>& peerFighter,
+		const std::array<uint8_t, 8>& peerCostume,
+		int roomActiveRemoteCount) noexcept
+	{
+		RoomCharPickPanelResolution out{};
+		auto eqAsciiCaseInsensitive = [](const std::string& a, const std::string& b) -> bool {
+			if (a.size() != b.size() || a.empty())
+				return false;
+			for (size_t i = 0; i < a.size(); ++i)
+			{
+				const unsigned char ca = static_cast<unsigned char>(a[i]);
+				const unsigned char cb = static_cast<unsigned char>(b[i]);
+				const unsigned char la = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + 32u) : ca;
+				const unsigned char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + 32u) : cb;
+				if (la != lb)
+					return false;
+			}
+			return true;
+		};
+
+		int matchedSlot = -1;
+		// 1. Exact case-insensitive connectCode match (unambiguous across all room sizes).
+		if (!roomSlot.code.empty())
+		{
+			for (const auto& p : handover.players)
+			{
+				if (p.isLocal || p.slot < 0 || p.slot >= 8)
+					continue;
+				if (eqAsciiCaseInsensitive(p.connectCode, roomSlot.code))
+				{
+					matchedSlot = p.slot;
+					break;
+				}
+			}
+		}
+		// 2. Unique displayName fallback when connectCode is absent (guest accounts).
+		if (matchedSlot < 0 && !roomSlot.name.empty())
+		{
+			int nameMatches = 0;
+			int candidateSlot = -1;
+			for (const auto& p : handover.players)
+			{
+				if (p.isLocal || p.slot < 0 || p.slot >= 8)
+					continue;
+				if (p.displayName == roomSlot.name)
+				{
+					++nameMatches;
+					candidateSlot = p.slot;
+				}
+			}
+			if (nameMatches == 1)
+				matchedSlot = candidateSlot;
+		}
+		// 3. Strictly-2P anonymous fallback ONLY when there is exactly 1 remote participant
+		//    in the handover AND exactly 1 active non-sitting-out remote slot in the room.
+		if (matchedSlot < 0 && handover.players.size() == 2u && roomActiveRemoteCount == 1)
+		{
+			for (const auto& p : handover.players)
+			{
+				if (!p.isLocal && p.slot >= 0 && p.slot < 8)
+				{
+					matchedSlot = p.slot;
+					break;
+				}
+			}
+		}
+
+		if (matchedSlot < 0 || matchedSlot >= 8)
+			return out;
+		out.inCharPickMatch = true;
+		out.matchSlot = matchedSlot;
+		out.locked = peerLocked[static_cast<size_t>(matchedSlot)];
+		out.fighterId = peerFighter[static_cast<size_t>(matchedSlot)];
+		out.costumeId = peerCostume[static_cast<size_t>(matchedSlot)];
+		return out;
+	}
+
 	// Gate CSS fighter click / unselect handlers so a Room player can ONLY mutate their own
 	// localSlot (never Slot 0 on a Guest or any other player's slot).
 	inline constexpr bool CanEditRoomCssSlot(bool inRoom, int roomLocalSlot, uint32_t targetSlot) noexcept

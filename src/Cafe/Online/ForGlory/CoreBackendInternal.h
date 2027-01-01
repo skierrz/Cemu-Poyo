@@ -938,6 +938,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern bool g_hasRoomRosterSnapshot;
 	extern uint32_t g_lastRoomRosterSeq;
 	extern std::string g_lastRoomRosterCode;
+	extern int g_roomRosterMatchedLocalSlot;
+	extern bool g_roomOptimisticSlotMutationPending;
 	extern bool g_roomReplyCountNewerThanRoster;
 	extern uint64_t g_lastRoomRosterCatchupReqMs;
 	extern uint8_t g_hostDesiredRoomMaxPlayers;
