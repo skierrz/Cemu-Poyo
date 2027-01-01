@@ -1165,6 +1165,31 @@ namespace ForGloryOnline::CoreBackend::Detail
 	void ClosePersistentPreMatchRelay(bool sendDisconnectBurst = false,
 	                                  uint32_t matchId = 0u,
 	                                  int localSlot = 0) noexcept;
+
+	// ---- Persistent on-disk DNS fallback (<onlineDir>/server-address.json, BrawlOnline #1047) ----
+	// Always asks DNS first; caches last resolved IPv4/IPv6 atomically per host and falls back
+	// cleanly whenever local DNS resolution fails (with sensible staleness logging).
+	void SetServerAddressCacheDir(const std::filesystem::path& onlineDir);
+	void RecordResolvedServerAddress(std::string_view host, int family, const sockaddr_storage& addr);
+	bool LookupCachedServerAddress(std::string_view host,
+	                               int preferredFamily,
+	                               sockaddr_storage& outAddr,
+	                               wiiunet::udp::SockLen& outAddrLen,
+	                               int& outFamily,
+	                               uint64_t* outAgeSecs = nullptr);
+	bool LookupCachedServerIpv6(std::string_view host,
+	                            uint16_t port,
+	                            wiiunet::Ipv6Endpoint& outEp,
+	                            uint64_t* outAgeSecs = nullptr);
+
+	using MmDnsResolverFn = std::function<bool(
+		const std::string& host,
+		sockaddr_storage& outAddr,
+		wiiunet::udp::SockLen& outLen,
+		int& outFamily)>;
+	void SetMmDnsResolverForTesting(MmDnsResolverFn fn);
+	void SetServerAddressCachePathForTesting(const std::filesystem::path& path);
+	void ResetMmDnsAndServerAddressCacheForTesting();
 	void SetLocalGcPortResolver(LocalGcPortResolverFn resolver) noexcept;
 	void SetLocalGcPort(uint32_t port) noexcept;
 	// Direct 1v1 rematches enter Stage Select cleanly; only Unranked skips Stage Strike on paired rematch.

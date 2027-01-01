@@ -803,6 +803,14 @@ HandshakeResult RollbackTransport::perform_handshake(const HandshakeConfig& cfg)
                     res.peer_caps[static_cast<size_t>(slot)] &=
                         static_cast<uint8_t>(pkt.header_flags & adv_caps);
                 }
+            } else if (pkt.type == PacketType::kDisconnect) {
+                // Pre-match cancel notification (BrawlOnline #831): abort immediately when a
+                // verified session peer sends kDisconnect so we never stall for the full timeout.
+                res.ok = false;
+                res.peer_disconnected = true;
+                res.mismatch_slot = slot;
+                res.error = "peer slot " + std::to_string(slot) + " canceled before match start";
+                return res;
             }
         }
 

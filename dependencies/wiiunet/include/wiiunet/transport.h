@@ -92,6 +92,7 @@ struct HandshakeResult {
     bool config_mismatch = false;
     bool timed_out = false;
     bool canceled = false;
+    bool peer_disconnected = false;
     int mismatch_slot = -1;
     uint8_t negotiated_caps = 0u;
     std::array<uint8_t, kMaxPlayers> peer_caps{};

@@ -1267,6 +1267,8 @@ namespace Rollback
 		m_handshake = m_transport.perform_handshake(hcfg);
 		if (!m_handshake.ok)
 		{
+			if (m_handshake.peer_disconnected)
+				m_disconnected.store(true, std::memory_order_release);
 			outErr = m_handshake.error.empty() ? "libwiiunet handshake failed" : m_handshake.error;
 			m_lastError = outErr;
 			return false;
@@ -1563,33 +1565,59 @@ namespace Rollback
 
 	size_t WiiuNetAdapter::SendDisconnectBurstLocked(uint32_t burstCount) noexcept
 	{
-		if (!m_transport.is_open() || burstCount == 0u)
+		if (burstCount == 0u)
 			return 0u;
 		const uint32_t count = std::min<uint32_t>(burstCount, 8u);
 		const uint64_t nowUs = NowUs();
 		size_t sentTotal = 0u;
 		std::array<uint8_t, wiiunet::kMaxDatagramBytes> buf{};
-		for (uint32_t burst = 0u; burst < count; ++burst)
+		auto relay = SnapshotRelay();
+		if (m_transport.is_open())
+		{
+			for (uint32_t burst = 0u; burst < count; ++burst)
+			{
+				wiiunet::WirePacket disc{};
+				disc.type = wiiunet::PacketType::kDisconnect;
+				disc.session_id = m_cfg.sessionId;
+				disc.sender_slot = static_cast<uint8_t>(m_cfg.localSlot);
+				disc.seq = static_cast<uint16_t>(burst);
+				disc.ack_frame = m_session.confirmed_frame();
+				size_t len = 0u;
+				if (!wiiunet::encode_wire_packet(disc, buf, len, InputSizeBytes()))
+					break;
+				const int numP = std::clamp(m_cfg.numPlayers, 0, wiiunet::kMaxPlayers);
+				for (int slot = 0; slot < numP; ++slot)
+				{
+					if (slot == m_cfg.localSlot)
+						continue;
+					if (m_transport.send_to_slot(slot, buf.data(), len, nowUs, /*bypass_impairment=*/true))
+						++sentTotal;
+				}
+			}
+			m_transport.flush_outgoing(nowUs);
+			if (relay && relay->is_open())
+			{
+				relay->poll_once(nowUs);
+				relay->poll_once(nowUs + 1000ull);
+			}
+			return sentTotal;
+		}
+		// Pre-match cancel before RollbackTransport::open() completed: transmit kDisconnect
+		// directly through the open/adopted RelayClient so the opponent aborts immediately (#831).
+		if (relay && relay->is_open())
 		{
 			wiiunet::WirePacket disc{};
 			disc.type = wiiunet::PacketType::kDisconnect;
-			disc.session_id = m_cfg.sessionId;
-			disc.sender_slot = static_cast<uint8_t>(m_cfg.localSlot);
-			disc.seq = static_cast<uint16_t>(burst);
-			disc.ack_frame = m_session.confirmed_frame();
+			disc.session_id = (m_cfg.sessionId != 0u) ? m_cfg.sessionId : 1u;
+			disc.sender_slot = static_cast<uint8_t>(std::clamp(m_cfg.localSlot, 0, wiiunet::kMaxPlayers - 1));
+			disc.seq = 0u;
+			disc.ack_frame = -1;
 			size_t len = 0u;
-			if (!wiiunet::encode_wire_packet(disc, buf, len, InputSizeBytes()))
-				break;
-			const int numP = std::clamp(m_cfg.numPlayers, 0, wiiunet::kMaxPlayers);
-			for (int slot = 0; slot < numP; ++slot)
+			if (wiiunet::encode_wire_packet(disc, buf, len, InputSizeBytes()) && len > 0u)
 			{
-				if (slot == m_cfg.localSlot)
-					continue;
-				if (m_transport.send_to_slot(slot, buf.data(), len, nowUs, /*bypass_impairment=*/true))
-					++sentTotal;
+				sentTotal = relay->send_raw_payload_to_all_peers(buf.data(), len, count);
 			}
 		}
-		m_transport.flush_outgoing(nowUs);
 		return sentTotal;
 	}
 

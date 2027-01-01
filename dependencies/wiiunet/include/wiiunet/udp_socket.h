@@ -137,11 +137,16 @@ inline bool is_connreset_err() {
 }
 #endif
 
-// Best-effort DSCP QoS marking (EF=46 -> TOS 0xB8, fallback CS4=32 -> TOS 0x80).
-// Passing dscp=0 clears DSCP back to BestEffort (TOS=0) with no CS4 fallback.
-// Fails silently when OS policy restricts IP_TOS / IPV6_TCLASS.
+// Best-effort DSCP QoS marking (EF=46 -> TOS 0xB8, fallback CS4=32 -> TOS 0x80;
+// plus macOS SO_NET_SERVICE_TYPE voice/best-effort marking).
+// Passing dscp=0 clears DSCP back to BestEffort (TOS=0, NET_SERVICE_TYPE_BE) with no CS4 fallback.
+// Fails silently when OS policy restricts IP_TOS / IPV6_TCLASS / SO_NET_SERVICE_TYPE.
 inline bool set_dscp_qos(UdpSock s, bool ipv6 = false, uint8_t dscp = 46u) {
     if (s == kBadSock) return false;
+#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE)
+    const int service_type = (dscp != 0u) ? NET_SERVICE_TYPE_VO : NET_SERVICE_TYPE_BE;
+    (void)setsockopt(s, SOL_SOCKET, SO_NET_SERVICE_TYPE, &service_type, sizeof(service_type));
+#endif
     const int tos_primary = static_cast<int>((dscp & 0x3Fu) << 2);
     const int tos_fallback = static_cast<int>(32u << 2); // CS4
     const bool allow_fallback = (dscp != 0u && tos_primary != tos_fallback);

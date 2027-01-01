@@ -377,7 +377,11 @@ namespace ForGloryOnline::CoreBackend
 
 		void WiiuNetCoreTransport::CancelPreMatchAsync(bool sendDisconnectBurst) noexcept
 		{
-			if (m_asyncConnectState.load(std::memory_order_acquire) == Rollback::PreMatchConnectState::Connecting)
+			const auto curState = m_asyncConnectState.load(std::memory_order_acquire);
+			if (curState == Rollback::PreMatchConnectState::Connecting ||
+			    curState == Rollback::PreMatchConnectState::Succeeded ||
+			    m_adapter.IsConnected() ||
+			    m_adapter.RelayActive())
 			{
 				if (sendDisconnectBurst)
 					(void)m_adapter.SendDisconnectBurst(3u);

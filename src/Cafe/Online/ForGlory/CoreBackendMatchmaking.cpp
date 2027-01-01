@@ -873,6 +873,37 @@ namespace ForGloryOnline::CoreBackend
 			pkt.local_ipv6 = cfg.local_ipv6;
 			pkt.netcode_version = cfg.netcode_version;
 			pkt.client_release = cfg.client_release;
+			if (!cfg.paired_requeue &&
+			    (g_activeSearchQueueMode == smash4_online::MatchQueueMode::kForGlory1v1 ||
+			     g_activeSearchQueueMode == smash4_online::MatchQueueMode::kRanked1v1) &&
+			    !cfg.alt_manifests.empty())
+			{
+				pkt.alt_manifests.reserve(std::min(cfg.alt_manifests.size(), smash4_online::kMaxAltManifests));
+				for (const auto& alt : cfg.alt_manifests)
+				{
+					if (pkt.alt_manifests.size() >= smash4_online::kMaxAltManifests)
+						break;
+					bool altNonZero = false;
+					for (uint8_t b : alt)
+					{
+						if (b != 0u)
+						{
+							altNonZero = true;
+							break;
+						}
+					}
+					if (!altNonZero || alt == manifest)
+						continue;
+					if (g_activeSearchQueueMode == smash4_online::MatchQueueMode::kRanked1v1 &&
+					    smash4_online::is_canonical_no_dlc_manifest(alt))
+					{
+						continue;
+					}
+					if (std::find(pkt.alt_manifests.begin(), pkt.alt_manifests.end(), alt) != pkt.alt_manifests.end())
+						continue;
+					pkt.alt_manifests.push_back(alt);
+				}
+			}
 			if (hasAccount)
 			{
 				pkt.account_uid = cfg.identity.uuid;
@@ -4391,6 +4422,7 @@ namespace ForGloryOnline::CoreBackend
 				Detail::g_activeManifestSha256 = envManifest;
 		}
 		Detail::g_onlineDir = onlineDir.empty() ? std::filesystem::path{} : std::filesystem::path(onlineDir);
+		Detail::SetServerAddressCacheDir(Detail::g_onlineDir);
 		Detail::g_mmHost = Detail::kDefaultMmHost;
 		Detail::g_mmPort = Detail::kDefaultMmPort;
 		Detail::g_mmHostExplicit = false;

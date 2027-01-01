@@ -3128,6 +3128,453 @@ namespace
 
 		std::printf("  [PASS] 12. Manual Port Forwarding (FORGLORY_MANUAL_PORT), Busy Fallback & Live SM4P PortCheck\n");
 	}
+
+	// 13. 100% BrawlOnline NAT/Networking Parity (all 6 gaps):
+	//     - 3P/4P multi-IP CGNAT peer_connect_tokens (#109) + pre-0.3.38 legacy token compat
+	//     - MatchQoS per-peer tracking + SetBulk(bool) + permanent #770 peer-data-only unmark + macOS SO_NET_SERVICE_TYPE
+	//     - Persistent on-disk DNS fallback (<onlineDir>/server-address.json, #1047) for IPv4 & IPv6
+	//     - Pre-match cancel kDisconnect burst (#831) aborting peer perform_handshake() immediately
+	//     - LAN IP redaction in RollbackNet.cpp + birthday spray disabled when relay exists
+	void TestNat100BrawlOnlineParityAllSixGaps()
+	{
+		using namespace ForGloryOnline::CoreBackend::NatTraversal;
+		namespace Detail = ForGloryOnline::CoreBackend::Detail;
+
+		// 12a. 3P/4P multi-IP CGNAT peer_connect_tokens (#109) + pre-0.3.38 legacy token backward compat.
+		{
+			BrawlOnlineCore::MatchHandover ho0{};
+			ho0.matchId = "cgnat-4p-room";
+			ho0.mode = BrawlOnlineCore::SearchMode::Teams;
+			ho0.relayRoomId = 8842u;
+			ho0.relayHost = "198.51.100.10";
+			ho0.relayPort = 43210u;
+			ho0.relayToken = 0x4444555566667777ull;
+			ho0.connectToken = 0x123456789ABCDEF0ull;
+			ho0.localSlot = 0;
+			ho0.localPort = 44000u;
+
+			auto mkP = [](int slot, bool local, const char* ip, uint16_t port, const char* tag) {
+				BrawlOnlineCore::MatchedPlayer p{};
+				p.slot = slot;
+				p.isLocal = local;
+				p.endpointIp = ip;
+				p.endpointPort = port;
+				p.lanPort = static_cast<uint16_t>(44000u + slot);
+				p.displayName = tag;
+				return p;
+			};
+			ho0.players = {
+				mkP(0, true, "192.0.2.10", 41000u, "P0#1"),
+				mkP(1, false, "198.51.100.11", 41001u, "P1#2"),
+				mkP(2, false, "198.51.100.12", 41002u, "P2#3"),
+				mkP(3, false, "198.51.100.13", 41003u, "P3#4"),
+			};
+			BrawlOnlineCore::MatchHandover ho2 = ho0;
+			ho2.localSlot = 2;
+			ho2.players[0].isLocal = false;
+			ho2.players[2].isLocal = true;
+
+			const wiiunet::RelayConfig rcfg0 = Detail::BuildPreMatchRelayConfig(ho0);
+			const wiiunet::RelayConfig rcfg2 = Detail::BuildPreMatchRelayConfig(ho2);
+			NAT_CHECK(rcfg0.peer_connect_tokens[1] != 0u);
+			NAT_CHECK(rcfg0.peer_connect_tokens[2] != 0u);
+			NAT_CHECK(rcfg0.peer_connect_tokens[3] != 0u);
+			NAT_CHECK(rcfg0.peer_connect_tokens[2] == rcfg2.peer_connect_tokens[0]);
+			NAT_CHECK(rcfg0.peer_connect_tokens[1] != rcfg0.peer_connect_tokens[2]);
+			NAT_CHECK(rcfg0.peer_connect_tokens[2] != rcfg0.peer_connect_tokens[3]);
+			NAT_CHECK(rcfg0.peer_connect_tokens[2] != rcfg0.connect_token);
+
+			wiiunet::RelayConfig liveCfg = rcfg0;
+			liveCfg.external_port = 0u; // ephemeral local port
+			liveCfg.bind_host.clear();
+			liveCfg.enable_upnp_natpmp = false;
+			liveCfg.enable_qos = true;
+
+			wiiunet::RelayClient rc;
+			std::string err;
+			NAT_CHECK(rc.open(liveCfg, err));
+			const uint32_t initialTracked = rc.qos_tracked_dest_count();
+			NAT_CHECK(initialTracked >= 4u); // primary relay + 3 remote WAN peers
+
+			const uint64_t t0 = wiiunet::udp::steady_now_us();
+			const uint32_t unseenCgnatIp = MakeIpv4Be(170, 83, 118, 99); // BrawlOnline #109 CGNAT pool
+			auto sendPunchPair = [&](uint8_t slot, uint64_t tok, uint32_t srcIp, uint16_t srcPort, uint64_t ts) {
+				for (auto kind : { wiiunet::RelayMsgType::kPunch, wiiunet::RelayMsgType::kPunchAck })
+				{
+					wiiunet::RelayPacket punch{};
+					punch.type = kind;
+					punch.match_id = liveCfg.match_id;
+					punch.token = tok;
+					punch.slot = slot;
+					punch.dst_slot = 0u;
+					punch.attempt = 1u;
+					std::vector<uint8_t> wire;
+					NAT_CHECK(wiiunet::encode_relay_packet(punch, wire));
+					rc.inject_inbound_v4_for_test(wire.data(), wire.size(), srcIp, srcPort, ts);
+				}
+			};
+
+			// Legacy match-wide token from an UNSEEN CGNAT IP in a 4P room MUST be rejected.
+			sendPunchPair(2u, liveCfg.connect_token, unseenCgnatIp, 55123u, t0 + 10'000ull);
+			NAT_CHECK(rc.peer_route(2) == wiiunet::RelayRouteKind::kUnconnected);
+
+			// Wrong slot's token (slot 1 token claiming slot 2) from unseen CGNAT IP MUST be rejected.
+			sendPunchPair(2u, liveCfg.peer_connect_tokens[1], unseenCgnatIp, 55123u, t0 + 20'000ull);
+			NAT_CHECK(rc.peer_route(2) == wiiunet::RelayRouteKind::kUnconnected);
+
+			// Slot 2's derived pairwise token from unseen CGNAT IP MUST be accepted into slot 2 ONLY!
+			sendPunchPair(2u, liveCfg.peer_connect_tokens[2], unseenCgnatIp, 55123u, t0 + 30'000ull);
+			rc.poll_once(t0 + 35'000ull);
+			NAT_CHECK(rc.peer_route(2) == wiiunet::RelayRouteKind::kDirectP2P);
+			NAT_CHECK(rc.peer_route(1) == wiiunet::RelayRouteKind::kUnconnected);
+			NAT_CHECK(rc.peer_route(3) == wiiunet::RelayRouteKind::kUnconnected);
+			// Learned CGNAT endpoint is automatically tracked by MatchQoS too!
+			NAT_CHECK(rc.qos_tracked_dest_count() >= initialTracked + 1u);
+
+			// Backward compatibility (minOnline=0.3.34): pre-0.3.38 peer punching from its KNOWN
+			// endpoint with only the match-wide connect_token MUST still connect cleanly!
+			sendPunchPair(1u, liveCfg.connect_token, MakeIpv4Be(198, 51, 100, 11), 41001u, t0 + 40'000ull);
+			rc.poll_once(t0 + 45'000ull);
+			NAT_CHECK(rc.peer_route(1) == wiiunet::RelayRouteKind::kDirectP2P);
+			NAT_CHECK(rc.peer_route(3) == wiiunet::RelayRouteKind::kUnconnected);
+
+			rc.close();
+		}
+
+		// 12b. MatchQoS per-peer + backup relay tracking, SetBulk(bool), permanent #770 unmark
+		//      immune to relay kProbePong/kRelayRegisterAck, and macOS SO_NET_SERVICE_TYPE.
+		{
+			wiiunet::RelayConfig qcfg{};
+			qcfg.match_id = 9101u;
+			qcfg.local_slot = 0;
+			qcfg.num_players = 2;
+			qcfg.relay_host = "198.51.100.10";
+			qcfg.relay_port = 43210u;
+			qcfg.relay_token = 0xAA11BB22CC33DD44ull;
+			qcfg.connect_token = 0x5566778899AABBCCull;
+			qcfg.backup_relays.push_back(wiiunet::RelayRegionEndpoint{"eu-west", "198.51.100.11", 43210u, true});
+			wiiunet::RelayPeerTarget peer1{};
+			peer1.slot = 1;
+			peer1.external_host = "203.0.113.20";
+			peer1.external_port = 42000u;
+			peer1.ipv6_host = "2600:1700::20";
+			peer1.ipv6_port = 42000u;
+			qcfg.peers.push_back(peer1);
+			qcfg.enable_qos = true;
+			qcfg.enable_upnp_natpmp = false;
+
+			wiiunet::RelayClient rc;
+			std::string err;
+			NAT_CHECK(rc.open(qcfg, err));
+			NAT_CHECK(rc.qos_is_active());
+			NAT_CHECK(!rc.qos_is_bulk());
+			// Primary relay + backup relay + direct IPv4 peer (plus direct IPv6 peer if IPv6 socket opened).
+			NAT_CHECK(rc.qos_tracked_dest_count() >= 3u);
+
+			// SetBulk(true) drops active voice marking temporarily; SetBulk(false) restores it.
+			rc.set_qos_bulk(true);
+			NAT_CHECK(rc.qos_is_bulk());
+			NAT_CHECK(!rc.qos_is_active());
+			rc.set_qos_bulk(false);
+			NAT_CHECK(!rc.qos_is_bulk());
+			NAT_CHECK(rc.qos_is_active());
+
+			const uint64_t t0 = rc.opened_at_us();
+			// Receive 1 authenticated peer kPunch -> establishes seen_inbound_rx.
+			{
+				wiiunet::RelayPacket punch{};
+				punch.type = wiiunet::RelayMsgType::kPunch;
+				punch.match_id = qcfg.match_id;
+				punch.token = qcfg.connect_token;
+				punch.slot = 1u;
+				punch.probe_id = 1u;
+				std::vector<uint8_t> wire;
+				NAT_CHECK(wiiunet::encode_relay_packet(punch, wire));
+				rc.inject_inbound_v4_for_test(wire.data(), wire.size(), MakeIpv4Be(203, 0, 113, 20), 42000u, t0 + 50'000ull);
+			}
+			NAT_CHECK(rc.qos_is_active());
+
+			// Transmit outbound peer packet -> arms the 500ms mid-match wait timer (#770).
+			const uint8_t dummyPayload[4] = { 0x53, 0x34, 0x4E, 0x54 };
+			NAT_CHECK(rc.send_raw_payload_to_all_peers(dummyPayload, sizeof(dummyPayload), 1u) >= 1u);
+			const uint64_t txNow = wiiunet::udp::steady_now_us();
+
+			// Flood relay control packets (kProbePong + kRelayRegisterAck) across 600ms:
+			// these MUST NOT touch qos.note_rx() or prevent the 500ms peer-silence unmark!
+			const uint32_t relayIpBe = MakeIpv4Be(198, 51, 100, 10);
+			for (uint64_t dtUs : { 100'000ull, 250'000ull, 400'000ull })
+			{
+				wiiunet::RelayPacket pong{};
+				pong.type = wiiunet::RelayMsgType::kProbePong;
+				pong.match_id = qcfg.match_id;
+				pong.probe_id = 1u;
+				std::vector<uint8_t> w1;
+				NAT_CHECK(wiiunet::encode_relay_packet(pong, w1));
+				rc.inject_inbound_v4_for_test(w1.data(), w1.size(), relayIpBe, 43210u, txNow + dtUs);
+
+				wiiunet::RelayPacket rack{};
+				rack.type = wiiunet::RelayMsgType::kRelayRegisterAck;
+				rack.match_id = qcfg.match_id;
+				rack.slot = 0u;
+				std::vector<uint8_t> w2;
+				NAT_CHECK(wiiunet::encode_relay_packet(rack, w2));
+				rc.inject_inbound_v4_for_test(w2.data(), w2.size(), relayIpBe, 43210u, txNow + dtUs + 10'000ull);
+			}
+			// Past 500ms with zero peer RX -> MatchQoS MUST permanently unmark to BestEffort!
+			rc.poll_once(txNow + 600'000ull);
+			NAT_CHECK(!rc.qos_is_active());
+
+			// Permanent downgrade latch: SetBulk(false) MUST NEVER re-enable Voice after unmark!
+			rc.set_qos_bulk(true);
+			rc.set_qos_bulk(false);
+			NAT_CHECK(!rc.qos_is_active());
+			rc.close();
+
+			// Verify macOS SO_NET_SERVICE_TYPE voice/best-effort marking in udp_socket.h.
+			const std::filesystem::path udpSockPath =
+				std::filesystem::path(CEMU_REPO_ROOT_DIR) / "dependencies/wiiunet/include/wiiunet/udp_socket.h";
+			std::ifstream ifs(udpSockPath, std::ios::binary);
+			NAT_CHECK(ifs.is_open());
+			std::ostringstream oss;
+			oss << ifs.rdbuf();
+			const std::string src = oss.str();
+			NAT_CHECK(src.find("SO_NET_SERVICE_TYPE") != std::string::npos);
+			NAT_CHECK(src.find("NET_SERVICE_TYPE_VO") != std::string::npos);
+			NAT_CHECK(src.find("NET_SERVICE_TYPE_BE") != std::string::npos);
+		}
+
+		// 12c. Persistent on-disk DNS fallback (<onlineDir>/server-address.json, BrawlOnline #1047).
+		{
+			std::error_code ec;
+			const auto tmpDir = std::filesystem::temp_directory_path(ec) /
+				("4glory_dns_cache_test_" + std::to_string(wiiunet::udp::steady_now_us()));
+			std::filesystem::create_directories(tmpDir, ec);
+			const auto cachePath = tmpDir / "server-address.json";
+			Detail::ResetMmDnsAndServerAddressCacheForTesting();
+			Detail::SetServerAddressCachePathForTesting(cachePath);
+
+			std::atomic<int> dnsMode{ 1 }; // 1 = IP1, 0 = fail, 2 = IP2
+			auto installMockDns = [&]() {
+				Detail::SetMmDnsResolverForTesting(
+					[&](const std::string& host, sockaddr_storage& outAddr,
+					    wiiunet::udp::SockLen& outLen, int& outFamily) -> bool {
+						if (host != "mm.test-4glory.example")
+							return false;
+						const int m = dnsMode.load(std::memory_order_acquire);
+						if (m == 0)
+							return false;
+						std::memset(&outAddr, 0, sizeof(outAddr));
+						auto* sin4 = reinterpret_cast<sockaddr_in*>(&outAddr);
+						sin4->sin_family = AF_INET;
+						const char* ipText = (m == 1) ? "198.51.100.42" : "203.0.113.77";
+						NAT_CHECK(::inet_pton(AF_INET, ipText, &sin4->sin_addr) == 1);
+						outLen = static_cast<wiiunet::udp::SockLen>(sizeof(sockaddr_in));
+						outFamily = AF_INET;
+						return true;
+					});
+			};
+			installMockDns();
+
+			// Phase 1: Live DNS succeeds -> persists atomically to server-address.json.
+			{
+				Detail::MmUdpSocket sock;
+				NAT_CHECK(sock.ConfigureEndpoint("mm.test-4glory.example", 43113u));
+				bool opened = false;
+				for (int i = 0; i < 60 && !opened; ++i)
+				{
+					opened = sock.EnsureOpen();
+					if (!opened)
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				NAT_CHECK(opened);
+				sock.Close();
+
+				NAT_CHECK(std::filesystem::is_regular_file(cachePath, ec));
+				std::ifstream ifs(cachePath, std::ios::binary);
+				std::ostringstream oss;
+				oss << ifs.rdbuf();
+				const std::string jsonTxt = oss.str();
+				NAT_CHECK(jsonTxt.find("mm.test-4glory.example") != std::string::npos);
+				NAT_CHECK(jsonTxt.find("198.51.100.42") != std::string::npos);
+			}
+
+			// Phase 2: Simulated restart + total DNS outage -> falls back to persisted server-address.json!
+			{
+				dnsMode.store(0, std::memory_order_release);
+				Detail::SetServerAddressCachePathForTesting(cachePath);
+				installMockDns();
+
+				Detail::MmUdpSocket sock;
+				NAT_CHECK(sock.ConfigureEndpoint("mm.test-4glory.example", 43113u));
+				bool openedViaFallback = false;
+				for (int i = 0; i < 60 && !openedViaFallback; ++i)
+				{
+					openedViaFallback = sock.EnsureOpen();
+					if (!openedViaFallback)
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				NAT_CHECK(openedViaFallback);
+				sockaddr_storage cached{};
+				wiiunet::udp::SockLen cachedLen = 0;
+				int cachedFam = 0;
+				uint64_t ageSecs = 999999ull;
+				NAT_CHECK(Detail::LookupCachedServerAddress(
+					"mm.test-4glory.example", AF_INET, cached, cachedLen, cachedFam, &ageSecs));
+				NAT_CHECK(cachedFam == AF_INET);
+				NAT_CHECK(reinterpret_cast<const sockaddr_in*>(&cached)->sin_addr.s_addr == MakeIpv4Be(198, 51, 100, 42));
+				NAT_CHECK(ageSecs <= 60ull);
+				sock.Close();
+			}
+
+			// Phase 3: DNS recovers with a moved server IP -> DNS wins and updates server-address.json!
+			{
+				dnsMode.store(2, std::memory_order_release);
+				Detail::SetServerAddressCachePathForTesting(cachePath);
+				installMockDns();
+
+				Detail::MmUdpSocket sock;
+				NAT_CHECK(sock.ConfigureEndpoint("mm.test-4glory.example", 43113u));
+				bool openedNew = false;
+				for (int i = 0; i < 60 && !openedNew; ++i)
+				{
+					openedNew = sock.EnsureOpen();
+					if (!openedNew)
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				NAT_CHECK(openedNew);
+				sock.Close();
+
+				sockaddr_storage updated{};
+				wiiunet::udp::SockLen updatedLen = 0;
+				int updatedFam = 0;
+				NAT_CHECK(Detail::LookupCachedServerAddress(
+					"mm.test-4glory.example", AF_INET, updated, updatedLen, updatedFam));
+				NAT_CHECK(reinterpret_cast<const sockaddr_in*>(&updated)->sin_addr.s_addr == MakeIpv4Be(203, 0, 113, 77));
+			}
+
+			// Phase 4: IPv6 persistence alongside IPv4 + raw IP literal rejection.
+			{
+				sockaddr_storage ss6{};
+				auto* sin6 = reinterpret_cast<sockaddr_in6*>(&ss6);
+				sin6->sin6_family = AF_INET6;
+				NAT_CHECK(::inet_pton(AF_INET6, "2600:1700::42", &sin6->sin6_addr) == 1);
+				Detail::RecordResolvedServerAddress("mm6.test-4glory.example", AF_INET6, ss6);
+
+				// Raw IP literals MUST NOT be cached.
+				sockaddr_storage rawIp{};
+				auto* raw4 = reinterpret_cast<sockaddr_in*>(&rawIp);
+				raw4->sin_family = AF_INET;
+				raw4->sin_addr.s_addr = MakeIpv4Be(198, 51, 100, 99);
+				Detail::RecordResolvedServerAddress("198.51.100.99", AF_INET, rawIp);
+				sockaddr_storage dummy{};
+				wiiunet::udp::SockLen dummyLen = 0;
+				int dummyFam = 0;
+				NAT_CHECK(!Detail::LookupCachedServerAddress("198.51.100.99", AF_INET, dummy, dummyLen, dummyFam));
+
+				// Reload from disk and verify BOTH IPv4 (mm) and IPv6 (mm6) survived atomically!
+				Detail::SetServerAddressCachePathForTesting(cachePath);
+				wiiunet::Ipv6Endpoint ep6{};
+				NAT_CHECK(Detail::LookupCachedServerIpv6("mm6.test-4glory.example", 43113u, ep6));
+				NAT_CHECK(ep6.valid && ep6.port == 43113u);
+				NAT_CHECK(wiiunet::format_ipv6_addr(ep6.addr) == "2600:1700::42");
+				NAT_CHECK(Detail::LookupCachedServerAddress(
+					"mm.test-4glory.example", AF_INET, dummy, dummyLen, dummyFam));
+				NAT_CHECK(reinterpret_cast<const sockaddr_in*>(&dummy)->sin_addr.s_addr == MakeIpv4Be(203, 0, 113, 77));
+			}
+
+			Detail::ResetMmDnsAndServerAddressCacheForTesting();
+			std::filesystem::remove_all(tmpDir, ec);
+		}
+
+		// 12d. Pre-match cancel kDisconnect burst (#831) aborts opponent perform_handshake() immediately!
+		{
+			wiiunet::RollbackTransport txA;
+			wiiunet::RollbackTransport txB;
+			wiiunet::NetImpairmentConfig noImp{};
+			std::string err;
+			NAT_CHECK(txA.open("127.0.0.1", 0u, {}, noImp, err));
+			NAT_CHECK(txB.open("127.0.0.1", 0u, {}, noImp, err));
+			wiiunet::PeerEndpoint epB{};
+			epB.slot = 1; epB.host = "127.0.0.1"; epB.port = txB.bound_port();
+			wiiunet::PeerEndpoint epA{};
+			epA.slot = 0; epA.host = "127.0.0.1"; epA.port = txA.bound_port();
+			NAT_CHECK(txA.set_peer(epB, err));
+			NAT_CHECK(txB.set_peer(epA, err));
+
+			wiiunet::HandshakeConfig hcfg{};
+			hcfg.session_id = 0x55AA1234u;
+			hcfg.local_slot = 1;
+			hcfg.num_players = 2;
+			hcfg.local_delay = 2;
+			hcfg.max_rollback = 8;
+			hcfg.timeout_ms = 10'000u; // Would stall 10s if kDisconnect were ignored!
+
+			wiiunet::HandshakeResult resB{};
+			const auto startTp = std::chrono::steady_clock::now();
+			std::thread thrB([&]() {
+				resB = txB.perform_handshake(hcfg);
+			});
+
+			std::this_thread::sleep_for(std::chrono::milliseconds(40));
+			std::array<uint8_t, wiiunet::kMaxDatagramBytes> discBuf{};
+			wiiunet::WirePacket disc{};
+			disc.type = wiiunet::PacketType::kDisconnect;
+			disc.session_id = hcfg.session_id;
+			disc.sender_slot = 0u;
+			disc.seq = 1u;
+			disc.ack_frame = -1;
+			size_t discLen = 0u;
+			NAT_CHECK(wiiunet::encode_wire_packet(disc, discBuf, discLen));
+			for (int k = 0; k < 3; ++k)
+			{
+				(void)txA.send_to_slot(1, discBuf.data(), discLen, wiiunet::udp::steady_now_us(), true);
+			}
+			thrB.join();
+			const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now() - startTp).count();
+
+			NAT_CHECK(!resB.ok);
+			NAT_CHECK(resB.peer_disconnected);
+			NAT_CHECK(!resB.timed_out);
+			NAT_CHECK(resB.mismatch_slot == 0);
+			NAT_CHECK(elapsedMs < 2000);
+			txA.close();
+			txB.close();
+		}
+
+		// 12e. LAN IP log redaction in RollbackNet.cpp + birthday spray disabled when relay exists.
+		{
+			const std::filesystem::path rbPath =
+				std::filesystem::path(CEMU_REPO_ROOT_DIR) / "src/Cafe/Rollback/RollbackNet.cpp";
+			std::ifstream ifs(rbPath, std::ios::binary);
+			NAT_CHECK(ifs.is_open());
+			std::ostringstream oss;
+			oss << ifs.rdbuf();
+			const std::string src = oss.str();
+			const size_t pos = src.find("mm mods-endpoint probe on");
+			NAT_CHECK(pos != std::string::npos);
+			const size_t endPos = src.find("EnsureSocketBound();", pos);
+			NAT_CHECK(endPos != std::string::npos && endPos > pos);
+			const std::string logChunk = src.substr(pos, endPos - pos);
+			NAT_CHECK(logChunk.find("[redacted]") != std::string::npos);
+			NAT_CHECK(logChunk.find("m_localLanHost") == std::string::npos);
+
+			// With relay present (allow_birthday_spray=false), birthday spray is skipped while
+			// PunchLowPorts (1024..1031) and symmetric-NAT stride probing remain active!
+			const uint32_t wanPeer = MakeIpv4Be(198, 51, 100, 55);
+			const auto planRelay = wiiunet::build_nat_punch_plan(
+				wanPeer, 45000u, 12u, /*low_ports_due=*/true, /*enable_ttl2=*/true,
+				/*enable_low_ports=*/true, /*enable_stride_prediction=*/true,
+				/*relay_only=*/false, /*observed_stride=*/2, /*allow_birthday_spray=*/false);
+			NAT_CHECK(planRelay.birthday_ports.empty());
+			NAT_CHECK(planRelay.send_low_ports);
+			NAT_CHECK(planRelay.low_ports.size() == 8u);
+			NAT_CHECK(planRelay.low_ports.front() == 1024u && planRelay.low_ports.back() == 1031u);
+			NAT_CHECK(!planRelay.predicted_ports.empty());
+		}
+
+		std::printf("  [PASS] 13. 100%% BrawlOnline NAT Parity (4P CGNAT, MatchQoS SetBulk/Unmark, server-address.json, Cancel #831, LAN Redact)\n");
+	}
 } // namespace
 
 int main()
@@ -3145,6 +3592,7 @@ int main()
 	TestBrawlOnlineP0P1NatFixes();
 	TestWaveENatPortBlockRelayStormFrame0AndChosenAdapter();
 	TestManualPortForwardingAndPortCheck();
+	TestNat100BrawlOnlineParityAllSixGaps();
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "CemuNatTraversalWiringTest FAILED (%d failures)\n", g_failures);

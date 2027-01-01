@@ -997,8 +997,8 @@ namespace Rollback
 			std::lock_guard lk(m_metaMtx);
 			m_probeState = ok ? "done" : "failed: timeout";
 		}
-		cemuLog_log(LogType::Force, "[RollbackNet] mm mods-endpoint probe on :{} (lan {}:{}) -> {}",
-			m_localPort, m_localLanHost, m_localPort, ok ? "OK" : "TIMEOUT");
+		cemuLog_log(LogType::Force, "[RollbackNet] mm mods-endpoint probe on :{} (lan [redacted]:{}) -> {}",
+			m_localPort, m_localPort, ok ? "OK" : "TIMEOUT");
 		EnsureSocketBound();
 	}
 

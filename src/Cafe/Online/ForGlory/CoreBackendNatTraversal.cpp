@@ -1,4 +1,5 @@
 #include "Cafe/Online/ForGlory/CoreBackendNatTraversal.h"
+#include "Cafe/Online/ForGlory/CoreBackendInternal.h"
 
 #include "wiiunet/udp_socket.h"
 
@@ -1496,7 +1497,7 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		m_autoProbe6Pending = false;
 		wiiunet::Ipv6Endpoint v6Srv{};
 		bool cfProxy = false;
-		const bool gotSrv = m_ipv6Discovery.poll_result(v6Srv, &cfProxy);
+		bool gotSrv = m_ipv6Discovery.poll_result(v6Srv, &cfProxy);
 		m_probe6ServerCfProxy = cfProxy;
 		if (!gotSrv || !v6Srv.valid || v6Srv.port == 0u || cfProxy)
 		{
@@ -1506,8 +1507,37 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 				m_autoProbe6Pending = true;
 				m_effectiveProbe6Host = m_autoProbe6FallbackHost;
 				m_ipv6Discovery.start(m_autoProbe6FallbackHost, m_effectiveProbe6Port);
+				return;
 			}
-			return;
+			// DNS fallback (<onlineDir>/server-address.json, BrawlOnline #1047): if both primary
+			// (mm6.4glory.gg) and fallback (mm.4glory.gg) AAAA lookups failed, reuse the last
+			// verified non-Cloudflare IPv6 address persisted on disk.
+			if (!cfProxy && m_effectiveProbe6Port != 0u)
+			{
+				const std::string primaryHost = ResolveDefaultProbe6Host(m_cfg.mmHost);
+				uint64_t ageSecs = 0ull;
+				if (Detail::LookupCachedServerIpv6(primaryHost, m_effectiveProbe6Port, v6Srv, &ageSecs) &&
+				    v6Srv.valid && !wiiunet::is_cloudflare_proxy_ipv6(v6Srv.addr))
+				{
+					gotSrv = true;
+				}
+				else if (!m_autoProbe6FallbackHost.empty() &&
+				         Detail::LookupCachedServerIpv6(m_autoProbe6FallbackHost, m_effectiveProbe6Port, v6Srv, &ageSecs) &&
+				         v6Srv.valid && !wiiunet::is_cloudflare_proxy_ipv6(v6Srv.addr))
+				{
+					gotSrv = true;
+				}
+			}
+			if (!gotSrv || !v6Srv.valid || v6Srv.port == 0u)
+				return;
+		}
+		else if (!wiiunet::is_ipv6_loopback(v6Srv.addr) && !m_effectiveProbe6Host.empty())
+		{
+			sockaddr_storage ss6{};
+			auto* sin6 = reinterpret_cast<sockaddr_in6*>(&ss6);
+			sin6->sin6_family = AF_INET6;
+			std::memcpy(&sin6->sin6_addr, v6Srv.addr.data(), 16u);
+			Detail::RecordResolvedServerAddress(m_effectiveProbe6Host, AF_INET6, ss6);
 		}
 
 		wiiunet::Ipv6Endpoint localRoute{};

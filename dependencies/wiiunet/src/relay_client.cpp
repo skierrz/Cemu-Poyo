@@ -83,6 +83,7 @@ struct MatchQoS {
     UdpSock marked_sock = kBadSock;
     UdpSock marked_sock6 = kBadSock;
     bool downgraded = false;
+    bool bulk = false;
 
     static constexpr size_t kMaxTrackedFlows = 64u;
     struct TrackedFlow {
@@ -164,6 +165,7 @@ struct MatchQoS {
         marked_sock = sock4;
         marked_sock6 = sock6;
         downgraded = false;
+        bulk = false;
         tracker.arm(now_us);
 
 #ifdef _WIN32
@@ -243,8 +245,9 @@ struct MatchQoS {
             ULONG fid = 0;
             sockaddr_storage copy{};
             std::memcpy(&copy, &dst, sizeof(dst));
+            const UINT32 traffic_type = bulk ? kQosTrafficTypeBestEffort : kQosTrafficTypeVoice;
             if (fn_add(qos_handle, marked_sock, reinterpret_cast<PSOCKADDR>(&copy),
-                       kQosTrafficTypeVoice, kQosNonAdaptiveFlow, &fid)) {
+                       traffic_type, kQosNonAdaptiveFlow, &fid)) {
                 tf.flow_id = fid;
             }
         }
@@ -274,8 +277,9 @@ struct MatchQoS {
             ULONG fid = 0;
             sockaddr_storage copy{};
             std::memcpy(&copy, &dst, sizeof(dst));
+            const UINT32 traffic_type = bulk ? kQosTrafficTypeBestEffort : kQosTrafficTypeVoice;
             if (fn_add(qos_handle, marked_sock6, reinterpret_cast<PSOCKADDR>(&copy),
-                       kQosTrafficTypeVoice, kQosNonAdaptiveFlow, &fid)) {
+                       traffic_type, kQosNonAdaptiveFlow, &fid)) {
                 tf.flow_id = fid;
             }
         }
@@ -283,10 +287,15 @@ struct MatchQoS {
         flows.push_back(tf);
     }
 
-    bool needs_tx_timestamp() const noexcept { return tracker.needs_tx_timestamp(); }
-    void note_tx(uint64_t now_us) noexcept { tracker.note_tx(now_us); }
+    bool needs_tx_timestamp() const noexcept { return !bulk && !downgraded && tracker.needs_tx_timestamp(); }
+    void note_tx(uint64_t now_us) noexcept {
+        if (!bulk && !downgraded) {
+            tracker.note_tx(now_us);
+        }
+    }
     void note_rx(uint64_t now_us) noexcept { tracker.note_rx(now_us); }
-    bool is_active() const noexcept { return tracker.active && !downgraded; }
+    bool is_active() const noexcept { return tracker.active && !downgraded && !bulk; }
+    bool is_bulk() const noexcept { return bulk; }
     uint32_t tracked_dest_count() const noexcept { return static_cast<uint32_t>(flows.size()); }
     uint32_t qwave_flow_count() const noexcept {
 #ifdef _WIN32
@@ -300,7 +309,48 @@ struct MatchQoS {
 #endif
     }
 
+    // BrawlOnline MatchQoS::Marking::SetBulk(bool) parity: temporarily drops Voice DSCP /
+    // qWAVE / macOS SO_NET_SERVICE_TYPE to BestEffort for bulk data bursts, restoring Voice
+    // when bulk ends unless the permanent silence/policing unmark latch already tripped.
+    void set_bulk(bool bulk_mode, uint64_t now_us) {
+        if (marked_sock == kBadSock && marked_sock6 == kBadSock) return;
+        if (downgraded) {
+            bulk = bulk_mode;
+            return;
+        }
+        if (bulk == bulk_mode) return;
+        bulk = bulk_mode;
+#ifdef _WIN32
+        if (qos_handle && fn_set_flow) {
+            UINT32 traffic_type = bulk ? kQosTrafficTypeBestEffort : kQosTrafficTypeVoice;
+            for (auto& f : flows) {
+                if (f.flow_id == 0u) continue;
+                (void)fn_set_flow(qos_handle, f.flow_id, kQosSetTrafficType,
+                                  sizeof(traffic_type), &traffic_type, 0, nullptr);
+            }
+        }
+#endif
+        const uint8_t dscp = bulk ? 0u : 46u;
+        if (marked_sock != kBadSock) {
+            (void)udp::set_dscp_qos(marked_sock, false, dscp);
+        }
+        if (marked_sock6 != kBadSock) {
+            (void)udp::set_dscp_qos(marked_sock6, true, dscp);
+        }
+        if (!bulk) {
+            // Re-arm silence timer cleanly when returning to Voice mode so elapsed bulk time
+            // never causes a false immediate 500ms unmark.
+            tracker.wait_since_us = 0u;
+            if (!tracker.seen_inbound_rx) {
+                tracker.marked_us = now_us;
+            }
+        } else {
+            tracker.wait_since_us = 0u;
+        }
+    }
+
     bool check_unmark(uint64_t now_us) {
+        if (bulk || downgraded) return false;
         const auto trig = tracker.evaluate(now_us);
         if (trig != udp::QosSilenceUnmarkTracker::Trigger::kNone) {
             downgrade_flow();
@@ -379,6 +429,7 @@ struct MatchQoS {
         marked_sock = kBadSock;
         marked_sock6 = kBadSock;
         downgraded = false;
+        bulk = false;
         tracker.reset();
     }
 
@@ -2596,13 +2647,14 @@ struct RelayClient::Impl {
             is_valid_unicast_ipv4_addr(pb.ext_candidate.sin_addr.s_addr)) {
             const uint32_t ext_ip = pb.ext_candidate.sin_addr.s_addr;
             const bool is_wan_v4 = !is_loopback_ipv4_addr(ext_ip) && !is_rfc1918_lan_ipv4_addr(ext_ip);
-            // Disable 1-socket random birthday spraying when a relay is configured (0.006% hit
+            // Disable 1-socket random birthday spraying when a relay is available (0.006% hit
             // rate vs router flood risk); retain PunchLowPorts (1024..1031) and stride probing.
+            const bool relay_available = has_relay && cfg.policy != RelayPolicy::kDirectOnly;
             const NatPunchPlan plan = build_nat_punch_plan(
                 ext_ip, ntohs(pb.ext_candidate.sin_port), pb.v4_punch_attempts,
                 low_ports_due, allow_ttl2 && cfg.enable_low_ttl_opener, cfg.enable_low_port_punch,
                 cfg.enable_port_stride_prediction, false, pb.peer_port_stride,
-                /*allow_birthday_spray=*/!has_relay);
+                /*allow_birthday_spray=*/!relay_available);
 
             const bool want_ttl2 =
                 (plan.send_ttl2_opener || (allow_ttl2 && cfg.enable_low_ttl_opener && is_wan_v4 && pb.bg_ttl2_reopen_pending)) &&
@@ -4567,9 +4619,19 @@ void RelayClient::downgrade_qos() {
     impl_->qos.downgrade_flow();
 }
 
+void RelayClient::set_qos_bulk(bool bulk) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->qos.set_bulk(bulk, steady_now_us());
+}
+
 bool RelayClient::qos_is_active() const {
     std::lock_guard lock(impl_->mutex);
     return impl_->qos.is_active();
+}
+
+bool RelayClient::qos_is_bulk() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->qos.is_bulk();
 }
 
 uint32_t RelayClient::qos_tracked_dest_count() const {
@@ -4622,6 +4684,16 @@ bool RelayClient::switch_relay(const std::string& host,
         impl_->ext_port6_atomic.store(impl_->ext_port6, std::memory_order_release);
         if (impl_->cfg.chosen_adapter.has_value() && !lb6) {
             (void)apply_chosen_adapter(static_cast<uintptr_t>(impl_->ext_sock6), *impl_->cfg.chosen_adapter, true);
+        }
+        if (impl_->cfg.enable_qos && !lb6 && impl_->qos.marked_sock6 == kBadSock) {
+            if (impl_->qos.marked_sock == kBadSock) {
+                impl_->qos.enable_for_wan(kBadSock, impl_->ext_sock6, steady_now_us());
+            } else {
+                impl_->qos.marked_sock6 = impl_->ext_sock6;
+                if (impl_->qos.downgraded || impl_->qos.bulk) {
+                    (void)udp::clear_dscp_qos(impl_->ext_sock6, true);
+                }
+            }
         }
     }
     const uint64_t now_us = steady_now_us();
