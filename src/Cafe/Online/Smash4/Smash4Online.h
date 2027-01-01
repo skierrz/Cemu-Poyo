@@ -8376,6 +8376,53 @@ namespace Smash4Online
 		return inRoomSessionMode != baseSnapshotCssBuiltForRoom;
 	}
 
+	struct RoomWatchExitPostRestorePlan
+	{
+		bool disengageRollbackAfterRestore = false;
+		bool stopMatchDriveKeepAwake = false;
+		bool needCssModeRebuild = false;
+		bool onCssLiveAfterRestore = false;
+		bool markCssEntryLive = false;
+		bool restoreNameTagNow = false;
+		bool armCssSceneReplace = false;
+	};
+
+	// Pure decision helper for RoomWatch -> Room CSS exit after the optional BaseSnapshot
+	// restore step completes. Rollback::RestoreBaseSnapshot() unconditionally sets
+	// g_active = true + SetSingleThreadSchedulerBypass, so gameplay rollback MUST be
+	// disengaged AFTER RestoreBaseSnapshotPreservingSaveData() (and on any failed/skipped
+	// restore path when leaving gameplay or when rollback is active) so menus never run
+	// uncapped at 2-4x speed. Likewise, if BaseSnapshot was captured in a different CSS
+	// mode (e.g. 2-panel Direct/Ranked 1v1 before joining a 3P-8P Room), arm a clean
+	// Room 4-panel CSS rebuild instead of staying live on a stale 2-panel CSS.
+	inline constexpr RoomWatchExitPostRestorePlan ResolveRoomWatchExitPostRestorePlan(
+		bool hadLeftCss,
+		bool restoreAttempted,
+		bool restoreSucceeded,
+		bool rollbackActiveNow,
+		bool inRoomSessionMode,
+		bool baseSnapshotCssBuiltForRoom) noexcept
+	{
+		RoomWatchExitPostRestorePlan plan{};
+		plan.disengageRollbackAfterRestore =
+			hadLeftCss || restoreAttempted || restoreSucceeded || rollbackActiveNow;
+		plan.stopMatchDriveKeepAwake = hadLeftCss || rollbackActiveNow;
+		if (restoreSucceeded)
+		{
+			plan.needCssModeRebuild = ShouldRebuildCssAfterPracticeBaseRestore(
+				inRoomSessionMode, baseSnapshotCssBuiltForRoom);
+			plan.onCssLiveAfterRestore = !plan.needCssModeRebuild;
+			plan.markCssEntryLive = !plan.needCssModeRebuild;
+			plan.restoreNameTagNow = !plan.needCssModeRebuild;
+			plan.armCssSceneReplace = plan.needCssModeRebuild;
+		}
+		else if (hadLeftCss)
+		{
+			plan.armCssSceneReplace = true;
+		}
+		return plan;
+	}
+
 	// Determine whether RoomLeave() should arm an async BaseSnapshot restore back to CSS.
 	// Only arm when the game has actually left CSS into PracticeScene (or popped CSS awaiting
 	// PracticeScene launch), AND the caller is NOT already exiting to menus or synchronously

@@ -7912,11 +7912,6 @@ namespace Smash4Online
 				(void)RoomSetWatching(false);
 				Rollback::SetSpectatePlayback(false, 0u, 0u, {});
 				Rollback::SetPreFrameZeroRollbackIsolationActive(false);
-				if (hadLeftCss)
-				{
-					Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
-					StopMatchDriveKeepAwake();
-				}
 				g_pendingForceLaunchGuest.store(false, std::memory_order_release);
 				g_abortingToCss.store(false, std::memory_order_release);
 				g_pendingMeleeAbortFlags.store(false, std::memory_order_release);
@@ -7934,50 +7929,104 @@ namespace Smash4Online
 					g_onlineCssLock = false;
 					g_roomBarFocused = false;
 				}
-				if (hadLeftCss && Rollback::HasBaseSnapshot())
+				const bool restoreAttempted = hadLeftCss && Rollback::HasBaseSnapshot();
+				const bool restoredBase = restoreAttempted && RestoreBaseSnapshotPreservingSaveData(coreIndex);
+				bool inRoomSessionSnap = false;
+				bool baseCssBuiltForRoomSnap = false;
 				{
-					if (RestoreBaseSnapshotPreservingSaveData(coreIndex))
+					std::lock_guard lk(g_mtx);
+					inRoomSessionSnap = g_inRoomSessionMode;
+					baseCssBuiltForRoomSnap = g_baseSnapshotCssBuiltForRoom;
+				}
+				const RoomWatchExitPostRestorePlan rwPlan = ResolveRoomWatchExitPostRestorePlan(
+					hadLeftCss,
+					restoreAttempted,
+					restoredBase,
+					Rollback::IsActive(),
+					inRoomSessionSnap,
+					baseCssBuiltForRoomSnap);
+				// Disengage gameplay rollback AFTER RestoreBaseSnapshotPreservingSaveData (and on
+				// any failed/skipped restore path) because Rollback::RestoreBaseSnapshot()
+				// unconditionally sets g_active = true + SetSingleThreadSchedulerBypass.
+				if (rwPlan.disengageRollbackAfterRestore)
+					Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
+				if (rwPlan.stopMatchDriveKeepAwake)
+					StopMatchDriveKeepAwake();
+				if (restoredBase)
+				{
+					WriteBE32(kVaGlobalModeId, 0x01u);
+					RestoreMeleeBattleModeInGuest(/*onlyIfWaitingRoomMode=*/false);
+					const bool slot0Human =
+						memory_isAddressRangeAccessible(kVaCssSelectionBlock + 0x18u + 0x06u, 1u) &&
+						(ReadU8(kVaCssSelectionBlock + 0x18u + 0x06u) == 2u);
+					WriteCssPadSlotsToGuest(0, slot0Human);
+					const PracticeExitCssState exitCss = ResolvePracticeExitCssState();
+					int restoreTagSlot = 0;
 					{
-						WriteBE32(kVaGlobalModeId, 0x01u);
-						RestoreMeleeBattleModeInGuest(/*onlyIfWaitingRoomMode=*/false);
-						const bool slot0Human =
-							memory_isAddressRangeAccessible(kVaCssSelectionBlock + 0x18u + 0x06u, 1u) &&
-							(ReadU8(kVaCssSelectionBlock + 0x18u + 0x06u) == 2u);
-						WriteCssPadSlotsToGuest(0, slot0Human);
-						{
-							std::lock_guard lk(g_mtx);
-							if (g_baseSnapshotSeqSceneThis >= 0x10000000u)
-								g_seqSceneThis = g_baseSnapshotSeqSceneThis;
-							if (g_baseSnapshotSceneMgrThis >= 0x01000000u)
-								g_sceneMgrThis = g_baseSnapshotSceneMgrThis;
-							g_cssSceneThis = g_baseSnapshotCssSceneThis;
-							g_cssBuiltForRoom = g_baseSnapshotCssBuiltForRoom;
-							g_onlineCssSession = true;
-							g_onCssLive = true;
-							g_cssExitingToMenu = false;
-							g_cssEntryLifecycle.OnCssPush(Rollback::GetBootSwapCount());
+						std::lock_guard lk(g_mtx);
+						if (g_baseSnapshotSeqSceneThis >= 0x10000000u)
+							g_seqSceneThis = g_baseSnapshotSeqSceneThis;
+						if (g_baseSnapshotSceneMgrThis >= 0x01000000u)
+							g_sceneMgrThis = g_baseSnapshotSceneMgrThis;
+						g_cssSceneThis = g_baseSnapshotCssSceneThis;
+						g_cssBuiltForRoom = g_baseSnapshotCssBuiltForRoom;
+						if (g_inRoomSessionMode && g_lastRoomLocalSlot >= 0 && g_lastRoomLocalSlot < 4)
+							restoreTagSlot = g_lastRoomLocalSlot;
+						g_onlineCssSession = true;
+						g_onCssLive = rwPlan.onCssLiveAfterRestore;
+						g_cssExitingToMenu = false;
+						g_cssEntryLifecycle.OnCssPush(Rollback::GetBootSwapCount());
+						if (rwPlan.markCssEntryLive)
 							g_cssEntryLifecycle.OnCssUpdateLive(1u);
-							g_onlineCssLock = false;
-							g_roomLocalReady = false;
-							g_localCoinPlaced = false;
-							g_cssUpdateFrame = 0u;
-							g_cssMsbtRefreshPending = true;
-							g_currentScene = "CharacterSelectNormalScene";
-							ClearCssLumenWidgetCachesAndPickerLocked();
-							g_cssLastPanelClosedMask = 0xFFu;
-							g_lastCommittedPanel.fill({});
-							g_lastPanelNameText.fill({});
-							g_lastPanelStatusText.fill({});
+						g_onlineCssLock = false;
+						g_roomLocalReady = false;
+						g_localCoinPlaced = exitCss.localCoinPlaced;
+						g_localLiveFighterId = exitCss.localLiveFighterId;
+						g_localLiveCostumeId = exitCss.localLiveCostumeId;
+						g_pendingLocalCommit = exitCss.pendingLocalCommit;
+						g_cssUpdateFrame = 0u;
+						g_cssMsbtRefreshPending = true;
+						g_currentScene = "CharacterSelectNormalScene";
+						ClearCssLumenWidgetCachesAndPickerLocked();
+						g_cssLastPanelClosedMask = 0xFFu;
+						g_cssLastPanelOccMask = 0xFFu;
+						g_cssLastPanelHidePromptMask = 0xFFu;
+						g_cssLastPanelWinVisMask = 0xFFu;
+						g_cssLast1v1HideP2 = -1;
+						g_cssLastRoomLockSig = 0u;
+						g_lastCommittedPanel.fill({});
+						g_lastPanelNameText.fill({});
+						g_lastPanelStatusText.fill({});
+						g_cssCoinPosSync.ResetAll();
+						if (rwPlan.needCssModeRebuild)
+						{
+							g_cssAutoJoinedThisEntry = false;
+							g_lastRoomLocalSlot = -1;
+							g_roomSlotTransitionFrame = 0;
+							g_panelP1McForced = false;
+							g_cssBoundLumenTexts.clear();
+							g_cssReadyBannerShown = false;
 						}
-						g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
-						g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
-						g_cssVisitMiiRestore.Reset();
-						(void)RestoreRememberedNameTagToCssSlot(0);
 					}
+					g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
+					g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
+					g_cssVisitMiiRestore.Reset();
+					if (rwPlan.restoreNameTagNow)
+						(void)RestoreRememberedNameTagToCssSlot(restoreTagSlot);
 				}
 				else
 				{
 					std::lock_guard lk(g_mtx);
+					if (rwPlan.armCssSceneReplace)
+					{
+						g_onCssLive = false;
+						g_cssAutoJoinedThisEntry = false;
+						g_lastRoomLocalSlot = -1;
+						g_roomSlotTransitionFrame = 0;
+						g_panelP1McForced = false;
+						g_cssBoundLumenTexts.clear();
+						g_cssReadyBannerShown = false;
+					}
 					g_onlineCssLock = false;
 					g_roomLocalReady = false;
 					g_cssMsbtRefreshPending = true;
@@ -7990,10 +8039,12 @@ namespace Smash4Online
 				TransitionPhase(MatchLifecyclePhase::CssInteractive, ExitDisposition::None);
 				BumpFilterSnapEpoch();
 				UpdateOnlineCssMsbtOverrides();
+				if (rwPlan.armCssSceneReplace)
+					ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
 				if (!rwExitNotice.empty())
 					SetRoomRulesToast(rwExitNotice, 4);
-				cemuLog_log(LogType::Force, "[Smash4Online] Exited in-process RoomWatch -> seamlessly re-synced to Room CSS (restoredBase={})",
-					hadLeftCss ? 1 : 0);
+				cemuLog_log(LogType::Force, "[Smash4Online] Exited in-process RoomWatch -> seamlessly re-synced to Room CSS (restoredBase={}, rebuildCss={}, rollbackActive={})",
+					restoredBase ? 1 : 0, rwPlan.needCssModeRebuild ? 1 : 0, Rollback::IsActive() ? 1 : 0);
 				return;
 			}
 		}
