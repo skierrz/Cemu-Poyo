@@ -890,6 +890,71 @@ namespace
 		EXPECT_EQ(devInfo.enabledExtensionCount, 1u);
 		EXPECT_EQ(devInfo.queueCreateInfoCount, 1u);
 	}
+
+	void TestFormatVulkanDriverVersionAndShaderPipelineMode()
+	{
+		// NVIDIA proprietary bit packing: (v >> 22) & 0x3FF, (v >> 14) & 0xFF
+		EXPECT_EQ(
+			VulkanDeviceConfig::FormatVulkanDriverVersion(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x91938000u),
+			std::string("582.78"));
+		// NVIDIA minor < 10 zero-pads to 2 digits (e.g. 560.05)
+		const uint32_t nv560_05 = (560u << 22) | (5u << 14);
+		EXPECT_EQ(
+			VulkanDeviceConfig::FormatVulkanDriverVersion(VK_DRIVER_ID_NVIDIA_PROPRIETARY, nv560_05),
+			std::string("560.05"));
+		// NVIDIA fallback when VK_KHR_driver_properties is absent (driverId=0, vendorId=0x10DE)
+		EXPECT_EQ(
+			VulkanDeviceConfig::FormatVulkanDriverVersion(static_cast<VkDriverId>(0), 0x91938000u, 0x10DEu),
+			std::string("582.78"));
+
+		// Intel proprietary Windows bit packing: (v >> 14) & 0x3FFFF, v & 0x3FFF
+		const uint32_t intelWin = (101u << 14) | 6078u;
+		EXPECT_EQ(
+			VulkanDeviceConfig::FormatVulkanDriverVersion(VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS, intelWin),
+			std::string("101.6078"));
+
+		// AMD proprietary & Mesa RADV / Intel Mesa use standard VK_API_VERSION_MAJOR/MINOR/PATCH
+		EXPECT_EQ(
+			VulkanDeviceConfig::FormatVulkanDriverVersion(VK_DRIVER_ID_AMD_PROPRIETARY, VK_MAKE_API_VERSION(0, 2, 0, 353)),
+			std::string("2.0.353"));
+		EXPECT_EQ(
+			VulkanDeviceConfig::FormatVulkanDriverVersion(VK_DRIVER_ID_MESA_RADV, VK_MAKE_API_VERSION(0, 26, 0, 5)),
+			std::string("26.0.5"));
+		EXPECT_EQ(
+			VulkanDeviceConfig::FormatVulkanDriverVersion(VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA, VK_MAKE_API_VERSION(0, 24, 3, 1)),
+			std::string("24.3.1"));
+		EXPECT_EQ(
+			VulkanDeviceConfig::FormatVulkanDriverVersion(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0u),
+			std::string("0.0.0"));
+
+		// ShaderPipelineMode classification (log + telemetry names)
+		{
+			const auto m = VulkanDeviceConfig::ClassifyShaderPipelineMode(true, true, false);
+			EXPECT_EQ(m, VulkanDeviceConfig::ShaderPipelineMode::StatelessGplSpirv);
+			EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeLogName(m)), std::string("stateless_gpl+spirv"));
+			EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeTelemetryName(m)), std::string("stateless_gpl_spirv"));
+		}
+		{
+			const auto m = VulkanDeviceConfig::ClassifyShaderPipelineMode(true, false, false);
+			EXPECT_EQ(m, VulkanDeviceConfig::ShaderPipelineMode::StatelessGplGlsl);
+			EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeLogName(m)), std::string("stateless_gpl+glsl"));
+			EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeTelemetryName(m)), std::string("stateless_gpl_glsl"));
+		}
+		{
+			const auto m = VulkanDeviceConfig::ClassifyShaderPipelineMode(false, true, true);
+			EXPECT_EQ(m, VulkanDeviceConfig::ShaderPipelineMode::LegacyGpl);
+			EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeLogName(m)), std::string("legacy_gpl"));
+			EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeTelemetryName(m)), std::string("legacy_gpl"));
+		}
+		{
+			const auto m = VulkanDeviceConfig::ClassifyShaderPipelineMode(false, false, false);
+			EXPECT_EQ(m, VulkanDeviceConfig::ShaderPipelineMode::Monolithic);
+			EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeLogName(m)), std::string("monolithic"));
+			EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeTelemetryName(m)), std::string("monolithic"));
+		}
+		EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeLogName(VulkanDeviceConfig::ShaderPipelineMode::Unknown)), std::string("unknown"));
+		EXPECT_EQ(std::string(VulkanDeviceConfig::ShaderPipelineModeTelemetryName(VulkanDeviceConfig::ShaderPipelineMode::Unknown)), std::string("unknown"));
+	}
 }
 
 int main()
@@ -905,6 +970,7 @@ int main()
 	TestStatelessGplDynamicRenderingAndAllowlistReconciliation();
 	TestPreTuringNvidiaPascalGateAndMatrix();
 	TestLiveValidationErrorGuards00904_06894_12384();
+	TestFormatVulkanDriverVersionAndShaderPipelineMode();
 
 	if (g_failures != 0)
 	{

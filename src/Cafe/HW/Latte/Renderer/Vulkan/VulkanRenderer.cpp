@@ -418,6 +418,19 @@ void VulkanRenderer::DetermineVendor()
 		? driverProperties.driverID
 		: static_cast<VkDriverId>(0);
 	m_featureControl.driverId = driverId;
+	m_featureControl.formattedDriverVersion = VulkanDeviceConfig::FormatVulkanDriverVersion(
+		driverId, m_featureControl.driverVersion, m_featureControl.vendorId);
+
+	if (m_featureControl.deviceExtensions.driver_properties)
+	{
+		m_featureControl.driverName.assign(driverProperties.driverName, strnlen(driverProperties.driverName, VK_MAX_DRIVER_NAME_SIZE));
+		m_featureControl.driverInfo.assign(driverProperties.driverInfo, strnlen(driverProperties.driverInfo, VK_MAX_DRIVER_INFO_SIZE));
+	}
+	else
+	{
+		m_featureControl.driverName.clear();
+		m_featureControl.driverInfo.clear();
+	}
 
 	if(driverId == VK_DRIVER_ID_MESA_RADV || driverId == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA)
 		m_vendor = GfxVendor::Mesa;
@@ -426,18 +439,20 @@ void VulkanRenderer::DetermineVendor()
 
 	if (m_featureControl.deviceExtensions.driver_properties)
 	{
-		cemuLog_log(LogType::Force, "Driver version: {}", driverProperties.driverInfo);
+		cemuLog_log(LogType::Force, "Driver version: {} (decoded={}, raw=0x{:08x})",
+			m_featureControl.driverInfo, m_featureControl.formattedDriverVersion, properties.properties.driverVersion);
 
 		if(m_vendor == GfxVendor::Nvidia)
 		{
 			// multithreaded pipelines on nvidia (requires 515 or higher)
-			m_featureControl.disableMultithreadedCompilation = (StringHelpers::ToInt(std::string(driverProperties.driverInfo)) < 515);
+			m_featureControl.disableMultithreadedCompilation = (StringHelpers::ToInt(m_featureControl.driverInfo) < 515);
 		}
 	}
 
 	else
 	{
-		cemuLog_log(LogType::Force, "Driver version (as stored in device info): {:08}", properties.properties.driverVersion);
+		cemuLog_log(LogType::Force, "Driver version (decoded={}, raw=0x{:08x})",
+			m_featureControl.formattedDriverVersion, properties.properties.driverVersion);
 
 		if(m_vendor == GfxVendor::Nvidia)
 		{
@@ -596,6 +611,7 @@ void VulkanRenderer::GetDeviceFeatures()
 	physicalDeviceFeatures2.pNext = prevStruct;
 
 	vkGetPhysicalDeviceFeatures2(m_physicalDevice, &physicalDeviceFeatures2);
+	m_featureControl.shaderFloat16 = canQueryFloat16Int8 && (float16Int8Feature.shaderFloat16 == VK_TRUE);
 
 	/* Get Vulkan device properties and limits */
 	VkPhysicalDeviceFloatControlsPropertiesKHR pfcp{};
@@ -787,7 +803,7 @@ void VulkanRenderer::GetDeviceFeatures()
 		cemuLog_log(LogType::Force, "VK_EXT_attachment_feedback_loop_layout(_dynamic_state) not supported");
 
 	cemuLog_log(LogType::Force,
-		"Vulkan: VK_EXT_graphics_pipeline_library: {} (stateless={}, legacy={}, dynRend={}, eds1={}, eds2={}, ext={}, feature={}, fastLinking={}, independentInterp={}, varyings={}/{}, lto={}, shaderFloat16={}, preTuringNv={}, driverId={}, driverVersion={}.{}.{} (0x{:08x}), wine={}, driverAllowed={}, CEMU_VK_GPL={}, CEMU_VK_GPL_LTO={})",
+		"Vulkan: VK_EXT_graphics_pipeline_library: {} (stateless={}, legacy={}, dynRend={}, eds1={}, eds2={}, ext={}, feature={}, fastLinking={}, independentInterp={}, varyings={}/{}, lto={}, shaderFloat16={}, preTuringNv={}, driverId={}, driverVersion={} (0x{:08x}), wine={}, driverAllowed={}, CEMU_VK_GPL={}, CEMU_VK_GPL_LTO={})",
 		resolved.graphics_pipeline_library ? "enabled" : "disabled",
 		resolved.stateless_gpl ? 1 : 0,
 		resolved.legacy_gpl ? 1 : 0,
@@ -804,9 +820,7 @@ void VulkanRenderer::GetDeviceFeatures()
 		queried.shaderFloat16Feature ? 1 : 0,
 		resolved.pre_turing_nvidia ? 1 : 0,
 		static_cast<uint32_t>(m_featureControl.driverId),
-		VK_API_VERSION_MAJOR(m_featureControl.driverVersion),
-		VK_API_VERSION_MINOR(m_featureControl.driverVersion),
-		VK_API_VERSION_PATCH(m_featureControl.driverVersion),
+		m_featureControl.formattedDriverVersion,
 		m_featureControl.driverVersion,
 		m_featureControl.runningUnderWine ? 1 : 0,
 		resolved.gplCap.driverAllowed ? 1 : 0,
@@ -1377,6 +1391,34 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		throw std::runtime_error(fmt::format("Unable to create a logical device: {}", result));
 	}
 
+	{
+		const auto shaderMode = VulkanDeviceConfig::ClassifyShaderPipelineMode(
+			m_featureControl.deviceExtensions.graphics_pipeline_library,
+			LatteShader_IsDirectSpirvEnabled(),
+			m_featureControl.deviceExtensions.legacy_graphics_pipeline_library);
+		m_featureControl.shaderPipelineModeTelemetry = VulkanDeviceConfig::ShaderPipelineModeTelemetryName(shaderMode);
+		cemuLog_log(LogType::Force,
+			"Vulkan: Init summary: vendorId=0x{:04x} deviceId=0x{:04x} driverId={} driverVersion={} (0x{:08x}) driverName=\"{}\" driverInfo=\"{}\" vkApi={}.{}.{} shaderMode={} dynRend={} eds1={} eds2={} fastLink={} indepInterp={} shaderFloat16={} imageCubeArray={}",
+			m_featureControl.vendorId,
+			m_featureControl.deviceId,
+			static_cast<uint32_t>(m_featureControl.driverId),
+			m_featureControl.formattedDriverVersion,
+			m_featureControl.driverVersion,
+			m_featureControl.driverName,
+			m_featureControl.driverInfo,
+			VK_API_VERSION_MAJOR(m_featureControl.deviceApiVersion),
+			VK_API_VERSION_MINOR(m_featureControl.deviceApiVersion),
+			VK_API_VERSION_PATCH(m_featureControl.deviceApiVersion),
+			VulkanDeviceConfig::ShaderPipelineModeLogName(shaderMode),
+			m_featureControl.deviceExtensions.dynamic_rendering ? 1 : 0,
+			m_featureControl.deviceExtensions.extended_dynamic_state ? 1 : 0,
+			m_featureControl.deviceExtensions.extended_dynamic_state2 ? 1 : 0,
+			m_featureControl.graphicsPipelineLibrary.fastLinking ? 1 : 0,
+			m_featureControl.graphicsPipelineLibrary.independentInterpolationDecoration ? 1 : 0,
+			m_featureControl.shaderFloat16 ? 1 : 0,
+			m_featureControl.imageCubeArray ? 1 : 0);
+	}
+
 	InitializeDeviceVulkan(m_logicalDevice);
 
 	vkGetDeviceQueue(m_logicalDevice, m_indices.graphicsFamily, 0, &m_graphicsQueue);
@@ -1669,8 +1711,14 @@ VulkanRenderer::~VulkanRenderer()
 	try
 	{
 		const VulkanShaderObsStats sessionObs = VulkanRenderer_GetSessionStats();
+		const double vsAvgMs = sessionObs.gplVsLibsCompiled
+			? static_cast<double>(sessionObs.gplVsCompileTotalUs) / (static_cast<double>(sessionObs.gplVsLibsCompiled) * 1000.0)
+			: 0.0;
+		const double psAvgMs = sessionObs.gplPsLibsCompiled
+			? static_cast<double>(sessionObs.gplPsCompileTotalUs) / (static_cast<double>(sessionObs.gplPsLibsCompiled) * 1000.0)
+			: 0.0;
 		cemuLog_log(LogType::Force,
-			"[VulkanShader] Session summary: runtimeShaders={} pipelinesHit={} pipelinesMiss={} pipelinesAsync={} asyncDrawSkips={} syncStalls={} syncTotalUs={} maxCompileUs={} probeStalls={} probeMaxUs={} probeLockMaxUs={} cacheSaves={} cacheBytes={} cacheSaveMs={} cacheSaveFail={}",
+			"[VulkanShader] Session summary: runtimeShaders={} pipelinesHit={} pipelinesMiss={} pipelinesAsync={} asyncDrawSkips={} syncStalls={} syncTotalUs={} maxCompileUs={} probeStalls={} probeMaxUs={} probeLockMaxUs={} vsLibs={} (avg {:.2f}ms) psLibs={} (avg {:.2f}ms) fb={} pipeFail={} cacheSaves={} cacheBytes={} cacheSaveMs={} cacheSaveFail={}",
 			sessionObs.runtimeShadersCompiled,
 			sessionObs.pipelinesCacheHit,
 			sessionObs.pipelinesCacheMiss,
@@ -1682,6 +1730,12 @@ VulkanRenderer::~VulkanRenderer()
 			sessionObs.renderProbeStalls,
 			sessionObs.renderProbeMaxUs,
 			sessionObs.renderProbeLockWaitMaxUs,
+			sessionObs.gplVsLibsCompiled,
+			vsAvgMs,
+			sessionObs.gplPsLibsCompiled,
+			psAvgMs,
+			sessionObs.spirvFallbacks,
+			sessionObs.pipelineCreateFailures,
 			sessionObs.pipelineCacheSaves,
 			sessionObs.pipelineCacheLastBytes,
 			sessionObs.pipelineCacheLastSaveMs,
@@ -5784,6 +5838,7 @@ VkPipeline VulkanRenderer::backbufferBlit_createGraphicsPipeline(VkDescriptorSet
 	result = vkCreateGraphicsPipelines(m_logicalDevice, m_pipeline_cache, 1, &pipelineInfo, nullptr, &pipeline);
 	if (result != VK_SUCCESS)
 	{
+		VulkanShaderObs::RecordPipelineCreateFailure();
 		cemuLog_log(LogType::Force, "Failed to create graphics pipeline. Error {}", result);
 		throw std::runtime_error(fmt::format("Failed to create graphics pipeline: {}", result));
 	}

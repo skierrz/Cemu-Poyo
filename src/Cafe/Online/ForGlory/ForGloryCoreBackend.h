@@ -456,6 +456,8 @@ namespace ForGloryOnline::CoreBackend
 		std::optional<std::string> cpuModel;
 		std::optional<uint32_t> cpuCores;
 		std::optional<std::string> gpuName;
+		std::optional<std::string> gpuDriver;
+		std::optional<std::string> shaderPipelineMode;
 		std::optional<uint32_t> ramGb;
 		std::optional<std::string> perfMode;
 		std::optional<bool> core2Enabled;
@@ -472,6 +474,8 @@ namespace ForGloryOnline::CoreBackend
 	std::wstring BuildHttpUserAgentWide(const char* envOverride = nullptr);
 	std::string BuildMatchTelemetryMatchId(std::string_view baseMatchId, uint32_t gameNumber, uint64_t matchSeed);
 	std::string SanitizeMatchTelemetryHardwareLabel(std::string_view raw, size_t maxLen = 96u);
+	std::string SanitizeMatchTelemetryGpuDriver(std::string_view raw, size_t maxLen = 48u);
+	std::string NormalizeMatchTelemetryShaderPipelineMode(std::string_view raw);
 	std::string SanitizeMatchTelemetryPerfMode(std::string_view raw, size_t maxLen = 24u);
 	std::string ResolveMatchTelemetryPerfMode(
 		const char* envOverride,

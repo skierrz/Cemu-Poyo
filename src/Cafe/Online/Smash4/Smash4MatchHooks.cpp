@@ -293,8 +293,14 @@ namespace Smash4Online::Detail
 		if (!g_vulkanShaderMatchObsArmed.exchange(false, std::memory_order_acq_rel))
 			return;
 		const VulkanShaderObsStats vkObs = VulkanRenderer_SnapshotAndResetMatchStats();
+		const double vsAvgMs = vkObs.gplVsLibsCompiled
+			? static_cast<double>(vkObs.gplVsCompileTotalUs) / (static_cast<double>(vkObs.gplVsLibsCompiled) * 1000.0)
+			: 0.0;
+		const double psAvgMs = vkObs.gplPsLibsCompiled
+			? static_cast<double>(vkObs.gplPsCompileTotalUs) / (static_cast<double>(vkObs.gplPsLibsCompiled) * 1000.0)
+			: 0.0;
 		cemuLog_log(LogType::Force,
-			"[VulkanShader] Match summary: runtimeShaders={} pipelinesHit={} pipelinesMiss={} pipelinesAsync={} asyncDrawSkips={} syncStalls={} syncStallsInMatch={} syncTotalUs={} maxCompileUs={}",
+			"[VulkanShader] Match summary: runtimeShaders={} pipelinesHit={} pipelinesMiss={} pipelinesAsync={} asyncDrawSkips={} syncStalls={} syncStallsInMatch={} syncTotalUs={} maxCompileUs={} vsLibs={} (avg {:.2f}ms) psLibs={} (avg {:.2f}ms) fb={} pipeFail={}",
 			vkObs.runtimeShadersCompiled,
 			vkObs.pipelinesCacheHit,
 			vkObs.pipelinesCacheMiss,
@@ -303,7 +309,13 @@ namespace Smash4Online::Detail
 			vkObs.syncCompileStalls,
 			vkObs.syncCompileStallsInMatch,
 			vkObs.syncCompileTotalUs,
-			vkObs.maxCompileUs);
+			vkObs.maxCompileUs,
+			vkObs.gplVsLibsCompiled,
+			vsAvgMs,
+			vkObs.gplPsLibsCompiled,
+			psAvgMs,
+			vkObs.spirvFallbacks,
+			vkObs.pipelineCreateFailures);
 	}
 
 	void SetRememberedLocalPortColor(uint8_t col) noexcept

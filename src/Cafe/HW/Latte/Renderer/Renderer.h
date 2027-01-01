@@ -56,6 +56,8 @@ public:
 
 	RendererAPI GetType() const { return m_rendererAPI; }
 	const std::string& GetDeviceName() { return m_selectedDeviceName; }
+	virtual std::string GetDriverVersionString() const { return {}; }
+	virtual std::string GetShaderPipelineMode() const { return {}; }
 
 	virtual void Initialize();
 	virtual void Shutdown();

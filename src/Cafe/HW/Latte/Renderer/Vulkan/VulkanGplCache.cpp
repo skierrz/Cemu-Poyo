@@ -642,6 +642,7 @@ void VulkanGplCache::CompileStageInternal(StageLibrary* lib, bool isRenderThread
 		if (!feedbackEnabled || !isCacheHit)
 			m_renderer->NotifyPipelineCacheDirty(!useMainCache);
 		VulkanShaderObs::RecordGplStageCompile(isRenderThread, isCacheHit, dtUs);
+		VulkanShaderObs::RecordGplStageLibraryCompiled(lib->isVertex, dtUs);
 		lib->pipeline = pipe;
 		if (lib->isVertex)
 		{
@@ -663,6 +664,8 @@ void VulkanGplCache::CompileStageInternal(StageLibrary* lib, bool isRenderThread
 	}
 	else
 	{
+		m_pipelineCreateFailures.fetch_add(1, std::memory_order_relaxed);
+		VulkanShaderObs::RecordPipelineCreateFailure();
 		cemuLog_log(LogType::Force, "VulkanGPL: Failed to create {} stage library for {:016x}_{:016x}: err={}",
 			lib->isVertex ? "VS" : "PS", lib->debugBaseHash, lib->debugAuxHash, (sint32)res);
 		{
@@ -1039,7 +1042,11 @@ VkPipeline VulkanGplCache::GetOrCreateViLibrary(const LatteContextRegister& lcr,
 	VkPipeline pipe = VK_NULL_HANDLE;
 	VkResult res = vkCreateGraphicsPipelines(m_renderer->GetLogicalDevice(), VK_NULL_HANDLE, 1, &pipeInfo, nullptr, &pipe);
 	if (res != VK_SUCCESS)
+	{
+		m_pipelineCreateFailures.fetch_add(1, std::memory_order_relaxed);
+		VulkanShaderObs::RecordPipelineCreateFailure();
 		m_renderer->UnrecoverableError(fmt::format("VulkanGplCache: Failed to create VI library: {}", (sint32)res).c_str());
+	}
 
 	auto dtUs = (uint64)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
 	m_viBuiltCount.fetch_add(1, std::memory_order_relaxed);
@@ -1172,7 +1179,11 @@ VkPipeline VulkanGplCache::GetOrCreateFoLibrary(const LatteContextRegister& lcr,
 	VkPipeline pipe = VK_NULL_HANDLE;
 	VkResult res = vkCreateGraphicsPipelines(m_renderer->GetLogicalDevice(), VK_NULL_HANDLE, 1, &pipeInfo, nullptr, &pipe);
 	if (res != VK_SUCCESS)
+	{
+		m_pipelineCreateFailures.fetch_add(1, std::memory_order_relaxed);
+		VulkanShaderObs::RecordPipelineCreateFailure();
 		m_renderer->UnrecoverableError(fmt::format("VulkanGplCache: Failed to create FO library: {}", (sint32)res).c_str());
+	}
 
 	auto dtUs = (uint64)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
 	m_foBuiltCount.fetch_add(1, std::memory_order_relaxed);
@@ -1303,6 +1314,8 @@ PipelineInfo* VulkanGplCache::GetOrLinkPipeline(
 	VkResult res = vkCreateGraphicsPipelines(m_renderer->GetLogicalDevice(), VK_NULL_HANDLE, 1, &pipeInfo, nullptr, &linkedPipe);
 	if (res != VK_SUCCESS || linkedPipe == VK_NULL_HANDLE)
 	{
+		m_pipelineCreateFailures.fetch_add(1, std::memory_order_relaxed);
+		VulkanShaderObs::RecordPipelineCreateFailure();
 		cemuLog_log(LogType::Force, "VulkanGPL: Failed to link 4-part pipeline: err={}", (sint32)res);
 		return nullptr;
 	}
@@ -1341,7 +1354,8 @@ void VulkanGplCache::LogStats(bool force)
 	uint64 linked = m_linkedCount.load(std::memory_order_relaxed);
 	uint64 vsC = m_vsCompiledCount.load(std::memory_order_relaxed);
 	uint64 psC = m_psCompiledCount.load(std::memory_order_relaxed);
-	uint64 totalSig = linked + vsC + psC;
+	uint64 pipeFail = m_pipelineCreateFailures.load(std::memory_order_relaxed);
+	uint64 totalSig = linked + vsC + psC + pipeFail;
 	if (!force && totalSig == m_lastLoggedTotal)
 		return;
 	m_lastLoggedTotal = totalSig;
@@ -1390,7 +1404,7 @@ void VulkanGplCache::LogStats(bool force)
 	}
 
 	cemuLog_log(LogType::Force,
-		"VulkanGPL stats: vsLibs={} (avg {:.2f}ms) psLibs={} (avg {:.2f}ms) viLibs={} (avg {:.1f}us) foLibs={} (avg {:.1f}us) linked={} (avg {:.1f}us) asyncSkip={} syncWait={} missVS[st={} >1f={} p50={} p95={} max={}] missPS[st={} >1f={} max={}] precomp[qVS={} qPS={} ready={} inflight={} drawMiss={}] spirv[dir={} fb={}] | path[gpl={} gs={} rect={} intTgt={} notStateless={}]",
+		"VulkanGPL stats: vsLibs={} (avg {:.2f}ms) psLibs={} (avg {:.2f}ms) viLibs={} (avg {:.1f}us) foLibs={} (avg {:.1f}us) linked={} (avg {:.1f}us) asyncSkip={} syncWait={} missVS[st={} >1f={} p50={} p95={} max={}] missPS[st={} >1f={} max={}] precomp[qVS={} qPS={} ready={} inflight={} drawMiss={}] spirv[dir={} fb={}] pipeFail={} | path[gpl={} gs={} rect={} intTgt={} notStateless={}]",
 		vsC, vsAvgMs, psC, psAvgMs, viC, viAvgUs, foC, foAvgUs, linked, lnkAvgUs,
 		m_asyncSkipped.load(std::memory_order_relaxed),
 		m_syncWaits.load(std::memory_order_relaxed),
@@ -1402,6 +1416,7 @@ void VulkanGplCache::LogStats(bool force)
 		m_firstDrawPrecompInFlight.load(std::memory_order_relaxed),
 		m_firstDrawNotPrecomp.load(std::memory_order_relaxed),
 		spirvDirect, spirvFallback,
+		pipeFail,
 		m_pathCounts[(size_t)GplPathReason::UseGpl].load(std::memory_order_relaxed),
 		m_pathCounts[(size_t)GplPathReason::GeometryShader].load(std::memory_order_relaxed),
 		m_pathCounts[(size_t)GplPathReason::Rects].load(std::memory_order_relaxed),

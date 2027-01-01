@@ -546,7 +546,7 @@ private:
 			bool synchronization2 = false; // VK_KHR_synchronization2
 			bool dynamic_rendering = false; // VK_KHR_dynamic_rendering
 			bool shader_float_controls = false; // VK_KHR_shader_float_controls
-			bool shader_float16_int8 = false; // VK_KHR_shader_float16_int8 (read-only capability query)
+			bool shader_float16_int8 = false; // VK_KHR_shader_float16_int8 (read-only capability & diagnostic query)
 			bool present_wait = false; // VK_KHR_present_wait
 			bool depth_clip_enable = false; // VK_EXT_depth_clip_enable
 			bool pipeline_robustness = false; // VK_EXT_pipeline_robustness
@@ -569,6 +569,10 @@ private:
 
 		VkDriverId driverId{ static_cast<VkDriverId>(0) };
 		uint32_t driverVersion{ 0 };
+		std::string driverName;
+		std::string driverInfo;
+		std::string formattedDriverVersion;
+		std::string shaderPipelineModeTelemetry{ "unknown" };
 		bool runningUnderWine{ false };
 		uint32_t instanceApiVersion{ VK_API_VERSION_1_1 };
 		uint32_t deviceApiVersion{ VK_API_VERSION_1_1 };
@@ -595,6 +599,7 @@ private:
 
 		bool geometryShader{ false };
 		bool imageCubeArray{ false };
+		bool shaderFloat16{ false };
 		bool usingDebugMarkerTool{ false }; // validation layer or other tool capable of handling debug markers is used
 		bool usingTracingTool{ false }; // frame debugger or other API replaying tool is used
 		bool disableMultithreadedCompilation{ false }; // for old nvidia drivers
@@ -1096,6 +1101,8 @@ public:
 	bool UseDynamicRendering() const { return m_featureControl.deviceExtensions.dynamic_rendering; }
 	bool UsePipelineLibraries() const { return m_featureControl.deviceExtensions.graphics_pipeline_library; }
 	VulkanGplCache* GetGplCache() const { return m_gplCache.get(); }
+	std::string GetDriverVersionString() const override { return m_featureControl.formattedDriverVersion; }
+	std::string GetShaderPipelineMode() const override { return m_featureControl.shaderPipelineModeTelemetry; }
 	bool IsGraphicsPipelineLibraryEnabled() const { return m_featureControl.deviceExtensions.legacy_graphics_pipeline_library; }
 	bool IsGraphicsPipelineLibraryLtoEnabled() const { return IsGraphicsPipelineLibraryEnabled() && m_featureControl.graphicsPipelineLibrary.ltoEnabled; }
 	std::shared_ptr<VulkanPipelineLibraryCache> AcquirePipelineLibraryCache() const

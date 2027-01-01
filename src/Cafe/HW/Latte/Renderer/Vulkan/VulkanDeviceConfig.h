@@ -16,6 +16,7 @@
 #include <array>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -23,6 +24,100 @@
 
 namespace VulkanDeviceConfig
 {
+	// Decodes VkPhysicalDeviceProperties::driverVersion using vendor/driver-specific
+	// bit packing so NVIDIA (e.g. 0x91938000 -> "582.78") and Intel Windows
+	// (18-bit major / 14-bit minor) never display garbled VK_API_VERSION_* triples.
+	inline std::string FormatVulkanDriverVersion(
+		VkDriverId driverId,
+		uint32_t rawVersion,
+		uint32_t vendorId = 0u)
+	{
+		if (rawVersion == 0u)
+			return "0.0.0";
+
+		char buf[48]{};
+		const bool isNvidia =
+			driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY ||
+			(driverId == static_cast<VkDriverId>(0) && vendorId == 0x10DEu);
+		if (isNvidia)
+		{
+			const uint32_t major = (rawVersion >> 22) & 0x3FFu;
+			const uint32_t minor = (rawVersion >> 14) & 0xFFu;
+			std::snprintf(buf, sizeof(buf), "%u.%02u", major, minor);
+			return std::string(buf);
+		}
+		if (driverId == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS)
+		{
+			const uint32_t major = (rawVersion >> 14) & 0x3FFFFu;
+			const uint32_t minor = rawVersion & 0x3FFFu;
+			std::snprintf(buf, sizeof(buf), "%u.%u", major, minor);
+			return std::string(buf);
+		}
+		const uint32_t major = VK_API_VERSION_MAJOR(rawVersion);
+		const uint32_t minor = VK_API_VERSION_MINOR(rawVersion);
+		const uint32_t patch = VK_API_VERSION_PATCH(rawVersion);
+		std::snprintf(buf, sizeof(buf), "%u.%u.%u", major, minor, patch);
+		return std::string(buf);
+	}
+
+	enum class ShaderPipelineMode : uint8_t
+	{
+		Unknown = 0,
+		StatelessGplSpirv = 1,
+		StatelessGplGlsl = 2,
+		LegacyGpl = 3,
+		Monolithic = 4,
+	};
+
+	inline constexpr ShaderPipelineMode ClassifyShaderPipelineMode(
+		bool statelessGpl,
+		bool directSpirvEnabled,
+		bool legacyGpl) noexcept
+	{
+		if (statelessGpl)
+			return directSpirvEnabled
+				? ShaderPipelineMode::StatelessGplSpirv
+				: ShaderPipelineMode::StatelessGplGlsl;
+		if (legacyGpl)
+			return ShaderPipelineMode::LegacyGpl;
+		return ShaderPipelineMode::Monolithic;
+	}
+
+	inline constexpr const char* ShaderPipelineModeLogName(ShaderPipelineMode mode) noexcept
+	{
+		switch (mode)
+		{
+		case ShaderPipelineMode::StatelessGplSpirv:
+			return "stateless_gpl+spirv";
+		case ShaderPipelineMode::StatelessGplGlsl:
+			return "stateless_gpl+glsl";
+		case ShaderPipelineMode::LegacyGpl:
+			return "legacy_gpl";
+		case ShaderPipelineMode::Monolithic:
+			return "monolithic";
+		case ShaderPipelineMode::Unknown:
+		default:
+			return "unknown";
+		}
+	}
+
+	inline constexpr const char* ShaderPipelineModeTelemetryName(ShaderPipelineMode mode) noexcept
+	{
+		switch (mode)
+		{
+		case ShaderPipelineMode::StatelessGplSpirv:
+			return "stateless_gpl_spirv";
+		case ShaderPipelineMode::StatelessGplGlsl:
+			return "stateless_gpl_glsl";
+		case ShaderPipelineMode::LegacyGpl:
+			return "legacy_gpl";
+		case ShaderPipelineMode::Monolithic:
+			return "monolithic";
+		case ShaderPipelineMode::Unknown:
+		default:
+			return "unknown";
+		}
+	}
 	struct ExtensionAvailability
 	{
 		bool tooling_info = false;

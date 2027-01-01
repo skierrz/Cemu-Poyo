@@ -4228,6 +4228,43 @@ namespace ForGloryOnline::CoreBackend
 		return out;
 	}
 
+	std::string SanitizeMatchTelemetryGpuDriver(std::string_view raw, size_t maxLen)
+	{
+		std::string out;
+		out.reserve(std::min<size_t>(raw.size(), maxLen));
+		for (char c : raw)
+		{
+			const unsigned char u = static_cast<unsigned char>(c);
+			const bool ok =
+				(u >= 'A' && u <= 'Z') ||
+				(u >= 'a' && u <= 'z') ||
+				(u >= '0' && u <= '9') ||
+				c == '.' || c == '-' || c == '_';
+			if (!ok)
+				continue;
+			if (out.size() >= maxLen)
+				break;
+			out.push_back(c);
+		}
+		return out;
+	}
+
+	std::string NormalizeMatchTelemetryShaderPipelineMode(std::string_view raw)
+	{
+		const std::string clean = SanitizeMatchTelemetryPerfMode(raw, 32u);
+		if (clean.empty())
+			return {};
+		if (clean == "stateless_gpl_spirv" ||
+			clean == "stateless_gpl_glsl" ||
+			clean == "legacy_gpl" ||
+			clean == "monolithic" ||
+			clean == "unknown")
+		{
+			return clean;
+		}
+		return "unknown";
+	}
+
 	std::string SanitizeMatchTelemetryPerfMode(std::string_view raw, size_t maxLen)
 	{
 		std::string out;
@@ -4520,6 +4557,24 @@ namespace ForGloryOnline::CoreBackend
 		else
 		{
 			o["gpu_name"] = picojson::value();
+		}
+		if (payload.gpuDriver.has_value())
+		{
+			const std::string clean = SanitizeMatchTelemetryGpuDriver(*payload.gpuDriver, 48u);
+			o["gpu_driver"] = clean.empty() ? picojson::value() : picojson::value(clean);
+		}
+		else
+		{
+			o["gpu_driver"] = picojson::value();
+		}
+		if (payload.shaderPipelineMode.has_value())
+		{
+			const std::string clean = NormalizeMatchTelemetryShaderPipelineMode(*payload.shaderPipelineMode);
+			o["shader_pipeline_mode"] = clean.empty() ? picojson::value() : picojson::value(clean);
+		}
+		else
+		{
+			o["shader_pipeline_mode"] = picojson::value();
 		}
 		if (payload.ramGb.has_value() && *payload.ramGb > 0u)
 			o["ram_gb"] = picojson::value(static_cast<double>(std::clamp<uint32_t>(*payload.ramGb, 1u, 16384u)));

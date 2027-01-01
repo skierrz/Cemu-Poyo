@@ -974,6 +974,14 @@ namespace Smash4Online::Detail
 					g_renderer->GetDeviceName(), 96u);
 				if (!gpuClean.empty())
 					p.gpuName = gpuClean;
+				const std::string drvClean = ForGloryOnline::CoreBackend::SanitizeMatchTelemetryGpuDriver(
+					g_renderer->GetDriverVersionString(), 48u);
+				if (!drvClean.empty())
+					p.gpuDriver = drvClean;
+				const std::string shaderModeClean = ForGloryOnline::CoreBackend::NormalizeMatchTelemetryShaderPipelineMode(
+					g_renderer->GetShaderPipelineMode());
+				if (!shaderModeClean.empty())
+					p.shaderPipelineMode = shaderModeClean;
 			}
 			const uint32_t ramGb = QueryTotalSystemRamGbCached();
 			if (ramGb > 0u)

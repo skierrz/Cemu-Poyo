@@ -252,6 +252,7 @@ private:
 	std::atomic<uint64> m_foBuildTotalUs{ 0 };
 	std::atomic<uint64> m_linkedCount{ 0 };
 	std::atomic<uint64> m_linkTotalUs{ 0 };
+	std::atomic<uint64> m_pipelineCreateFailures{ 0 };
 	std::atomic<uint64> m_asyncSkipped{ 0 };
 	std::atomic<uint64> m_syncWaits{ 0 };
 	std::atomic<uint64> m_precompQueuedVS{ 0 };

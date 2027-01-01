@@ -10,6 +10,7 @@
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #ifdef ENABLE_VULKAN
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
 #endif
 #include "Cafe/GraphicPack/GraphicPack2.h"
 #include "HW/Latte/Core/Latte.h"
@@ -455,7 +456,12 @@ void LatteShader_CreateRendererShader(LatteDecompilerShader* shader, bool compil
 		shaderSrc.assign(shader->strBuf_shaderSource->c_str());
 
 	if (shader->isStateless && LatteShader_IsDirectSpirvEnabled())
+	{
 		s_spirvFallbackCount.fetch_add(1, std::memory_order_relaxed);
+#ifdef ENABLE_VULKAN
+		VulkanShaderObs::RecordSpirvFallback();
+#endif
+	}
 
 	// create shader (stateless shaders bypass the legacy precompiled SPIR-V disk cache)
 	shader->shader = g_renderer->shader_create(shaderType, shader->baseHash, shader->auxHash, shaderSrc, !shader->isStateless, shader->isCustomShader);
