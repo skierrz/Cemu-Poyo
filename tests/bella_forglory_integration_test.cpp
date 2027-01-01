@@ -24315,12 +24315,12 @@ namespace
 			(void)wiiunet::udp::set_nonblocking(mockMm);
 			sockaddr_in bindAddr{};
 			bindAddr.sin_family = AF_INET;
-			bindAddr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+			bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 			bindAddr.sin_port = 0u;
 			BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
 			TestNet::SockLen addrLen = sizeof(bindAddr);
 			BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&bindAddr), &addrLen) == 0);
-			const uint16_t mmPort = ::ntohs(bindAddr.sin_port);
+			const uint16_t mmPort = ntohs(bindAddr.sin_port);
 
 			auto recvAnyPkt = [&](smash4_online::MmPacket& outPkt, sockaddr_in& outFrom, int timeoutMs) -> bool {
 				std::array<uint8_t, 2048> buf{};
