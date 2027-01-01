@@ -102,6 +102,7 @@ private:
 		};
 		std::atomic<State> state{ State::Queued };
 		std::atomic<uint8> priority{ (uint8)GplCompilePriority::Draw };
+		std::atomic<bool> cacheHit{ false };
 		VkPipeline pipeline{ VK_NULL_HANDLE };
 		VkDescriptorSetLayout dsl{ VK_NULL_HANDLE };
 		VkPipelineLayout stageLayout{ VK_NULL_HANDLE };

@@ -1,6 +1,9 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanGplCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCachePolicy.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineLibrary.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanViewportDepthPolicy.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/RendererShaderVk.h"
 #include "Cafe/HW/Latte/Core/FetchShader.h"
@@ -183,9 +186,10 @@ VulkanGplCache::VulkanGplCache(VulkanRenderer* renderer)
 	if (vkCreateDescriptorSetLayout(m_renderer->GetLogicalDevice(), &emptyCi, nullptr, &m_emptyDsl) != VK_SUCCESS)
 		m_renderer->UnrecoverableError("VulkanGplCache: Failed to create empty descriptor set layout");
 
-	uint32 numThreads = std::clamp<uint32>(std::thread::hardware_concurrency() / 2, 2, 8);
-	if (m_renderer->GetDisableMultithreadedCompilation())
-		numThreads = 1;
+	const uint32 numThreads = VulkanPipelineCachePolicy::ComputeGplWorkerThreadCount(
+		std::thread::hardware_concurrency(),
+		m_renderer->GetDisableMultithreadedCompilation(),
+		m_renderer->IsIntelWindowsVulkanDriver());
 	uint32 urgentOnlyWorkers = (numThreads >= 2) ? 1u : 0u;
 	m_workers.reserve(numThreads);
 	for (uint32 i = 0; i < numThreads; i++)
@@ -397,7 +401,14 @@ uint64 VulkanGplCache::CalculateLinkedPipelineHash(
 
 void VulkanGplCache::WorkerThreadFunc(int maxPriority)
 {
-	SetThreadName(maxPriority <= (int)GplCompilePriority::Bound ? "vkGplUrgent" : "vkGplComp");
+	const bool isUrgentWorker = maxPriority <= (int)GplCompilePriority::Bound;
+	SetThreadName(isUrgentWorker ? "vkGplUrgent" : "vkGplComp");
+#ifdef _WIN32
+	// Keep one urgent worker at normal priority while lowering background precompile
+	// workers so cold shader compilation never starves 60 fps rollback simulation/render.
+	if (!isUrgentWorker)
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
 	while (true)
 	{
 		StageLibrary* job = nullptr;
@@ -579,20 +590,36 @@ void VulkanGplCache::CompileStageInternal(StageLibrary* lib, bool isRenderThread
 		pipeInfo.pDynamicState = &dynState;
 	}
 
+	const bool feedbackEnabled = m_renderer->m_featureControl.deviceExtensions.pipeline_feedback;
+	VkPipelineCreationFeedbackCreateInfoEXT creationFeedbackInfo{};
+	VkPipelineCreationFeedbackEXT creationFeedback{};
+	VkPipelineCreationFeedbackEXT stageFeedback{};
+	if (feedbackEnabled)
+	{
+		creationFeedbackInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO_EXT;
+		creationFeedbackInfo.pNext = pipeInfo.pNext;
+		creationFeedbackInfo.pPipelineCreationFeedback = &creationFeedback;
+		creationFeedbackInfo.pipelineStageCreationFeedbackCount = pipeInfo.stageCount;
+		creationFeedbackInfo.pPipelineStageCreationFeedbacks = (pipeInfo.stageCount > 0) ? &stageFeedback : nullptr;
+		pipeInfo.pNext = &creationFeedbackInfo;
+	}
+
 	VkPipeline pipe = VK_NULL_HANDLE;
 	VkResult res = VK_ERROR_UNKNOWN;
-	const bool useWorkerCache = !isRenderThread && (m_renderer->m_worker_pipeline_cache != VK_NULL_HANDLE);
+	const auto cacheTarget = VulkanPipelineCachePolicy::SelectGplStageCacheTarget(
+		isRenderThread, m_renderer->m_worker_pipeline_cache != VK_NULL_HANDLE);
+	const bool useMainCache = (cacheTarget == VulkanPipelineCachePolicy::PipelineCacheTarget::Main);
 	for (int retry = 0; retry < 3; retry++)
 	{
-		if (useWorkerCache)
-		{
-			std::shared_lock lock(m_renderer->m_worker_pipeline_cache_mutex);
-			res = vkCreateGraphicsPipelines(dev, m_renderer->m_worker_pipeline_cache, 1, &pipeInfo, nullptr, &pipe);
-		}
-		else
+		if (useMainCache)
 		{
 			std::shared_lock lock(m_renderer->m_pipeline_cache_save_mutex);
 			res = vkCreateGraphicsPipelines(dev, m_renderer->m_pipeline_cache, 1, &pipeInfo, nullptr, &pipe);
+		}
+		else
+		{
+			std::shared_lock lock(m_renderer->m_worker_pipeline_cache_mutex);
+			res = vkCreateGraphicsPipelines(dev, m_renderer->m_worker_pipeline_cache, 1, &pipeInfo, nullptr, &pipe);
 		}
 		if (res != VK_ERROR_OUT_OF_DEVICE_MEMORY)
 			break;
@@ -601,7 +628,12 @@ void VulkanGplCache::CompileStageInternal(StageLibrary* lib, bool isRenderThread
 	auto dtUs = (uint64)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
 	if (res == VK_SUCCESS && pipe != VK_NULL_HANDLE)
 	{
-		m_renderer->NotifyPipelineCacheDirty(useWorkerCache);
+		const bool isCacheHit = VulkanGpl::ClassifyMonolithicPipelineCacheHit(
+			/*forceCompile=*/true, feedbackEnabled, creationFeedback.flags);
+		lib->cacheHit.store(isCacheHit, std::memory_order_release);
+		if (!feedbackEnabled || !isCacheHit)
+			m_renderer->NotifyPipelineCacheDirty(!useMainCache);
+		VulkanShaderObs::RecordGplStageCompile(isRenderThread, isCacheHit, dtUs);
 		lib->pipeline = pipe;
 		if (lib->isVertex)
 		{
@@ -1194,6 +1226,7 @@ PipelineInfo* VulkanGplCache::GetOrLinkPipeline(
 	if (pixelShader)
 		recordFirstDraw(psLib, psState);
 
+	bool didSyncWait = false;
 	if (vsState != StageLibrary::State::Ready || psState != StageLibrary::State::Ready)
 	{
 		if (vsState == StageLibrary::State::Failed || psState == StageLibrary::State::Failed)
@@ -1201,6 +1234,7 @@ PipelineInfo* VulkanGplCache::GetOrLinkPipeline(
 		if (allowAsyncCompile)
 		{
 			m_asyncSkipped.fetch_add(1, std::memory_order_relaxed);
+			VulkanShaderObs::RecordAsyncDrawSkip();
 			uint32 curFrame = m_frameIndex.load(std::memory_order_relaxed);
 			auto recSkip = [&](StageLibrary* lib, StageLibrary::State st) {
 				if (st == StageLibrary::State::Ready)
@@ -1217,13 +1251,25 @@ PipelineInfo* VulkanGplCache::GetOrLinkPipeline(
 				recSkip(psLib, psState);
 			return nullptr;
 		}
+		didSyncWait = true;
 		m_syncWaits.fetch_add(1, std::memory_order_relaxed);
-		if (vsState != StageLibrary::State::Ready)
+		const auto syncT0 = std::chrono::steady_clock::now();
+		const bool waitedVs = (vsState != StageLibrary::State::Ready);
+		const bool waitedPs = (psState != StageLibrary::State::Ready);
+		if (waitedVs)
 			WaitOrCompileStageSync(vsLib);
-		if (psState != StageLibrary::State::Ready)
+		if (waitedPs)
 			WaitOrCompileStageSync(psLib);
-		if (vsLib->state.load(std::memory_order_acquire) != StageLibrary::State::Ready ||
-			psLib->state.load(std::memory_order_acquire) != StageLibrary::State::Ready)
+		const uint64_t syncDtUs = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::microseconds>(
+				std::chrono::steady_clock::now() - syncT0).count());
+		const bool vsOk = (vsLib->state.load(std::memory_order_acquire) == StageLibrary::State::Ready);
+		const bool psOk = (psLib->state.load(std::memory_order_acquire) == StageLibrary::State::Ready);
+		const bool allStagesCacheHit =
+			(!waitedVs || (vsOk && vsLib->cacheHit.load(std::memory_order_acquire))) &&
+			(!waitedPs || (psOk && psLib->cacheHit.load(std::memory_order_acquire)));
+		VulkanShaderObs::RecordGplSyncWait(allStagesCacheHit, syncDtUs);
+		if (!vsOk || !psOk)
 			return nullptr;
 	}
 
@@ -1255,6 +1301,8 @@ PipelineInfo* VulkanGplCache::GetOrLinkPipeline(
 	auto dtUs = (uint64)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
 	m_linkedCount.fetch_add(1, std::memory_order_relaxed);
 	m_linkTotalUs.fetch_add(dtUs, std::memory_order_relaxed);
+	if (!didSyncWait)
+		VulkanShaderObs::RecordPipelineCacheHit();
 
 	PipelineInfo* pi = new PipelineInfo(minimalStateHash, linkedPipelineHash, fetchShader, vertexShader, pixelShader, nullptr);
 	pi->isGplPipeline = true;

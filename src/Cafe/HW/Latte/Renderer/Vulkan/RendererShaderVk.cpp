@@ -217,6 +217,8 @@ RendererShaderVk::RendererShaderVk(ShaderType type, uint64 baseHash, uint64 auxH
 {
 	CreateVkShaderModule(spirvBinary);
 	++g_compiled_shaders_total;
+	if (!s_isLoadingShadersVk)
+		VulkanShaderObs::RecordRuntimeShaderCompiled();
 	m_compilationState.setValue(COMPILATION_STATE::DONE);
 }
 
