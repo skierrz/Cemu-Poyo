@@ -28248,7 +28248,76 @@ int main()
 			fs::remove_all(tmParityDir, ec);
 			std::printf("  [PASS] Suite 124: Training Mode Save/Boot/Input/IPC Parity & Fail-Closed Online Firewall\n");
 		}
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 124 SUITES PASSED\n");
+		{
+			// Suite 125: LOTM#276 RoomWatch exit (Slots 0..3, needCssModeRebuild=false/true),
+			// watching/sittingOut -> active CssCoin visibility + cursor+0x20 attachment invariant,
+			// and 1v1 CSS RSO-INV-5 preservation.
+			using namespace Smash4Online;
+
+			// 1. RoomWatch exit restore slot across 1v1, Room Slots 0..3, and 5P-8P bench slots 4..7:
+			BFG_CHECK(ResolveRoomWatchExitRestoreSlot(false, false, -1, -1) == 0);
+			BFG_CHECK(ResolveRoomWatchExitRestoreSlot(false, true, 1, 1) == 0);
+			for (int s = 0; s < 4; ++s)
+			{
+				BFG_CHECK(ResolveRoomWatchExitRestoreSlot(true, true, s, 0) == s);
+				BFG_CHECK(ResolveRoomWatchExitRestoreSlot(true, false, -1, s) == s);
+			}
+			for (int b = 4; b < 8; ++b)
+				BFG_CHECK(ResolveRoomWatchExitRestoreSlot(true, true, b, 1) == -1);
+
+			// 2. RoomWatch exit post-restore plan resets Room slot transition for BOTH rebuild=false and true:
+			const auto rwRoomSameMode = ResolveRoomWatchExitPostRestorePlan(true, true, true, true, true, true);
+			BFG_CHECK(!rwRoomSameMode.needCssModeRebuild);
+			BFG_CHECK(rwRoomSameMode.resetRoomSlotTransitionOnRestore);
+			const auto rwRoomRebuild = ResolveRoomWatchExitPostRestorePlan(true, true, true, true, true, false);
+			BFG_CHECK(rwRoomRebuild.needCssModeRebuild);
+			BFG_CHECK(rwRoomRebuild.resetRoomSlotTransitionOnRestore);
+			const auto rw1v1SameMode = ResolveRoomWatchExitPostRestorePlan(true, true, true, true, false, false);
+			BFG_CHECK(!rw1v1SameMode.needCssModeRebuild);
+			BFG_CHECK(!rw1v1SameMode.resetRoomSlotTransitionOnRestore);
+
+			// 3. Active Human slot CssCoin health invariant (cross_f.rpx 0x0289FBD4 + 0x0289D020):
+			for (int s = 0; s < 4; ++s)
+			{
+				const uint32_t coinVa = 0x20002000u + static_cast<uint32_t>(s) * 0x100u;
+				// Healthy held empty coin:
+				BFG_CHECK(IsRoomActiveHumanCssCoinHealthy(2u, 0xFFu, static_cast<uint8_t>(s), s, true, coinVa, coinVa, true, true));
+				// Healthy placed fighter coin:
+				BFG_CHECK(IsRoomActiveHumanCssCoinHealthy(2u, 4u, 0xFFu, s, true, 0u, coinVa, true, true));
+				// LOTM#276 broken state: kind=2, fid=0xFF, cursor active, heldCoin non-null, but coin hidden / padSlot unbound!
+				BFG_CHECK(!IsRoomActiveHumanCssCoinHealthy(2u, 0xFFu, static_cast<uint8_t>(s), s, true, coinVa, coinVa, false, false));
+				BFG_CHECK(!IsRoomActiveHumanCssCoinHealthy(2u, 0xFFu, static_cast<uint8_t>(s), s, true, coinVa, coinVa, true, false));
+				BFG_CHECK(!IsRoomActiveHumanCssCoinHealthy(2u, 0xFFu, static_cast<uint8_t>(s), s, true, 0u, coinVa, true, true));
+				BFG_CHECK(!IsRoomActiveHumanCssCoinHealthy(2u, 0xFFu, static_cast<uint8_t>(s), s, false, coinVa, coinVa, true, true));
+				BFG_CHECK(!IsRoomActiveHumanCssCoinHealthy(2u, 0xFFu, static_cast<uint8_t>(s), s, true, coinVa + 0x40u, coinVa, true, true));
+				BFG_CHECK(!IsRoomActiveHumanCssCoinHealthy(1u, 0xFFu, 0xFFu, s, true, 0u, coinVa, false, true));
+
+				// Recovery predicates catch hidden/unbound empty coin on Slots 0..3 and never disturb placed fighters:
+				BFG_CHECK(ShouldRebindLocalRoomSlotAfterSitOut(22u, false, false, false, 2u, 0xFFu, true, 2u, false, false));
+				BFG_CHECK(ShouldRebindLocalRoomSlotAfterSitOut(22u, false, false, false, 2u, 0xFFu, true, 2u, true, false));
+				BFG_CHECK(!ShouldRebindLocalRoomSlotAfterSitOut(22u, false, false, false, 2u, 0xFFu, true, 2u, true, true));
+				BFG_CHECK(!ShouldRebindLocalRoomSlotAfterSitOut(22u, false, false, true, 2u, 4u, false, 2u, false, false));
+				BFG_CHECK(ShouldRecoverUnheldEmptyRoomCoin(true, s, false, 2u, 0xFFu, true, false, 30u, false, false));
+				BFG_CHECK(ShouldRecoverUnheldEmptyRoomCoin(true, s, false, 2u, 0xFFu, true, false, 30u, true, false));
+				BFG_CHECK(!ShouldRecoverUnheldEmptyRoomCoin(true, s, false, 2u, 0xFFu, true, false, 30u, true, true));
+				BFG_CHECK(!ShouldRecoverUnheldEmptyRoomCoin(true, s, false, 2u, 4u, false, false, 30u, false, false));
+			}
+
+			// 4. 1v1 CSS RSO-INV-5 preserved across all pad sources:
+			for (auto src : { LocalPadSource::Vpad, LocalPadSource::GameCube, LocalPadSource::Kpad })
+			{
+				const auto cold1v1 = BuildOnlineCssEntryPadSlots(0, /*slotAlreadyHuman=*/false, src, 0u, 0u);
+				for (uint8_t ps : cold1v1)
+					BFG_CHECK(ps == 0xFFu);
+				const auto human1v1 = BuildOnlineCssEntryPadSlots(0, /*slotAlreadyHuman=*/true, src, 0u, 0u);
+				BFG_CHECK(human1v1[0] != 0xFFu);
+				for (size_t i = 1u; i < human1v1.size(); ++i)
+					BFG_CHECK(human1v1[i] == 0xFFu);
+			}
+
+			std::printf("  [PASS] Suite 125: LOTM#276 RoomWatch Exit / Sit-Out CssCoin Visibility & Attachment Invariant\n");
+		}
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 125 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

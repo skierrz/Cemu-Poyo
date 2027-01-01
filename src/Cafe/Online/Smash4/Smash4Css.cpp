@@ -2676,6 +2676,70 @@ namespace Smash4Online::Detail
 		return (curPtr >= 0x10000000u) ? curPtr : 0u;
 	}
 
+	static uint32_t ReadCoinPtrForSlot(int slotIdx) noexcept
+	{
+		if (slotIdx < 0 || slotIdx >= 8)
+			return 0u;
+		if (!memory_isAddressRangeAccessible(kVaCssCursorManagerPtr, 4u))
+			return 0u;
+		const uint32_t cursorMgr = ReadBE32(kVaCssCursorManagerPtr);
+		if (cursorMgr < 0x10000000u || !memory_isAddressRangeAccessible(cursorMgr, 0x54u))
+			return 0u;
+		const uint32_t coinCount = ReadBE32(cursorMgr + 0x04u);
+		if (static_cast<uint32_t>(slotIdx) >= coinCount)
+			return 0u;
+		const uint32_t coinPtr = ReadBE32(cursorMgr + 0x34u + static_cast<uint32_t>(slotIdx) * 4u);
+		return (coinPtr >= 0x10000000u) ? coinPtr : 0u;
+	}
+
+	// Mirrors retail cross_f.rpx CssCoin::isVisible (0x028A331C -> 0x0311287C -> 0x032FF640/668 -> 0x03426498).
+	static bool IsLocalCoinVisibleForSlot(int slotIdx) noexcept
+	{
+		const uint32_t coin = ReadCoinPtrForSlot(slotIdx);
+		if (coin == 0u || !memory_isAddressRangeAccessible(coin, 4u))
+			return false;
+		const uint32_t model = ReadBE32(coin + 0x00u);
+		if (model < 0x10000000u || !memory_isAddressRangeAccessible(model + 0x08u, 12u))
+			return false;
+		if (ReadBE32(model + 0x08u) == 0xFFFFFFFFu)
+			return false;
+		const uint32_t inner = ReadBE32(model + 0x10u);
+		if (inner < 0x10000000u || !memory_isAddressRangeAccessible(inner + 0x7DBu, 1u))
+			return false;
+		return ReadU8(inner + 0x7DBu) != 0u;
+	}
+
+	// Mirrors retail cross_f.rpx CursorManager::syncFromCssSelectionBlock (0x0289FD28) pad-slot visibility gate.
+	static bool IsLocalPadSlotBoundForSlot(int slotIdx) noexcept
+	{
+		if (slotIdx < 0 || slotIdx >= 8)
+			return false;
+		const uint32_t padSlotVa = kVaCssSelectionBlock + kCssPadSlotsOff + static_cast<uint32_t>(slotIdx);
+		if (!memory_isAddressRangeAccessible(padSlotVa, 1u))
+			return false;
+		return ReadU8(padSlotVa) != 0xFFu;
+	}
+
+	static int32_t ReadActiveCursorBoundPadSlot(int slotIdx) noexcept
+	{
+		const uint32_t cur = ReadCursorPtrForSlot(slotIdx);
+		if (cur == 0u || !memory_isAddressRangeAccessible(cur, 0x3Cu))
+			return -1;
+		if (ReadBE32(cur + 0x04u) == 0u)
+			return -1;
+		const int32_t ps = static_cast<int32_t>(ReadBE32(cur + 0x38u));
+		return (ps >= 0 && ps < 26) ? ps : -1;
+	}
+
+	static bool IsLocalHeldCoinMatchedForSlot(int slotIdx) noexcept
+	{
+		const uint32_t cur = ReadCursorPtrForSlot(slotIdx);
+		const uint32_t expectedCoin = ReadCoinPtrForSlot(slotIdx);
+		if (cur == 0u || expectedCoin == 0u || !memory_isAddressRangeAccessible(cur + 0x20u, 4u))
+			return false;
+		return ReadBE32(cur + 0x20u) == expectedCoin;
+	}
+
 	bool IsLocalCoinHeldInHandForSlot(int slotIdx) noexcept
 	{
 		const uint32_t cur = ReadCursorPtrForSlot(slotIdx);
@@ -3921,6 +3985,83 @@ namespace Smash4Online::Detail
 			std::lock_guard lk(g_mtx);
 			g_cssCoinEntrySnapPending = false;
 		}
+	}
+
+	// Structural Room CSS active-slot CssCoin attachment matching retail cross_f.rpx
+	// CursorManager::syncFromCssSelectionBlock (0x0289FBD4):
+	//   1) Deactivate stray non-local cursors while preserving/capturing the live pad slot.
+	//   2) Bind GameState+0x4AC[localSlot] (kCssPadSlotsOff) BEFORE kVaCommitSlotEntry so
+	//      0x0289FD28..0x0289FDE8 calls CssCoin::setVisible(coins[localSlot], 1) instead of 0.
+	//   3) Ensure cursors[localSlot]->padObj != 0 (EnsureLocalRoomCursorActive) BEFORE
+	//      kVaCommitSlotEntry so 0x028A0034..0x028A0050 attaches cursor+0x20 = coins[localSlot].
+	//   4) Commit LocalCssBlock[localSlot] with (isLocalHeldEmpty=true, kind=2, fid=0xFF,
+	//      holderSlot=localSlot) via kVaCommitSlotEntry.
+	//   5) Arm entry snap and immediately position the held coin into the hand (cursor+0x41=1).
+	static void AttachLocalRoomSlotHeldCoin(
+		PoyoBridge::GuestHookContext& ctx,
+		int localSlot,
+		uint8_t team,
+		uint8_t& outKind,
+		uint8_t& outFid,
+		uint8_t& outCid,
+		bool& outCoinHeld,
+		bool& outCoinVisible,
+		bool& outPadSlotBound) noexcept
+	{
+		if (localSlot < 0 || localSlot >= 4)
+			return;
+		const int32_t existingBoundPad = ReadActiveCursorBoundPadSlot(localSlot);
+		int32_t capturedPadSlot = -1;
+		uint32_t capturedPadObj = 0u;
+		DeactivateNonLocalRoomCursors(ctx, localSlot, capturedPadSlot, capturedPadObj);
+		const int32_t targetPadSlot = (existingBoundPad >= 0) ? existingBoundPad : capturedPadSlot;
+		const uint32_t targetPadObj = (existingBoundPad >= 0) ? 0u : capturedPadObj;
+		WriteCssPadSlotsToGuestWithPad(localSlot, targetPadSlot, true);
+		EnsureLocalRoomCursorActive(ctx, localSlot, targetPadSlot, targetPadObj);
+
+		const uint32_t sb = kVaCssSelectionBlock + static_cast<uint32_t>(localSlot) * kCssSlotStride;
+		const uint32_t slotEntryVa = VaSlotEntry92Scratch();
+		if (g_hasCommitSlotEntry && !g_inCommitSlotEntry &&
+		    slotEntryVa != 0u && memory_isAddressRangeAccessible(slotEntryVa, 92u))
+		{
+			uint8_t* dst = memory_getPointerFromVirtualOffset(slotEntryVa);
+			PrepareSlotEntry92(dst, localSlot, /*isLocalHeldEmpty=*/true, /*kind=*/2u, /*fid=*/0xFFu, 0u, team);
+			const uint32_t savedR3 = ctx.gpr[3];
+			const uint32_t savedR4 = ctx.gpr[4];
+			g_inCommitSlotEntry = true;
+			PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(localSlot), slotEntryVa);
+			g_inCommitSlotEntry = false;
+			ctx.gpr[3] = savedR3;
+			ctx.gpr[4] = savedR4;
+		}
+		else if (memory_isAddressRangeAccessible(sb + 0x18u, 0x0Cu))
+		{
+			WriteU8(sb + 0x18u + 0x02u, 0xFFu);
+			WriteU8(sb + 0x18u + 0x03u, ResolveSlotEntryHolderSlot(localSlot, true));
+			WriteU8(sb + 0x18u + 0x04u, 0u);
+			WriteU8(sb + 0x18u + 0x05u, team);
+			WriteU8(sb + 0x18u + 0x06u, 2u);
+			WriteU8(sb + 0x18u + 0x07u, 0xFFu);
+			WriteU8(sb + 0x18u + 0x08u, 0u);
+			WriteU8(sb + 0x18u + 0x09u, static_cast<uint8_t>(localSlot));
+		}
+
+		{
+			std::lock_guard lk(g_mtx);
+			g_cssCoinEntrySnapPending = true;
+		}
+		if (IsLocalHeldCoinMatchedForSlot(localSlot))
+			SnapLocalHeldCoinToHandIfNeeded(ctx, localSlot);
+
+		if (memory_isAddressRangeAccessible(sb + 0x18u, 0x08u))
+		{
+			outKind = ReadU8(sb + 0x18u + 0x06u);
+			outFid = ReadU8(sb + 0x18u + 0x02u);
+			outCid = ReadU8(sb + 0x18u + 0x04u);
+		}
+		outCoinHeld = IsLocalHeldCoinMatchedForSlot(localSlot);
+		outCoinVisible = IsLocalCoinVisibleForSlot(localSlot);
+		outPadSlotBound = IsLocalPadSlotBoundForSlot(localSlot);
 	}
 
 	PoyoBridge::GuestHookAction HookCssCoinMoveToward(PoyoBridge::GuestHookContext& ctx, void*) noexcept
@@ -6519,6 +6660,8 @@ namespace Smash4Online::Detail
 					int32_t capturedPadSlot = -1;
 					uint32_t capturedPadObj = 0u;
 					DeactivateNonLocalRoomCursors(ctx, newSlot, capturedPadSlot, capturedPadObj);
+					if (capturedPadSlot < 0)
+						capturedPadSlot = ReadActiveCursorBoundPadSlot(newSlot);
 
 					// 2. Migrate appState+0xB58+s*12+0 & GameState+0x4AC+s pad binding strictly to newSlot
 					// (clearing all non-local slots to 0xFF so Guest never drives Slot 0!).
@@ -7021,7 +7164,9 @@ namespace Smash4Online::Detail
 		uint8_t liveCid = (sb0 != 0u) ? ReadU8(sb0 + 0x18u + 0x04u) : 0u;
 		if (localSlotIdx >= 0 && IsCssSlotRememberedPlaced(kind0, liveFid, liveHolder0))
 			ClearStaleHeldCoinIfSlotPlaced(localSlotIdx);
-		bool coinHeld = (localSlotIdx >= 0) ? IsLocalCoinHeldInHandForSlot(localSlotIdx) : false;
+		bool coinHeld = (localSlotIdx >= 0) ? IsLocalHeldCoinMatchedForSlot(localSlotIdx) : false;
+		bool coinVisible = (localSlotIdx >= 0) ? IsLocalCoinVisibleForSlot(localSlotIdx) : false;
+		bool padSlotBound = (localSlotIdx >= 0) ? IsLocalPadSlotBoundForSlot(localSlotIdx) : false;
 		const bool localCursorActive = (localSlotIdx >= 0) ? IsLocalCursorActiveForSlot(localSlotIdx) : false;
 		const bool localSittingOut =
 			(inRoom && localSlotIdx >= 0 && localSlotIdx < static_cast<int>(rmSlotProbe.slots.size()) &&
@@ -7047,41 +7192,38 @@ namespace Smash4Online::Detail
 		}
 
 		// INVARIANT-OWNERSHIP(room-guest-cursor): Room slots 1..3 have no native tryJoinAllPads
-		// binding on late RoomReply, Sit-Out return, or controller reconnect; re-bind if inactive.
+		// binding on late RoomReply, Sit-Out return, RoomWatch exit, or controller reconnect;
+		// re-bind if inactive or if an empty Human slot has a detached/hidden/unbound CssCoin.
 		// Never overwrite an already-selected fighter (liveFid != 0xFF) with CommitSlotEntry(0xFF)!
 		const bool needCursorRebind = (localSlotIdx >= 0) &&
 			ShouldRebindInactiveRoomLocalCursor(
 				inRoom, localSlotIdx, localSittingOut, kind0, localCursorActive, mockActiveTop, cssF);
 		const bool needEmptyCoinHeal = (localSlotIdx >= 0) &&
 			ShouldRecoverUnheldEmptyRoomCoin(
-				inRoom, localSlotIdx, localSittingOut, kind0, liveFid, coinHeld, mockActiveTop, cssF);
+				inRoom, localSlotIdx, localSittingOut, kind0, liveFid, coinHeld, mockActiveTop, cssF,
+				coinVisible, padSlotBound);
 		if ((needCursorRebind || needEmptyCoinHeal) && g_hasCommitSlotEntry && !g_inCommitSlotEntry &&
 		    !ShouldDeferGuestCommitSlotEntry(HasActiveLocalCssSubWidget()))
 		{
-			int32_t healPadSlot = -1;
-			uint32_t healPadObj = 0u;
-			DeactivateNonLocalRoomCursors(ctx, localSlotIdx, healPadSlot, healPadObj);
-			WriteCssPadSlotsToGuestWithPad(localSlotIdx, healPadSlot, true);
-			EnsureLocalRoomCursorActive(ctx, localSlotIdx, healPadSlot, healPadObj);
-			const uint32_t healEntryVa = VaSlotEntry92Scratch();
-			if (needEmptyCoinHeal && liveFid == 0xFFu &&
-			    healEntryVa != 0u && memory_isAddressRangeAccessible(healEntryVa, 92u))
+			if (needEmptyCoinHeal && liveFid == 0xFFu)
 			{
 				const uint8_t healTeam = (localSlotIdx < static_cast<int>(rmSlotProbe.slots.size()))
 					? rmSlotProbe.slots[localSlotIdx].team : 0u;
-				uint8_t* dst = memory_getPointerFromVirtualOffset(healEntryVa);
-				PrepareSlotEntry92(dst, localSlotIdx, true, 2u, 0xFFu, 0u, healTeam);
-				const uint32_t savedR3 = ctx.gpr[3];
-				const uint32_t savedR4 = ctx.gpr[4];
-				g_inCommitSlotEntry = true;
-				PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(localSlotIdx), healEntryVa);
-				g_inCommitSlotEntry = false;
-				ctx.gpr[3] = savedR3;
-				ctx.gpr[4] = savedR4;
-				kind0 = ReadU8(sb0 + 0x18u + 0x06u);
-				liveFid = ReadU8(sb0 + 0x18u + 0x02u);
-				liveCid = ReadU8(sb0 + 0x18u + 0x04u);
-				coinHeld = IsLocalCoinHeldInHandForSlot(localSlotIdx);
+				AttachLocalRoomSlotHeldCoin(
+					ctx, localSlotIdx, healTeam, kind0, liveFid, liveCid,
+					coinHeld, coinVisible, padSlotBound);
+			}
+			else
+			{
+				const int32_t existingBoundPad = ReadActiveCursorBoundPadSlot(localSlotIdx);
+				int32_t healPadSlot = -1;
+				uint32_t healPadObj = 0u;
+				DeactivateNonLocalRoomCursors(ctx, localSlotIdx, healPadSlot, healPadObj);
+				const int32_t targetPadSlot = (existingBoundPad >= 0) ? existingBoundPad : healPadSlot;
+				const uint32_t targetPadObj = (existingBoundPad >= 0) ? 0u : healPadObj;
+				WriteCssPadSlotsToGuestWithPad(localSlotIdx, targetPadSlot, true);
+				EnsureLocalRoomCursorActive(ctx, localSlotIdx, targetPadSlot, targetPadObj);
+				padSlotBound = IsLocalPadSlotBoundForSlot(localSlotIdx);
 			}
 		}
 
@@ -7467,40 +7609,12 @@ namespace Smash4Online::Detail
 							}
 							if (!ShouldDeferGuestCommitSlotEntry(HasActiveLocalCssSubWidget()) &&
 							    ShouldRebindLocalRoomSlotAfterSitOut(
-								    cssF, mockActive, false, coinPlaced, kind0, liveFid, coinHeld, lastCommittedKind))
+								    cssF, mockActive, false, coinPlaced, kind0, liveFid, coinHeld, lastCommittedKind,
+								    coinVisible, padSlotBound))
 							{
-								EnsureLocalRoomCursorActive(ctx, localRoomSlot, -1, 0u);
-								const uint32_t slotEntryVa = VaSlotEntry92Scratch();
-								if (g_hasCommitSlotEntry && !g_inCommitSlotEntry &&
-								    slotEntryVa != 0u && memory_isAddressRangeAccessible(slotEntryVa, 92u))
-								{
-									uint8_t* dst = memory_getPointerFromVirtualOffset(slotEntryVa);
-									PrepareSlotEntry92(dst, localRoomSlot, /*isLocalHeldEmpty=*/true, /*kind=*/2u, /*fid=*/0xFFu, 0u, t);
-									const uint32_t savedR3 = ctx.gpr[3];
-									const uint32_t savedR4 = ctx.gpr[4];
-									g_inCommitSlotEntry = true;
-									PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(localRoomSlot), slotEntryVa);
-									g_inCommitSlotEntry = false;
-									ctx.gpr[3] = savedR3;
-									ctx.gpr[4] = savedR4;
-								}
-								else if (sb0 != 0u)
-								{
-									WriteU8(sb0 + 0x18u + 0x02u, 0xFFu);
-									WriteU8(sb0 + 0x18u + 0x03u, ResolveSlotEntryHolderSlot(localRoomSlot, true));
-									WriteU8(sb0 + 0x18u + 0x04u, 0u);
-									WriteU8(sb0 + 0x18u + 0x05u, t);
-									WriteU8(sb0 + 0x18u + 0x06u, 2u);
-									WriteU8(sb0 + 0x18u + 0x07u, 0xFFu);
-									WriteU8(sb0 + 0x18u + 0x08u, 0u);
-									WriteU8(sb0 + 0x18u + 0x09u, static_cast<uint8_t>(localRoomSlot));
-								}
-								if (sb0 != 0u)
-								{
-									kind0 = ReadU8(sb0 + 0x18u + 0x06u);
-									liveFid = ReadU8(sb0 + 0x18u + 0x02u);
-								}
-								coinHeld = IsLocalCoinHeldInHandForSlot(localRoomSlot);
+								AttachLocalRoomSlotHeldCoin(
+									ctx, localRoomSlot, t, kind0, liveFid, liveCid,
+									coinHeld, coinVisible, padSlotBound);
 								std::lock_guard lk(g_mtx);
 								g_lastCommittedPanel[localRoomSlot] = { 2u, 0xFFu, 0u, t, mockVer };
 								g_panelPortraits[slotIdx] = 0xFFu;

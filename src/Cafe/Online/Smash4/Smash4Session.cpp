@@ -5393,17 +5393,36 @@ namespace Smash4Online
 			Rollback::DisengageGameplayMatchRollback(preservePreMatchTransport);
 			WriteBE32(kVaGlobalModeId, 0x01u);
 			RestoreMeleeBattleModeInGuest(/*onlyIfWaitingRoomMode=*/false);
-			// BaseSnapshot already completed CursorManager::Init with P1 Human (kind==2);
-			// sync post-Init guest pad-slot tables cleanly to activePad while preserving RSO-INV-5.
-			const bool slot0Human =
-				memory_isAddressRangeAccessible(kVaCssSelectionBlock + 0x18u + 0x06u, 1u) &&
-				(ReadU8(kVaCssSelectionBlock + 0x18u + 0x06u) == 2u);
-			WriteCssPadSlotsToGuest(0, slot0Human);
+			// BaseSnapshot already completed CursorManager::Init; sync post-Init guest pad-slot
+			// tables for the authoritative local slot (0 in 1v1, localSlot 0..3 in Rooms) while
+			// preserving RSO-INV-5 (never pre-bind Empty kind!=2 slots).
+			bool inRoomPracticeSnap = false;
+			int lastRoomSlotPracticeSnap = -1;
+			{
+				std::lock_guard lk(g_mtx);
+				inRoomPracticeSnap = g_inRoomSessionMode;
+				lastRoomSlotPracticeSnap = g_lastRoomLocalSlot;
+			}
+			const auto rmPracticeExit = inRoomPracticeSnap ? GetEffectiveRoomSnapshot() : BrawlOnlineCore::RoomSnapshot{};
+			const int practiceRestoreSlot = ResolveRoomWatchExitRestoreSlot(
+				inRoomPracticeSnap, rmPracticeExit.inRoom, rmPracticeExit.localSlot, lastRoomSlotPracticeSnap);
+			const bool practiceSlotSittingOrWatching =
+				inRoomPracticeSnap && rmPracticeExit.inRoom &&
+				practiceRestoreSlot >= 0 && practiceRestoreSlot < static_cast<int>(rmPracticeExit.slots.size()) &&
+				(rmPracticeExit.slots[static_cast<size_t>(practiceRestoreSlot)].sittingOut ||
+				 rmPracticeExit.slots[static_cast<size_t>(practiceRestoreSlot)].watching);
+			const bool practiceSlotHuman =
+				(practiceRestoreSlot >= 0 && practiceRestoreSlot < 4) &&
+				!practiceSlotSittingOrWatching &&
+				memory_isAddressRangeAccessible(
+					kVaCssSelectionBlock + static_cast<uint32_t>(practiceRestoreSlot) * kCssSlotStride + 0x18u + 0x06u, 1u) &&
+				(ReadU8(kVaCssSelectionBlock + static_cast<uint32_t>(practiceRestoreSlot) * kCssSlotStride + 0x18u + 0x06u) == 2u);
+			WriteCssPadSlotsToGuest(practiceRestoreSlot, practiceSlotHuman);
 			const PracticeExitCssState exitCss = ResolvePracticeExitCssState();
 			uint8_t rememberedFid = 4u;
 			uint8_t rememberedCid = 0u;
 			bool needCssModeRebuild = false;
-			int restoreTagSlot = 0;
+			const int restoreTagSlot = (practiceRestoreSlot >= 0 && practiceRestoreSlot < 4) ? practiceRestoreSlot : -1;
 			{
 				std::lock_guard lk(g_mtx);
 				if (g_baseSnapshotSeqSceneThis >= 0x10000000u)
@@ -5414,8 +5433,6 @@ namespace Smash4Online
 				g_cssBuiltForRoom = g_baseSnapshotCssBuiltForRoom;
 				needCssModeRebuild = allowAutoCssRebuild && ShouldRebuildCssAfterPracticeBaseRestore(
 					g_inRoomSessionMode, g_baseSnapshotCssBuiltForRoom);
-				if (g_inRoomSessionMode && g_lastRoomLocalSlot >= 0 && g_lastRoomLocalSlot < 4)
-					restoreTagSlot = g_lastRoomLocalSlot;
 				rememberedFid = (g_rememberedFighterId != 0xFFu && !IsRandomFighterId(g_rememberedFighterId)) ? g_rememberedFighterId : 4u;
 				rememberedCid = g_rememberedCostumeId;
 				// Leave BaseSnapshot's native CSS state intact (P1 coin held in hand, unselected)
@@ -5435,6 +5452,7 @@ namespace Smash4Online
 				g_cssMsbtRefreshPending = true;
 				g_currentScene = "CharacterSelectNormalScene";
 				g_pendingLocalCommit = exitCss.pendingLocalCommit;
+				g_cssCoinEntrySnapPending = true;
 				ClearCssLumenWidgetCachesAndPickerLocked();
 				g_cssLastPanelClosedMask = 0xFFu;
 				g_cssLastPanelOccMask = 0xFFu;
@@ -5442,11 +5460,15 @@ namespace Smash4Online
 				g_cssLastPanelWinVisMask = 0xFFu;
 				g_lastCommittedPanel.fill({});
 				g_cssCoinPosSync.ResetAll();
+				g_localOnlinePadState.InvalidateAppliedCssCursorEpoch();
+				if (needCssModeRebuild || g_inRoomSessionMode)
+				{
+					g_lastRoomLocalSlot = -1;
+					g_roomSlotTransitionFrame = 0;
+				}
 				if (needCssModeRebuild)
 				{
 					g_cssAutoJoinedThisEntry = false;
-					g_lastRoomLocalSlot = -1;
-					g_roomSlotTransitionFrame = 0;
 					g_panelP1McForced = false;
 					g_cssBoundLumenTexts.clear();
 					g_cssReadyBannerShown = false;
@@ -5458,7 +5480,7 @@ namespace Smash4Online
 			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 			g_cssVisitMiiRestore.Reset();
-			if (!needCssModeRebuild)
+			if (!needCssModeRebuild && restoreTagSlot >= 0)
 				(void)RestoreRememberedNameTagToCssSlot(restoreTagSlot);
 			g_inPracticeQueue.store(false, std::memory_order_release);
 			g_practiceCancelHoldFrames.store(0, std::memory_order_release);
@@ -8527,12 +8549,28 @@ namespace Smash4Online
 				{
 					WriteBE32(kVaGlobalModeId, 0x01u);
 					RestoreMeleeBattleModeInGuest(/*onlyIfWaitingRoomMode=*/false);
-					const bool slot0Human =
-						memory_isAddressRangeAccessible(kVaCssSelectionBlock + 0x18u + 0x06u, 1u) &&
-						(ReadU8(kVaCssSelectionBlock + 0x18u + 0x06u) == 2u);
-					WriteCssPadSlotsToGuest(0, slot0Human);
+					const auto rmAfterRestore = inRoomSessionSnap ? GetEffectiveRoomSnapshot() : BrawlOnlineCore::RoomSnapshot{};
+					int lastRoomSlotSnap = -1;
+					{
+						std::lock_guard lk(g_mtx);
+						lastRoomSlotSnap = g_lastRoomLocalSlot;
+					}
+					const int restorePadSlot = ResolveRoomWatchExitRestoreSlot(
+						inRoomSessionSnap, rmAfterRestore.inRoom, rmAfterRestore.localSlot, lastRoomSlotSnap);
+					const bool restoreSlotSittingOrWatching =
+						inRoomSessionSnap && rmAfterRestore.inRoom &&
+						restorePadSlot >= 0 && restorePadSlot < static_cast<int>(rmAfterRestore.slots.size()) &&
+						(rmAfterRestore.slots[static_cast<size_t>(restorePadSlot)].sittingOut ||
+						 rmAfterRestore.slots[static_cast<size_t>(restorePadSlot)].watching);
+					const bool restoreSlotHuman =
+						(restorePadSlot >= 0 && restorePadSlot < 4) &&
+						!restoreSlotSittingOrWatching &&
+						memory_isAddressRangeAccessible(
+							kVaCssSelectionBlock + static_cast<uint32_t>(restorePadSlot) * kCssSlotStride + 0x18u + 0x06u, 1u) &&
+						(ReadU8(kVaCssSelectionBlock + static_cast<uint32_t>(restorePadSlot) * kCssSlotStride + 0x18u + 0x06u) == 2u);
+					WriteCssPadSlotsToGuest(restorePadSlot, restoreSlotHuman);
 					const PracticeExitCssState exitCss = ResolvePracticeExitCssState();
-					int restoreTagSlot = 0;
+					const int restoreTagSlot = (restorePadSlot >= 0 && restorePadSlot < 4) ? restorePadSlot : -1;
 					{
 						std::lock_guard lk(g_mtx);
 						if (g_baseSnapshotSeqSceneThis >= 0x10000000u)
@@ -8541,8 +8579,6 @@ namespace Smash4Online
 							g_sceneMgrThis = g_baseSnapshotSceneMgrThis;
 						g_cssSceneThis = g_baseSnapshotCssSceneThis;
 						g_cssBuiltForRoom = g_baseSnapshotCssBuiltForRoom;
-						if (g_inRoomSessionMode && g_lastRoomLocalSlot >= 0 && g_lastRoomLocalSlot < 4)
-							restoreTagSlot = g_lastRoomLocalSlot;
 						g_onlineCssSession = true;
 						g_onCssLive = rwPlan.onCssLiveAfterRestore;
 						g_cssExitingToMenu = false;
@@ -8558,6 +8594,7 @@ namespace Smash4Online
 						g_cssUpdateFrame = 0u;
 						g_cssMsbtRefreshPending = true;
 						g_currentScene = "CharacterSelectNormalScene";
+						g_cssCoinEntrySnapPending = true;
 						ClearCssLumenWidgetCachesAndPickerLocked();
 						g_cssLastPanelClosedMask = 0xFFu;
 						g_cssLastPanelOccMask = 0xFFu;
@@ -8569,11 +8606,15 @@ namespace Smash4Online
 						g_lastPanelNameText.fill({});
 						g_lastPanelStatusText.fill({});
 						g_cssCoinPosSync.ResetAll();
+						g_localOnlinePadState.InvalidateAppliedCssCursorEpoch();
+						if (rwPlan.resetRoomSlotTransitionOnRestore)
+						{
+							g_lastRoomLocalSlot = -1;
+							g_roomSlotTransitionFrame = 0;
+						}
 						if (rwPlan.needCssModeRebuild)
 						{
 							g_cssAutoJoinedThisEntry = false;
-							g_lastRoomLocalSlot = -1;
-							g_roomSlotTransitionFrame = 0;
 							g_panelP1McForced = false;
 							g_cssBoundLumenTexts.clear();
 							g_cssReadyBannerShown = false;
@@ -8582,7 +8623,7 @@ namespace Smash4Online
 					g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 					g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 					g_cssVisitMiiRestore.Reset();
-					if (rwPlan.restoreNameTagNow)
+					if (rwPlan.restoreNameTagNow && restoreTagSlot >= 0)
 						(void)RestoreRememberedNameTagToCssSlot(restoreTagSlot);
 				}
 				else
@@ -8601,6 +8642,7 @@ namespace Smash4Online
 					g_onlineCssLock = false;
 					g_roomLocalReady = false;
 					g_cssMsbtRefreshPending = true;
+					g_cssCoinEntrySnapPending = true;
 					g_lastCommittedPanel.fill({});
 					g_lastPanelNameText.fill({});
 					g_lastPanelStatusText.fill({});

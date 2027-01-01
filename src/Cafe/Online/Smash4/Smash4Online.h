@@ -6905,6 +6905,37 @@ namespace Smash4Online
 		return !cursorActive;
 	}
 
+	// Structural retail cross_f.rpx CursorManager::syncFromCssSelectionBlock (0x0289FBD4)
+	// + CssCursor::update (0x0289D020) active Human Room slot CssCoin health invariant:
+	// an active Human slot (kind==2) is healthy iff EITHER a fighter is cleanly placed
+	// (liveFid != 0xFF && holderSlot == 0xFF) OR the local cursor actively holds the slot's
+	// own visible CssCoin with GameState+0x4AC[localSlot] bound (so 0x0289FD28..0x0289FDE8
+	// never hides the coin via CssCoin::setVisible(coin, 0)).
+	inline constexpr bool IsRoomActiveHumanCssCoinHealthy(
+		uint8_t kind,
+		uint8_t liveFid,
+		uint8_t holderSlot,
+		int localSlot,
+		bool cursorActive,
+		uint32_t heldCoinPtr,
+		uint32_t expectedCoinPtr,
+		bool coinVisible,
+		bool padSlotBound) noexcept
+	{
+		if (kind != 2u || localSlot < 0 || localSlot >= 4)
+			return false;
+		if (liveFid != 0xFFu && holderSlot == 0xFFu)
+			return true;
+		if (liveFid != 0xFFu)
+			return false;
+		return cursorActive &&
+		       heldCoinPtr >= 0x10000000u &&
+		       heldCoinPtr == expectedCoinPtr &&
+		       coinVisible &&
+		       padSlotBound &&
+		       holderSlot == static_cast<uint8_t>(localSlot);
+	}
+
 	inline constexpr bool ShouldRecoverUnheldEmptyRoomCoin(
 		bool inRoom,
 		int localSlotIdx,
@@ -6913,13 +6944,15 @@ namespace Smash4Online
 		uint8_t liveFid,
 		bool coinHeld,
 		bool mockActive,
-		uint32_t cssF) noexcept
+		uint32_t cssF,
+		bool coinVisible = true,
+		bool padSlotBound = true) noexcept
 	{
 		if (!inRoom || localSlotIdx < 0 || localSlotIdx >= 4 || localSittingOutOrWatching || mockActive)
 			return false;
 		if (kind0 != 2u || cssF < kRoomCssCursorReadyFrame || (cssF % 15u) != 0u)
 			return false;
-		return (liveFid == 0xFFu && !coinHeld);
+		return (liveFid == 0xFFu && (!coinHeld || !coinVisible || !padSlotBound));
 	}
 
 	// Backward-compatible combined predicate: returns true only when an active Human slot has
@@ -6998,8 +7031,10 @@ namespace Smash4Online
 	}
 
 	// When a local Room player is active (NOT sittingOut && NOT watching) and has no placed coin,
-	// determine whether HookCssUpdate must immediately call CommitSlotEntry(kind=2, isLocalHeldEmpty=true, fid=0xFF)
-	// to restore the Human slot and place the coin back into cursor0's hand (e.g. sitOut 1 -> 0).
+	// determine whether HookCssUpdate must immediately re-bind GameState+0x4AC[localSlot],
+	// activate cursors[localSlot], and call CommitSlotEntry(kind=2, isLocalHeldEmpty=true, fid=0xFF)
+	// so retail CursorManager::syncFromCssSelectionBlock (0x0289FBD4) shows coins[localSlot]
+	// and attaches it to cursor+0x20 (covering sitOut/watching -> active and RoomWatch return).
 	inline constexpr bool ShouldRebindLocalRoomSlotAfterSitOut(
 		uint32_t cssF,
 		bool mockActive,
@@ -7008,11 +7043,15 @@ namespace Smash4Online
 		uint8_t kind0,
 		uint8_t liveFid,
 		bool coinHeld,
-		uint8_t lastCommittedKind) noexcept
+		uint8_t lastCommittedKind,
+		bool coinVisible = true,
+		bool padSlotBound = true) noexcept
 	{
 		if (cssF < kRoomCssCursorReadyFrame || mockActive || localSittingOutOrWatching || coinPlaced)
 			return false;
 		if (kind0 != 2u)
+			return true;
+		if (liveFid == 0xFFu && (!coinVisible || !padSlotBound))
 			return true;
 		return (liveFid == 0xFFu && !coinHeld && lastCommittedKind != 2u);
 	}
@@ -9010,6 +9049,25 @@ namespace Smash4Online
 		return inRoomSessionMode != baseSnapshotCssBuiltForRoom;
 	}
 
+	// Resolve the authoritative local CSS slot (0..3, or -1 if awaiting/benched) when
+	// restoring BaseSnapshot back to CSS after RoomWatch or Waiting Room exit.
+	// - 1v1 modes always target Slot 0 (preserving RSO-INV-5).
+	// - Room modes use the live RoomSnapshot localSlot (0..3) when inRoom, falling back
+	//   to lastRoomLocalSlot (0..3) only when RoomSnapshot has not populated yet, or -1
+	//   for benched slots (>= 4) / unassigned guests. Never hardcode Slot 0 in Rooms!
+	inline constexpr int ResolveRoomWatchExitRestoreSlot(
+		bool inRoomSessionMode,
+		bool roomInRoom,
+		int roomLocalSlot,
+		int lastRoomLocalSlot) noexcept
+	{
+		if (!inRoomSessionMode)
+			return 0;
+		if (roomInRoom)
+			return (roomLocalSlot >= 0 && roomLocalSlot < 4) ? roomLocalSlot : -1;
+		return (lastRoomLocalSlot >= 0 && lastRoomLocalSlot < 4) ? lastRoomLocalSlot : -1;
+	}
+
 	struct RoomWatchExitPostRestorePlan
 	{
 		bool disengageRollbackAfterRestore = false;
@@ -9019,6 +9077,7 @@ namespace Smash4Online
 		bool markCssEntryLive = false;
 		bool restoreNameTagNow = false;
 		bool armCssSceneReplace = false;
+		bool resetRoomSlotTransitionOnRestore = false;
 	};
 
 	// Pure decision helper for RoomWatch -> Room CSS exit after the optional BaseSnapshot
@@ -9028,7 +9087,9 @@ namespace Smash4Online
 	// restore path when leaving gameplay or when rollback is active) so menus never run
 	// uncapped at 2-4x speed. Likewise, if BaseSnapshot was captured in a different CSS
 	// mode (e.g. 2-panel Direct/Ranked 1v1 before joining a 3P-8P Room), arm a clean
-	// Room 4-panel CSS rebuild instead of staying live on a stale 2-panel CSS.
+	// Room 4-panel CSS rebuild instead of staying live on a stale 2-panel CSS. In Room
+	// mode, BaseSnapshot restore rewinds guest padSlots/cursors/coins, so BOTH rebuild and
+	// non-rebuild paths reset g_lastRoomLocalSlot = -1 to re-enter full Room slot binding.
 	inline constexpr RoomWatchExitPostRestorePlan ResolveRoomWatchExitPostRestorePlan(
 		bool hadLeftCss,
 		bool restoreAttempted,
@@ -9049,6 +9110,7 @@ namespace Smash4Online
 			plan.markCssEntryLive = !plan.needCssModeRebuild;
 			plan.restoreNameTagNow = !plan.needCssModeRebuild;
 			plan.armCssSceneReplace = plan.needCssModeRebuild;
+			plan.resetRoomSlotTransitionOnRestore = plan.needCssModeRebuild || inRoomSessionMode;
 		}
 		else if (hadLeftCss)
 		{
