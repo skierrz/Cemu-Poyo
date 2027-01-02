@@ -16,6 +16,7 @@
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #endif
 #include "config/CemuConfig.h"
+#include "input/GcUsbIsolationPolicy.h"
 #include "input/InputManager.h"
 #include "input/api/Controller.h"
 #include "input/api/GameCube/GameCubeControllerProvider.h"
@@ -211,11 +212,7 @@ namespace nsyshid
 
 		bool IsPhysicalGcUsbDisabledByEnv() noexcept
 		{
-			if (const char* e = std::getenv("CEMU_GC_ADAPTER"); e && e[0] == '0')
-				return true;
-			if (const char* e = std::getenv("SM4SHNET_GC_USB"); e && e[0] == '0')
-				return true;
-			return false;
+			return ShouldDisablePhysicalGcUsbFromEnv();
 		}
 
 		void SyncProviderReportHookLocked()
@@ -749,6 +746,10 @@ namespace nsyshid
 					stats.connected = true;
 					stats.pollRateHz = prov->get_poll_rate(adapterIndex);
 					stats.reducedRate = prov->is_reading_at_reduced_rate(adapterIndex);
+				}
+				else if (prov->get_adapter_status(adapterIndex) == GameCubeControllerProvider::AdapterStatus::Error)
+				{
+					stats.errorCode = ClassifyGcAdapterErrorCode(true, prov->get_adapter_error(adapterIndex));
 				}
 			}
 		}

@@ -2,6 +2,7 @@
 #include "util/crypto/aes128.h"
 #include "Cafe/OS/RPL/rpl.h"
 #include "Cafe/OS/libs/gx2/GX2.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCachePolicy.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
 #include "Cafe/GameProfile/GameProfile.h"
 #include "Cafe/GraphicPack/GraphicPack2.h"
@@ -108,9 +109,64 @@ void reconfigureGLDrivers()
 #endif
 }
 
+#if BOOST_OS_WINDOWS && defined(ENABLE_VULKAN)
+static bool s_amdVkDiskCacheIsolationChecked = false;
+static bool s_amdVkDiskCacheIsolationLogged = false;
+static VulkanPipelineCachePolicy::AmdDiskCacheIsolationResult s_amdVkDiskCacheIsolationResult =
+    VulkanPipelineCachePolicy::AmdDiskCacheIsolationResult::SetFailed;
+
+// Isolate %LOCALAPPDATA%\AMD\VkCache\*.parc before vulkan-1.dll / amdvlk64.dll loads so
+// cross-mode shader pipeline switches cannot poison amdvlk64.dll's internal disk archive.
+// Uses Win32 SetEnvironmentVariableA so amdvlk64.dll's statically-linked UCRT getenv()
+// snapshot at DLL_PROCESS_ATTACH sees "0", while preserving any explicit user override.
+static void EnsureAmdVulkanDiskCacheIsolatedAtStartup()
+{
+    if (s_amdVkDiskCacheIsolationChecked)
+        return;
+    s_amdVkDiskCacheIsolationChecked = true;
+    s_amdVkDiskCacheIsolationResult =
+        VulkanPipelineCachePolicy::ApplyAmdInternalPipelineDiskCacheIsolation(
+            [](const char* name, std::string& outValue) -> bool {
+                char buf[128]{};
+                SetLastError(ERROR_SUCCESS);
+                const DWORD len = GetEnvironmentVariableA(name, buf, static_cast<DWORD>(sizeof(buf)));
+                if (len == 0)
+                {
+                    if (GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+                        return false;
+                    outValue.clear();
+                    return true;
+                }
+                if (len >= sizeof(buf))
+                {
+                    std::string full(len, '\0');
+                    const DWORD actual = GetEnvironmentVariableA(name, full.data(), len);
+                    full.resize(actual);
+                    outValue = std::move(full);
+                    return true;
+                }
+                outValue.assign(buf, len);
+                return true;
+            },
+            [](const char* name, const char* value) -> bool {
+                return SetEnvironmentVariableA(name, value) != 0;
+            });
+}
+#endif
+
 void reconfigureVkDrivers()
 {
 #ifdef ENABLE_VULKAN
+#if BOOST_OS_WINDOWS
+    EnsureAmdVulkanDiskCacheIsolatedAtStartup();
+    if (!s_amdVkDiskCacheIsolationLogged &&
+        s_amdVkDiskCacheIsolationResult == VulkanPipelineCachePolicy::AmdDiskCacheIsolationResult::AppliedDefaultDisabled)
+    {
+        s_amdVkDiskCacheIsolationLogged = true;
+        cemuLog_log(LogType::Force,
+            "[Vulkan] Set AMD_VK_ENABLE_INTERNAL_PIPELINECACHING_TO_DISK=0 to isolate AMD driver disk pipeline cache");
+    }
+#endif
     _putenvSafe("DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1=1");
     _putenvSafe("DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1");
 #endif
@@ -261,6 +317,9 @@ void ToolShaderCacheMerger();
 // entrypoint for release builds
 int wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int nShowCmd)
 {
+#if defined(ENABLE_VULKAN)
+	EnsureAmdVulkanDiskCacheIsolatedAtStartup();
+#endif
 #if defined(ENABLE_4GLORY_PLUGIN)
 	ForGloryOnline::TerminateDiagnostics::InstallHandlers();
 	ForGloryOnline::DisableWindowsEcoQos();
@@ -286,6 +345,9 @@ int wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int
 // entrypoint for debug builds with console
 int main(int argc, char* argv[])
 {
+#if defined(ENABLE_VULKAN)
+	EnsureAmdVulkanDiskCacheIsolatedAtStartup();
+#endif
 #if defined(ENABLE_4GLORY_PLUGIN)
 	ForGloryOnline::TerminateDiagnostics::InstallHandlers();
 	ForGloryOnline::DisableWindowsEcoQos();

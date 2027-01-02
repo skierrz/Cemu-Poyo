@@ -22,18 +22,16 @@ namespace Smash4Online::Detail
 
 	bool EnsureFighterLoadoutsLoadedLocked() noexcept
 	{
-		if (g_fighterLoadoutsLoaded)
-			return true;
-		g_fighterLoadoutsLoaded = true;
-		if (g_onlineDir.empty())
+		return TryLoadFighterLoadoutsOnce(g_fighterLoadoutsLoaded, g_onlineDir, g_fighterLoadoutsStore);
+	}
+
+	bool IsActiveSmash4GameModded() noexcept
+	{
+		if (!IsForGloryMode())
 			return false;
-		smash4_online::FighterLoadoutsStore loaded{};
-		if (smash4_online::load_fighter_loadouts_file(std::filesystem::path(g_onlineDir), loaded))
-		{
-			g_fighterLoadoutsStore = std::move(loaded);
-			return true;
-		}
-		return false;
+		const std::string slug = ForGloryOnline::CoreBackend::ResolveActiveOfficialGameSlug();
+		const std::string modName = ForGloryOnline::CoreBackend::GetActiveModName();
+		return IsModdedSmash4Game(slug, modName);
 	}
 
 	void SaveFighterLoadoutsLocked() noexcept
@@ -46,20 +44,28 @@ namespace Smash4Online::Detail
 
 	bool ReadLocalCssFighterLoadout(uint8_t fighterId,
 	                                std::array<uint8_t, 4>& specialsOut,
-	                                smash4_online::EquipmentLoadout& equipOut) noexcept
+	                                smash4_online::EquipmentLoadout& equipOut,
+	                                bool* specialsAuthoritativeOut) noexcept
 	{
+		if (specialsAuthoritativeOut)
+			*specialsAuthoritativeOut = false;
 		std::lock_guard lk(g_mtx);
 		EnsureFighterLoadoutsLoadedLocked();
 		if (g_cssFighterLoadoutOverride.active && g_cssFighterLoadoutOverride.fighter_id == fighterId)
 		{
 			specialsOut = g_cssFighterLoadoutOverride.specials;
 			equipOut = g_cssFighterLoadoutOverride.equipment;
+			if (specialsAuthoritativeOut)
+				*specialsAuthoritativeOut = g_cssFighterLoadoutOverride.specials_authoritative;
 			return true;
 		}
 		if (const auto* entry = smash4_online::find_fighter_loadouts_entry(g_fighterLoadoutsStore, fighterId))
 		{
 			specialsOut = entry->last_specials;
 			equipOut = entry->last_equipment;
+			if (specialsAuthoritativeOut)
+				*specialsAuthoritativeOut =
+					smash4_online::CssFighterLoadoutOverride::has_non_default_specials(entry->last_specials);
 			return true;
 		}
 		specialsOut = { 0u, 0u, 0u, 0u };
@@ -68,10 +74,14 @@ namespace Smash4Online::Detail
 	}
 #else
 	bool EnsureFighterLoadoutsLoadedLocked() noexcept { return false; }
+	bool IsActiveSmash4GameModded() noexcept { return false; }
 	void SaveFighterLoadoutsLocked() noexcept {}
 	bool ReadLocalCssFighterLoadout(uint8_t, std::array<uint8_t, 4>& specialsOut,
-	                                smash4_online::EquipmentLoadout& equipOut) noexcept
+	                                smash4_online::EquipmentLoadout& equipOut,
+	                                bool* specialsAuthoritativeOut) noexcept
 	{
+		if (specialsAuthoritativeOut)
+			*specialsAuthoritativeOut = false;
 		specialsOut = { 0u, 0u, 0u, 0u };
 		equipOut = {};
 		return false;
@@ -101,11 +111,11 @@ namespace Smash4Online::Detail
 				std::lock_guard lk(g_mtx);
 				if (g_miiSpecialsPrefsLoaded)
 					return;
+				if (g_onlineDir.empty())
+					return;
 				g_miiSpecialsPrefsLoaded = true;
 				onlineDirCopy = g_onlineDir;
 			}
-			if (onlineDirCopy.empty())
-				return;
 			smash4_online::MiiSpecialsPrefs loaded{};
 			if (smash4_online::load_mii_specials_prefs_file(std::filesystem::path(onlineDirCopy), loaded))
 			{
@@ -160,6 +170,7 @@ namespace Smash4Online::Detail
 				return;
 			}
 			// Sync All-Fighter Room Loadout Override (Custom Fighters / Equipment) when in a Room.
+			const bool isModdedGame = IsActiveSmash4GameModded();
 			bool isRoomAllFighterActive = false;
 			bool needLoadoutGuestWrite = false;
 			std::array<uint8_t, 4> loadoutWriteSpecials{ 0u, 0u, 0u, 0u };
@@ -168,34 +179,66 @@ namespace Smash4Online::Detail
 				const bool inRoom = g_inRoomSessionMode;
 				const bool showAllFighter = inRoom &&
 					smash4_online::CssFighterLoadoutOverride::is_editor_visible(
-						true, g_roomRules.customFighters, g_roomRules.casual, liveFid);
+						true, g_roomRules.customFighters, g_roomRules.casual, liveFid, isModdedGame);
 				if (showAllFighter)
 				{
 					isRoomAllFighterActive = true;
 					EnsureFighterLoadoutsLoadedLocked();
+					const uint8_t effStatCap = g_roomRules.casual.allow_equip_stats
+						? g_roomRules.casual.equip_stat_cap
+						: 0u;
 					const bool prevFidChanged = (g_cssFighterLoadoutOverride.fighter_id != liveFid);
 					const bool synced = g_cssFighterLoadoutOverride.sync_selection(
-						true, liveFid, &g_fighterLoadoutsStore, g_roomRules.casual.equip_stat_cap);
+						true, liveFid, &g_fighterLoadoutsStore, effStatCap);
 					const bool canSp = smash4_online::CssFighterLoadoutOverride::can_edit_specials(
-						true, g_roomRules.customFighters, liveFid, false);
+						true, g_roomRules.customFighters, liveFid, isModdedGame);
 					const bool hasEq = smash4_online::CssFighterLoadoutOverride::has_equipment_tab(
 						true, g_roomRules.casual);
 					// Ensure active_tab lands on an enabled tab.
 					if (g_cssFighterLoadoutOverride.active_tab == smash4_online::CssLoadoutEditorTab::kSpecials && !canSp && hasEq)
+					{
 						g_cssFighterLoadoutOverride.active_tab = smash4_online::CssLoadoutEditorTab::kEquipment;
+						if (effStatCap == 0u && g_cssFighterLoadoutOverride.focused_row < 3u)
+							g_cssFighterLoadoutOverride.focused_row = 3u;
+					}
 					else if (g_cssFighterLoadoutOverride.active_tab == smash4_online::CssLoadoutEditorTab::kEquipment && !hasEq && canSp)
 						g_cssFighterLoadoutOverride.active_tab = smash4_online::CssLoadoutEditorTab::kSpecials;
+					else if (g_cssFighterLoadoutOverride.active_tab == smash4_online::CssLoadoutEditorTab::kEquipment &&
+					         effStatCap == 0u && g_cssFighterLoadoutOverride.focused_row < 3u)
+						g_cssFighterLoadoutOverride.focused_row = 3u;
 					if (prevFidChanged)
 					{
 						g_cssMiiSpecialsPicker.Reset();
 						g_pendingCssMiiSpecialsEvents.clear();
 						SyncCssMiiSpecialsActiveFlagLocked();
 					}
-					if (!IsMiiUiFighter(liveFid) && canSp && (synced || g_cssLoadoutGuestWritePending))
+					if (!IsMiiUiFighter(liveFid) && canSp)
 					{
-						g_cssLoadoutGuestWritePending = false;
-						needLoadoutGuestWrite = true;
-						loadoutWriteSpecials = g_cssFighterLoadoutOverride.specials;
+						if (g_cssFighterLoadoutOverride.specials_authoritative)
+						{
+							if (synced || g_cssLoadoutGuestWritePending)
+							{
+								g_cssLoadoutGuestWritePending = false;
+								needLoadoutGuestWrite = true;
+								loadoutWriteSpecials = g_cssFighterLoadoutOverride.specials;
+							}
+						}
+						else
+						{
+							g_cssLoadoutGuestWritePending = false;
+							if (localSlotIdx >= 0 && localSlotIdx < 8)
+							{
+								const uint32_t spVa = kVaCssSelectionBlock +
+									static_cast<uint32_t>(localSlotIdx) * kCssSlotStride + 0x18u + 0x0Cu;
+								if (memory_isAddressRangeAccessible(spVa, 4u))
+								{
+									std::array<uint8_t, 4> liveSp{};
+									for (size_t i = 0u; i < 4u; ++i)
+										liveSp[i] = ReadU8(spVa + static_cast<uint32_t>(i));
+									g_cssFighterLoadoutOverride.specials = smash4_online::clamp_mii_specials(liveSp);
+								}
+							}
+						}
 					}
 				}
 				else if (g_cssFighterLoadoutOverride.active)
@@ -218,6 +261,7 @@ namespace Smash4Online::Detail
 					{
 						g_cssMiiSpecialsOverride.clear();
 						g_cssMiiSpecialsActiveCreateIdHex.clear();
+						g_cssMiiSpecialsActiveBaseline = { 0u, 0u, 0u, 0u };
 						g_cssMiiSpecialsPicker.Reset();
 						g_cssMiiSpecialsGuestWritePending = false;
 						g_cssMiiSpecialsBaselineLoaded = false;
@@ -290,10 +334,12 @@ namespace Smash4Online::Detail
 					(g_cssMiiSpecialsOverride.mii_save_slot != normSlot);
 				std::array<uint8_t, 4> savedPref{ 0u, 0u, 0u, 0u };
 				const bool hasPref = !createIdHex.empty() &&
-					smash4_online::find_mii_specials_pref(g_miiSpecialsPrefs, cls, createIdHex, savedPref);
+					smash4_online::find_mii_specials_pref(
+						g_miiSpecialsPrefs, cls, createIdHex, savedPref, normSlot, &baselineSpecials);
 				const bool shouldApply = g_cssMiiSpecialsOverride.sync_selection(
 					true, liveFid, normSlot, baselineSpecials, hasPref ? &savedPref : nullptr);
 				g_cssMiiSpecialsActiveCreateIdHex = std::move(createIdHex);
+				g_cssMiiSpecialsActiveBaseline = baselineSpecials;
 				g_cssMiiSpecialsBaselineLoaded = true;
 				if (selectionChanged || stillSelectionChanged)
 				{
@@ -379,7 +425,8 @@ namespace Smash4Online::Detail
 						const uint8_t cls = smash4_online::mii_class_from_ui_fighter_id(localLiveFid);
 						if (!g_cssMiiSpecialsActiveCreateIdHex.empty() &&
 						    smash4_online::upsert_mii_specials_pref(
-						        g_miiSpecialsPrefs, cls, g_cssMiiSpecialsActiveCreateIdHex, newSpecials) &&
+						        g_miiSpecialsPrefs, cls, g_cssMiiSpecialsActiveCreateIdHex, newSpecials,
+						        g_cssMiiSpecialsOverride.mii_save_slot, &g_cssMiiSpecialsActiveBaseline) &&
 						    !g_onlineDir.empty())
 						{
 							onlineDirCopy = g_onlineDir;
@@ -412,6 +459,7 @@ namespace Smash4Online::Detail
 		{
 			if (localSlot < 0 || localSlot >= 8 || Rollback::IsSessionRunning() || Rollback::IsResimulating())
 				return;
+			const bool isModdedGame = IsActiveSmash4GameModded();
 			bool needGuestWrite = false;
 			std::array<uint8_t, 4> guestSp{ 0u, 0u, 0u, 0u };
 			bool needSave = false;
@@ -420,15 +468,17 @@ namespace Smash4Online::Detail
 				std::lock_guard lk(g_mtx);
 				EnsureFighterLoadoutsLoadedLocked();
 				auto& ov = g_cssFighterLoadoutOverride;
+				const uint8_t statCap = g_roomRules.casual.allow_equip_stats
+					? g_roomRules.casual.equip_stat_cap
+					: 0u;
 				if (!ov.active || ov.fighter_id != localLiveFid)
-					(void)ov.sync_selection(true, localLiveFid, &g_fighterLoadoutsStore, g_roomRules.casual.equip_stat_cap);
+					(void)ov.sync_selection(true, localLiveFid, &g_fighterLoadoutsStore, statCap);
 				const bool canSp = smash4_online::CssFighterLoadoutOverride::can_edit_specials(
-					true, g_roomRules.customFighters, localLiveFid, false);
+					true, g_roomRules.customFighters, localLiveFid, isModdedGame);
 				const bool hasEq = smash4_online::CssFighterLoadoutOverride::has_equipment_tab(
 					true, g_roomRules.casual);
 				const bool canEditEq =
 					(g_roomRules.casual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kPlayerCustom));
-				const uint8_t statCap = g_roomRules.casual.equip_stat_cap;
 				const int delta = (ev.delta >= 0) ? 1 : -1;
 
 				switch (ev.kind)
@@ -455,7 +505,7 @@ namespace Smash4Online::Detail
 					if ((tab == 0u && canSp) || (tab == 1u && hasEq) || tab == 2u)
 					{
 						ov.active_tab = static_cast<smash4_online::CssLoadoutEditorTab>(tab);
-						ov.focused_row = 0u;
+						ov.focused_row = (tab == 1u && canEditEq && statCap == 0u) ? 3u : 0u;
 						sfx = static_cast<int>(kPracticeCancelTickSeCode);
 					}
 					break;
@@ -480,12 +530,16 @@ namespace Smash4Online::Detail
 				case CssMiiSpecialsUiEventKind::AdjustStat:
 					if (ov.adjust_stat(ev.rowIdx, delta * 10, statCap, true, false, canEditEq))
 					{
+						const auto* curEntry = smash4_online::find_fighter_loadouts_entry(g_fighterLoadoutsStore, localLiveFid);
+						const std::array<uint8_t, 4> persistedSp = ov.specials_authoritative
+							? ov.specials
+							: (curEntry ? curEntry->last_specials : std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u });
 						smash4_online::remember_fighter_last_loadout(
-							g_fighterLoadoutsStore, localLiveFid, ov.specials, ov.equipment);
+							g_fighterLoadoutsStore, localLiveFid, persistedSp, ov.equipment);
 						needSave = true;
 						sfx = static_cast<int>(kPracticeCancelTickSeCode);
 					}
-					else if (!canEditEq)
+					else if (!canEditEq || statCap == 0u)
 					{
 						sfx = 3;
 					}
@@ -493,8 +547,12 @@ namespace Smash4Online::Detail
 				case CssMiiSpecialsUiEventKind::CycleBonus:
 					if (ov.cycle_bonus(ev.rowIdx, delta, true, false, canEditEq))
 					{
+						const auto* curEntry = smash4_online::find_fighter_loadouts_entry(g_fighterLoadoutsStore, localLiveFid);
+						const std::array<uint8_t, 4> persistedSp = ov.specials_authoritative
+							? ov.specials
+							: (curEntry ? curEntry->last_specials : std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u });
 						smash4_online::remember_fighter_last_loadout(
-							g_fighterLoadoutsStore, localLiveFid, ov.specials, ov.equipment);
+							g_fighterLoadoutsStore, localLiveFid, persistedSp, ov.equipment);
 						needSave = true;
 						sfx = static_cast<int>(kPracticeCancelTickSeCode);
 					}
@@ -506,6 +564,9 @@ namespace Smash4Online::Detail
 				case CssMiiSpecialsUiEventKind::SavePreset:
 				{
 					const auto* curEntry = smash4_online::find_fighter_loadouts_entry(g_fighterLoadoutsStore, localLiveFid);
+					const std::array<uint8_t, 4> persistedSp = ov.specials_authoritative
+						? ov.specials
+						: (curEntry ? curEntry->last_specials : std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u });
 					smash4_online::FighterSavedLoadoutPreset p{};
 					p.name = curEntry
 						? PickNextUnusedLoadoutPresetName(curEntry->presets)
@@ -515,7 +576,7 @@ namespace Smash4Online::Detail
 					if (smash4_online::upsert_fighter_saved_preset(g_fighterLoadoutsStore, localLiveFid, p))
 					{
 						smash4_online::remember_fighter_last_loadout(
-							g_fighterLoadoutsStore, localLiveFid, ov.specials, ov.equipment, p.name);
+							g_fighterLoadoutsStore, localLiveFid, persistedSp, ov.equipment, p.name);
 						needSave = true;
 						sfx = 1;
 					}
@@ -601,6 +662,7 @@ namespace Smash4Online::Detail
 			bool roomBarFocused = false;
 			bool useAllFighterEditor = false;
 			CodePromptKind promptNow = CodePromptKind::None;
+			const bool isModdedGame = IsActiveSmash4GameModded();
 			const MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
 			{
 				std::lock_guard lk(g_mtx);
@@ -621,7 +683,7 @@ namespace Smash4Online::Detail
 				promptNow = g_codePrompt;
 				useAllFighterEditor = inRoomMode &&
 					smash4_online::CssFighterLoadoutOverride::is_editor_visible(
-						true, g_roomRules.customFighters, g_roomRules.casual, liveFid) &&
+						true, g_roomRules.customFighters, g_roomRules.casual, liveFid, isModdedGame) &&
 					(!IsMiiUiFighter(liveFid) || g_roomRules.casual.equipment_mode != 0u);
 			}
 
@@ -790,12 +852,13 @@ namespace Smash4Online::Detail
 	{
 #if defined(ENABLE_4GLORY_PLUGIN)
 		CssMiiSpecialsPickerStepResult step{};
+		const bool isModdedGame = IsActiveSmash4GameModded();
 		bool useAllFighterEditor = false;
 		{
 			std::lock_guard lk(g_mtx);
 			useAllFighterEditor = g_inRoomSessionMode &&
 				smash4_online::CssFighterLoadoutOverride::is_editor_visible(
-					true, g_roomRules.customFighters, g_roomRules.casual, localLiveFid) &&
+					true, g_roomRules.customFighters, g_roomRules.casual, localLiveFid, isModdedGame) &&
 				(!IsMiiUiFighter(localLiveFid) || g_roomRules.casual.equipment_mode != 0u);
 		}
 		if (!canEdit || !localCoinPlaced || (!IsMiiUiFighter(localLiveFid) && !useAllFighterEditor) ||
@@ -856,7 +919,7 @@ namespace Smash4Online::Detail
 				{
 					std::lock_guard lk(g_mtx);
 					const bool canSp = smash4_online::CssFighterLoadoutOverride::can_edit_specials(
-						true, g_roomRules.customFighters, localLiveFid, false);
+						true, g_roomRules.customFighters, localLiveFid, isModdedGame);
 					const bool hasEq = smash4_online::CssFighterLoadoutOverride::has_equipment_tab(
 						true, g_roomRules.casual);
 					uint8_t cur = static_cast<uint8_t>(g_cssFighterLoadoutOverride.active_tab);
@@ -878,6 +941,7 @@ namespace Smash4Online::Detail
 
 			smash4_online::CssLoadoutEditorTab tabNow = smash4_online::CssLoadoutEditorTab::kSpecials;
 			uint8_t curRow = 0u;
+			uint8_t minRow = 0u;
 			uint8_t maxRows = 4u;
 			{
 				std::lock_guard lk(g_mtx);
@@ -885,21 +949,31 @@ namespace Smash4Online::Detail
 				if (tabNow == smash4_online::CssLoadoutEditorTab::kSpecials)
 					maxRows = 4u;
 				else if (tabNow == smash4_online::CssLoadoutEditorTab::kEquipment)
+				{
 					maxRows = 6u;
+					const bool customNoStats =
+						(g_roomRules.casual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kPlayerCustom)) &&
+						(!g_roomRules.casual.allow_equip_stats || g_roomRules.casual.equip_stat_cap == 0u);
+					if (customNoStats)
+						minRow = 3u;
+				}
 				else
 				{
 					const auto* entry = smash4_online::find_fighter_loadouts_entry(g_fighterLoadoutsStore, localLiveFid);
 					maxRows = static_cast<uint8_t>(2u + (entry ? entry->presets.size() : 0u));
 				}
 				if (maxRows == 0u) maxRows = 1u;
-				curRow = std::min<uint8_t>(g_cssFighterLoadoutOverride.focused_row, static_cast<uint8_t>(maxRows - 1u));
+				if (minRow >= maxRows) minRow = 0u;
+				curRow = std::clamp<uint8_t>(g_cssFighterLoadoutOverride.focused_row, minRow, static_cast<uint8_t>(maxRows - 1u));
 			}
 
 			if ((dirStep & (kBtnUp | kBtnDown)) != 0u)
 			{
-				const uint8_t nextRow = (dirStep & kBtnDown)
-					? static_cast<uint8_t>((curRow + 1u) % maxRows)
-					: static_cast<uint8_t>((curRow + maxRows - 1u) % maxRows);
+				const uint8_t span = static_cast<uint8_t>(maxRows - minRow);
+				const uint8_t rel = static_cast<uint8_t>(curRow - minRow);
+				const uint8_t nextRow = static_cast<uint8_t>(minRow + ((dirStep & kBtnDown)
+					? static_cast<uint8_t>((rel + 1u) % span)
+					: static_cast<uint8_t>((rel + span - 1u) % span)));
 				ApplyAllFighterLoadoutUiEvent(localSlot, localLiveFid,
 					PendingCssMiiSpecialsUiEvent{ CssMiiSpecialsUiEventKind::SelectRow, nextRow, 0 });
 				return step;
@@ -1992,10 +2066,23 @@ namespace Smash4Online::Detail
 		if (clearRemoteSlots)
 		{
 			int keepSlot = 0;
+			BrawlOnlineCore::RoomSnapshot rm{};
+			bool wantTeams = false;
 			if (isRoom)
 			{
-				const auto rm = GetEffectiveRoomSnapshot();
+				rm = GetEffectiveRoomSnapshot();
 				keepSlot = ResolveLocalCssCursorIdx(true, rm.localSlot);
+				bool hasOptTeams = false;
+				BrawlOnlineCore::RoomTeamsMode optTeams = BrawlOnlineCore::RoomTeamsMode::Ffa;
+				{
+					std::lock_guard lk(g_mtx);
+					hasOptTeams = g_roomOptHasTeams;
+					optTeams = g_roomOptTeamsMode;
+				}
+				const auto activeTeams = (rm.inRoom && !hasOptTeams)
+					? rm.teamsMode
+					: (hasOptTeams ? optTeams : rm.teamsMode);
+				wantTeams = (activeTeams != BrawlOnlineCore::RoomTeamsMode::Ffa);
 			}
 			// Preserve the retail Smash 4 CursorManager::Init invariant: GameState+0x4AC[s]
 			// may hold a physical padSlot ONLY when LocalCssBlock[s].kind == 2 (Human).
@@ -2016,18 +2103,41 @@ namespace Smash4Online::Detail
 			{
 				ClearCssPadSlotsToGuest();
 			}
-			// Ensure every non-local slot starts empty (no offline CPUs, no stale Slot 0 on Guests).
+			// In an active Room, preserve active occupied remote slots (0..3) via
+			// ResolveOnlineCssOtherSlotSeed so HookPushCss-seeded opponents do not flash
+			// blank/Empty before cssF == 18; cleanly clear empty, sitting-out, watching,
+			// out-of-range (4..7), or non-room (1v1/2v2) slots.
 			for (uint32_t slot = 0u; slot < 8u; ++slot)
 			{
 				if (static_cast<int>(slot) == keepSlot)
 					continue;
+				const bool slotPresent = isRoom && rm.inRoom && slot < rm.slots.size();
+				const auto seed = ResolveOnlineCssOtherSlotSeed(
+					isRoom,
+					rm.inRoom,
+					slot,
+					slotPresent,
+					slotPresent ? rm.slots[slot].occupied : false,
+					slotPresent ? rm.slots[slot].sittingOut : false,
+					slotPresent ? rm.slots[slot].watching : false,
+					slotPresent ? rm.slots[slot].fighterId : 0xFFu,
+					slotPresent ? rm.slots[slot].costumeId : 0u,
+					wantTeams,
+					slotPresent ? rm.slots[slot].team : 0u,
+					rm.set.game,
+					rm.roomStatus);
 				const uint32_t sb = kVaCssSelectionBlock + slot * kCssSlotStride;
-				WriteU8(sb + 0x18u + 0x02u, 0xFFu);
+				WriteU8(sb + 0x18u + 0x02u, seed.fighterId);
 				WriteU8(sb + 0x18u + 0x03u, 0xFFu);
-				WriteU8(sb + 0x18u + 0x04u, 0u);
-				WriteU8(sb + 0x18u + 0x06u, 1u); // Empty
-				WriteU8(sb + 0x18u + 0x07u, 0xFFu);
-				WriteU8(sb + 0x18u + 0x08u, 0u);
+				WriteU8(sb + 0x18u + 0x04u, seed.costumeId);
+				WriteU8(sb + 0x18u + 0x05u, seed.team);
+				WriteU8(sb + 0x18u + 0x06u, seed.kind);
+				WriteU8(sb + 0x18u + 0x07u, seed.fighterId);
+				WriteU8(sb + 0x18u + 0x08u, seed.costumeId);
+				if (slot < 4u)
+					WriteU8(sb + 0x18u + 0x09u, static_cast<uint8_t>(slot));
+				if (seed.kind == 1u && IsGuestWritable(sb + 0x18u, 0x44u))
+					ClearNonMiiCssSlotCustomMoveFields(sb, seed.kind, seed.fighterId, customFighters);
 			}
 		}
 	}
@@ -2653,6 +2763,70 @@ namespace Smash4Online::Detail
 		return (curPtr >= 0x10000000u) ? curPtr : 0u;
 	}
 
+	static uint32_t ReadCoinPtrForSlot(int slotIdx) noexcept
+	{
+		if (slotIdx < 0 || slotIdx >= 8)
+			return 0u;
+		if (!memory_isAddressRangeAccessible(kVaCssCursorManagerPtr, 4u))
+			return 0u;
+		const uint32_t cursorMgr = ReadBE32(kVaCssCursorManagerPtr);
+		if (cursorMgr < 0x10000000u || !memory_isAddressRangeAccessible(cursorMgr, 0x54u))
+			return 0u;
+		const uint32_t coinCount = ReadBE32(cursorMgr + 0x04u);
+		if (static_cast<uint32_t>(slotIdx) >= coinCount)
+			return 0u;
+		const uint32_t coinPtr = ReadBE32(cursorMgr + 0x34u + static_cast<uint32_t>(slotIdx) * 4u);
+		return (coinPtr >= 0x10000000u) ? coinPtr : 0u;
+	}
+
+	// Mirrors retail cross_f.rpx CssCoin::isVisible (0x028A331C -> 0x0311287C -> 0x032FF640/668 -> 0x03426498).
+	static bool IsLocalCoinVisibleForSlot(int slotIdx) noexcept
+	{
+		const uint32_t coin = ReadCoinPtrForSlot(slotIdx);
+		if (coin == 0u || !memory_isAddressRangeAccessible(coin, 4u))
+			return false;
+		const uint32_t model = ReadBE32(coin + 0x00u);
+		if (model < 0x10000000u || !memory_isAddressRangeAccessible(model + 0x08u, 12u))
+			return false;
+		if (ReadBE32(model + 0x08u) == 0xFFFFFFFFu)
+			return false;
+		const uint32_t inner = ReadBE32(model + 0x10u);
+		if (inner < 0x10000000u || !memory_isAddressRangeAccessible(inner + 0x7DBu, 1u))
+			return false;
+		return ReadU8(inner + 0x7DBu) != 0u;
+	}
+
+	// Mirrors retail cross_f.rpx CursorManager::syncFromCssSelectionBlock (0x0289FD28) pad-slot visibility gate.
+	static bool IsLocalPadSlotBoundForSlot(int slotIdx) noexcept
+	{
+		if (slotIdx < 0 || slotIdx >= 8)
+			return false;
+		const uint32_t padSlotVa = kVaCssSelectionBlock + kCssPadSlotsOff + static_cast<uint32_t>(slotIdx);
+		if (!memory_isAddressRangeAccessible(padSlotVa, 1u))
+			return false;
+		return ReadU8(padSlotVa) != 0xFFu;
+	}
+
+	static int32_t ReadActiveCursorBoundPadSlot(int slotIdx) noexcept
+	{
+		const uint32_t cur = ReadCursorPtrForSlot(slotIdx);
+		if (cur == 0u || !memory_isAddressRangeAccessible(cur, 0x3Cu))
+			return -1;
+		if (ReadBE32(cur + 0x04u) == 0u)
+			return -1;
+		const int32_t ps = static_cast<int32_t>(ReadBE32(cur + 0x38u));
+		return (ps >= 0 && ps < 26) ? ps : -1;
+	}
+
+	static bool IsLocalHeldCoinMatchedForSlot(int slotIdx) noexcept
+	{
+		const uint32_t cur = ReadCursorPtrForSlot(slotIdx);
+		const uint32_t expectedCoin = ReadCoinPtrForSlot(slotIdx);
+		if (cur == 0u || expectedCoin == 0u || !memory_isAddressRangeAccessible(cur + 0x20u, 4u))
+			return false;
+		return ReadBE32(cur + 0x20u) == expectedCoin;
+	}
+
 	bool IsLocalCoinHeldInHandForSlot(int slotIdx) noexcept
 	{
 		const uint32_t cur = ReadCursorPtrForSlot(slotIdx);
@@ -2925,10 +3099,12 @@ namespace Smash4Online::Detail
 					(sl.override.mii_save_slot != normSlot);
 				std::array<uint8_t, 4> savedPref{ 0u, 0u, 0u, 0u };
 				const bool hasPref = !createIdHex.empty() &&
-					smash4_online::find_mii_specials_pref(g_miiSpecialsPrefs, cls, createIdHex, savedPref);
+					smash4_online::find_mii_specials_pref(
+						g_miiSpecialsPrefs, cls, createIdHex, savedPref, normSlot, &baselineSpecials);
 				const bool shouldApply = sl.override.sync_selection(
 					true, liveFid, normSlot, baselineSpecials, hasPref ? &savedPref : nullptr);
 				sl.activeCreateIdHex = std::move(createIdHex);
+				sl.activeBaselineSpecials = baselineSpecials;
 				sl.baselineLoaded = true;
 				if (selectionChanged || stillSelectionChanged)
 				{
@@ -3014,7 +3190,8 @@ namespace Smash4Online::Detail
 						const uint8_t cls = smash4_online::mii_class_from_ui_fighter_id(liveFid);
 						if (!sl.activeCreateIdHex.empty() &&
 						    smash4_online::upsert_mii_specials_pref(
-						        g_miiSpecialsPrefs, cls, sl.activeCreateIdHex, newSpecials) &&
+						        g_miiSpecialsPrefs, cls, sl.activeCreateIdHex, newSpecials,
+						        sl.override.mii_save_slot, &sl.activeBaselineSpecials) &&
 						    !g_onlineDir.empty())
 						{
 							onlineDirCopy = g_onlineDir;
@@ -3900,6 +4077,83 @@ namespace Smash4Online::Detail
 		}
 	}
 
+	// Structural Room CSS active-slot CssCoin attachment matching retail cross_f.rpx
+	// CursorManager::syncFromCssSelectionBlock (0x0289FBD4):
+	//   1) Deactivate stray non-local cursors while preserving/capturing the live pad slot.
+	//   2) Bind GameState+0x4AC[localSlot] (kCssPadSlotsOff) BEFORE kVaCommitSlotEntry so
+	//      0x0289FD28..0x0289FDE8 calls CssCoin::setVisible(coins[localSlot], 1) instead of 0.
+	//   3) Ensure cursors[localSlot]->padObj != 0 (EnsureLocalRoomCursorActive) BEFORE
+	//      kVaCommitSlotEntry so 0x028A0034..0x028A0050 attaches cursor+0x20 = coins[localSlot].
+	//   4) Commit LocalCssBlock[localSlot] with (isLocalHeldEmpty=true, kind=2, fid=0xFF,
+	//      holderSlot=localSlot) via kVaCommitSlotEntry.
+	//   5) Arm entry snap and immediately position the held coin into the hand (cursor+0x41=1).
+	static void AttachLocalRoomSlotHeldCoin(
+		PoyoBridge::GuestHookContext& ctx,
+		int localSlot,
+		uint8_t team,
+		uint8_t& outKind,
+		uint8_t& outFid,
+		uint8_t& outCid,
+		bool& outCoinHeld,
+		bool& outCoinVisible,
+		bool& outPadSlotBound) noexcept
+	{
+		if (localSlot < 0 || localSlot >= 4)
+			return;
+		const int32_t existingBoundPad = ReadActiveCursorBoundPadSlot(localSlot);
+		int32_t capturedPadSlot = -1;
+		uint32_t capturedPadObj = 0u;
+		DeactivateNonLocalRoomCursors(ctx, localSlot, capturedPadSlot, capturedPadObj);
+		const int32_t targetPadSlot = (existingBoundPad >= 0) ? existingBoundPad : capturedPadSlot;
+		const uint32_t targetPadObj = (existingBoundPad >= 0) ? 0u : capturedPadObj;
+		WriteCssPadSlotsToGuestWithPad(localSlot, targetPadSlot, true);
+		EnsureLocalRoomCursorActive(ctx, localSlot, targetPadSlot, targetPadObj);
+
+		const uint32_t sb = kVaCssSelectionBlock + static_cast<uint32_t>(localSlot) * kCssSlotStride;
+		const uint32_t slotEntryVa = VaSlotEntry92Scratch();
+		if (g_hasCommitSlotEntry && !g_inCommitSlotEntry &&
+		    slotEntryVa != 0u && memory_isAddressRangeAccessible(slotEntryVa, 92u))
+		{
+			uint8_t* dst = memory_getPointerFromVirtualOffset(slotEntryVa);
+			PrepareSlotEntry92(dst, localSlot, /*isLocalHeldEmpty=*/true, /*kind=*/2u, /*fid=*/0xFFu, 0u, team);
+			const uint32_t savedR3 = ctx.gpr[3];
+			const uint32_t savedR4 = ctx.gpr[4];
+			g_inCommitSlotEntry = true;
+			PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(localSlot), slotEntryVa);
+			g_inCommitSlotEntry = false;
+			ctx.gpr[3] = savedR3;
+			ctx.gpr[4] = savedR4;
+		}
+		else if (memory_isAddressRangeAccessible(sb + 0x18u, 0x0Cu))
+		{
+			WriteU8(sb + 0x18u + 0x02u, 0xFFu);
+			WriteU8(sb + 0x18u + 0x03u, ResolveSlotEntryHolderSlot(localSlot, true));
+			WriteU8(sb + 0x18u + 0x04u, 0u);
+			WriteU8(sb + 0x18u + 0x05u, team);
+			WriteU8(sb + 0x18u + 0x06u, 2u);
+			WriteU8(sb + 0x18u + 0x07u, 0xFFu);
+			WriteU8(sb + 0x18u + 0x08u, 0u);
+			WriteU8(sb + 0x18u + 0x09u, static_cast<uint8_t>(localSlot));
+		}
+
+		{
+			std::lock_guard lk(g_mtx);
+			g_cssCoinEntrySnapPending = true;
+		}
+		if (IsLocalHeldCoinMatchedForSlot(localSlot))
+			SnapLocalHeldCoinToHandIfNeeded(ctx, localSlot);
+
+		if (memory_isAddressRangeAccessible(sb + 0x18u, 0x08u))
+		{
+			outKind = ReadU8(sb + 0x18u + 0x06u);
+			outFid = ReadU8(sb + 0x18u + 0x02u);
+			outCid = ReadU8(sb + 0x18u + 0x04u);
+		}
+		outCoinHeld = IsLocalHeldCoinMatchedForSlot(localSlot);
+		outCoinVisible = IsLocalCoinVisibleForSlot(localSlot);
+		outPadSlotBound = IsLocalPadSlotBoundForSlot(localSlot);
+	}
+
 	PoyoBridge::GuestHookAction HookCssCoinMoveToward(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		// CssCoin::moveToward(r3=coin, r4=stateObj, r5=offsetVec2Ptr, f1=speed) at 0x028A33A8.
@@ -4162,6 +4416,7 @@ namespace Smash4Online::Detail
 		bool locked = false;
 		bool pairedRematchActive = false;
 		bool charPickMyLocked = false;
+		bool charPickPeerLocked = false;
 		bool pairedCssLocalReady = false;
 		BrawlOnlineCore::SearchMode mode = BrawlOnlineCore::SearchMode::Unranked;
 		const State curState = g_state.load(std::memory_order_acquire);
@@ -4173,6 +4428,7 @@ namespace Smash4Online::Detail
 			locked = g_onlineCssLock || g_roomLocalReady || g_pairedCssLocalReady || g_charPickMyLocked;
 			pairedRematchActive = (g_pairedRematchState == PairedRematchState::ActiveOnCss);
 			charPickMyLocked = g_charPickMyLocked;
+			charPickPeerLocked = g_charPickPeerLocked;
 			pairedCssLocalReady = g_pairedCssLocalReady;
 			mode = g_activeSearchMode;
 		}
@@ -4183,7 +4439,7 @@ namespace Smash4Online::Detail
 				return PoyoBridge::GuestHookAction::Return;
 		}
 		const CssUnselectFighterAction action = ResolveCssUnselectFighterAction(
-			isOnline && onCss, locked, curState, mode, inRoom, pairedRematchActive, charPickMyLocked);
+			isOnline && onCss, locked, curState, mode, inRoom, pairedRematchActive, charPickMyLocked, charPickPeerLocked);
 		if (action == CssUnselectFighterAction::BlockWithError)
 		{
 			g_pendingCssSfx.store(3u, std::memory_order_release);
@@ -4203,6 +4459,7 @@ namespace Smash4Online::Detail
 					g_onlineCssLock = false;
 					g_cssMsbtRefreshPending = true;
 				}
+				NotifyS4cpLocalUnlocked();
 				SendS4cpPacket();
 				BumpFilterSnapEpoch();
 				UpdateOnlineCssMsbtOverrides();
@@ -4673,6 +4930,7 @@ namespace Smash4Online::Detail
 				g_pendingCssSfx.store(3u, std::memory_order_release);
 				return PoyoBridge::GuestHookAction::Return;
 			}
+			const uint8_t prevMaxPlayers = rm.maxPlayers;
 			RoomCycleTeamsMode();
 			g_pendingCssSfx.store(1u, std::memory_order_release);
 			const auto rmAfter = GetEffectiveRoomSnapshot();
@@ -4685,12 +4943,27 @@ namespace Smash4Online::Detail
 			}
 			const auto activeTeams = (rmAfter.inRoom && !hasOpt) ? rmAfter.teamsMode : (hasOpt ? opt : rmAfter.teamsMode);
 			const bool wantTeams = (activeTeams != BrawlOnlineCore::RoomTeamsMode::Ffa);
+			const bool capChanged = (rmAfter.inRoom && rmAfter.maxPlayers != prevMaxPlayers);
 			SyncNativeTeamMode(ctx, wantTeams);
 			uint32_t cssNow = 0u;
 			{
 				std::lock_guard lk(g_mtx);
 				g_cssLastTeamModeApplied = wantTeams ? 1 : 0;
 				cssNow = g_cssSceneThis;
+				if (capChanged)
+				{
+					g_panelTexts.fill({});
+					g_cssLastPanelHidePromptMask = 0xFFu;
+					g_cssLastPanelClosedMask = 0xFFu;
+					g_cssMsbtRefreshPending = true;
+				}
+			}
+			if (capChanged)
+			{
+				const uint8_t cap = std::clamp<uint8_t>(rmAfter.maxPlayers, 2u, 8u);
+				SetRoomRulesToast(
+					std::string(wantTeams ? "Teams ON (" : "FFA (") + std::to_string(cap) + "P)",
+					2);
 			}
 			RefreshBtn02EmblemNative(ctx, cssNow);
 			UpdateOnlineCssMsbtOverrides();
@@ -6071,6 +6344,48 @@ namespace Smash4Online::Detail
 
 		bool isOnlineCss = false;
 		bool inRoom = false;
+		bool needEntryCoinProbe = false;
+		bool probeInRoom = false;
+		{
+			std::lock_guard lk(g_mtx);
+			if (g_onlineCssSession && (g_inRoomSessionMode == g_cssBuiltForRoom) && !g_cssAutoJoinedThisEntry)
+			{
+				needEntryCoinProbe = true;
+				probeInRoom = g_inRoomSessionMode;
+			}
+		}
+		CssEntryCoinState entryCoin{};
+		if (needEntryCoinProbe)
+		{
+			int probeSlot = 0;
+			bool entrySittingOut = false;
+			if (probeInRoom)
+			{
+				const auto rmEntry = GetEffectiveRoomSnapshot();
+				probeSlot = ResolveLocalCssCursorIdx(true, rmEntry.localSlot);
+				entrySittingOut = (probeSlot >= 0 &&
+				                   probeSlot < static_cast<int>(rmEntry.slots.size()) &&
+				                   (rmEntry.slots[static_cast<size_t>(probeSlot)].sittingOut ||
+				                    rmEntry.slots[static_cast<size_t>(probeSlot)].watching));
+			}
+			if (probeSlot >= 0 && probeSlot < 4)
+			{
+				const uint32_t sbEntry = kVaCssSelectionBlock + static_cast<uint32_t>(probeSlot) * kCssSlotStride;
+				if (memory_isAddressRangeAccessible(sbEntry + 0x18u, 0x08u))
+				{
+					entryCoin = ResolveOnlineCssEntryCoinState(
+						probeSlot,
+						entrySittingOut,
+						ReadU8(sbEntry + 0x18u + 0x06u),
+						ReadU8(sbEntry + 0x18u + 0x02u),
+						ReadU8(sbEntry + 0x18u + 0x03u),
+						ReadU8(sbEntry + 0x18u + 0x04u));
+					if (entryCoin.coinPlaced)
+						ClearStaleHeldCoinIfSlotPlaced(probeSlot);
+				}
+			}
+		}
+
 		bool builtForRoom = false;
 		bool firstFrame = false;
 		bool lockedNow = false;
@@ -6103,6 +6418,27 @@ namespace Smash4Online::Detail
 					g_cssAutoJoinedThisEntry = true;
 					g_cssExitingToMenu = false;
 					firstFrame = true;
+					if (inRoom == builtForRoom)
+					{
+						// Publish entry coin state atomically with g_onCssLive = true so no
+						// concurrent reader can observe g_onCssLive=true with stale coinPlaced=false.
+						g_localCoinPlaced = entryCoin.coinPlaced;
+						g_localLiveFighterId = entryCoin.fighterId;
+						g_localLiveCostumeId = entryCoin.costumeId;
+						g_currentScene = "CharacterSelectNormalScene";
+						g_restoredPickThisVisit = false;
+						g_restoredPickActive = false;
+						g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
+						g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
+						g_cssVisitMiiRestore.Reset();
+						g_lastRoomLocalSlot = -1;
+						g_roomSlotTransitionFrame = 0;
+						g_cssCoinEntrySnapPending = !entryCoin.coinPlaced;
+						g_panelP1McForced = false;
+						g_lastCommittedPanel.fill({});
+						g_cssCoinPosSync.ResetAll();
+						g_localOnlinePadState.InvalidateAppliedCssCursorEpoch();
+					}
 				}
 				if (!g_cssExitingToMenu)
 					g_cssEntryLifecycle.OnCssUpdateLive(cssF);
@@ -6129,38 +6465,6 @@ namespace Smash4Online::Detail
 
 		if (firstFrame)
 		{
-			bool alreadyPlacedOnEntry = false;
-			{
-				const int probeSlot = inRoom ? ResolveLocalCssCursorIdx(true, GetEffectiveRoomSnapshot().localSlot) : 0;
-				if (probeSlot >= 0 && probeSlot < 4)
-				{
-					const uint32_t sbEntry = kVaCssSelectionBlock + static_cast<uint32_t>(probeSlot) * kCssSlotStride;
-					if (memory_isAddressRangeAccessible(sbEntry + 0x18u, 0x08u) &&
-					    IsCssSlotRememberedPlaced(ReadU8(sbEntry + 0x18u + 0x06u),
-					                              ReadU8(sbEntry + 0x18u + 0x02u),
-					                              ReadU8(sbEntry + 0x18u + 0x03u)))
-					{
-						alreadyPlacedOnEntry = true;
-						ClearStaleHeldCoinIfSlotPlaced(probeSlot);
-					}
-				}
-			}
-			{
-				std::lock_guard lk(g_mtx);
-				g_currentScene = "CharacterSelectNormalScene";
-				g_restoredPickThisVisit = false;
-				g_restoredPickActive = false;
-				g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
-				g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
-				g_cssVisitMiiRestore.Reset();
-				g_lastRoomLocalSlot = -1;
-				g_roomSlotTransitionFrame = 0;
-				g_cssCoinEntrySnapPending = !alreadyPlacedOnEntry;
-				g_panelP1McForced = false;
-				g_lastCommittedPanel.fill({});
-				g_cssCoinPosSync.ResetAll();
-				g_localOnlinePadState.InvalidateAppliedCssCursorEpoch();
-			}
 			SeedInitialLocalPadSourceIfUnchosen();
 			ApplyOnlineCssRulesAndAutoJoin(true);
 			UpdateOnlineCssMsbtOverrides();
@@ -6493,6 +6797,8 @@ namespace Smash4Online::Detail
 					int32_t capturedPadSlot = -1;
 					uint32_t capturedPadObj = 0u;
 					DeactivateNonLocalRoomCursors(ctx, newSlot, capturedPadSlot, capturedPadObj);
+					if (capturedPadSlot < 0)
+						capturedPadSlot = ReadActiveCursorBoundPadSlot(newSlot);
 
 					// 2. Migrate appState+0xB58+s*12+0 & GameState+0x4AC+s pad binding strictly to newSlot
 					// (clearing all non-local slots to 0xFF so Guest never drives Slot 0!).
@@ -6922,7 +7228,10 @@ namespace Smash4Online::Detail
 							}
 						}
 						if (sendNow)
+						{
+							NotifyS4cpLocalPayloadChanged();
 							SendS4cpPacket();
+						}
 					}
 				}
 			}
@@ -6992,7 +7301,9 @@ namespace Smash4Online::Detail
 		uint8_t liveCid = (sb0 != 0u) ? ReadU8(sb0 + 0x18u + 0x04u) : 0u;
 		if (localSlotIdx >= 0 && IsCssSlotRememberedPlaced(kind0, liveFid, liveHolder0))
 			ClearStaleHeldCoinIfSlotPlaced(localSlotIdx);
-		bool coinHeld = (localSlotIdx >= 0) ? IsLocalCoinHeldInHandForSlot(localSlotIdx) : false;
+		bool coinHeld = (localSlotIdx >= 0) ? IsLocalHeldCoinMatchedForSlot(localSlotIdx) : false;
+		bool coinVisible = (localSlotIdx >= 0) ? IsLocalCoinVisibleForSlot(localSlotIdx) : false;
+		bool padSlotBound = (localSlotIdx >= 0) ? IsLocalPadSlotBoundForSlot(localSlotIdx) : false;
 		const bool localCursorActive = (localSlotIdx >= 0) ? IsLocalCursorActiveForSlot(localSlotIdx) : false;
 		const bool localSittingOut =
 			(inRoom && localSlotIdx >= 0 && localSlotIdx < static_cast<int>(rmSlotProbe.slots.size()) &&
@@ -7018,41 +7329,38 @@ namespace Smash4Online::Detail
 		}
 
 		// INVARIANT-OWNERSHIP(room-guest-cursor): Room slots 1..3 have no native tryJoinAllPads
-		// binding on late RoomReply, Sit-Out return, or controller reconnect; re-bind if inactive.
+		// binding on late RoomReply, Sit-Out return, RoomWatch exit, or controller reconnect;
+		// re-bind if inactive or if an empty Human slot has a detached/hidden/unbound CssCoin.
 		// Never overwrite an already-selected fighter (liveFid != 0xFF) with CommitSlotEntry(0xFF)!
 		const bool needCursorRebind = (localSlotIdx >= 0) &&
 			ShouldRebindInactiveRoomLocalCursor(
 				inRoom, localSlotIdx, localSittingOut, kind0, localCursorActive, mockActiveTop, cssF);
 		const bool needEmptyCoinHeal = (localSlotIdx >= 0) &&
 			ShouldRecoverUnheldEmptyRoomCoin(
-				inRoom, localSlotIdx, localSittingOut, kind0, liveFid, coinHeld, mockActiveTop, cssF);
+				inRoom, localSlotIdx, localSittingOut, kind0, liveFid, coinHeld, mockActiveTop, cssF,
+				coinVisible, padSlotBound);
 		if ((needCursorRebind || needEmptyCoinHeal) && g_hasCommitSlotEntry && !g_inCommitSlotEntry &&
 		    !ShouldDeferGuestCommitSlotEntry(HasActiveLocalCssSubWidget()))
 		{
-			int32_t healPadSlot = -1;
-			uint32_t healPadObj = 0u;
-			DeactivateNonLocalRoomCursors(ctx, localSlotIdx, healPadSlot, healPadObj);
-			WriteCssPadSlotsToGuestWithPad(localSlotIdx, healPadSlot, true);
-			EnsureLocalRoomCursorActive(ctx, localSlotIdx, healPadSlot, healPadObj);
-			const uint32_t healEntryVa = VaSlotEntry92Scratch();
-			if (needEmptyCoinHeal && liveFid == 0xFFu &&
-			    healEntryVa != 0u && memory_isAddressRangeAccessible(healEntryVa, 92u))
+			if (needEmptyCoinHeal && liveFid == 0xFFu)
 			{
 				const uint8_t healTeam = (localSlotIdx < static_cast<int>(rmSlotProbe.slots.size()))
 					? rmSlotProbe.slots[localSlotIdx].team : 0u;
-				uint8_t* dst = memory_getPointerFromVirtualOffset(healEntryVa);
-				PrepareSlotEntry92(dst, localSlotIdx, true, 2u, 0xFFu, 0u, healTeam);
-				const uint32_t savedR3 = ctx.gpr[3];
-				const uint32_t savedR4 = ctx.gpr[4];
-				g_inCommitSlotEntry = true;
-				PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(localSlotIdx), healEntryVa);
-				g_inCommitSlotEntry = false;
-				ctx.gpr[3] = savedR3;
-				ctx.gpr[4] = savedR4;
-				kind0 = ReadU8(sb0 + 0x18u + 0x06u);
-				liveFid = ReadU8(sb0 + 0x18u + 0x02u);
-				liveCid = ReadU8(sb0 + 0x18u + 0x04u);
-				coinHeld = IsLocalCoinHeldInHandForSlot(localSlotIdx);
+				AttachLocalRoomSlotHeldCoin(
+					ctx, localSlotIdx, healTeam, kind0, liveFid, liveCid,
+					coinHeld, coinVisible, padSlotBound);
+			}
+			else
+			{
+				const int32_t existingBoundPad = ReadActiveCursorBoundPadSlot(localSlotIdx);
+				int32_t healPadSlot = -1;
+				uint32_t healPadObj = 0u;
+				DeactivateNonLocalRoomCursors(ctx, localSlotIdx, healPadSlot, healPadObj);
+				const int32_t targetPadSlot = (existingBoundPad >= 0) ? existingBoundPad : healPadSlot;
+				const uint32_t targetPadObj = (existingBoundPad >= 0) ? 0u : healPadObj;
+				WriteCssPadSlotsToGuestWithPad(localSlotIdx, targetPadSlot, true);
+				EnsureLocalRoomCursorActive(ctx, localSlotIdx, targetPadSlot, targetPadObj);
+				padSlotBound = IsLocalPadSlotBoundForSlot(localSlotIdx);
 			}
 		}
 
@@ -7438,40 +7746,12 @@ namespace Smash4Online::Detail
 							}
 							if (!ShouldDeferGuestCommitSlotEntry(HasActiveLocalCssSubWidget()) &&
 							    ShouldRebindLocalRoomSlotAfterSitOut(
-								    cssF, mockActive, false, coinPlaced, kind0, liveFid, coinHeld, lastCommittedKind))
+								    cssF, mockActive, false, coinPlaced, kind0, liveFid, coinHeld, lastCommittedKind,
+								    coinVisible, padSlotBound))
 							{
-								EnsureLocalRoomCursorActive(ctx, localRoomSlot, -1, 0u);
-								const uint32_t slotEntryVa = VaSlotEntry92Scratch();
-								if (g_hasCommitSlotEntry && !g_inCommitSlotEntry &&
-								    slotEntryVa != 0u && memory_isAddressRangeAccessible(slotEntryVa, 92u))
-								{
-									uint8_t* dst = memory_getPointerFromVirtualOffset(slotEntryVa);
-									PrepareSlotEntry92(dst, localRoomSlot, /*isLocalHeldEmpty=*/true, /*kind=*/2u, /*fid=*/0xFFu, 0u, t);
-									const uint32_t savedR3 = ctx.gpr[3];
-									const uint32_t savedR4 = ctx.gpr[4];
-									g_inCommitSlotEntry = true;
-									PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, static_cast<uint32_t>(localRoomSlot), slotEntryVa);
-									g_inCommitSlotEntry = false;
-									ctx.gpr[3] = savedR3;
-									ctx.gpr[4] = savedR4;
-								}
-								else if (sb0 != 0u)
-								{
-									WriteU8(sb0 + 0x18u + 0x02u, 0xFFu);
-									WriteU8(sb0 + 0x18u + 0x03u, ResolveSlotEntryHolderSlot(localRoomSlot, true));
-									WriteU8(sb0 + 0x18u + 0x04u, 0u);
-									WriteU8(sb0 + 0x18u + 0x05u, t);
-									WriteU8(sb0 + 0x18u + 0x06u, 2u);
-									WriteU8(sb0 + 0x18u + 0x07u, 0xFFu);
-									WriteU8(sb0 + 0x18u + 0x08u, 0u);
-									WriteU8(sb0 + 0x18u + 0x09u, static_cast<uint8_t>(localRoomSlot));
-								}
-								if (sb0 != 0u)
-								{
-									kind0 = ReadU8(sb0 + 0x18u + 0x06u);
-									liveFid = ReadU8(sb0 + 0x18u + 0x02u);
-								}
-								coinHeld = IsLocalCoinHeldInHandForSlot(localRoomSlot);
+								AttachLocalRoomSlotHeldCoin(
+									ctx, localRoomSlot, t, kind0, liveFid, liveCid,
+									coinHeld, coinVisible, padSlotBound);
 								std::lock_guard lk(g_mtx);
 								g_lastCommittedPanel[localRoomSlot] = { 2u, 0xFFu, 0u, t, mockVer };
 								g_panelPortraits[slotIdx] = 0xFFu;
@@ -7748,37 +8028,46 @@ namespace Smash4Online::Detail
 				}
 			}
 
-			// Immediate live coin-drop / unselect broadcast so peers see our picked fighter on Game 1+!
+			// Single-source live coin-drop / unselect / ready broadcast on Room CSS so peers
+			// see our authoritative pick and ready state without any cross-thread swap-loop race.
 			if (room.inRoom && localRoomSlot >= 0 && !mockActive && BrawlOnlineCore::IsAvailable() && g_coreInited)
 			{
-				bool needBroadcast = false;
-				uint8_t remFidCopy = 0xFFu;
-				uint8_t remCidCopy = 0u;
+				const uint8_t canonCid = coinPlaced
+					? CanonicalizeLocalWireCostumeId(liveFid, liveCid, GetLocalRandomWireByte())
+					: 0u;
+				RoomCssLockBroadcastDecision bcast{};
 				uint8_t stocksCopy = 2u;
 				{
 					std::lock_guard lk(g_mtx);
-					remFidCopy = g_rememberedFighterId;
-					remCidCopy = g_rememberedCostumeId;
 					stocksCopy = g_roomRules.stocks;
-					if (coinPlaced != g_lastReportedRoomCoinPlaced ||
-					    liveFid != g_lastReportedRoomCoinFid ||
-					    liveCid != g_lastReportedRoomCoinCid ||
-					    localReadyCopy != g_lastReportedRoomReady)
+					bcast = ResolveRoomCssLockBroadcast(
+						room.inRoom,
+						localRoomSlot,
+						mockActive,
+						coinPlaced,
+						liveFid,
+						canonCid,
+						localReadyCopy,
+						room.gameNumber,
+						stocksCopy,
+						g_lastReportedRoomCoinPlaced,
+						g_lastReportedRoomCoinFid,
+						g_lastReportedRoomCoinCid,
+						g_lastReportedRoomReady,
+						g_cssLastRoomLockSig);
+					if (bcast.shouldSend)
 					{
 						g_lastReportedRoomCoinPlaced = coinPlaced;
-						g_lastReportedRoomCoinFid = liveFid;
-						g_lastReportedRoomCoinCid = liveCid;
+						g_lastReportedRoomCoinFid = bcast.reportFid;
+						g_lastReportedRoomCoinCid = bcast.reportCid;
 						g_lastReportedRoomReady = localReadyCopy;
-						needBroadcast = true;
+						g_cssLastRoomLockSig = bcast.lockSig;
 					}
 				}
-				if (needBroadcast)
+				if (bcast.shouldSend)
 				{
-					const uint8_t repFid = coinPlaced ? liveFid : 0xFFu;
-					const uint8_t repCid = coinPlaced
-						? CanonicalizeLocalWireCostumeId(repFid, liveCid, GetLocalRandomWireByte())
-						: 0u;
-					BrawlOnlineCore::RoomSetLocalLock(localReadyCopy, room.gameNumber, repFid, repCid, stocksCopy);
+					BrawlOnlineCore::RoomSetLocalLock(
+						localReadyCopy, room.gameNumber, bcast.reportFid, bcast.reportCid, stocksCopy);
 				}
 			}
 		}
@@ -8282,6 +8571,7 @@ namespace Smash4Online
 		{
 			return false;
 		}
+		const bool isModdedGame = IsActiveSmash4GameModded();
 		const MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
 		const bool inRuleFlow = g_inNativeRuleFlow.load(std::memory_order_acquire);
 		const bool inMelee = g_inMeleeScene.load(std::memory_order_acquire);
@@ -8293,7 +8583,7 @@ namespace Smash4Online
 			g_roomLocalReady || g_pairedCssLocalReady || g_charPickMyLocked;
 		const bool roomAllFighterOk = g_inRoomSessionMode &&
 			smash4_online::CssFighterLoadoutOverride::is_editor_visible(
-				true, g_roomRules.customFighters, g_roomRules.casual, g_localLiveFighterId);
+				true, g_roomRules.customFighters, g_roomRules.casual, g_localLiveFighterId, isModdedGame);
 		if (!onOnlineCss || !cssSceneVisible || locked || !g_localCoinPlaced ||
 		    (!IsMiiUiFighter(g_localLiveFighterId) && !roomAllFighterOk) ||
 		    g_codePrompt != CodePromptKind::None ||

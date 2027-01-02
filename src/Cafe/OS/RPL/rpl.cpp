@@ -2435,6 +2435,7 @@ void RPLLoader_LoadDependency(RPLDependency* dependency)
 	if (dependency->rplHLEModule)
 	{
 		dependency->rplHLEModule->RPLMapped();
+		dependency->hleMapped = true;
 		// load chained dependencies
 		// this is necessary for something like HLE GX2.rpl which uses TCL.rpl functions
 		auto depList = dependency->rplHLEModule->GetDependencies();
@@ -2494,12 +2495,17 @@ void RPLLoader_UpdateDependencies()
 				}
 				else if (dependency->rplHLEModule)
 				{
-					dependency->rplHLEModule->rpl_entry(dependency->coreinitHandle, coreinit::RplEntryReason::Unloaded);
-					dependency->rplHLEModule->RPLUnmapped();
-					// untrack chained dependencies
-					auto depList = dependency->rplHLEModule->GetDependencies();
-					for (const auto& dep : depList)
-						RPLLoader_RemoveDependency(dep);
+					if (dependency->hleEntrypointCalled && dependency->hleMapped)
+						dependency->rplHLEModule->rpl_entry(dependency->coreinitHandle, coreinit::RplEntryReason::Unloaded);
+					if (dependency->hleMapped)
+					{
+						dependency->rplHLEModule->RPLUnmapped();
+						dependency->hleMapped = false;
+						// untrack chained dependencies (only added when RPLLoader_LoadDependency mapped this module)
+						auto depList = dependency->rplHLEModule->GetDependencies();
+						for (const auto& dep : depList)
+							RPLLoader_RemoveDependency(dep);
+					}
 				}
 				// remove from dependency list
 				s_rplDependencyList.erase(s_rplDependencyList.begin()+idx);
@@ -2823,9 +2829,13 @@ void RPLLoader_UnloadAll()
 		cemu_assert_debug(dependency->referenceCount >= 0); // sanity check for ref count
 		if (!dependency->rplHLEModule)
 			continue;
-		if (dependency->hleEntrypointCalled) // this can be false if Cemu is exited right after adding dependencies and before they are actually called
+		if (dependency->hleEntrypointCalled && dependency->hleMapped) // this can be false if Cemu is exited right after adding dependencies and before they are mapped/called
 			dependency->rplHLEModule->rpl_entry(dependency->coreinitHandle, coreinit::RplEntryReason::Unloaded);
-		dependency->rplHLEModule->RPLUnmapped();
+		if (dependency->hleMapped)
+		{
+			dependency->rplHLEModule->RPLUnmapped();
+			dependency->hleMapped = false;
+		}
 	}
 	for (auto* dependency : s_rplDependencyList)
 		delete dependency;

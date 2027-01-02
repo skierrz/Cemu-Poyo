@@ -1069,6 +1069,8 @@ namespace CafeSystem
 		return PREPARE_STATUS_CODE::SUCCESS;
 	}
 
+	static std::vector<IOSUModule*> s_startedIosuModules;
+
 	void _LaunchTitleThread()
 	{
 		for(auto& module : s_iosuModules)
@@ -1076,6 +1078,7 @@ namespace CafeSystem
 			if (IsLaunchShutdownRequested())
 				return;
 			module->TitleStart();
+			s_startedIosuModules.push_back(module);
 		}
 		if (IsLaunchShutdownRequested())
 			return;
@@ -1093,6 +1096,7 @@ namespace CafeSystem
 	{
 		PPCTimer_waitForInit();
 		JoinLaunchTitleThread();
+		s_startedIosuModules.clear();
 		s_launchShutdownRequested.store(false, std::memory_order_release);
 		Rollback::OnTitleStarted();
 		// start system
@@ -1261,8 +1265,9 @@ namespace CafeSystem
 		nn::save::ResetToDefaultState();
 		coreinit::__OSDeleteAllActivePPCThreads();
 		RPLLoader_UnloadAll();
-		for(auto it = s_iosuModules.rbegin(); it != s_iosuModules.rend(); ++it)
+		for(auto it = s_startedIosuModules.rbegin(); it != s_startedIosuModules.rend(); ++it)
 			(*it)->TitleStop();
+		s_startedIosuModules.clear();
 		// reset Cemu subsystems
 		PPCRecompiler_Shutdown();
 		GraphicPack2::Reset();

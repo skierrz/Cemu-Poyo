@@ -716,6 +716,7 @@ void TestConcurrentStressZeroAbortsZeroLeaks()
 	std::atomic<int64_t> simClockMs{0};
 	std::atomic<uint64_t> ringClears{0};
 	std::atomic<uint64_t> ringTrims{0};
+	std::atomic<uint64_t> wasapiTicks{0};
 	std::mutex ringMutex; // verifies lock ordering: ringMutex never deadlocks with m_stream_mutex
 
 	auto clearFn = [&]() {
@@ -729,7 +730,7 @@ void TestConcurrentStressZeroAbortsZeroLeaks()
 
 	std::thread axThread([&]() {
 		std::mt19937 rng(0x6020603u);
-		for (int i = 0; i < 4000; ++i)
+		for (int i = 0; i < 4000 || (wasapiTicks.load(std::memory_order_acquire) < 64u && i < 200000); ++i)
 		{
 			const int64_t now = simClockMs.fetch_add(12, std::memory_order_relaxed);
 			const uint32_t roll = rng() % 100u;
@@ -737,6 +738,8 @@ void TestConcurrentStressZeroAbortsZeroLeaks()
 				lc.Play(now, clearFn, trimFn);
 			else
 				lc.Stop(clearFn);
+			if (i >= 4000 || (i & 63) == 63)
+				std::this_thread::yield();
 		}
 		stop.store(true, std::memory_order_release);
 	});
@@ -755,6 +758,7 @@ void TestConcurrentStressZeroAbortsZeroLeaks()
 		std::mt19937 rng(0xCAFE603u);
 		while (!stop.load(std::memory_order_acquire))
 		{
+			wasapiTicks.fetch_add(1, std::memory_order_release);
 			// Simulate data_cb briefly holding ringMutex concurrently.
 			{
 				std::lock_guard<std::mutex> rl(ringMutex);

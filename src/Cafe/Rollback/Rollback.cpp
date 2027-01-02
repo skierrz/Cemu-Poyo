@@ -4936,6 +4936,7 @@ namespace Rollback
 				g_resimulating.store(stillResim, std::memory_order_relaxed);
 				if (wasResim && !stillResim)
 				{
+					g_net.NoteNonPrepaidRollbackLiveStart();
 					nsyshid::GameCubeAdapterDevice::SyncHostRumbleFromState();
 					const uint32_t depth = g_activeNetRollbackDepth;
 					g_activeNetRollbackDepth = 0u;

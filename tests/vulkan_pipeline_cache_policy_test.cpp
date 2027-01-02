@@ -16,6 +16,13 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace
 {
 	int g_failures = 0;
@@ -442,6 +449,180 @@ namespace
 		const std::string spirvCtorBody = ExtractFunctionBody(shaderVkSrc, "std::span<const uint32> spirvBinary)");
 		PC_CHECK(!spirvCtorBody.empty());
 		PC_CHECK(spirvCtorBody.find("RecordRuntimeShaderCompiled") != std::string::npos);
+
+		// AMD Windows VkCache (*.parc) cross-mode poisoning isolation invariants:
+		// main.cpp must set AMD_VK_ENABLE_INTERNAL_PIPELINECACHING_TO_DISK=0 via
+		// SetEnvironmentVariableA in wWinMain, main, and reconfigureVkDrivers strictly
+		// before CemuApp::OnInit invokes InitializeGlobalVulkan() / LoadLibraryA("vulkan-1.dll").
+		const std::string mainSrc = ReadWholeFile(repoRoot / "src/main.cpp");
+		PC_CHECK(mainSrc.find("SetEnvironmentVariableA") != std::string::npos);
+		PC_CHECK(mainSrc.find("ApplyAmdInternalPipelineDiskCacheIsolation") != std::string::npos);
+		const std::string reconfVkBody = ExtractFunctionBody(mainSrc, "void reconfigureVkDrivers()");
+		PC_CHECK(!reconfVkBody.empty());
+		PC_CHECK(reconfVkBody.find("EnsureAmdVulkanDiskCacheIsolatedAtStartup") != std::string::npos);
+		PC_CHECK(reconfVkBody.find("AMD_VK_ENABLE_INTERNAL_PIPELINECACHING_TO_DISK=0") != std::string::npos);
+		const std::string wWinMainBody = ExtractFunctionBody(mainSrc, "int wWinMain(");
+		PC_CHECK(!wWinMainBody.empty());
+		const size_t wWinIsoPos = wWinMainBody.find("EnsureAmdVulkanDiskCacheIsolatedAtStartup()");
+		const size_t wWinCreatePos = wWinMainBody.find("WindowSystem::Create()");
+		PC_CHECK(wWinIsoPos != std::string::npos && wWinCreatePos != std::string::npos && wWinIsoPos < wWinCreatePos);
+		const std::string cemuAppSrc = ReadWholeFile(repoRoot / "src/gui/wxgui/CemuApp.cpp");
+		const size_t commonInitPos = cemuAppSrc.find("CemuCommonInit()");
+		const size_t initVkPos = cemuAppSrc.find("InitializeGlobalVulkan()");
+		PC_CHECK(commonInitPos != std::string::npos && initVkPos != std::string::npos && commonInitPos < initVkPos);
+	}
+
+	void TestAmdInternalPipelineDiskCacheIsolation()
+	{
+		PC_CHECK(std::strcmp(
+			VulkanPipelineCachePolicy::kAmdVkInternalDiskCacheEnvVar,
+			"AMD_VK_ENABLE_INTERNAL_PIPELINECACHING_TO_DISK") == 0);
+		PC_CHECK(std::strcmp(
+			VulkanPipelineCachePolicy::kAmdVkInternalDiskCacheDisabledValue,
+			"0") == 0);
+
+		// Unset or whitespace-only -> must apply default "0".
+		PC_CHECK(VulkanPipelineCachePolicy::ShouldDisableAmdInternalPipelineDiskCache(nullptr));
+		PC_CHECK(VulkanPipelineCachePolicy::ShouldDisableAmdInternalPipelineDiskCache(""));
+		PC_CHECK(VulkanPipelineCachePolicy::ShouldDisableAmdInternalPipelineDiskCache("   \t "));
+		// Explicit user override ("0" or "1") -> preserve untouched.
+		PC_CHECK(!VulkanPipelineCachePolicy::ShouldDisableAmdInternalPipelineDiskCache("0"));
+		PC_CHECK(!VulkanPipelineCachePolicy::ShouldDisableAmdInternalPipelineDiskCache("1"));
+		PC_CHECK(!VulkanPipelineCachePolicy::ShouldDisableAmdInternalPipelineDiskCache(" 1 "));
+
+		// Case 1: unset -> setter called with ("AMD_VK_ENABLE_INTERNAL_PIPELINECACHING_TO_DISK", "0").
+		{
+			std::string setKey;
+			std::string setVal;
+			int setCalls = 0;
+			const auto res = VulkanPipelineCachePolicy::ApplyAmdInternalPipelineDiskCacheIsolation(
+				[](const char*, std::string&) { return false; },
+				[&](const char* k, const char* v) {
+					++setCalls;
+					setKey = k;
+					setVal = v;
+					return true;
+				});
+			PC_CHECK(res == VulkanPipelineCachePolicy::AmdDiskCacheIsolationResult::AppliedDefaultDisabled);
+			PC_CHECK(setCalls == 1);
+			PC_CHECK(setKey == "AMD_VK_ENABLE_INTERNAL_PIPELINECACHING_TO_DISK");
+			PC_CHECK(setVal == "0");
+		}
+
+		// Case 2: explicit "1" override -> setter NOT called, override preserved.
+		{
+			int setCalls = 0;
+			const auto res = VulkanPipelineCachePolicy::ApplyAmdInternalPipelineDiskCacheIsolation(
+				[](const char*, std::string& out) {
+					out = "1";
+					return true;
+				},
+				[&](const char*, const char*) {
+					++setCalls;
+					return true;
+				});
+			PC_CHECK(res == VulkanPipelineCachePolicy::AmdDiskCacheIsolationResult::PreservedExistingOverride);
+			PC_CHECK(setCalls == 0);
+		}
+
+		// Case 3: explicit "0" override -> setter NOT called, override preserved.
+		{
+			int setCalls = 0;
+			const auto res = VulkanPipelineCachePolicy::ApplyAmdInternalPipelineDiskCacheIsolation(
+				[](const char*, std::string& out) {
+					out = "0";
+					return true;
+				},
+				[&](const char*, const char*) {
+					++setCalls;
+					return true;
+				});
+			PC_CHECK(res == VulkanPipelineCachePolicy::AmdDiskCacheIsolationResult::PreservedExistingOverride);
+			PC_CHECK(setCalls == 0);
+		}
+
+		// Case 4: setter fails -> returns SetFailed.
+		{
+			const auto res = VulkanPipelineCachePolicy::ApplyAmdInternalPipelineDiskCacheIsolation(
+				[](const char*, std::string&) { return false; },
+				[](const char*, const char*) { return false; });
+			PC_CHECK(res == VulkanPipelineCachePolicy::AmdDiskCacheIsolationResult::SetFailed);
+		}
+
+#if defined(_WIN32)
+		// Live Win32 PEB environment round-trip (GetEnvironmentVariableA + SetEnvironmentVariableA).
+		struct EnvRestoreGuard
+		{
+			const char* name;
+			bool hadOrig = false;
+			std::string origValue;
+			explicit EnvRestoreGuard(const char* n) : name(n)
+			{
+				char buf[256]{};
+				SetLastError(ERROR_SUCCESS);
+				const DWORD len = GetEnvironmentVariableA(name, buf, static_cast<DWORD>(sizeof(buf)));
+				if (len > 0 && len < sizeof(buf))
+				{
+					hadOrig = true;
+					origValue.assign(buf, len);
+				}
+				else if (len == 0 && GetLastError() != ERROR_ENVVAR_NOT_FOUND)
+				{
+					hadOrig = true;
+					origValue.clear();
+				}
+			}
+			~EnvRestoreGuard()
+			{
+				if (hadOrig)
+					SetEnvironmentVariableA(name, origValue.c_str());
+				else
+					SetEnvironmentVariableA(name, nullptr);
+			}
+		};
+
+		const char* kVar = VulkanPipelineCachePolicy::kAmdVkInternalDiskCacheEnvVar;
+		EnvRestoreGuard guard(kVar);
+		auto winGet = [](const char* name, std::string& out) -> bool {
+			char buf[256]{};
+			SetLastError(ERROR_SUCCESS);
+			const DWORD len = GetEnvironmentVariableA(name, buf, static_cast<DWORD>(sizeof(buf)));
+			if (len == 0)
+			{
+				if (GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+					return false;
+				out.clear();
+				return true;
+			}
+			out.assign(buf, len);
+			return true;
+		};
+		auto winSet = [](const char* name, const char* value) -> bool {
+			return SetEnvironmentVariableA(name, value) != 0;
+		};
+
+		// Unset -> sets "0" in Win32 process environment.
+		SetEnvironmentVariableA(kVar, nullptr);
+		PC_CHECK(
+			VulkanPipelineCachePolicy::ApplyAmdInternalPipelineDiskCacheIsolation(winGet, winSet) ==
+			VulkanPipelineCachePolicy::AmdDiskCacheIsolationResult::AppliedDefaultDisabled);
+		std::string observed;
+		PC_CHECK(winGet(kVar, observed) && observed == "0");
+
+		// Explicit "1" -> preserved as "1".
+		SetEnvironmentVariableA(kVar, "1");
+		PC_CHECK(
+			VulkanPipelineCachePolicy::ApplyAmdInternalPipelineDiskCacheIsolation(winGet, winSet) ==
+			VulkanPipelineCachePolicy::AmdDiskCacheIsolationResult::PreservedExistingOverride);
+		PC_CHECK(winGet(kVar, observed) && observed == "1");
+
+		// Explicit "0" -> preserved as "0".
+		SetEnvironmentVariableA(kVar, "0");
+		PC_CHECK(
+			VulkanPipelineCachePolicy::ApplyAmdInternalPipelineDiskCacheIsolation(winGet, winSet) ==
+			VulkanPipelineCachePolicy::AmdDiskCacheIsolationResult::PreservedExistingOverride);
+		PC_CHECK(winGet(kVar, observed) && observed == "0");
+#endif
 	}
 }
 
@@ -455,6 +636,7 @@ int main()
 	TestGplShaderObservabilityMatchSummary();
 	TestRenderThreadProbeStallObservability();
 	TestModePartitionedDriverPipelineCacheIsolation();
+	TestAmdInternalPipelineDiskCacheIsolation();
 	TestSourceLevelInvariants(CEMU_REPO_ROOT_DIR);
 
 	if (g_failures != 0)

@@ -232,7 +232,8 @@ namespace BrawlOnlineCore
 		bool sdPenalty2 = false;
 		uint8_t suddenDeathMode = 0u;  // 0=CompetitiveTiebreak, 1=Classic300, 2=Off
 		uint8_t equipmentMode = 0u;    // 0=Off, 1=PlayerCustom, 2=HostGlobal
-		uint8_t equipStatCap = 200u;   // 0..200
+		bool allowEquipStats = false;  // Explicit opt-in toggle unlocking stat edits (default OFF)
+		uint8_t equipStatCap = 0u;     // 0..200 (0 = Bonuses Only default)
 		int16_t globalEquipAttack = 0;
 		int16_t globalEquipDefense = 0;
 		int16_t globalEquipSpeed = 0;
@@ -525,6 +526,7 @@ namespace BrawlOnlineCore
 		bool isMe = false;
 		bool hasKey = true;
 		bool hidden = false;
+		bool typing = false;
 		int color = 0;
 		std::string staffBadge;
 	};
@@ -554,6 +556,7 @@ namespace BrawlOnlineCore
 	};
 
 	bool ChatSend(const std::string& text);
+	void ChatSetLocalTyping(bool active);
 	bool ChatInjectPeerMessage(const std::string& sender, const std::string& code, const std::string& text, int color);
 	ChatViewSnapshot ChatGetView(uint64_t knownSerial, bool& changedOut);
 	void ChatAddNotice(const std::string& text);

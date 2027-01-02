@@ -65,6 +65,9 @@ namespace ForGloryOnline::CoreBackend
 	void SetOfflineDelayChangedCallback(OfflineDelayChangedFn cb) noexcept;
 	using MuteMusicChangedFn = void (*)(bool muted) noexcept;
 	void SetMuteMusicChangedCallback(MuteMusicChangedFn cb) noexcept;
+	using ChatAutoCloseChangedFn = void (*)(bool autoClose) noexcept;
+	void SetChatAutoCloseChangedCallback(ChatAutoCloseChangedFn cb) noexcept;
+	bool ParseChatAutoCloseIpcJson(std::string_view raw, std::string& outId, bool& outAutoClose) noexcept;
 	using ClipSavedToastFn = void (*)() noexcept;
 	void SetClipSavedToastCallback(ClipSavedToastFn cb) noexcept;
 	smash4_online::ClipHotkeyConfig GetClipHotkeyConfig() noexcept;
@@ -334,6 +337,7 @@ namespace ForGloryOnline::CoreBackend
 	BrawlOnlineCore::RankedRankInfo GetRankedRankInfo();
 
 	bool ChatSend(const std::string& text);
+	void ChatSetLocalTyping(bool active);
 	bool ChatInjectPeerMessage(const std::string& sender, const std::string& code, const std::string& text, int color);
 	BrawlOnlineCore::ChatViewSnapshot ChatGetView(uint64_t knownSerial, bool& changedOut);
 	void ChatAddNotice(const std::string& text);
@@ -461,6 +465,10 @@ namespace ForGloryOnline::CoreBackend
 		std::optional<std::string> gpuName;
 		std::optional<std::string> gpuDriver;
 		std::optional<std::string> shaderPipelineMode;
+		std::optional<std::string> shaderProbeResult;
+		std::optional<uint64_t> shaderProbeTimeUs;
+		std::optional<std::string> shaderProbeFallbackReason;
+		std::optional<uint32_t> shaderProbeSchemaVer;
 		std::optional<uint32_t> ramGb;
 		std::optional<std::string> perfMode;
 		std::optional<bool> core2Enabled;
@@ -479,6 +487,8 @@ namespace ForGloryOnline::CoreBackend
 	std::string SanitizeMatchTelemetryHardwareLabel(std::string_view raw, size_t maxLen = 96u);
 	std::string SanitizeMatchTelemetryGpuDriver(std::string_view raw, size_t maxLen = 48u);
 	std::string NormalizeMatchTelemetryShaderPipelineMode(std::string_view raw);
+	std::string NormalizeMatchTelemetryShaderProbeResult(std::string_view raw);
+	std::string NormalizeMatchTelemetryShaderProbeFallbackReason(std::string_view raw);
 	std::string SanitizeMatchTelemetryPerfMode(std::string_view raw, size_t maxLen = 24u);
 	std::string ResolveMatchTelemetryPerfMode(
 		const char* envOverride,
@@ -669,6 +679,7 @@ namespace ForGloryOnline::CoreBackend
 		bool connected = false;
 		double pollRateHz = 0.0;
 		bool reducedRate = false;
+		std::string errorCode;
 	};
 
 	// Quantizes raw measured WUP-028 USB interrupt poll rate (Hz) for game-status.json so

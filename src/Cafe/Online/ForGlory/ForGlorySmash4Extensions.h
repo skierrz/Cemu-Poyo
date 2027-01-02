@@ -295,6 +295,7 @@ namespace ForGloryOnline::Extensions
 	void OnTitleLoaded(const std::filesystem::path& onlineDir);
 	void Shutdown();
 	bool IsArmed() noexcept;
+	bool IsSkipNotificationsEnabled() noexcept;
 
 	void OnSceneChange(std::string_view sceneName) noexcept;
 

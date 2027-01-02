@@ -321,6 +321,8 @@ namespace ForGloryOnline::CoreBackend
 
 		bool WiiuNetCoreTransport::StartPreMatchAsync(uint64_t timeoutMs)
 		{
+			if (g_trainingModpackLaunch || ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+				return false;
 			if (m_adapter.IsConnected())
 			{
 				m_asyncConnectState.store(Rollback::PreMatchConnectState::Succeeded, std::memory_order_release);
@@ -450,6 +452,11 @@ namespace ForGloryOnline::CoreBackend
 		                                             std::string* errOut,
 		                                             const std::array<uint8_t, 8>* slotPadTypes)
 		{
+			if (g_trainingModpackLaunch || ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+			{
+				if (errOut) *errOut = "Online transport disabled in Training Mode";
+				return false;
+			}
 			StopAsyncConnectForReconfigure();
 			std::lock_guard lk(m_mtx);
 			m_portReservation = portRes;
@@ -1048,6 +1055,11 @@ namespace ForGloryOnline::CoreBackend
 		                                                 std::string* errOut,
 		                                                 const std::array<uint8_t, 8>* slotPadTypes)
 		{
+			if (g_trainingModpackLaunch || ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+			{
+				if (errOut) *errOut = "Online transport disabled in Training Mode";
+				return false;
+			}
 			smash4_online::MatchHandoverPlan plan{};
 			plan.match_id = (ho.relayRoomId != 0u)
 				? ho.relayRoomId
@@ -1241,6 +1253,8 @@ namespace ForGloryOnline::CoreBackend
 
 		bool WiiuNetCoreTransport::ConnectPreMatch(uint64_t timeoutMs)
 		{
+			if (g_trainingModpackLaunch || ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+				return false;
 			if (m_adapter.IsConnected())
 				return true;
 			const bool fromAsync =
@@ -1538,7 +1552,7 @@ namespace ForGloryOnline::CoreBackend
 			if (logAutoDelay)
 			{
 				char buf[256]{};
-				const float effRtt = appliedRtt + 2.0f * appliedJitter;
+				const float effRtt = ComputeEffectiveRttMs(appliedRtt, appliedJitter);
 				std::snprintf(buf, sizeof(buf),
 					"[4GloryNet] Auto input delay resolved pre-Frame-0: delay=%df (rtt=%.1fms, jitter=%.1fms, histJit=%.1fms, eff=%.1fms, profile=%s)",
 					appliedDelay, static_cast<double>(appliedRtt), static_cast<double>(appliedJitter),
@@ -1995,6 +2009,8 @@ namespace ForGloryOnline::CoreBackend
 
 		bool WiiuNetCoreTransport::StartSession(uint64_t /*localRamHash*/, uint64_t /*localThrHash*/, uint64_t timeoutMs)
 		{
+			if (g_trainingModpackLaunch || ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+				return false;
 			// If an async pre-match connect is already in flight, wait for it to finish cleanly
 			// so we reuse the live connected adapter with zero double-bind.
 			JoinAsyncConnectThread();
@@ -2369,6 +2385,11 @@ namespace ForGloryOnline::CoreBackend
 		int64_t WiiuNetCoreTransport::LastPaceThrottleSlackNs() const noexcept
 		{
 			return m_adapter.LastPaceThrottleSlackNs();
+		}
+
+		void WiiuNetCoreTransport::NoteNonPrepaidRollbackLiveStart() noexcept
+		{
+			m_adapter.NoteNonPrepaidRollbackLiveStart();
 		}
 
 		bool WiiuNetCoreTransport::ShouldCaptureDeferredLocalInputNow(uint64_t* outTargetFrame) const noexcept
@@ -2875,7 +2896,7 @@ namespace ForGloryOnline::CoreBackend
 					est = m_peerQualityCacheByKey[key].ObserveProbe(probeRttMs, probeJitterMs);
 					sampledAnyPerSlot = true;
 				}
-				const float score = est.effectiveRttMs + 2.0f * est.effectiveJitterMs;
+				const float score = ComputeEffectiveRttMs(est.effectiveRttMs, est.effectiveJitterMs);
 				if (!matchedAny || score > worstScore)
 				{
 					worstScore = score;
@@ -2892,7 +2913,7 @@ namespace ForGloryOnline::CoreBackend
 			{
 				PeerLinkQualityState tmp{};
 				const auto scalarEst = tmp.ObserveProbe(probeRttMs, probeJitterMs);
-				const float scalarScore = scalarEst.effectiveRttMs + 2.0f * scalarEst.effectiveJitterMs;
+				const float scalarScore = ComputeEffectiveRttMs(scalarEst.effectiveRttMs, scalarEst.effectiveJitterMs);
 				if (scalarScore > worstScore)
 					worst = scalarEst;
 			}
@@ -2934,7 +2955,7 @@ namespace ForGloryOnline::CoreBackend
 				const PeerLinkQualityEstimate est = (it != m_peerQualityCacheByKey.end())
 					? it->second.ResolveEffective(slotRtt, slotJit)
 					: PeerLinkQualityState{}.ResolveEffective(slotRtt, slotJit);
-				const float score = est.effectiveRttMs + 2.0f * est.effectiveJitterMs;
+				const float score = ComputeEffectiveRttMs(est.effectiveRttMs, est.effectiveJitterMs);
 				if (!matchedAny || score > worstScore)
 				{
 					worstScore = score;
@@ -2947,7 +2968,7 @@ namespace ForGloryOnline::CoreBackend
 			if (m_cfg.numPlayers >= 3 && !sampledAnyPerSlot && liveRttMs > 0.0f && std::isfinite(liveRttMs))
 			{
 				const auto scalarEst = PeerLinkQualityState{}.ResolveEffective(liveRttMs, liveJitterMs);
-				const float scalarScore = scalarEst.effectiveRttMs + 2.0f * scalarEst.effectiveJitterMs;
+				const float scalarScore = ComputeEffectiveRttMs(scalarEst.effectiveRttMs, scalarEst.effectiveJitterMs);
 				if (scalarScore > worstScore)
 					worst = scalarEst;
 			}
@@ -3118,6 +3139,42 @@ namespace ForGloryOnline::CoreBackend
 	{
 		std::lock_guard lk(Detail::g_mtx);
 		Detail::g_muteMusicChangedCb = cb;
+	}
+
+	void SetChatAutoCloseChangedCallback(ChatAutoCloseChangedFn cb) noexcept
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_chatAutoCloseChangedCb = cb;
+	}
+
+	bool ParseChatAutoCloseIpcJson(std::string_view raw, std::string& outId, bool& outAutoClose) noexcept
+	{
+		outId.clear();
+		outAutoClose = false;
+		if (raw.empty() || raw.size() > 8192u)
+			return false;
+		if (!Hygiene::ValidateJsonNestingDepth(raw))
+			return false;
+		picojson::value root;
+		const std::string parseErr = picojson::parse(root, raw.data(), raw.data() + raw.size(), nullptr);
+		if (!parseErr.empty() || !root.is<picojson::object>())
+			return false;
+		const auto& obj = root.get<picojson::object>();
+		const auto itVer = obj.find("version");
+		const auto itId = obj.find("id");
+		const auto itVal = obj.find("autoClose");
+		if (itVer == obj.end() || !itVer->second.is<double>() || itVer->second.get<double>() != 1.0 ||
+		    itId == obj.end() || !itId->second.is<std::string>() ||
+		    itVal == obj.end() || !itVal->second.is<bool>())
+		{
+			return false;
+		}
+		const std::string& id = itId->second.get<std::string>();
+		if (id.empty() || id.size() > 128u)
+			return false;
+		outId = id;
+		outAutoClose = itVal->second.get<bool>();
+		return true;
 	}
 
 	void SetClipSavedToastCallback(ClipSavedToastFn cb) noexcept

@@ -896,15 +896,24 @@ namespace
 		constexpr uint64_t kBaseUs = 16683ull; // 59.941 FPS
 		constexpr int kFrames = 300;
 
-		// 1. Steady 59.941 FPS simulation across 300 frames with 40% prepaid rollback overruns
-		//    (0.8..4.5 ms past pendingLiveDueUs). Anchor MUST remain locked with 0.00 us slip!
+		// 1. Steady 59.941 FPS soft-slew simulation across 300 frames with 40% prepaid rollback
+		//    overruns (0.8..4.5 ms past pendingLiveDueUs) followed by clean bleed-off frames:
+		//    - Cumulative phase debt stays strictly bounded <= kMaxOverrunRecoveryDebtUs (8000 us)
+		//      so long-term cadence never slips like old ClampDeferredLiveDueUs (< 57.5 FPS).
+		//    - On clean follow-up frames, ApplyOverrunRecoverySlewUs bleeds debt smoothly at
+		//      <= 500 us/f (16.183 ms/f, zero 12-13 ms snapback!) back to 0.00 us total slip.
 		const uint64_t tStart = 1'000'000ull;
 		uint64_t anchoredNextWallUs = tStart;
 		uint64_t legacyNextWallUs = tStart;
+		uint64_t softSlewDebtUs = 0ull;
+		uint64_t maxDebtSeenUs = 0ull;
 		int prepaidOverrunCount = 0;
 		for (int f = 0; f < kFrames; ++f)
 		{
-			const uint64_t anchoredDue = anchoredNextWallUs + kBaseUs;
+			const uint64_t slewPeriodUs = Rollback::ApplyOverrunRecoverySlewUs(
+				kBaseUs, kBaseUs, 0, softSlewDebtUs);
+			W1_CHECK(slewPeriodUs >= kBaseUs - Rollback::kMaxOverrunSlewPerFrameUs && slewPeriodUs <= kBaseUs);
+			const uint64_t anchoredDue = anchoredNextWallUs + slewPeriodUs;
 			const uint64_t legacyDue = legacyNextWallUs + kBaseUs;
 			const bool isPrepaidBurst = ((f % 5) == 1) || ((f % 5) == 3); // 40% of frames!
 			if (isPrepaidBurst)
@@ -912,10 +921,14 @@ namespace
 				const uint64_t overrunUs = 800ull + static_cast<uint64_t>((f % 4) * 1200ull); // 0.8..4.4 ms
 				const uint64_t actualResimDoneUs = anchoredDue + overrunUs;
 				const auto rec = Rollback::ResolvePrepaidDeferredDueUs(
-					actualResimDoneUs, anchoredDue, kBaseUs, 0, 0);
+					actualResimDoneUs, anchoredDue, kBaseUs, 0, 0, softSlewDebtUs);
 				W1_CHECK(rec.overran);
 				W1_CHECK(!rec.severeClamp);
-				W1_CHECK(rec.nextFrameWallUs == anchoredDue);
+				W1_CHECK(rec.scheduledDueUs == anchoredDue);
+				W1_CHECK(rec.nextFrameWallUs == anchoredDue + rec.addedOverrunDebtUs);
+				softSlewDebtUs += rec.addedOverrunDebtUs;
+				W1_CHECK(softSlewDebtUs <= Rollback::kMaxOverrunRecoveryDebtUs);
+				maxDebtSeenUs = std::max(maxDebtSeenUs, softSlewDebtUs);
 				anchoredNextWallUs = rec.nextFrameWallUs;
 				++prepaidOverrunCount;
 
@@ -929,13 +942,46 @@ namespace
 			}
 		}
 		W1_CHECK(prepaidOverrunCount == 120);
+		W1_CHECK(maxDebtSeenUs > 0ull && maxDebtSeenUs <= Rollback::kMaxOverrunRecoveryDebtUs);
+		// Bleed off any remaining bounded debt over 20 clean frames -> exact 0.00 us total slip!
+		constexpr int kDrainFrames = 20;
+		for (int f = 0; f < kDrainFrames; ++f)
+		{
+			const uint64_t slewPeriodUs = Rollback::ApplyOverrunRecoverySlewUs(
+				kBaseUs, kBaseUs, 0, softSlewDebtUs);
+			W1_CHECK(slewPeriodUs >= kBaseUs - Rollback::kMaxOverrunSlewPerFrameUs && slewPeriodUs <= kBaseUs);
+			anchoredNextWallUs += slewPeriodUs;
+			legacyNextWallUs += kBaseUs;
+		}
+		W1_CHECK(softSlewDebtUs == 0ull);
 		const uint64_t anchoredTotalUs = anchoredNextWallUs - tStart;
 		const uint64_t legacyTotalUs = legacyNextWallUs - tStart;
-		const double anchoredFps = (static_cast<double>(kFrames) * 1'000'000.0) / static_cast<double>(anchoredTotalUs);
-		const double legacyFps = (static_cast<double>(kFrames) * 1'000'000.0) / static_cast<double>(legacyTotalUs);
-		W1_CHECK(anchoredTotalUs == static_cast<uint64_t>(kFrames) * kBaseUs);
+		const double anchoredFps = (static_cast<double>(kFrames + kDrainFrames) * 1'000'000.0) / static_cast<double>(anchoredTotalUs);
+		const double legacyFps = (static_cast<double>(kFrames + kDrainFrames) * 1'000'000.0) / static_cast<double>(legacyTotalUs);
+		W1_CHECK(anchoredTotalUs == static_cast<uint64_t>(kFrames + kDrainFrames) * kBaseUs);
 		W1_CHECK(anchoredFps > 59.93 && anchoredFps < 59.95);
-		W1_CHECK(legacyFps < 57.5); // Old bug slipped >2.5 FPS under identical 40% overruns!
+		W1_CHECK(legacyFps < 57.6); // Old bug slipped >2.3 FPS under identical 40% overruns!
+
+		// 1b. Soft-slew coordination with wiiunet drift pacing & critical-zone poll slice:
+		{
+			// Negative paceDeltaUs (-167 us) must NOT stack an extra -500 us on top (total speedup <= 500 us).
+			uint64_t d = 2000ull;
+			const uint64_t pNeg = Rollback::ApplyOverrunRecoverySlewUs(kBaseUs - 167ull, kBaseUs, -167, d);
+			W1_CHECK(pNeg == kBaseUs - Rollback::kMaxOverrunSlewPerFrameUs);
+			W1_CHECK(d == 1500ull);
+			// Positive paceDeltaUs (+83 us slowdown) forgives debt instead of fighting wiiunet slowdown.
+			const uint64_t pPos = Rollback::ApplyOverrunRecoverySlewUs(kBaseUs + 83ull, kBaseUs, 83, d);
+			W1_CHECK(pPos == kBaseUs + 83ull);
+			W1_CHECK(d == 1417ull);
+			// Critical-zone poll slice drops to <= 500 us on high-res timers when prepaid is armed,
+			// stays 1000 us on fallback timers, and survives hostile NaN/Inf burst EMA.
+			W1_CHECK(Rollback::ResolvePacingPollSliceUs(6000ull, true, 5.0, true) == 500ull);
+			W1_CHECK(Rollback::ResolvePacingPollSliceUs(12000ull, true, 5.0, true) == 1000ull);
+			W1_CHECK(Rollback::ResolvePacingPollSliceUs(6000ull, true, 5.0, false) == 1000ull);
+			W1_CHECK(Rollback::ResolvePacingPollSliceUs(500ull, true, 5.0, true) == 0ull);
+			W1_CHECK(Rollback::ResolvePacingPollSliceUs(6000ull, true, std::numeric_limits<double>::quiet_NaN(), true) == 500ull);
+			W1_CHECK(Rollback::ResolvePacingPollSliceUs(6000ull, true, std::numeric_limits<double>::infinity(), true) == 500ull);
+		}
 
 		// 2. On-time prepaid recovery folds incremental drift delta without double-applying,
 		//    and never pulls the target earlier than nowUs.
@@ -945,6 +991,8 @@ namespace
 			const auto recNeg = Rollback::ResolvePrepaidDeferredDueUs(nowUs, pendingDue, kBaseUs, 0, -400);
 			W1_CHECK(!recNeg.overran && !recNeg.severeClamp);
 			W1_CHECK(recNeg.nextFrameWallUs == 202'600ull);
+			W1_CHECK(recNeg.scheduledDueUs == 202'600ull);
+			W1_CHECK(recNeg.addedOverrunDebtUs == 0ull);
 
 			// Unchanged drift delta (prior == live) -> zero double-application!
 			const auto recSame = Rollback::ResolvePrepaidDeferredDueUs(nowUs, pendingDue, kBaseUs, -400, -400);
@@ -954,6 +1002,8 @@ namespace
 			const auto recSevere = Rollback::ResolvePrepaidDeferredDueUs(pendingDue + 25'000ull, pendingDue, kBaseUs, 0, 0);
 			W1_CHECK(recSevere.overran && recSevere.severeClamp);
 			W1_CHECK(recSevere.nextFrameWallUs == pendingDue + 25'000ull);
+			W1_CHECK(recSevere.scheduledDueUs == pendingDue + 25'000ull);
+			W1_CHECK(recSevere.addedOverrunDebtUs == 0ull);
 		}
 
 		// 3. RollbackPerfTracker percentiles + compact 1-line [RollbackPerf] formatting (plain ASCII).

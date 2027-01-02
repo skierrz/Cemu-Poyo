@@ -7686,6 +7686,218 @@ static void test_fast_vs_intermittent_slow_pacing_and_deadzone() {
     std::printf("[PASS] test_fast_vs_intermittent_slow_pacing_and_deadzone\n");
 }
 
+static void test_smooth_startup_hard_time_sync_no_multiframe_freeze() {
+    using namespace wiiunet;
+    using namespace wiiunet::smash4;
+    constexpr uint64_t kBaseUs = 16'683ull;
+
+    struct InFlight {
+        uint64_t deliver_us = 0;
+        int dst = 0;
+        size_t len = 0;
+        std::array<uint8_t, kMaxDatagramBytes> bytes{};
+    };
+
+    struct StartupResult {
+        int max_hard_stall_frames = 0;
+        uint64_t max_single_period_us = 0;
+        int hard_sync_ticks = 0;
+        int non_boundary_ticks = 0;
+        int post_120_ticks = 0;
+        float final_ahead_p0 = 0.0f;
+        uint64_t p0_stalls = 0;
+        bool any_desync = false;
+    };
+
+    auto run_startup_scenario = [&](uint32_t session_id,
+                                    int initial_lead_frames,
+                                    int peer_hitch_frame,
+                                    uint64_t peer_hitch_us,
+                                    uint64_t one_way_us,
+                                    uint64_t jitter_span_us) -> StartupResult {
+        SessionConfig cfg0{};
+        cfg0.session_id = session_id;
+        cfg0.num_players = 2;
+        cfg0.local_slot = 0;
+        cfg0.local_delay = 1; // 1f fixed delay
+        cfg0.max_rollback = 8;
+        cfg0.input_size = kSmash4InputSize;
+        cfg0.enable_time_sync = true;
+
+        SessionConfig cfg1 = cfg0;
+        cfg1.local_slot = 1;
+        cfg1.local_delay = 2; // asymmetric 2f peer
+
+        RollbackSession sess[2]{RollbackSession(cfg0), RollbackSession(cfg1)};
+        std::vector<InFlight> wire;
+        wire.reserve(2048);
+        std::array<FixedDatagram, 64> out_pkts{};
+        uint64_t rng = 0x5EED123456789ABCull ^ static_cast<uint64_t>(session_id);
+        auto next_u64 = [&]() -> uint64_t {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            return rng;
+        };
+
+        auto flush = [&](int src, uint64_t now_us) {
+            const size_t n = sess[src].poll_outgoing(out_pkts);
+            for (size_t i = 0; i < n; ++i) {
+                const int dst = (out_pkts[i].target_slot >= 0) ? out_pkts[i].target_slot : (1 - src);
+                if (dst == src || dst < 0 || dst >= 2) continue;
+                InFlight pkt{};
+                const uint64_t j = (jitter_span_us > 0ull) ? (next_u64() % (jitter_span_us + 1ull)) : 0ull;
+                pkt.deliver_us = now_us + one_way_us + j;
+                pkt.dst = dst;
+                pkt.len = out_pkts[i].len;
+                std::memcpy(pkt.bytes.data(), out_pkts[i].bytes.data(), pkt.len);
+                wire.push_back(pkt);
+            }
+        };
+
+        auto deliver = [&](int dst, uint64_t now_us) {
+            size_t w = 0;
+            for (size_t i = 0; i < wire.size(); ++i) {
+                if (wire[i].dst == dst && wire[i].deliver_us <= now_us) {
+                    (void)sess[dst].on_packet_received(
+                        std::span<const uint8_t>(wire[i].bytes.data(), wire[i].len), now_us);
+                } else {
+                    if (w != i) wire[w] = wire[i];
+                    ++w;
+                }
+            }
+            wire.resize(w);
+        };
+
+        auto make_pad = [](int32_t f, int slot) -> InputBlob {
+            Smash4Pad pad{};
+            pad.buttons = ((f + slot * 7) % 11 == 0) ? kBtnA : 0u;
+            pad.sx = static_cast<int8_t>((((f + slot * 5) % 20) < 10) ? 55 : -55);
+            return pack_smash4_blob(pad);
+        };
+
+        const uint64_t t0 = 1'000'000ull;
+        uint64_t next_due[2]{t0, t0 + static_cast<uint64_t>(initial_lead_frames) * kBaseUs};
+        bool hitch_injected = false;
+        StartupResult res{};
+
+        // Run through frame 180 (~3 seconds) to cover startup convergence and post-120 quietness.
+        for (int iter = 0; iter < 12000 && sess[0].current_frame() < 180; ++iter) {
+            const int i = (next_due[0] <= next_due[1]) ? 0 : 1;
+            const uint64_t now = next_due[i];
+            deliver(i, now);
+            sess[i].tick_network(now);
+            flush(i, now);
+
+            auto& s = sess[i];
+            const int32_t cf = s.current_frame();
+            s.submit_local_input(make_pad(cf, i), now);
+            flush(i, now);
+            const StepPlan plan = s.plan_step(now, true);
+            flush(i, now);
+
+            if (!plan.stalled && !plan.need_rollback) {
+                s.note_local_frame_timing(false, now);
+            }
+
+            if (plan.stalled) {
+                if (i == 0) ++res.p0_stalls;
+                next_due[i] = now + 2'000ull;
+                continue;
+            }
+
+            const int32_t f_after = s.current_frame();
+            const int hard_stall = s.recommended_hard_sync_stall_frames();
+            const bool disc = (hard_stall <= 0) && s.consume_discrete_catchup_frame();
+            const int32_t dp = s.recommended_pace_delta_us();
+
+            uint64_t step_period = kBaseUs;
+            if (hard_stall > 0) {
+                step_period = kBaseUs * static_cast<uint64_t>(1 + hard_stall);
+            } else if (disc) {
+                step_period = 0ull;
+            } else {
+                step_period = static_cast<uint64_t>(
+                    std::max<int64_t>(1000ll, static_cast<int64_t>(kBaseUs) + dp));
+            }
+
+            if (i == 0) {
+                res.max_hard_stall_frames = std::max(res.max_hard_stall_frames, hard_stall);
+                res.max_single_period_us = std::max(res.max_single_period_us, step_period);
+                if (hard_stall > 0) {
+                    ++res.hard_sync_ticks;
+                    if (f_after > 120) ++res.post_120_ticks;
+                    else if ((f_after % 15) != 0) ++res.non_boundary_ticks;
+                }
+            }
+
+            if (i == 1 && !hitch_injected && peer_hitch_frame > 0 && f_after >= peer_hitch_frame) {
+                hitch_injected = true;
+                next_due[1] = now + kBaseUs + peer_hitch_us;
+            } else if (step_period == 0ull) {
+                next_due[i] = now + 4'000ull;
+            } else {
+                next_due[i] += step_period;
+                if (now > next_due[i] + kBaseUs) next_due[i] = now;
+            }
+        }
+
+        res.final_ahead_p0 = sess[0].frames_ahead();
+        res.any_desync = sess[0].desync_info().detected || sess[1].desync_info().detected;
+        return res;
+    };
+
+    // Subtest A: 5-frame initial skew (58 ms RTT, 4 ms jitter, 1f vs 2f delay).
+    {
+        const StartupResult r = run_startup_scenario(0x61000001u, /*initial_lead=*/5, /*hitch_f=*/0, 0ull, 29'000ull, 4'000ull);
+        std::printf("  [hard-sync-5f-skew] maxStall=%d maxPeriod=%.1fms ticks=%d nonBnd=%d post120=%d finalAhead=%.2f stalls=%llu\n",
+                    r.max_hard_stall_frames, static_cast<double>(r.max_single_period_us) / 1000.0,
+                    r.hard_sync_ticks, r.non_boundary_ticks, r.post_120_ticks,
+                    static_cast<double>(r.final_ahead_p0), static_cast<unsigned long long>(r.p0_stalls));
+        CHECK(r.max_hard_stall_frames <= 1);
+        CHECK(r.max_single_period_us <= 34'000ull); // strictly < 35 ms (no 67-84 ms freeze!)
+        CHECK(r.hard_sync_ticks >= 2 && r.hard_sync_ticks <= 8);
+        CHECK(r.non_boundary_ticks == 0);
+        CHECK(r.post_120_ticks == 0);
+        CHECK(std::abs(r.final_ahead_p0) <= 0.75f);
+        CHECK(r.p0_stalls == 0u);
+        CHECK(!r.any_desync);
+    }
+
+    // Subtest B: Early 95 ms peer hitch right at frame 15 (58 ms RTT, 4 ms jitter, 1f vs 2f delay).
+    {
+        const StartupResult r = run_startup_scenario(0x61000002u, /*initial_lead=*/0, /*hitch_f=*/15, 95'000ull, 29'000ull, 4'000ull);
+        std::printf("  [hard-sync-early-hitch] maxStall=%d maxPeriod=%.1fms ticks=%d finalAhead=%.2f stalls=%llu\n",
+                    r.max_hard_stall_frames, static_cast<double>(r.max_single_period_us) / 1000.0,
+                    r.hard_sync_ticks, static_cast<double>(r.final_ahead_p0),
+                    static_cast<unsigned long long>(r.p0_stalls));
+        CHECK(r.max_hard_stall_frames <= 1);
+        CHECK(r.max_single_period_us <= 34'000ull);
+        CHECK(r.hard_sync_ticks >= 1 && r.hard_sync_ticks <= 7);
+        CHECK(r.non_boundary_ticks == 0);
+        CHECK(r.post_120_ticks == 0);
+        CHECK(std::abs(r.final_ahead_p0) <= 0.90f);
+        CHECK(r.p0_stalls == 0u);
+        CHECK(!r.any_desync);
+    }
+
+    // Subtest C: High-RTT 180 ms (one-way 90 ms) with 2-frame initial skew -> zero overshoot!
+    {
+        const StartupResult r = run_startup_scenario(0x61000003u, /*initial_lead=*/2, /*hitch_f=*/0, 0ull, 90'000ull, 6'000ull);
+        std::printf("  [hard-sync-180ms-rtt] maxStall=%d maxPeriod=%.1fms ticks=%d finalAhead=%.2f stalls=%llu\n",
+                    r.max_hard_stall_frames, static_cast<double>(r.max_single_period_us) / 1000.0,
+                    r.hard_sync_ticks, static_cast<double>(r.final_ahead_p0),
+                    static_cast<unsigned long long>(r.p0_stalls));
+        CHECK(r.max_hard_stall_frames <= 1);
+        CHECK(r.max_single_period_us <= 34'000ull);
+        CHECK(r.final_ahead_p0 >= -0.75f && r.final_ahead_p0 <= 0.90f);
+        CHECK(r.p0_stalls == 0u);
+        CHECK(!r.any_desync);
+    }
+
+    std::printf("[PASS] test_smooth_startup_hard_time_sync_no_multiframe_freeze\n");
+}
+
 int main() {
     test_zero_alloc_hot_path();
     test_smash4_9b_parity_and_spring_return();
@@ -7717,9 +7929,10 @@ int main() {
     test_wave_e_port_block_relay_storm_split_route_and_adapter();
     test_bug465_vfx_frame_drop_persistence_debounce();
     test_fast_vs_intermittent_slow_pacing_and_deadzone();
+    test_smooth_startup_hard_time_sync_no_multiframe_freeze();
 
     if (g_failures == 0) {
-        std::printf("[PASS] wiiunet_core_test: all 30 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms+JpPppoeStride+VanillaDigitalClick+BrawlOnlineNatP0P1+3PSlowPeerJitterCutover+Smash4Hpad3Stage+EarlyInputDelayJudge+Bug420AsymFailover+Bug421LagPacing+LiveDelay2P4P+AsymDelayHitchRecovery+V0332WallGuardCatchup+WaveEPortBlockRelayStormAdapter+Bug465VfxDebounce+FastVsIntermittentSlowPacing)\n");
+        std::printf("[PASS] wiiunet_core_test: all 31 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms+JpPppoeStride+VanillaDigitalClick+BrawlOnlineNatP0P1+3PSlowPeerJitterCutover+Smash4Hpad3Stage+EarlyInputDelayJudge+Bug420AsymFailover+Bug421LagPacing+LiveDelay2P4P+AsymDelayHitchRecovery+V0332WallGuardCatchup+WaveEPortBlockRelayStormAdapter+Bug465VfxDebounce+FastVsIntermittentSlowPacing+SmoothStartupHardTimeSync)\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] wiiunet_core_test: %d failure(s)\n", g_failures);

@@ -17,6 +17,7 @@
 #include "util/containers/robin_hood.h"
 
 #include <atomic>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 
@@ -205,6 +206,7 @@ public:
 	static VulkanRenderer* GetInstance();
 
 	void UnrecoverableError(const char* errMsg) const;
+	void NotifyDeviceLost(const char* context);
 
 	void GetDeviceFeatures();
 	void DetermineVendor();
@@ -558,6 +560,7 @@ private:
 			bool legacy_graphics_pipeline_library = false; // VK_EXT_graphics_pipeline_library (legacy VkRenderPass 4-part fallback)
 			bool extended_dynamic_state = false; // VK_EXT_extended_dynamic_state
 			bool extended_dynamic_state2 = false; // VK_EXT_extended_dynamic_state2
+			bool device_fault = false; // VK_EXT_device_fault (post-mortem VK_ERROR_DEVICE_LOST diagnostics)
 		}deviceExtensions;
 
 		struct
@@ -566,6 +569,29 @@ private:
 			bool independentInterpolationDecoration{ false };
 			bool ltoEnabled{ false };
 		}graphicsPipelineLibrary;
+
+		struct
+		{
+			bool hwCanStatelessGpl{ false };
+			bool hwCanLegacyGpl{ false };
+			bool preTuringNvidia{ false };
+			bool brokenMesaRadv{ false };
+			bool gplLtoCapEnabled{ false };
+			bool userOverride{ false };
+			bool explicitDynamicRendering{ false };
+			uint8_t maxAllowedTier{ 2u }; // ProbeTier::Monolithic (fail-closed)
+			uint8_t activeTier{ 2u };     // ProbeTier::Monolithic
+			std::string requestedMode{ "auto" };
+			std::string fingerprintKey;
+			std::string result;
+			std::optional<uint64_t> timeUs;
+			std::string fallbackReason;
+			std::optional<uint32_t> schemaVersion;
+			bool fallbackActive{ false };
+			std::filesystem::path cacheFilePath;
+			std::filesystem::path userDataSidecarPath;
+			std::filesystem::path onlineDirSidecarPath;
+		}shaderProbe;
 
 		VkDriverId driverId{ static_cast<VkDriverId>(0) };
 		uint32_t driverVersion{ 0 };
@@ -809,6 +835,12 @@ private:
 	std::vector<VKRDeferredImguiDelete::Entry> m_deferredImguiTextureDeletes;
 	bool m_cmdBufferRecording{ false };
 	std::atomic<bool> m_deviceLost{ false };
+	std::atomic<bool> m_deviceFaultLogged{ false };
+	std::atomic<bool> m_shaderProbePhaseBComplete{ false };
+	std::once_flag m_runtimeDeviceLostDemoteOnce;
+
+	void PersistRuntimeDeviceLostSelfDemotionOnce(const char* context);
+	void LogDeviceFaultInfoOnce(const char* context);
 
 	uint32 m_recordedDrawcalls{}; // number of drawcalls recorded into current command buffer
 	uint32 m_submitThreshold{}; // submit current buffer if recordedDrawcalls exceeds this number
@@ -1104,6 +1136,10 @@ public:
 	VulkanGplCache* GetGplCache() const { return m_gplCache.get(); }
 	std::string GetDriverVersionString() const override { return m_featureControl.formattedDriverVersion; }
 	std::string GetShaderPipelineMode() const override { return m_featureControl.shaderPipelineModeTelemetry; }
+	std::string GetShaderProbeResult() const override { return m_featureControl.shaderProbe.result; }
+	std::optional<uint64_t> GetShaderProbeTimeUs() const override { return m_featureControl.shaderProbe.timeUs; }
+	std::string GetShaderProbeFallbackReason() const override { return m_featureControl.shaderProbe.fallbackReason; }
+	std::optional<uint32_t> GetShaderProbeSchemaVersion() const override { return m_featureControl.shaderProbe.schemaVersion; }
 	bool IsGraphicsPipelineLibraryEnabled() const { return m_featureControl.deviceExtensions.legacy_graphics_pipeline_library; }
 	bool IsGraphicsPipelineLibraryLtoEnabled() const { return IsGraphicsPipelineLibraryEnabled() && m_featureControl.graphicsPipelineLibrary.ltoEnabled; }
 	std::shared_ptr<VulkanPipelineLibraryCache> AcquirePipelineLibraryCache() const

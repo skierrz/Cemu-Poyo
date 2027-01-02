@@ -66,22 +66,22 @@ namespace
 		}
 	}
 
-	void TriggerCopyRoomCode(const Smash4Online::RoomCodeDisplayState& disp)
+	void TriggerCopyRoomCode(const Smash4Online::RoomCodeDisplayState& disp,
+	                         bool inlineCopiedButtonVisible)
 	{
-		if (disp.isInviteOnly)
+		const auto plan = Smash4Online::ResolveRoomCodeCopyFeedback(disp, inlineCopiedButtonVisible);
+		if (plan.shouldCopyClipboard)
 		{
-			Smash4Online::SetRoomRulesToast(disp.copyToastText, 2);
-			return;
+			const std::string clean = Smash4Online::SanitizeClipboardForPrompt(
+				Smash4Online::ClipboardPromptKind::JoinRoomCode, disp.sanitizedCode);
+			if (clean.empty())
+				return;
+			ImGui::SetClipboardText(clean.c_str());
+			if (plan.activateInlineCopiedFlash)
+				g_roomCodeCopiedUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(1800);
 		}
-		if (!disp.canCopy)
-			return;
-		const std::string clean = Smash4Online::SanitizeClipboardForPrompt(
-			Smash4Online::ClipboardPromptKind::JoinRoomCode, disp.sanitizedCode);
-		if (clean.empty())
-			return;
-		ImGui::SetClipboardText(clean.c_str());
-		g_roomCodeCopiedUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(1800);
-		Smash4Online::SetRoomRulesToast(disp.copyToastText, 2);
+		if (plan.emitToast && !plan.toastText.empty())
+			Smash4Online::SetRoomRulesToast(plan.toastText, 2);
 	}
 
 	void TriggerToggleHideRoomCode()
@@ -1142,6 +1142,7 @@ namespace
 		if (!s_callbacksInit)
 		{
 			s_fi.sendFn = [](const std::string& text) { return Smash4Online::SendChatText(text); };
+			s_fi.typingSignalFn = [](bool typing) { Smash4Online::NotifyChatTyping(typing); };
 			s_fi.setHiddenFn = [](const std::string& uid, bool hidden) {
 				Smash4Online::SetChatUserHidden(uid, hidden);
 			};
@@ -1217,6 +1218,7 @@ namespace
 			mixStr(m.code);
 			mixStr(m.staffBadge);
 			mixU64((m.isMe ? 1u : 0u) | (m.hasKey ? 2u : 0u) | (m.hidden ? 4u : 0u) |
+			       (m.typing ? 8u : 0u) |
 			       (static_cast<uint64_t>(static_cast<uint32_t>(m.color)) << 8));
 		}
 		if (!s_membersValid || s_cachedMembersCount != s4.chatMembers.size() || s_cachedMembersHash != membersHash)
@@ -1232,6 +1234,7 @@ namespace
 				dst.isMe = m.isMe;
 				dst.hasKey = m.hasKey;
 				dst.hidden = m.hidden;
+				dst.typing = m.typing;
 				dst.color = m.color;
 				dst.staffBadge = m.staffBadge;
 				s_fi.members.push_back(std::move(dst));
@@ -1395,10 +1398,12 @@ namespace
 		const float wTail = std::round(cancelFont->CalcTextSizeA(sz, FLT_MAX, 0.0f, cancelTail).x);
 		const float padX = std::round(18.0f * v.sc);
 		const float pillW = std::round(wMode + wCodeBlock + sepW + wStatus + sepW + wHold + badgeGap + wBtn + badgeGap + wTail + padX * 2.0f);
+		const auto bannerBand = Smash4Online::ComputeWaitingRoomBannerVerticalBand(
+			true, v.gy, v.gh, v.sc, v.smallSz);
 		const float badgeH = std::ceil(bSz * 1.32f);
-		const float pillH = std::round(badgeH + 22.0f * v.sc);
+		const float pillH = bannerBand.height;
 		const float px0 = std::round(v.px(0.50f) - pillW * 0.5f);
-		const float py0 = std::round(v.py(0.032f));
+		const float py0 = bannerBand.topY;
 
 		const ImU32 pillBg = IM_COL32(12, 15, 22, 238);
 		// Keep outer perimeter calm neutral silver during active hold so it never clashes with the
@@ -1462,7 +1467,7 @@ namespace
 				if (allowMouse && (copyRect.Contains(mp.x, mp.y, 1.5f * v.sc) || codeHovered) &&
 				    ImGui::IsMouseClicked(ImGuiMouseButton_Left))
 				{
-					TriggerCopyRoomCode(roomDisp);
+					TriggerCopyRoomCode(roomDisp, /*inlineCopiedButtonVisible=*/true);
 				}
 
 				tx += copyFixedW + actionGap;
@@ -2173,7 +2178,7 @@ namespace
 						if (hideHov)
 							TriggerToggleHideRoomCode();
 						else if (copyTriggerHov)
-							TriggerCopyRoomCode(roomDisp);
+							TriggerCopyRoomCode(roomDisp, /*inlineCopiedButtonVisible=*/true);
 					}
 				}
 				else
@@ -2299,7 +2304,7 @@ namespace
 				if (hideHov)
 					TriggerToggleHideRoomCode();
 				else if (copyHov)
-					TriggerCopyRoomCode(roomDisp);
+					TriggerCopyRoomCode(roomDisp, /*inlineCopiedButtonVisible=*/true);
 			}
 			cursorX = hideR.x1 + 14.0f * v.sc;
 		}
@@ -2486,7 +2491,7 @@ namespace
 			}
 			else if (copyTriggerHov)
 			{
-				TriggerCopyRoomCode(disp);
+				TriggerCopyRoomCode(disp, /*inlineCopiedButtonVisible=*/true);
 			}
 		}
 	}
@@ -2658,6 +2663,7 @@ namespace
 			const char* desc;
 			bool accent = false;
 			bool dimmed = false;
+			bool locked = false;
 		};
 		std::vector<RuleRowView> rows;
 		const auto& rr = s4.roomRules;
@@ -2691,34 +2697,49 @@ namespace
 		{
 			const bool isCustomCap = (cas.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kPlayerCustom));
 			const bool isHostGlobal = (cas.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal));
+			const bool allowStats = cas.allow_equip_stats;
+			const bool canEditCap = isCustomCap && allowStats;
+			const bool canEditGlobalStats = isHostGlobal && allowStats;
+			const uint8_t effectiveCap = canEditCap ? cas.equip_stat_cap : 0u;
 			const auto preset = smash4_online::detect_host_equipment_preset(cas);
 			rows.push_back({ "Equipment", smash4_online::equipment_policy_mode_label(cas.equipment_mode),
 				"Off: none. Each Player: pick on Character Select. Room-Wide: same setup for all.",
-				cas.equipment_mode != 0u, false });
+				cas.equipment_mode != 0u, false, false });
 			rows.push_back({ "Preset", smash4_online::host_equipment_preset_label(preset),
 				"One-click Room-Wide preset (including Smooth Lander + Anchor Jump).",
-				preset != smash4_online::HostEquipmentPresetKind::kNone, false });
-			rows.push_back({ "Stat Limit", cas.equip_stat_cap == 0u ? "0 (Bonuses Only)" : ("+/-" + std::to_string(cas.equip_stat_cap)),
-				"Max Attack, Defense, and Speed per fighter in Each Player mode.",
-				isCustomCap, !isCustomCap });
+				preset != smash4_online::HostEquipmentPresetKind::kNone, false, false });
+			rows.push_back({ "Allow Stat Changes", allowStats ? "On" : "Off",
+				"Off uses retail Wii U preset values only. Turn on to edit Attack, Defense, and Speed.",
+				allowStats, cas.equipment_mode == 0u, cas.equipment_mode == 0u });
+			rows.push_back({ "Stat Limit", effectiveCap == 0u ? "0 (Bonuses Only)" : ("+/-" + std::to_string(effectiveCap)),
+				canEditCap
+					? "Max Attack, Defense, and Speed per fighter in Each Player mode."
+					: "Turn on Allow Stat Changes above to edit per-fighter Stat Limit.",
+				canEditCap, !canEditCap, !canEditCap });
 			rows.push_back({ "Attack", fmtStat(cas.global_equipment.attack),
-				"Attack stat applied to every fighter in Room-Wide mode.",
-				isHostGlobal && cas.global_equipment.attack != 0, !isHostGlobal });
+				canEditGlobalStats
+					? "Attack stat applied to every fighter in Room-Wide mode."
+					: "Turn on Allow Stat Changes above to edit Attack.",
+				canEditGlobalStats && cas.global_equipment.attack != 0, !canEditGlobalStats, !canEditGlobalStats });
 			rows.push_back({ "Defense", fmtStat(cas.global_equipment.defense),
-				"Defense stat applied to every fighter in Room-Wide mode.",
-				isHostGlobal && cas.global_equipment.defense != 0, !isHostGlobal });
+				canEditGlobalStats
+					? "Defense stat applied to every fighter in Room-Wide mode."
+					: "Turn on Allow Stat Changes above to edit Defense.",
+				canEditGlobalStats && cas.global_equipment.defense != 0, !canEditGlobalStats, !canEditGlobalStats });
 			rows.push_back({ "Speed", fmtStat(cas.global_equipment.speed),
-				"Speed stat applied to every fighter in Room-Wide mode.",
-				isHostGlobal && cas.global_equipment.speed != 0, !isHostGlobal });
+				canEditGlobalStats
+					? "Speed stat applied to every fighter in Room-Wide mode."
+					: "Prefilled from the active preset. Turn on Allow Stat Changes above to edit Speed.",
+				canEditGlobalStats && cas.global_equipment.speed != 0, !canEditGlobalStats, !canEditGlobalStats });
 			rows.push_back({ "Bonus Effect 1", smash4_online::equipment_bonus_name(cas.global_equipment.bonus_ids[0]),
 				"First bonus effect applied to every fighter in Room-Wide mode.",
-				isHostGlobal && cas.global_equipment.bonus_ids[0] != smash4_online::kEquipBonusNone, !isHostGlobal });
+				isHostGlobal && cas.global_equipment.bonus_ids[0] != smash4_online::kEquipBonusNone, !isHostGlobal, false });
 			rows.push_back({ "Bonus Effect 2", smash4_online::equipment_bonus_name(cas.global_equipment.bonus_ids[1]),
 				"Second bonus effect applied to every fighter in Room-Wide mode.",
-				isHostGlobal && cas.global_equipment.bonus_ids[1] != smash4_online::kEquipBonusNone, !isHostGlobal });
+				isHostGlobal && cas.global_equipment.bonus_ids[1] != smash4_online::kEquipBonusNone, !isHostGlobal, false });
 			rows.push_back({ "Bonus Effect 3", smash4_online::equipment_bonus_name(cas.global_equipment.bonus_ids[2]),
 				"Third bonus effect applied to every fighter in Room-Wide mode.",
-				isHostGlobal && cas.global_equipment.bonus_ids[2] != smash4_online::kEquipBonusNone, !isHostGlobal });
+				isHostGlobal && cas.global_equipment.bonus_ids[2] != smash4_online::kEquipBonusNone, !isHostGlobal, false });
 		}
 		else
 		{
@@ -2878,7 +2899,7 @@ namespace
 			const float pillY0 = std::round(rCy - pillH * 0.5f);
 			const float pillRad = pillH * 0.5f;
 
-			if (hov && allowMouse && isHost)
+			if (hov && allowMouse && isHost && !rows[i].locked)
 			{
 				if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
 				{
@@ -2892,12 +2913,13 @@ namespace
 			}
 
 			const bool dimmed = rows[i].dimmed;
+			const bool locked = rows[i].locked;
 			const ImU32 rowFill = sel
-				? IM_COL32(52, 56, 70, 255)
-				: (hov ? IM_COL32(41, 45, 56, 246) : (dimmed ? IM_COL32(28, 31, 39, 232) : IM_COL32(32, 35, 44, 244)));
+				? (locked ? IM_COL32(36, 39, 49, 240) : IM_COL32(52, 56, 70, 255))
+				: (hov && !locked ? IM_COL32(41, 45, 56, 246) : (dimmed ? IM_COL32(28, 31, 39, 232) : IM_COL32(32, 35, 44, 244)));
 			const float rRad = std::round(6.0f * v.sc);
 			v.dl->AddRectFilled(ImVec2(rx0, ry0), ImVec2(rx1, ry1), rowFill, rRad);
-			v.dl->AddRect(ImVec2(rx0, ry0), ImVec2(rx1, ry1), sel ? kSmashGold : kInkBlack, rRad, 0, sel ? std::max(2.0f, 2.2f * v.sc) : 1.3f);
+			v.dl->AddRect(ImVec2(rx0, ry0), ImVec2(rx1, ry1), sel ? (locked ? IM_COL32(150, 156, 170, 165) : kSmashGold) : kInkBlack, rRad, 0, sel ? std::max(2.0f, 2.2f * v.sc) : 1.3f);
 
 			const ImU32 kDimText = IM_COL32(148, 154, 168, 224);
 			const ImU32 lblCol = dimmed ? kDimText : (sel ? IM_COL32(255, 255, 255, 255) : pal.textPrimary);
@@ -2910,14 +2932,14 @@ namespace
 			const ImU32 pillFill = dimmed
 				? IM_COL32(22, 24, 31, 212)
 				: (rows[i].accent ? IM_COL32(54, 48, 28, 250) : IM_COL32(20, 22, 29, 248));
-			const ImU32 pillRim = sel
+			const ImU32 pillRim = sel && !locked
 				? kSmashGold
 				: (dimmed ? IM_COL32(118, 124, 138, 72)
 				          : (rows[i].accent ? FadeColor(kSmashGold, 0.65f) : IM_COL32(180, 188, 204, 96)));
 			v.dl->AddRectFilled(ImVec2(pillX0, pillY0), ImVec2(pillX1, pillY0 + pillH), pillFill, pillRad);
-			v.dl->AddRect(ImVec2(pillX0, pillY0), ImVec2(pillX1, pillY0 + pillH), pillRim, pillRad, 0, sel ? 1.8f : 1.2f);
+			v.dl->AddRect(ImVec2(pillX0, pillY0), ImVec2(pillX1, pillY0 + pillH), pillRim, pillRad, 0, (sel && !locked) ? 1.8f : 1.2f);
 
-			if (isHost)
+			if (isHost && !locked)
 			{
 				const float triH = std::max(4.0f, pillH * 0.21f);
 				const float triW = std::max(4.5f, pillH * 0.23f);
@@ -3046,26 +3068,27 @@ namespace
 			return;
 
 		const auto& pal = Pal();
-		const float toastSz = v.smallSz * 0.92f;
+		const auto lay = Smash4Online::ComputeTransientToastLayout(
+			s4.onOnlineCss, s4.inPracticeQueue, v.gy, v.gw, v.gh, v.sc, v.smallSz);
+		const float toastSz = lay.fontSize;
 		ImFont* const toastFont = v.pickGothic(toastSz);
 		const ImVec2 tsz = toastFont->CalcTextSizeA(toastSz, FLT_MAX, 0.0f, s4.roomRulesToast.c_str());
-		const float padX = 16.0f * v.sc;
-		const float tw = std::min(v.gw * 0.56f, tsz.x + padX * 2.0f + 4.0f * v.sc);
-		const float th = toastSz + 14.0f * v.sc;
+		const float padX = lay.padX;
+		const float dotGap = lay.compactBelowWaitingBanner ? (3.0f * v.sc) : (4.0f * v.sc);
+		const float tw = std::min(lay.maxWidth, tsz.x + padX * 2.0f + dotGap);
+		const float th = lay.height;
 		const float tx0 = std::round(v.px(0.50f) - tw * 0.5f);
-		// On CSS, anchor cleanly in the open horizontal band below "PRESS START TO READY" (~0.765)
-		// and above player nameplates (~0.875) so wide toasts never collide with the native Stock
-		// header bar, READY TO FIGHT! banner, or Slot 2/3 controller prompt icons.
-		const float ty0 = s4.onOnlineCss ? std::round(v.py(0.805f)) : std::round(v.py(0.032f));
+		const float ty0 = lay.topY;
 		const float rad = th * 0.5f;
 
 		AddTranslucentCard(v.dl, ImVec2(tx0, ty0), ImVec2(tx0 + tw, ty0 + th), rad, v.sc,
 			pal.cardFillSoft, FadeColor(pal.accentGold, 0.55f), 1.0f, 0.70f);
-		v.dl->AddCircleFilled(ImVec2(tx0 + padX * 0.72f, ty0 + th * 0.5f), 3.0f * v.sc, pal.accentGold);
+		v.dl->AddCircleFilled(ImVec2(tx0 + padX * 0.72f, ty0 + th * 0.5f), lay.dotRadius, pal.accentGold);
 
-		v.dl->PushClipRect(ImVec2(tx0 + padX + 2.0f * v.sc, ty0), ImVec2(tx0 + tw - padX * 0.6f, ty0 + th), true);
+		const float textInsetX = padX + (lay.compactBelowWaitingBanner ? (1.5f * v.sc) : (2.0f * v.sc));
+		v.dl->PushClipRect(ImVec2(tx0 + textInsetX, ty0), ImVec2(tx0 + tw - padX * 0.6f, ty0 + th), true);
 		AddShadowText(v.dl, toastFont, toastSz,
-			ImVec2(tx0 + padX + 2.0f * v.sc, ty0 + (th - tsz.y) * 0.5f),
+			ImVec2(tx0 + textInsetX, ty0 + (th - tsz.y) * 0.5f),
 			pal.textPrimary, s4.roomRulesToast.c_str());
 		v.dl->PopClipRect();
 	}
@@ -4268,13 +4291,16 @@ namespace
 			const float fSz = std::clamp(rowH * 0.56f, 9.0f, 17.0f);
 			ImFont* const lFont = v.pickFolk(fSz);
 			ImFont* const vFont = v.pickGothic(fSz);
+			const bool statsLocked = !s4.cssLoadoutEquipReadOnly && (s4.cssLoadoutEquipStatCap == 0u);
 			for (uint8_t r = 0u; r < 6u; ++r)
 			{
 				const float ry0 = std::round(bodyY0 + static_cast<float>(r) * (rowH + gapY));
 				const float ry1 = ry0 + rowH;
 				const float rCy = (ry0 + ry1) * 0.5f;
-				const bool isFoc = (!s4.cssLoadoutEquipReadOnly && s4.cssLoadoutFocusedRow == r);
-				const bool hov = !s4.cssLoadoutEquipReadOnly && allowMouse &&
+				const bool rowLocked = s4.cssLoadoutEquipReadOnly || (r < 3u && statsLocked);
+				const bool rowDimmed = (r < 3u && statsLocked);
+				const bool isFoc = (!rowLocked && s4.cssLoadoutFocusedRow == r);
+				const bool hov = !rowLocked && allowMouse &&
 					(mp.x >= innerX0 && mp.x <= innerX1 && mp.y >= ry0 && mp.y <= ry1);
 				if (hov && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
 				{
@@ -4287,17 +4313,21 @@ namespace
 					if (r < 3u) enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::AdjustStat, r, -1);
 					else enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::CycleBonus, static_cast<uint8_t>(r - 3u), -1);
 				}
-				v.dl->AddRectFilled(ImVec2(innerX0, ry0), ImVec2(innerX1, ry1),
-					isFoc ? IM_COL32(48, 52, 66, 255) : IM_COL32(30, 33, 42, 244), std::round(3.5f * v.sc));
+				const ImU32 rFill = rowDimmed
+					? IM_COL32(22, 24, 31, 220)
+					: (isFoc ? IM_COL32(48, 52, 66, 255) : IM_COL32(30, 33, 42, 244));
+				v.dl->AddRectFilled(ImVec2(innerX0, ry0), ImVec2(innerX1, ry1), rFill, std::round(3.5f * v.sc));
 				v.dl->AddRect(ImVec2(innerX0, ry0), ImVec2(innerX1, ry1),
-					isFoc ? kSmashGold : kInkBlack, std::round(3.5f * v.sc), 0, isFoc ? 1.6f : 1.0f);
+					isFoc ? kSmashGold : (rowDimmed ? IM_COL32(58, 62, 74, 150) : kInkBlack),
+					std::round(3.5f * v.sc), 0, isFoc ? 1.6f : 1.0f);
 				const ImVec2 lsz = lFont->CalcTextSizeA(fSz, FLT_MAX, 0.0f, labels[r]);
 				AddShadowText(v.dl, lFont, fSz, ImVec2(innerX0 + 6.0f * v.sc, std::round(rCy - lsz.y * 0.5f)),
-					isFoc ? kSmashGold : IM_COL32(180, 186, 200, 238), labels[r], nullptr, 200);
+					rowDimmed ? IM_COL32(124, 130, 144, 195) : (isFoc ? kSmashGold : IM_COL32(180, 186, 200, 238)),
+					labels[r], nullptr, 200);
 
 				float vx0 = innerX0 + 68.0f * v.sc;
 				float vx1 = innerX1 - 8.0f * v.sc;
-				if (!s4.cssLoadoutEquipReadOnly && (isFoc || hov))
+				if (!rowLocked && (isFoc || hov))
 				{
 					const float triH = std::max(3.0f, rowH * 0.22f);
 					const float triW = std::max(3.5f, rowH * 0.24f);
@@ -4313,25 +4343,70 @@ namespace
 				v.dl->PushClipRect(ImVec2(vx0, ry0), ImVec2(vx1, ry1), true);
 				AddShadowText(v.dl, vFont, fSz,
 					ImVec2(std::max(vx0, std::round(vx1 - vsz.x)), std::round(rCy - vsz.y * 0.5f)),
-					s4.cssLoadoutEquipReadOnly ? IM_COL32(255, 220, 118, 245) : (isFoc ? kSmashGold : IM_COL32(246, 248, 252, 255)),
+					rowDimmed
+						? IM_COL32(130, 136, 150, 195)
+						: (s4.cssLoadoutEquipReadOnly ? IM_COL32(255, 220, 118, 245) : (isFoc ? kSmashGold : IM_COL32(246, 248, 252, 255))),
 					vals[r].c_str(), nullptr, 210);
 				v.dl->PopClipRect();
 			}
 		}
 		else // PRESETS
 		{
-			const size_t totalRows = std::min<size_t>(6u, 2u + s4.cssLoadoutPresets.size());
+			static size_t s_presetsScrollStart = 0u;
+			static uint8_t s_prevPresetsFighterId = 0xFFu;
+			static uint8_t s_prevPresetsFocusedRow = 0u;
+			if (s_prevPresetsFighterId != s4.cssLoadoutFighterId)
+			{
+				s_prevPresetsFighterId = s4.cssLoadoutFighterId;
+				s_presetsScrollStart = 0u;
+				s_prevPresetsFocusedRow = s4.cssLoadoutFocusedRow;
+			}
+			constexpr size_t kMaxVisiblePresetRows = 6u;
+			const size_t clampedPresets = std::min<size_t>(
+				s4.cssLoadoutPresets.size(), smash4_online::kMaxFighterLoadoutPresetsPerFighter);
+			const size_t totalRows = 2u + clampedPresets;
+			const size_t maxScroll = (totalRows > kMaxVisiblePresetRows)
+				? (totalRows - kMaxVisiblePresetRows)
+				: 0u;
+			if (allowMouse && maxScroll > 0u &&
+			    mp.x >= innerX0 && mp.x <= innerX1 && mp.y >= bodyY0 && mp.y <= bodyY1)
+			{
+				const float wheel = ImGui::GetIO().MouseWheel;
+				if (wheel > 0.0f && s_presetsScrollStart > 0u)
+					--s_presetsScrollStart;
+				else if (wheel < 0.0f && s_presetsScrollStart < maxScroll)
+					++s_presetsScrollStart;
+			}
+			const bool focusChanged = (s4.cssLoadoutFocusedRow != s_prevPresetsFocusedRow);
+			s_prevPresetsFocusedRow = s4.cssLoadoutFocusedRow;
+			const auto vp = focusChanged
+				? Smash4Online::ComputeLoadoutPresetsViewport(
+					clampedPresets, s4.cssLoadoutFocusedRow, s_presetsScrollStart, kMaxVisiblePresetRows)
+				: Smash4Online::LoadoutPresetsViewport{
+					totalRows,
+					std::min(s_presetsScrollStart, maxScroll),
+					std::min(totalRows, kMaxVisiblePresetRows),
+					std::min(s_presetsScrollStart, maxScroll) > 0u,
+					(std::min(s_presetsScrollStart, maxScroll) + std::min(totalRows, kMaxVisiblePresetRows)) < totalRows
+				};
+			s_presetsScrollStart = vp.startRow;
+
+			const bool showScrollTrack = (vp.totalRows > vp.visibleRows);
+			const float scrollTrackW = showScrollTrack ? std::round(4.0f * v.sc) : 0.0f;
+			const float rowX1 = showScrollTrack ? (innerX1 - scrollTrackW - std::round(3.0f * v.sc)) : innerX1;
 			const float gapY = std::round(3.0f * v.sc);
-			const float rowH = std::min(std::round(24.0f * v.sc), std::floor((bodyH - gapY * static_cast<float>(totalRows - 1u)) / static_cast<float>(totalRows)));
+			const float rowH = std::min(std::round(24.0f * v.sc),
+				std::floor((bodyH - gapY * static_cast<float>(vp.visibleRows - 1u)) / static_cast<float>(vp.visibleRows)));
 			const float fSz = std::clamp(rowH * 0.52f, 9.5f, 18.0f);
 			ImFont* const pFont = v.pickGothic(fSz);
-			for (size_t r = 0u; r < totalRows; ++r)
+			for (size_t visIdx = 0u; visIdx < vp.visibleRows; ++visIdx)
 			{
-				const float ry0 = std::round(bodyY0 + static_cast<float>(r) * (rowH + gapY));
+				const size_t r = vp.startRow + visIdx;
+				const float ry0 = std::round(bodyY0 + static_cast<float>(visIdx) * (rowH + gapY));
 				const float ry1 = ry0 + rowH;
 				const float rCy = (ry0 + ry1) * 0.5f;
 				const bool isFoc = (s4.cssLoadoutFocusedRow == r);
-				const bool hov = allowMouse && (mp.x >= innerX0 && mp.x <= innerX1 && mp.y >= ry0 && mp.y <= ry1);
+				const bool hov = allowMouse && (mp.x >= innerX0 && mp.x <= rowX1 && mp.y >= ry0 && mp.y <= ry1);
 				std::string label = (r == 0u) ? "+ Save Current Set"
 					: ((r == 1u) ? "Reset to Default" : s4.cssLoadoutPresets[r - 2u].name);
 				const float delW = (r >= 2u) ? std::round(22.0f * v.sc) : 0.0f;
@@ -4339,23 +4414,38 @@ namespace
 				{
 					if (r == 0u) enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::SavePreset);
 					else if (r == 1u) enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::ResetDefault);
-					else if (mp.x >= innerX1 - delW) enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::DeletePreset, static_cast<uint8_t>(r - 2u));
+					else if (mp.x >= rowX1 - delW) enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::DeletePreset, static_cast<uint8_t>(r - 2u));
 					else enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::LoadPreset, static_cast<uint8_t>(r - 2u));
 				}
-				v.dl->AddRectFilled(ImVec2(innerX0, ry0), ImVec2(innerX1, ry1),
+				v.dl->AddRectFilled(ImVec2(innerX0, ry0), ImVec2(rowX1, ry1),
 					isFoc ? IM_COL32(48, 52, 66, 255) : (hov ? IM_COL32(38, 41, 52, 246) : IM_COL32(30, 33, 42, 242)), std::round(4.0f * v.sc));
-				v.dl->AddRect(ImVec2(innerX0, ry0), ImVec2(innerX1, ry1),
+				v.dl->AddRect(ImVec2(innerX0, ry0), ImVec2(rowX1, ry1),
 					isFoc ? kSmashGold : kInkBlack, std::round(4.0f * v.sc), 0, isFoc ? 1.6f : 1.0f);
 				const ImVec2 lsz = pFont->CalcTextSizeA(fSz, FLT_MAX, 0.0f, label.c_str());
+				const float txtClipX1 = (r >= 2u) ? (rowX1 - delW - 2.0f * v.sc) : (rowX1 - 6.0f * v.sc);
+				v.dl->PushClipRect(ImVec2(innerX0 + 4.0f * v.sc, ry0), ImVec2(std::max(innerX0 + 8.0f * v.sc, txtClipX1), ry1), true);
 				AddShadowText(v.dl, pFont, fSz, ImVec2(innerX0 + 8.0f * v.sc, std::round(rCy - lsz.y * 0.5f)),
 					(r == 0u) ? kSmashGold : IM_COL32(240, 244, 252, 255), label.c_str(), nullptr, 210);
+				v.dl->PopClipRect();
 				if (r >= 2u)
 				{
 					const ImVec2 xsz = pFont->CalcTextSizeA(fSz, FLT_MAX, 0.0f, "x");
 					AddShadowText(v.dl, pFont, fSz,
-						ImVec2(std::round(innerX1 - delW * 0.5f - xsz.x * 0.5f), std::round(rCy - xsz.y * 0.5f)),
+						ImVec2(std::round(rowX1 - delW * 0.5f - xsz.x * 0.5f), std::round(rCy - xsz.y * 0.5f)),
 						IM_COL32(255, 130, 130, 235), "x", nullptr, 200);
 				}
+			}
+			if (showScrollTrack)
+			{
+				const float trackX0 = innerX1 - scrollTrackW;
+				const float trackH = static_cast<float>(vp.visibleRows) * rowH + static_cast<float>(vp.visibleRows - 1u) * gapY;
+				const float thumbH = std::max(14.0f * v.sc, trackH * (static_cast<float>(vp.visibleRows) / static_cast<float>(vp.totalRows)));
+				const float thumbT = (maxScroll > 0u) ? (static_cast<float>(vp.startRow) / static_cast<float>(maxScroll)) : 0.0f;
+				const float thumbY0 = std::round(bodyY0 + thumbT * (trackH - thumbH));
+				v.dl->AddRectFilled(ImVec2(trackX0, bodyY0), ImVec2(innerX1, bodyY0 + trackH),
+					IM_COL32(20, 22, 29, 200), scrollTrackW * 0.5f);
+				v.dl->AddRectFilled(ImVec2(trackX0, thumbY0), ImVec2(innerX1, thumbY0 + thumbH),
+					IM_COL32(236, 198, 72, 210), scrollTrackW * 0.5f);
 			}
 		}
 
@@ -4900,10 +4990,14 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 		{
 			if (s4.inRoomMode && s4.roomSnapshot.inRoom)
 			{
+				const bool inRulesSurface = s4.inNativeRoomRules ||
+					(s4.codePrompt == Smash4Online::CodePromptKind::RoomRulesModal);
+				const auto surface = s4.inPracticeQueue
+					? Smash4Online::RoomCodeSurface::WaitingRoom
+					: (inRulesSurface ? Smash4Online::RoomCodeSurface::RoomRules
+					                  : Smash4Online::RoomCodeSurface::CssHeader);
 				const auto disp = Smash4Online::ResolveRoomCodeDisplayState(
-					s4.inPracticeQueue ? Smash4Online::RoomCodeSurface::WaitingRoom
-					                   : (s4.inNativeRoomRules ? Smash4Online::RoomCodeSurface::RoomRules
-					                                           : Smash4Online::RoomCodeSurface::CssHeader),
+					surface,
 					true,
 					true,
 					true,
@@ -4914,7 +5008,18 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 					s4.roomSnapshot.inviteOnly,
 					s4.hideRoomCode,
 					false);
-				TriggerCopyRoomCode(disp);
+				const bool modalOrChatOpen = (s4.codePrompt != Smash4Online::CodePromptKind::None) ||
+					s4.quickChatOpen || ForGloryOnline::OnlineChatUi::IsTyping();
+				const bool inlineBtnVisible = Smash4Online::IsInlineRoomCodeCopyButtonVisible(
+					surface,
+					disp.visible,
+					disp.isInviteOnly,
+					disp.canCopy,
+					modalOrChatOpen,
+					s4.quickChatOpen,
+					s4.cssChromePlan.mode,
+					!s4.cssHeaderLine1.empty());
+				TriggerCopyRoomCode(disp, inlineBtnVisible);
 			}
 			else if (!s4.inRoomMode && s4.onOnlineCss && !s4.connectCode.empty())
 			{
@@ -4933,14 +5038,13 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	RenderDirectCssStatusPill(v, s4);
 	RenderCssMiiSpecialsPill(v, s4);
 	RenderRankedCharPickStatusStrip(v, s4);
-	RenderRoomRulesToast(v, s4);
 	RenderRoomKickBar(v, s4);
 	RenderRoomBenchStrip(v, s4);
 	RenderPairedHoldZPrompt(v, s4);
 	RenderCssHoldZDisconnectHint(v, s4);
 	RenderCssMultiModToggle(v, s4);
 
-	// 3. Practice queue pill, BrawlOnline-style in-match HUD player names & bottom-right peer wait OSD
+	// 3. Practice queue pill, transient toasts (strictly after/below the banner), in-match HUD & bottom-right peer wait OSD
 #if defined(ENABLE_4GLORY_PLUGIN)
 	{
 		const bool inputDispReplayOrSpectate =
@@ -4950,6 +5054,7 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	}
 #endif
 	RenderPracticeQueuePill(v, s4);
+	RenderRoomRulesToast(v, s4);
 	RenderMatchHudPlayerNames(v, s4);
 	RenderStageSelectCursors(v, s4);
 	RenderNetworkNotices(v, s4);

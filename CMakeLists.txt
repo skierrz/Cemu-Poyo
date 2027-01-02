@@ -790,6 +790,31 @@ if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 	add_test(NAME CemuPerfHitchTelemetry COMMAND CemuPerfHitchTelemetryTest)
 	set_tests_properties(CemuPerfHitchTelemetry PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
 
+	add_executable(CemuMidMatchDiskStallTest
+		tests/midmatch_disk_stall_test.cpp
+		$<TARGET_OBJECTS:CemuTestCoreBackendObj>
+	)
+	target_compile_definitions(CemuMidMatchDiskStallTest PRIVATE
+		ENABLE_4GLORY_PLUGIN=1
+	)
+	target_include_directories(CemuMidMatchDiskStallTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuMidMatchDiskStallTest PRIVATE
+		smash4_online::all
+		wiiunet::rollback_core
+		wiiunet::transport
+		wiiunet::smash4_compat
+		brawlonline::picojson
+		brawlonline::monocypher
+		CemuForGloryPlatformDeps
+	)
+	if(MSVC)
+		set_property(TARGET CemuMidMatchDiskStallTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuMidMatchDiskStall COMMAND CemuMidMatchDiskStallTest)
+	set_tests_properties(CemuMidMatchDiskStall PROPERTIES ENVIRONMENT "FORGLORY_LOOPBACK_BIND=1")
+
 	add_executable(CemuSubframeW1ParityTest
 		tests/subframe_w1_parity_test.cpp
 		$<TARGET_OBJECTS:CemuTestCoreBackendObj>
@@ -1212,6 +1237,21 @@ if(CEMU_BUILD_TESTS AND ENABLE_VULKAN)
 	endif()
 	add_test(NAME CemuVulkanDeviceConfig COMMAND CemuVulkanDeviceConfigTest)
 
+	add_executable(CemuVulkanShaderProbePolicyTest
+		tests/vulkan_shader_probe_policy_test.cpp
+	)
+	target_include_directories(CemuVulkanShaderProbePolicyTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/dependencies/Vulkan-Headers/include
+	)
+	target_link_libraries(CemuVulkanShaderProbePolicyTest PRIVATE
+		brawlonline::picojson
+	)
+	if(MSVC)
+		set_property(TARGET CemuVulkanShaderProbePolicyTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuVulkanShaderProbePolicy COMMAND CemuVulkanShaderProbePolicyTest)
+
 	add_executable(CemuVkrUploadBufferFallbackTest
 		tests/vkr_upload_buffer_fallback_test.cpp
 	)
@@ -1340,6 +1380,7 @@ if(CEMU_BUILD_TESTS)
 	add_executable(CemuRplUnloadEarlyShutdownTest
 		tests/rpl_unload_early_shutdown_test.cpp
 		src/Cafe/OS/RPL/rpl.cpp
+		src/Cafe/OS/libs/coreinit/coreinit_Alarm.cpp
 		src/util/crypto/crc32.cpp
 	)
 	if(MSVC)
@@ -1589,4 +1630,17 @@ if(CEMU_BUILD_TESTS AND ENABLE_SDL)
 		SDL3::Headers
 	)
 	add_test(NAME CemuSDLGuidMatch COMMAND CemuSDLGuidMatchTest)
+endif()
+
+if(CEMU_BUILD_TESTS)
+	add_executable(CemuGcUsbIsolationPolicyTest
+		tests/gc_usb_isolation_policy_test.cpp
+	)
+	if(MSVC)
+		set_property(TARGET CemuGcUsbIsolationPolicyTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	target_include_directories(CemuGcUsbIsolationPolicyTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	add_test(NAME CemuGcUsbIsolationPolicy COMMAND CemuGcUsbIsolationPolicyTest)
 endif()

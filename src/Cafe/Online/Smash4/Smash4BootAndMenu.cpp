@@ -1125,6 +1125,10 @@ namespace Smash4Online::Detail
 				vtable,
 				globalButtonId,
 				LaunchSettings::IsForGloryOfflineOnlyLaunch(),
+				LaunchSettings::IsTrainingModpackLaunch()) != MainMenuOnlineClickGate::AllowNormalFlow ||
+		    ResolveOnlineSubmenuClickGate(
+				vtable,
+				LaunchSettings::IsForGloryOfflineOnlyLaunch(),
 				LaunchSettings::IsTrainingModpackLaunch()) != MainMenuOnlineClickGate::AllowNormalFlow)
 		{
 			return true;
@@ -1201,11 +1205,18 @@ namespace Smash4Online::Detail
 		// 0a-offline. When launched in fail-closed Training Modpack mode or explicit Offline Mode,
 		//             clicking Online on the Main Menu shows a clean native PopupManager notice
 		//             before any maintenance/network refresh and prevents any online attempt.
-		const auto offlineMainMenuGate = ResolveMainMenuOnlineClickGate(
+		auto offlineMainMenuGate = ResolveMainMenuOnlineClickGate(
 			vtable,
 			globalButtonId,
 			LaunchSettings::IsForGloryOfflineOnlyLaunch(),
 			LaunchSettings::IsTrainingModpackLaunch());
+		if (offlineMainMenuGate == MainMenuOnlineClickGate::AllowNormalFlow)
+		{
+			offlineMainMenuGate = ResolveOnlineSubmenuClickGate(
+				vtable,
+				LaunchSettings::IsForGloryOfflineOnlyLaunch(),
+				LaunchSettings::IsTrainingModpackLaunch());
+		}
 		if (offlineMainMenuGate != MainMenuOnlineClickGate::AllowNormalFlow)
 		{
 			const bool isTrainingModpack = (offlineMainMenuGate == MainMenuOnlineClickGate::BlockTrainingModpack);
@@ -1579,18 +1590,27 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookBootSeqEnterState(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		const uint32_t bootSeq = ctx.gpr[3];
+		bool suppressBootDialogs = false;
+#if defined(ENABLE_4GLORY_PLUGIN)
+		suppressBootDialogs = IsForGloryMode() && ForGloryOnline::Extensions::IsSkipNotificationsEnabled();
+#endif
 		const auto bootPol = EvaluatePlaybackColdBootPolicy(
 			IsCliReplayModeEnabled(),
 			Smash4Spectate::IsStandaloneCliMode(),
-			g_bootToOnlinePending.load(std::memory_order_acquire));
+			g_bootToOnlinePending.load(std::memory_order_acquire),
+			suppressBootDialogs);
 		if (bootPol.bypassBootSpotPass &&
 		    bootSeq >= 0x10000000u && memory_isAddressRangeAccessible(bootSeq + 0x8Cu, 4u))
 		{
 			const uint32_t st = ReadBE32(bootSeq + 0x8Cu);
 			if (st == 5u) // State 5 = BootViewNetworkConfirmScene (SpotPass prompt)
 			{
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (IsForGloryMode())
+					ForGloryOnline::Extensions::OnSceneChange("BootViewUpdateAutoGetScene");
+#endif
 				WriteBE32(bootSeq + 0x8Cu, 6u);
-				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Boot-to-Online: skipped SpotPass prompt (BootSequenceScene state 5 -> 6)");
+				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Skipped SpotPass prompt (BootSequenceScene state 5 -> 6)");
 			}
 		}
 		return PoyoBridge::GuestHookAction::RunOriginal;

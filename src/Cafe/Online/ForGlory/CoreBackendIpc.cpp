@@ -9,10 +9,16 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
+#include <mutex>
 #include <sstream>
+#include <thread>
+#include <unordered_map>
+#include <vector>
 
 namespace ForGloryOnline::CoreBackend
 {
@@ -35,6 +41,7 @@ namespace ForGloryOnline::CoreBackend
 				g_pendingIpcPopupNotice = std::move(notice);
 		}
 		std::string g_lastMusicOffIpcReqId;
+		std::string g_lastChatAutoCloseIpcReqId;
 		std::string g_lastClipHotkeyIpcReqId;
 		smash4_online::ClipHotkeyConfig g_clipHotkeyConfig{};
 		std::string g_lastInputDisplayIpcReqId;
@@ -56,6 +63,7 @@ namespace ForGloryOnline::CoreBackend
 		std::optional<int> g_lastOnlineDelayFrames{};
 		OfflineDelayChangedFn g_offlineDelayChangedCb = nullptr;
 		MuteMusicChangedFn g_muteMusicChangedCb = nullptr;
+		ChatAutoCloseChangedFn g_chatAutoCloseChangedCb = nullptr;
 		ClipSavedToastFn g_clipSavedToastCb = nullptr;
 		InputDisplayChangedFn g_inputDisplayChangedCb = nullptr;
 
@@ -87,12 +95,530 @@ namespace ForGloryOnline::CoreBackend
 			lastOnlineOut = g_lastOnlineDelayFrames;
 		}
 
+		std::atomic<uint64_t> g_ipcClaimSeq{ 0u };
+
+		enum class IpcClaimStatus : uint8_t
+		{
+			NotFound = 0,
+			RetryLater,
+			Ok,
+			Empty,
+			TooLarge,
+		};
+
+		enum class BackgroundIpcKind : uint8_t
+		{
+			InputDelay = 0,
+			MusicOff,
+			ChatAutoClose,
+			ClipHotkey,
+			InputDisplay,
+			JoinRoom,
+		};
+
+		struct ClaimedIpcItem
+		{
+			BackgroundIpcKind kind = BackgroundIpcKind::InputDelay;
+			IpcClaimStatus status = IpcClaimStatus::NotFound;
+			bool isLegacy = false;
+			std::string raw;
+		};
+
+		// Shared Windows-safe IPC file claim & read helper used by input-delay.json, music-off.json,
+		// clip-hotkey.json, input-display.json, and join-room.json pollers:
+		//   1) Never deletes ipcPath when rename fails (transient Windows sharing / AV / os.replace lock).
+		//   2) If opening consumedPath fails on transient handle contention (e.g. FILE_SHARE_DELETE),
+		//      immediately restores consumedPath -> ipcPath (if no newer file replaced it) and returns
+		//      RetryLater so the next worker poll retries without blocking under g_mtx or dropping commands.
+		//   3) Removes consumedPath strictly AFTER bytes have been read cleanly.
+		// Safe to call WITHOUT holding Detail::g_mtx (uses atomic claim sequence).
+		IpcClaimStatus ClaimAndReadIpcFileUnlocked(const std::filesystem::path& ipcPath,
+		                                           std::string_view consumedPrefix,
+		                                           size_t maxBytes,
+		                                           std::string& outRaw)
+		{
+			outRaw.clear();
+			std::error_code ec;
+			if (!std::filesystem::is_regular_file(ipcPath, ec) || ec)
+				return IpcClaimStatus::NotFound;
+
+			const uint64_t seq = g_ipcClaimSeq.fetch_add(1u, std::memory_order_relaxed) + 1u;
+			const std::filesystem::path consumedPath =
+				ipcPath.parent_path() / (std::string(consumedPrefix) + ".consumed." + std::to_string(seq));
+			std::filesystem::rename(ipcPath, consumedPath, ec);
+			if (ec)
+				return IpcClaimStatus::RetryLater;
+
+			bool readOk = false;
+			{
+				std::ifstream in(consumedPath, std::ios::in | std::ios::binary);
+				if (in.is_open())
+				{
+					std::ostringstream ss;
+					ss << in.rdbuf();
+					if (!in.bad())
+					{
+						outRaw = ss.str();
+						readOk = true;
+					}
+				}
+			}
+
+			if (!readOk)
+			{
+				std::error_code existsEc;
+				const bool newerExists = std::filesystem::exists(ipcPath, existsEc) && !existsEc;
+				if (!newerExists)
+				{
+					std::error_code restoreEc;
+					std::filesystem::rename(consumedPath, ipcPath, restoreEc);
+				}
+				else
+				{
+					std::error_code rmEc;
+					std::filesystem::remove(consumedPath, rmEc);
+				}
+				return IpcClaimStatus::RetryLater;
+			}
+
+			std::filesystem::remove(consumedPath, ec);
+			if (outRaw.empty())
+				return IpcClaimStatus::Empty;
+			if (outRaw.size() > maxBytes)
+			{
+				outRaw.clear();
+				return IpcClaimStatus::TooLarge;
+			}
+			return IpcClaimStatus::Ok;
+		}
+
+		// Dedicated background IPC & status disk worker (#611):
+		//   - Moves periodic game-status.json heartbeats, mid-match status/active-ranked.json atomic
+		//     writes, and active-match inbound IPC file polls completely off the PPC game thread and
+		//     strictly outside Detail::g_mtx so host storage stalls (1-5s NTFS / SMR / AV flushes)
+		//     can NEVER freeze active 60 FPS rollback matches.
+		//   - Coalesces pending writes per target path (latest-wins, O(1) memory) and enforces strict
+		//     monotonic generation ordering under m_ioMtx so an older in-flight async write can NEVER
+		//     overwrite a newer synchronous menu write or resurrect a removed active-ranked.json.
+		//   - Lock hierarchy (strictly acyclic):
+		//       Detail::g_mtx -> m_ioMtx (menu sync only) -> m_stateMtx (microseconds, no disk I/O).
+		//     Worker thread NEVER acquires Detail::g_mtx.
+		class IpcDiskWorker
+		{
+		public:
+			~IpcDiskWorker()
+			{
+				Stop();
+			}
+
+			void SetWriteHookForTest(AtomicWriteHookFn hook)
+			{
+				std::lock_guard lk(m_hookMtx);
+				m_writeHook = std::move(hook);
+			}
+
+			void Start(const std::filesystem::path& onlineDir)
+			{
+				std::lock_guard lifeLk(m_lifecycleMtx);
+				StopLocked();
+				if (onlineDir.empty())
+					return;
+				{
+					std::lock_guard lk(m_stateMtx);
+					m_onlineDir = onlineDir;
+					m_stop = false;
+					m_running = true;
+					m_activeMatch.store(false, std::memory_order_release);
+					m_claimedQueue.clear();
+					m_pendingWrites.clear();
+				}
+				m_thread = std::thread([this]() { ThreadMain(); });
+			}
+
+			void Stop() noexcept
+			{
+				std::lock_guard lifeLk(m_lifecycleMtx);
+				StopLocked();
+			}
+
+			bool IsRunning() const noexcept
+			{
+				std::lock_guard lk(m_stateMtx);
+				return m_running;
+			}
+
+			void SetActiveMatch(bool active) noexcept
+			{
+				const bool prev = m_activeMatch.exchange(active, std::memory_order_acq_rel);
+				if (active && !prev)
+				{
+					std::lock_guard lk(m_stateMtx);
+					m_pollImmediate = true;
+					m_cv.notify_one();
+				}
+			}
+
+			void EnqueueAsync(const std::filesystem::path& path, std::string content)
+			{
+				if (path.empty())
+					return;
+				bool useAsync = false;
+				{
+					std::lock_guard lk(m_stateMtx);
+					if (m_running && !m_stop)
+					{
+						useAsync = true;
+						const std::string key = NormalizeKey(path);
+						const uint64_t seq = ++m_nextSeq;
+						m_latestSeq[key] = seq;
+						bool replaced = false;
+						for (auto& pw : m_pendingWrites)
+						{
+							if (pw.key == key)
+							{
+								pw.path = path;
+								pw.content = std::move(content);
+								pw.seq = seq;
+								replaced = true;
+								break;
+							}
+						}
+						if (!replaced)
+							m_pendingWrites.push_back(PendingWrite{ key, path, std::move(content), seq });
+						m_cv.notify_one();
+					}
+				}
+				if (!useAsync)
+					WriteSync(path, content);
+			}
+
+			bool WriteSync(const std::filesystem::path& path, std::string_view content)
+			{
+				if (path.empty())
+					return false;
+				const std::string key = NormalizeKey(path);
+				std::lock_guard ioLk(m_ioMtx);
+				{
+					std::lock_guard lk(m_stateMtx);
+					const uint64_t seq = ++m_nextSeq;
+					m_latestSeq[key] = seq;
+					ErasePendingLocked(key);
+				}
+				return ExecuteWrite(path, content);
+			}
+
+			void RemoveSync(const std::filesystem::path& path) noexcept
+			{
+				if (path.empty())
+					return;
+				const std::string key = NormalizeKey(path);
+				std::lock_guard ioLk(m_ioMtx);
+				{
+					std::lock_guard lk(m_stateMtx);
+					const uint64_t seq = ++m_nextSeq;
+					m_latestSeq[key] = seq;
+					ErasePendingLocked(key);
+				}
+				std::error_code ec;
+				std::filesystem::remove(path, ec);
+			}
+
+			std::vector<ClaimedIpcItem> DrainClaimedIpc()
+			{
+				std::lock_guard lk(m_stateMtx);
+				std::vector<ClaimedIpcItem> out;
+				out.swap(m_claimedQueue);
+				return out;
+			}
+
+			void FlushForTest() noexcept
+			{
+				std::unique_lock lk(m_stateMtx);
+				m_flushCv.wait(lk, [this]() {
+					return !m_running || (m_pendingWrites.empty() && m_inFlightWrites == 0u);
+				});
+			}
+
+		private:
+			struct PendingWrite
+			{
+				std::string key;
+				std::filesystem::path path;
+				std::string content;
+				uint64_t seq = 0u;
+			};
+
+			static std::string NormalizeKey(const std::filesystem::path& p)
+			{
+				const auto u8 = p.lexically_normal().generic_u8string();
+				return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+			}
+
+			void ErasePendingLocked(const std::string& key)
+			{
+				m_pendingWrites.erase(
+					std::remove_if(m_pendingWrites.begin(), m_pendingWrites.end(),
+						[&](const PendingWrite& pw) { return pw.key == key; }),
+					m_pendingWrites.end());
+			}
+
+			bool ExecuteWrite(const std::filesystem::path& path, std::string_view content)
+			{
+				AtomicWriteHookFn hookCopy;
+				{
+					std::lock_guard lk(m_hookMtx);
+					hookCopy = m_writeHook;
+				}
+				if (hookCopy)
+					return hookCopy(path, content);
+				return AtomicWriteFileBytes(path, content);
+			}
+
+			void StopLocked() noexcept
+			{
+				std::thread toJoin;
+				{
+					std::lock_guard lk(m_stateMtx);
+					m_stop = true;
+					m_activeMatch.store(false, std::memory_order_release);
+					m_cv.notify_all();
+					if (m_thread.joinable())
+						toJoin = std::move(m_thread);
+				}
+				if (toJoin.joinable())
+					toJoin.join();
+				{
+					std::lock_guard lk(m_stateMtx);
+					m_running = false;
+					m_onlineDir.clear();
+					m_claimedQueue.clear();
+					m_flushCv.notify_all();
+				}
+			}
+
+			void PollInboundFilesUnlocked(const std::filesystem::path& dir)
+			{
+				if (dir.empty())
+					return;
+				auto pushClaimed = [&](BackgroundIpcKind kind, bool isLegacy, IpcClaimStatus st, std::string&& raw) {
+					if (st == IpcClaimStatus::NotFound || st == IpcClaimStatus::RetryLater)
+						return;
+					std::lock_guard lk(m_stateMtx);
+					constexpr size_t kMaxQueuedIpc = 64u;
+					if (m_claimedQueue.size() < kMaxQueuedIpc)
+					{
+						m_claimedQueue.push_back(ClaimedIpcItem{ kind, st, isLegacy, std::move(raw) });
+					}
+				};
+
+				{
+					std::string raw;
+					const IpcClaimStatus st = ClaimAndReadIpcFileUnlocked(dir / "input-delay.json", "input-delay.json", 8192u, raw);
+					pushClaimed(BackgroundIpcKind::InputDelay, false, st, std::move(raw));
+				}
+				{
+					std::string raw;
+					const IpcClaimStatus st = ClaimAndReadIpcFileUnlocked(dir / "music-off.json", "music-off.json", 8192u, raw);
+					pushClaimed(BackgroundIpcKind::MusicOff, false, st, std::move(raw));
+				}
+				{
+					std::string raw;
+					const IpcClaimStatus st = ClaimAndReadIpcFileUnlocked(dir / "chat-autoclose.json", "chat-autoclose.json", 8192u, raw);
+					pushClaimed(BackgroundIpcKind::ChatAutoClose, false, st, std::move(raw));
+				}
+				{
+					std::string raw;
+					const IpcClaimStatus st = ClaimAndReadIpcFileUnlocked(dir / "clip-hotkey.json", "clip-hotkey.json", 8192u, raw);
+					pushClaimed(BackgroundIpcKind::ClipHotkey, false, st, std::move(raw));
+				}
+				{
+					std::string raw;
+					const IpcClaimStatus st = ClaimAndReadIpcFileUnlocked(
+						dir / "input-display.json",
+						"input-display.json",
+						smash4_online::input_display::kMaxIpcJsonBytes,
+						raw);
+					pushClaimed(BackgroundIpcKind::InputDisplay, false, st, std::move(raw));
+				}
+				{
+					std::error_code ec;
+					std::filesystem::path ipcPath = dir / "join-room.json";
+					bool isLegacy = false;
+					bool exists = std::filesystem::is_regular_file(ipcPath, ec) && !ec;
+					if (!exists)
+					{
+						ec.clear();
+						ipcPath = dir / "room-request.json";
+						isLegacy = true;
+						exists = std::filesystem::is_regular_file(ipcPath, ec) && !ec;
+					}
+					if (exists)
+					{
+						std::string raw;
+						const IpcClaimStatus st = ClaimAndReadIpcFileUnlocked(
+							ipcPath,
+							isLegacy ? "room-request.json" : "join-room.json",
+							32768u,
+							raw);
+						pushClaimed(BackgroundIpcKind::JoinRoom, isLegacy, st, std::move(raw));
+					}
+				}
+			}
+
+			void ThreadMain()
+			{
+				uint64_t lastPollMs = 0u;
+				while (true)
+				{
+					PendingWrite job{};
+					bool hasJob = false;
+					bool doPoll = false;
+					std::filesystem::path pollDir;
+
+					{
+						std::unique_lock lk(m_stateMtx);
+						if (m_pendingWrites.empty() && !m_stop)
+						{
+							if (m_activeMatch.load(std::memory_order_acquire))
+							{
+								const bool immediate = m_pollImmediate;
+								m_pollImmediate = false;
+								if (!immediate)
+								{
+									m_cv.wait_for(lk, std::chrono::milliseconds(150), [this]() {
+										return m_stop || !m_pendingWrites.empty() || m_pollImmediate;
+									});
+									m_pollImmediate = false;
+								}
+							}
+							else
+							{
+								m_cv.wait(lk, [this]() {
+									return m_stop || !m_pendingWrites.empty() || m_pollImmediate;
+								});
+								m_pollImmediate = false;
+							}
+						}
+
+						if (!m_pendingWrites.empty())
+						{
+							job = std::move(m_pendingWrites.front());
+							m_pendingWrites.erase(m_pendingWrites.begin());
+							++m_inFlightWrites;
+							hasJob = true;
+						}
+						else if (m_stop)
+						{
+							break;
+						}
+
+						if (!m_stop && m_activeMatch.load(std::memory_order_acquire) && !m_onlineDir.empty())
+						{
+							const uint64_t nowMs = MonotonicNowMs();
+							if (lastPollMs == 0u || (nowMs >= lastPollMs && (nowMs - lastPollMs) >= 150u))
+							{
+								lastPollMs = nowMs;
+								doPoll = true;
+								pollDir = m_onlineDir;
+							}
+						}
+					}
+
+					if (hasJob)
+					{
+						{
+							std::lock_guard ioLk(m_ioMtx);
+							bool stillCurrent = false;
+							{
+								std::lock_guard lk(m_stateMtx);
+								const auto it = m_latestSeq.find(job.key);
+								stillCurrent = (it != m_latestSeq.end() && it->second == job.seq);
+							}
+							if (stillCurrent)
+								(void)ExecuteWrite(job.path, job.content);
+						}
+						{
+							std::lock_guard lk(m_stateMtx);
+							if (m_inFlightWrites > 0u)
+								--m_inFlightWrites;
+							if (m_pendingWrites.empty() && m_inFlightWrites == 0u)
+								m_flushCv.notify_all();
+						}
+					}
+
+					if (doPoll)
+						PollInboundFilesUnlocked(pollDir);
+				}
+
+				std::lock_guard lk(m_stateMtx);
+				m_running = false;
+				m_flushCv.notify_all();
+			}
+
+			std::mutex m_lifecycleMtx;
+			mutable std::mutex m_stateMtx;
+			std::mutex m_ioMtx;
+			std::mutex m_hookMtx;
+			std::condition_variable m_cv;
+			std::condition_variable m_flushCv;
+			std::thread m_thread;
+			std::filesystem::path m_onlineDir;
+			bool m_stop = false;
+			bool m_running = false;
+			bool m_pollImmediate = false;
+			std::atomic<bool> m_activeMatch{ false };
+			uint64_t m_nextSeq = 0u;
+			uint32_t m_inFlightWrites = 0u;
+			std::unordered_map<std::string, uint64_t> m_latestSeq;
+			std::vector<PendingWrite> m_pendingWrites;
+			std::vector<ClaimedIpcItem> m_claimedQueue;
+			AtomicWriteHookFn m_writeHook;
+		};
+
+		IpcDiskWorker g_ipcDiskWorker;
+
+		bool IsActiveMatchForNonBlockingIpcLocked() noexcept
+		{
+			return g_transport.IsConnected() ||
+			       (g_roomScreen == 5u) ||
+			       (g_currentScene == "MeleeScene");
+		}
+
+		void StartIpcDiskWorker(const std::filesystem::path& onlineDir)
+		{
+			g_ipcDiskWorker.Start(onlineDir);
+		}
+
+		void StopIpcDiskWorker() noexcept
+		{
+			g_ipcDiskWorker.Stop();
+		}
+
+		void SetIpcDiskWorkerActiveMatch(bool activeMatch) noexcept
+		{
+			g_ipcDiskWorker.SetActiveMatch(activeMatch);
+		}
+
+		bool IsIpcDiskWorkerRunning() noexcept
+		{
+			return g_ipcDiskWorker.IsRunning();
+		}
+
+		void FlushIpcDiskWorkerForTest() noexcept
+		{
+			g_ipcDiskWorker.FlushForTest();
+		}
+
+		void SetAtomicWriteHookForTest(AtomicWriteHookFn hook)
+		{
+			g_ipcDiskWorker.SetWriteHookForTest(std::move(hook));
+		}
+
 		void UnlinkActiveRankedSidecarLocked()
 		{
 			if (g_onlineDir.empty())
 				return;
-			std::error_code ec;
-			std::filesystem::remove(g_onlineDir / "active-ranked.json", ec);
+			g_ipcDiskWorker.RemoveSync(g_onlineDir / "active-ranked.json");
 		}
 
 		void WriteActiveRankedSidecarLocked()
@@ -121,10 +647,14 @@ namespace ForGloryOnline::CoreBackend
 			root["updatedAtMs"] = picojson::value(static_cast<double>(nowMs));
 
 			const std::filesystem::path finalPath = g_onlineDir / "active-ranked.json";
-			(void)AtomicWriteFileBytes(finalPath, picojson::value(root).serialize());
+			std::string serialized = picojson::value(root).serialize();
+			if (IsActiveMatchForNonBlockingIpcLocked() && g_ipcDiskWorker.IsRunning())
+				g_ipcDiskWorker.EnqueueAsync(finalPath, std::move(serialized));
+			else
+				(void)g_ipcDiskWorker.WriteSync(finalPath, serialized);
 		}
 
-		void WriteGameStatusLocked(bool force)
+		void WriteGameStatusLocked(bool force, bool forceSync)
 		{
 			if (g_onlineDir.empty())
 				return;
@@ -397,6 +927,11 @@ namespace ForGloryOnline::CoreBackend
 						: picojson::value();
 					if (gcStats.connected && gcStats.reducedRate)
 						gcObj["reducedRate"] = picojson::value(true);
+					if (!gcStats.connected && !gcStats.errorCode.empty())
+					{
+						gcObj["error"] = picojson::value(gcStats.errorCode);
+						root["gcAdapterError"] = picojson::value(gcStats.errorCode);
+					}
 					root["gcAdapter"] = picojson::value(gcObj);
 				}
 			}
@@ -412,94 +947,18 @@ namespace ForGloryOnline::CoreBackend
 			root["updatedAt"] = picojson::value(FormatUtcIso8601Now());
 
 			const std::filesystem::path finalPath = g_onlineDir / "game-status.json";
-			const std::string serialized = picojson::value(root).serialize();
-			(void)AtomicWriteFileBytes(finalPath, serialized);
+			std::string serialized = picojson::value(root).serialize();
+			const bool inMatchNow = IsActiveMatchForNonBlockingIpcLocked();
+			g_ipcDiskWorker.SetActiveMatch(inMatchNow);
+			const bool runAsync = !forceSync && g_ipcDiskWorker.IsRunning() && (!force || inMatchNow);
+			if (runAsync)
+				g_ipcDiskWorker.EnqueueAsync(finalPath, std::move(serialized));
+			else
+				(void)g_ipcDiskWorker.WriteSync(finalPath, serialized);
 		}
 
-		enum class IpcClaimStatus : uint8_t
+		void ApplyInputDelayIpcLocked(IpcClaimStatus claim, const std::string& raw)
 		{
-			NotFound = 0,
-			RetryLater,
-			Ok,
-			Empty,
-			TooLarge,
-		};
-
-		// Shared Windows-safe IPC file claim & read helper used by input-delay.json, music-off.json,
-		// and join-room.json pollers:
-		//   1) Never deletes ipcPath when rename fails (transient Windows sharing / AV / os.replace lock).
-		//   2) If opening consumedPath fails on transient handle contention (e.g. FILE_SHARE_DELETE),
-		//      immediately restores consumedPath -> ipcPath (if no newer file replaced it) and returns
-		//      RetryLater so the next worker poll retries without blocking under g_mtx or dropping commands.
-		//   3) Removes consumedPath strictly AFTER bytes have been read cleanly.
-		IpcClaimStatus ClaimAndReadIpcFileLocked(const std::filesystem::path& ipcPath,
-		                                         std::string_view consumedPrefix,
-		                                         size_t maxBytes,
-		                                         std::string& outRaw)
-		{
-			outRaw.clear();
-			std::error_code ec;
-			if (!std::filesystem::is_regular_file(ipcPath, ec) || ec)
-				return IpcClaimStatus::NotFound;
-
-			++g_ipcPollCounter;
-			const std::filesystem::path consumedPath =
-				ipcPath.parent_path() / (std::string(consumedPrefix) + ".consumed." + std::to_string(g_ipcPollCounter));
-			std::filesystem::rename(ipcPath, consumedPath, ec);
-			if (ec)
-				return IpcClaimStatus::RetryLater;
-
-			bool readOk = false;
-			{
-				std::ifstream in(consumedPath, std::ios::in | std::ios::binary);
-				if (in.is_open())
-				{
-					std::ostringstream ss;
-					ss << in.rdbuf();
-					if (!in.bad())
-					{
-						outRaw = ss.str();
-						readOk = true;
-					}
-				}
-			}
-
-			if (!readOk)
-			{
-				std::error_code existsEc;
-				const bool newerExists = std::filesystem::exists(ipcPath, existsEc) && !existsEc;
-				if (!newerExists)
-				{
-					std::error_code restoreEc;
-					std::filesystem::rename(consumedPath, ipcPath, restoreEc);
-				}
-				else
-				{
-					std::error_code rmEc;
-					std::filesystem::remove(consumedPath, rmEc);
-				}
-				return IpcClaimStatus::RetryLater;
-			}
-
-			std::filesystem::remove(consumedPath, ec);
-			if (outRaw.empty())
-				return IpcClaimStatus::Empty;
-			if (outRaw.size() > maxBytes)
-			{
-				outRaw.clear();
-				return IpcClaimStatus::TooLarge;
-			}
-			return IpcClaimStatus::Ok;
-		}
-
-		void PollInputDelayIpcLocked(bool force)
-		{
-			(void)force;
-			if (g_onlineDir.empty())
-				return;
-			const std::filesystem::path ipcPath = g_onlineDir / "input-delay.json";
-			std::string raw;
-			const IpcClaimStatus claim = ClaimAndReadIpcFileLocked(ipcPath, "input-delay.json", 8192u, raw);
 			if (claim == IpcClaimStatus::NotFound || claim == IpcClaimStatus::RetryLater)
 				return;
 			if (claim != IpcClaimStatus::Ok)
@@ -601,14 +1060,19 @@ namespace ForGloryOnline::CoreBackend
 				cb(offCopy, onCopy, lastOnCopy);
 		}
 
-		void PollMusicOffIpcLocked(bool force)
+		void PollInputDelayIpcLocked(bool force)
 		{
 			(void)force;
 			if (g_onlineDir.empty())
 				return;
-			const std::filesystem::path ipcPath = g_onlineDir / "music-off.json";
+			const std::filesystem::path ipcPath = g_onlineDir / "input-delay.json";
 			std::string raw;
-			const IpcClaimStatus claim = ClaimAndReadIpcFileLocked(ipcPath, "music-off.json", 8192u, raw);
+			const IpcClaimStatus claim = ClaimAndReadIpcFileUnlocked(ipcPath, "input-delay.json", 8192u, raw);
+			ApplyInputDelayIpcLocked(claim, raw);
+		}
+
+		void ApplyMusicOffIpcLocked(IpcClaimStatus claim, const std::string& raw)
+		{
 			if (claim == IpcClaimStatus::NotFound || claim == IpcClaimStatus::RetryLater)
 				return;
 			if (claim != IpcClaimStatus::Ok)
@@ -631,14 +1095,55 @@ namespace ForGloryOnline::CoreBackend
 				cb(parsed.music_off);
 		}
 
-		void PollClipHotkeyIpcLocked(bool force)
+		void PollMusicOffIpcLocked(bool force)
 		{
 			(void)force;
 			if (g_onlineDir.empty())
 				return;
-			const std::filesystem::path ipcPath = g_onlineDir / "clip-hotkey.json";
+			const std::filesystem::path ipcPath = g_onlineDir / "music-off.json";
 			std::string raw;
-			const IpcClaimStatus claim = ClaimAndReadIpcFileLocked(ipcPath, "clip-hotkey.json", 8192u, raw);
+			const IpcClaimStatus claim = ClaimAndReadIpcFileUnlocked(ipcPath, "music-off.json", 8192u, raw);
+			ApplyMusicOffIpcLocked(claim, raw);
+		}
+
+		void ApplyChatAutoCloseIpcLocked(IpcClaimStatus claim, const std::string& raw)
+		{
+			if (claim == IpcClaimStatus::NotFound || claim == IpcClaimStatus::RetryLater)
+				return;
+			if (claim != IpcClaimStatus::Ok)
+			{
+				EmitLog(std::string("[ForGlory:IPC] rejected chat-autoclose.json (") +
+					(claim == IpcClaimStatus::Empty ? "empty payload" : "payload exceeds 8192 B") + ")");
+				return;
+			}
+			std::string reqId;
+			bool autoClose = false;
+			if (!ParseChatAutoCloseIpcJson(raw, reqId, autoClose))
+			{
+				EmitLog("[ForGlory:IPC] rejected chat-autoclose.json (malformed payload)");
+				return;
+			}
+			if (reqId == g_lastChatAutoCloseIpcReqId)
+				return;
+			g_lastChatAutoCloseIpcReqId = reqId;
+			const ChatAutoCloseChangedFn cb = g_chatAutoCloseChangedCb;
+			if (cb)
+				cb(autoClose);
+		}
+
+		void PollChatAutoCloseIpcLocked(bool force)
+		{
+			(void)force;
+			if (g_onlineDir.empty())
+				return;
+			const std::filesystem::path ipcPath = g_onlineDir / "chat-autoclose.json";
+			std::string raw;
+			const IpcClaimStatus claim = ClaimAndReadIpcFileUnlocked(ipcPath, "chat-autoclose.json", 8192u, raw);
+			ApplyChatAutoCloseIpcLocked(claim, raw);
+		}
+
+		void ApplyClipHotkeyIpcLocked(IpcClaimStatus claim, const std::string& raw)
+		{
 			if (claim == IpcClaimStatus::NotFound || claim == IpcClaimStatus::RetryLater)
 				return;
 			if (claim != IpcClaimStatus::Ok)
@@ -692,15 +1197,19 @@ namespace ForGloryOnline::CoreBackend
 			g_clipHotkeyConfig.chord_mask = mask;
 		}
 
-		void PollInputDisplayIpcLocked(bool force)
+		void PollClipHotkeyIpcLocked(bool force)
 		{
 			(void)force;
 			if (g_onlineDir.empty())
 				return;
-			const std::filesystem::path ipcPath = g_onlineDir / "input-display.json";
+			const std::filesystem::path ipcPath = g_onlineDir / "clip-hotkey.json";
 			std::string raw;
-			const IpcClaimStatus claim = ClaimAndReadIpcFileLocked(
-				ipcPath, "input-display.json", smash4_online::input_display::kMaxIpcJsonBytes, raw);
+			const IpcClaimStatus claim = ClaimAndReadIpcFileUnlocked(ipcPath, "clip-hotkey.json", 8192u, raw);
+			ApplyClipHotkeyIpcLocked(claim, raw);
+		}
+
+		void ApplyInputDisplayIpcLocked(IpcClaimStatus claim, const std::string& raw)
+		{
 			if (claim == IpcClaimStatus::NotFound || claim == IpcClaimStatus::RetryLater)
 				return;
 			if (claim != IpcClaimStatus::Ok)
@@ -724,16 +1233,73 @@ namespace ForGloryOnline::CoreBackend
 				cb(parsed.config);
 		}
 
+		void PollInputDisplayIpcLocked(bool force)
+		{
+			(void)force;
+			if (g_onlineDir.empty())
+				return;
+			const std::filesystem::path ipcPath = g_onlineDir / "input-display.json";
+			std::string raw;
+			const IpcClaimStatus claim = ClaimAndReadIpcFileUnlocked(
+				ipcPath, "input-display.json", smash4_online::input_display::kMaxIpcJsonBytes, raw);
+			ApplyInputDisplayIpcLocked(claim, raw);
+		}
+
+		void ApplyJoinRoomIpcLocked(bool isLegacy, IpcClaimStatus claim, const std::string& payload);
+
 		void PollJoinRoomIpcLocked(bool force)
 		{
 			if (g_onlineDir.empty())
 				return;
+
+			// Always drain any payloads already claimed off-thread by IpcDiskWorker so nothing
+			// claimed around a match -> menu transition is ever dropped.
+			const auto backgroundItems = g_ipcDiskWorker.DrainClaimedIpc();
+			for (const auto& item : backgroundItems)
+			{
+				switch (item.kind)
+				{
+				case BackgroundIpcKind::InputDelay:
+					ApplyInputDelayIpcLocked(item.status, item.raw);
+					break;
+				case BackgroundIpcKind::MusicOff:
+					ApplyMusicOffIpcLocked(item.status, item.raw);
+					break;
+				case BackgroundIpcKind::ChatAutoClose:
+					ApplyChatAutoCloseIpcLocked(item.status, item.raw);
+					break;
+				case BackgroundIpcKind::ClipHotkey:
+					ApplyClipHotkeyIpcLocked(item.status, item.raw);
+					break;
+				case BackgroundIpcKind::InputDisplay:
+					ApplyInputDisplayIpcLocked(item.status, item.raw);
+					break;
+				case BackgroundIpcKind::JoinRoom:
+					if (!g_offlineOnlyLaunch && !g_trainingModpackLaunch &&
+					    !ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+					{
+						ApplyJoinRoomIpcLocked(item.isLegacy, item.status, item.raw);
+					}
+					break;
+				}
+			}
+
+			const bool inMatchNow = IsActiveMatchForNonBlockingIpcLocked();
+			g_ipcDiskWorker.SetActiveMatch(inMatchNow);
+			if (!force && inMatchNow && g_ipcDiskWorker.IsRunning())
+			{
+				// Active match with background IpcDiskWorker running: zero filesystem stat/read
+				// syscalls on the PPC game thread or under Detail::g_mtx (#611).
+				return;
+			}
+
 			const uint64_t now = MonotonicNowMs();
 			if (!force && (now - g_lastIpcPollMs) < 150u)
 				return;
 			g_lastIpcPollMs = now;
 			PollInputDelayIpcLocked(force);
 			PollMusicOffIpcLocked(force);
+			PollChatAutoCloseIpcLocked(force);
 			PollClipHotkeyIpcLocked(force);
 			PollInputDisplayIpcLocked(force);
 			if (g_offlineOnlyLaunch || g_trainingModpackLaunch ||
@@ -741,7 +1307,8 @@ namespace ForGloryOnline::CoreBackend
 			{
 				return;
 			}
-			(void)g_searchGames.reload_if_due(now);
+			if (!inMatchNow)
+				(void)g_searchGames.reload_if_due(now);
 
 			std::error_code ec;
 			std::filesystem::path ipcPath = g_onlineDir / "join-room.json";
@@ -755,11 +1322,16 @@ namespace ForGloryOnline::CoreBackend
 			}
 
 			std::string payload;
-			const IpcClaimStatus claim = ClaimAndReadIpcFileLocked(
+			const IpcClaimStatus claim = ClaimAndReadIpcFileUnlocked(
 				ipcPath,
 				isLegacy ? "room-request.json" : "join-room.json",
 				32768u,
 				payload);
+			ApplyJoinRoomIpcLocked(isLegacy, claim, payload);
+		}
+
+		void ApplyJoinRoomIpcLocked(bool isLegacy, IpcClaimStatus claim, const std::string& payload)
+		{
 			if (claim != IpcClaimStatus::Ok)
 			{
 				if (claim == IpcClaimStatus::Empty || claim == IpcClaimStatus::TooLarge)
@@ -1292,7 +1864,7 @@ namespace ForGloryOnline::CoreBackend
 		std::lock_guard lk(Detail::g_mtx);
 		if (!Detail::g_initialized)
 			return;
-		Detail::WriteGameStatusLocked(true);
+		Detail::WriteGameStatusLocked(true, /*forceSync=*/true);
 	}
 
 	void SetCurrentSceneName(const std::string& sceneName)

@@ -7206,13 +7206,16 @@ namespace
 			BFG_CHECK(m.TryAcceptLauncherIpc());
 		}
 
-		// (c1) Auto Input Delay: 110ms -> 3f (Brawl Online curve), pre-Frame-0 probe, and CSS rematch persistence!
+		// (c1) Auto Input Delay: calibrated physics curve (#616), pre-Frame-0 probe, and CSS rematch persistence!
 		{
 			using namespace ForGloryOnline;
 			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 40.0f, 1) == 1);
-			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 95.0f, 1) == 2);
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 47.0f, 0.8f, 1) == 2);
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 75.0f, 1) == 2);
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 91.0f, 1) == 3);
 			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 110.0f, 1) == 3);
-			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 150.0f, 1) == 4);
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 120.0f, 1) == 4);
+			BFG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 150.0f, 1) == 5);
 
 			CoreBackend::Detail::WiiuNetCoreTransport tr;
 			DelayPolicyConfig pol{};
@@ -7297,8 +7300,11 @@ namespace
 			// Hostile float (NaN / Inf / negative) -> safely defaults to nominal base
 			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, true, std::numeric_limits<double>::quiet_NaN(), 0, 0, false) == kBase);
 			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, true, -2.0, 0, 0, false) == kBase);
-			// HardTimeSync startup stall (2 frames) -> (1 + 2) * base
-			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, false, 1.0, 0, 2, false) == 3ull * kBase);
+			// HardTimeSync startup stall is capped to <= 1 extra frame (<= 2 * base = 33.4 ms)
+			// so multi-frame catch-up spreads smoothly across ticks without 67-84 ms wall freezes.
+			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, false, 1.0, 0, 1, false) == 2ull * kBase);
+			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, false, 1.0, 0, 2, false) == 2ull * kBase);
+			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, false, 1.0, 0, 5, false) == 2ull * kBase);
 			// Discrete catch-up frame -> 0 us wait
 			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, false, 1.0, 0, 0, true) == 0ull);
 			// Steady-state EMA delta when not following peer
@@ -8571,7 +8577,8 @@ namespace
 			BFG_CHECK(ForGloryOnline::ResolveShowAdvancedNetStats(true, nullptr));
 			BFG_CHECK(!ForGloryOnline::ResolveShowAdvancedNetStats(true, "0"));
 
-			// Exact BrawlOnline OnlineChatUI font scale: 13.0px at 720p, ~14.7px at 1080p, ~16.0px at 1440p, 18.0px cap at 4K.
+			// Exact BrawlOnline OnlineChatUI font scale: 13.0px at 720p, ~14.7px at 1080p, ~16.0px at 1440p;
+			// above 1440p (4K at dpi=1.0), effective DPI scales with max(dpi, safeH/1080) -> ~29.4px (2x 1080p).
 			const float px720 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(720.0f, 1.0f, 100);
 			const float px1080 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(1080.0f, 1.0f, 100);
 			const float px1440 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(1440.0f, 1.0f, 100);
@@ -8579,7 +8586,8 @@ namespace
 			BFG_CHECK(std::fabs(px720 - 13.0f) < 0.05f);
 			BFG_CHECK(px1080 > 14.4f && px1080 < 15.0f);
 			BFG_CHECK(px1440 > 15.7f && px1440 < 16.3f);
-			BFG_CHECK(std::fabs(px4k - 18.0f) < 0.05f);
+			BFG_CHECK(std::fabs(px4k - (2.0f * px1080)) < 0.05f);
+			BFG_CHECK(px4k > 28.8f && px4k < 30.0f);
 			// Hostile float safety.
 			const float pxHostile = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(
 				std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN(), 100);
@@ -10458,6 +10466,47 @@ namespace
 			// Leaving match group clears peer chatDisabled state so next opponent starts fresh.
 			ForGloryOnline::CoreBackend::ChatLeaveMatchGroup();
 			BFG_CHECK(!ForGloryOnline::CoreBackend::IsPeerChatDisabled(1));
+
+			// Active E2EE room group with 1 member (SendResult::NoReaders) + peer chatDisabled:
+			// Must emit "<Peer> has chat disabled" instead of "Nobody can read chat yet.".
+			{
+				const std::filesystem::path noReaderDir =
+					std::filesystem::temp_directory_path() / "forglory_chat_disabled_noreaders_test";
+				std::error_code ec;
+				std::filesystem::remove_all(noReaderDir, ec);
+				std::filesystem::create_directories(noReaderDir, ec);
+				const std::string uidA = "11111111-1111-4111-8111-111111111111";
+				auto& gchat = ForGloryOnline::GlobalChatClient();
+				gchat.ResetForTesting(noReaderDir, uidA);
+				const std::string keyA = gchat.IdentityPublicKeyHex();
+				BFG_CHECK(gchat.OnServerMessage(
+					R"({"type":"chat-hello-ok","connToken":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})"));
+				const std::string soloGrp = std::string(
+					R"({"type":"chat-group","group":"room-DISA-1","kind":"room","you":")") + uidA +
+					R"(","members":[{"uid":")" + uidA +
+					R"(","displayName":"Host","connectCode":"HOST#1","idKey":")" + keyA +
+					R"(","kx":null,"kxSig":null}]})";
+				BFG_CHECK(gchat.OnServerMessage(soloGrp));
+
+				ForGloryOnline::CoreBackend::OnPeerChatDisabledSignal(1, "Player Two", true);
+				BFG_CHECK(!ForGloryOnline::CoreBackend::ChatSend("can you hear me?"));
+				bool ch2 = false;
+				const auto v2 = gchat.GetView(0u, ch2);
+				BFG_CHECK(!v2.recentLines.empty());
+				BFG_CHECK(v2.recentLines.back().kind == 2u);
+				BFG_CHECK(v2.recentLines.back().text == "Player Two has chat disabled");
+
+				// Without peer chatDisabled, solo group still emits "Nobody can read chat yet.".
+				ForGloryOnline::CoreBackend::ResetPeerChatDisabledState();
+				BFG_CHECK(!ForGloryOnline::CoreBackend::ChatSend("still solo"));
+				const auto v3 = gchat.GetView(0u, ch2);
+				BFG_CHECK(!v3.recentLines.empty());
+				BFG_CHECK(v3.recentLines.back().kind == 2u);
+				BFG_CHECK(v3.recentLines.back().text == "Nobody can read chat yet.");
+
+				gchat.Shutdown();
+				std::filesystem::remove_all(noReaderDir, ec);
+			}
 		}
 
 		std::printf("  [PASS] Suite 44: Bottom-Right Cemu OSD Stacking, BrawlOnline Peer-Wait OSD, Post-Match Telemetry & Chat Feedback\n");
@@ -27310,7 +27359,1344 @@ int main()
 
 			std::printf("  [PASS] Suite 120: #585 Room Brief-Disconnect -> Reconnect Ready Reconciliation & Unacked-Ready Retry\n");
 		}
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 120 SUITES PASSED\n");
+		// =========================================================================
+		// Suite 121: #618/#619 S4CP Lock/Unlock Teardown Race, Pre-Connect S4SK
+		//            Handshake Barrier Ordering, and DesyncReport Setup Forensics
+		// =========================================================================
+		{
+			auto readSrc = [](const char* rel) {
+				std::ifstream ifs(fs::path(CEMU_REPO_ROOT_DIR) / rel, std::ios::binary);
+				BFG_CHECK(ifs.is_open());
+				std::ostringstream oss;
+				oss << ifs.rdbuf();
+				return oss.str();
+			};
+			const std::string peerSrc = readSrc("src/Cafe/Online/Smash4/Smash4PeerTransport.cpp");
+			const std::string sssSrc = readSrc("src/Cafe/Online/Smash4/Smash4StageSelect.cpp");
+			const std::string cssSrc = readSrc("src/Cafe/Online/Smash4/Smash4Css.cpp");
+			const std::string inputSrc = readSrc("src/Cafe/Online/Smash4/Smash4InputRouter.cpp");
+			const std::string sessSrc = readSrc("src/Cafe/Online/Smash4/Smash4Session.cpp");
+
+			// 1. Bug 1A source-wiring invariants:
+			//    (a) SendS4cpPacket MUST gate kS4cpFlagPeerLockAck on localLocked (never ACK while unlocked).
+			BFG_CHECK(peerSrc.find("ShouldAdvertiseS4cpPeerLockAck(myLockedSnap, g_s4cpTeardown.receivedPeerMask)") != std::string::npos);
+			//    (b) PumpS4cpSocket MUST call OnPeerUnlocked(rx.slot) on remote unlock / mid-lock pick change.
+			BFG_CHECK(peerSrc.find("g_s4cpTeardown.OnPeerUnlocked(rx.slot);") != std::string::npos);
+			//    (c) Local unlock sites and locked nametag/KeyConfig resync MUST invalidate g_s4cpTeardown.
+			BFG_CHECK(cssSrc.find("NotifyS4cpLocalUnlocked();") != std::string::npos);
+			BFG_CHECK(cssSrc.find("NotifyS4cpLocalPayloadChanged();") != std::string::npos);
+			const size_t inputUnlock1 = inputSrc.find("NotifyS4cpLocalUnlocked();");
+			BFG_CHECK(inputUnlock1 != std::string::npos);
+			BFG_CHECK(inputSrc.find("NotifyS4cpLocalUnlocked();", inputUnlock1 + 1u) != std::string::npos);
+
+			// 2. Bug 1B source-wiring invariants:
+			//    EVERY ConfigureGameplayNetForActiveEngine callsite MUST stamp S4SK BEFORE
+			//    ConfigureGameplayNetForActiveEngine / StartPreMatchAsync, and Smash4PeerTransport
+			//    MUST NOT overwrite localAppBlob to empty (nullptr, 0u).
+			auto checkStampBeforeConfigure = [](const std::string& src, size_t expectedCount) {
+				size_t pos = 0u;
+				size_t count = 0u;
+				while ((pos = src.find("ConfigureGameplayNetForActiveEngine(", pos)) != std::string::npos)
+				{
+					// Skip function definition header line ("std::optional<std::string> ConfigureGameplayNetForActiveEngine(").
+					const size_t lineStart = src.rfind('\n', pos);
+					const std::string prefix = src.substr(lineStart == std::string::npos ? 0u : lineStart, pos - (lineStart == std::string::npos ? 0u : lineStart));
+					if (prefix.find("std::optional<std::string>") != std::string::npos)
+					{
+						pos += 36u;
+						continue;
+					}
+					const size_t windowStart = (pos > 400u) ? (pos - 400u) : 0u;
+					const std::string before = src.substr(windowStart, pos - windowStart);
+					BFG_CHECK(before.find("StampLocalHandshakeSetupKeyBlobForLaunch(") != std::string::npos);
+					++count;
+					pos += 36u;
+				}
+				BFG_CHECK(count == expectedCount);
+			};
+			checkStampBeforeConfigure(peerSrc, 2u);
+			checkStampBeforeConfigure(sssSrc, 1u);
+			checkStampBeforeConfigure(sessSrc, 1u);
+			BFG_CHECK(peerSrc.find("SetLocalHandshakeAppBlob(nullptr, 0u)") == std::string::npos);
+
+			// 3. Verify S4SK envelope catches exact #618/#619 Roy (55, c1) vs Sonic (35, c2) mismatch.
+			{
+				using namespace Smash4Online;
+				MatchSetup setupRoy{};
+				setupRoy.stageId = 49u;
+				setupRoy.stageForm = 1u;
+				setupRoy.matchSeed = 0xba350da5a2c47f5cULL;
+				setupRoy.players[0].active = true;
+				setupRoy.players[0].fighterId = 55u;
+				setupRoy.players[0].costumeId = 1u;
+				setupRoy.players[0].padSlot = 0;
+				setupRoy.players[1].active = true;
+				setupRoy.players[1].fighterId = 57u;
+				setupRoy.players[1].costumeId = 6u;
+				setupRoy.players[1].padSlot = 1;
+
+				MatchSetup setupSonic = setupRoy;
+				setupSonic.players[0].fighterId = 35u;
+				setupSonic.players[0].costumeId = 2u;
+
+				const std::array<uint8_t, 32> manifest{};
+				const EffectiveHandicapPolicy hcPol{};
+				const uint64_t keyRoy = ComputeMatchSetupKeyPure(
+					setupRoy, 0x00u, manifest, 1u, 10u, 0u, false, true, false, hcPol);
+				const uint64_t keySonic = ComputeMatchSetupKeyPure(
+					setupSonic, 0x00u, manifest, 1u, 10u, 0u, false, true, false, hcPol);
+				BFG_CHECK(keyRoy != keySonic);
+
+				std::vector<uint8_t> blobRoy;
+				std::vector<uint8_t> blobSonic;
+				BFG_CHECK(Rollback::EncodeHandshakeSetupKeyBlob(keyRoy, 49u, 1u, setupRoy.matchSeed, nullptr, 0u, blobRoy));
+				BFG_CHECK(Rollback::EncodeHandshakeSetupKeyBlob(keySonic, 49u, 1u, setupSonic.matchSeed, nullptr, 0u, blobSonic));
+
+				wiiunet::AppBlob localApp{};
+				BFG_CHECK(localApp.assign(blobSonic.data(), blobSonic.size()));
+				std::array<wiiunet::AppBlob, wiiunet::kMaxPlayers> peerApps{};
+				BFG_CHECK(peerApps[1].assign(blobRoy.data(), blobRoy.size()));
+
+				int mismatchSlot = -1;
+				const auto err = Rollback::VerifyHandshakeSetupKeyBlobs(0, 2, localApp, peerApps, &mismatchSlot);
+				BFG_CHECK(err.has_value());
+				BFG_CHECK(mismatchSlot == 1);
+				BFG_CHECK(err->find("Match setup mismatch") != std::string::npos);
+			}
+
+			// 4. Bug 1A behavioral proofs (MutualAckTeardownState + ShouldAdvertiseS4cpPeerLockAck + ResolveCssUnselectFighterAction).
+			{
+				using namespace ForGloryOnline::Hygiene;
+				using namespace Smash4Online;
+				using SM = BrawlOnlineCore::SearchMode;
+
+				// (a) Unlocked peer NEVER advertises kS4cpFlagPeerLockAck even after remote peer locks.
+				BFG_CHECK(!ShouldAdvertiseS4cpPeerLockAck(false, 0x00u));
+				BFG_CHECK(!ShouldAdvertiseS4cpPeerLockAck(false, 0x02u));
+				BFG_CHECK(!ShouldAdvertiseS4cpPeerLockAck(true, 0x00u));
+				BFG_CHECK(ShouldAdvertiseS4cpPeerLockAck(true, 0x02u));
+
+				// (b) Exact #618/#619 lock->unlock->relock race:
+				//     Peer 0 locks Roy, Peer 1 locks Bayonetta and sends ackMask=0b11 for Roy,
+				//     Peer 0 unlocks Roy BEFORE Peer 1's packet arrives -> stale ackMask MUST NOT
+				//     pollute Peer 0's peerAckedUsMask, and Peer 0's unlock MUST disarm Peer 1!
+				MutualAckTeardownState td0{};
+				MutualAckTeardownState td1{};
+				td0.Reset(0u, 0x02u);
+				td1.Reset(1u, 0x01u);
+
+				// Peer 0 locks Roy -> Peer 1 receives Roy (ackMask=0 because Peer 1 wasn't locked yet).
+				td1.OnPeerTerminal(0u, 0u, /*acceptAckForLocal=*/false);
+				BFG_CHECK(td1.AllPeersReceived() && !td1.AllPeersAckedUs());
+				// Peer 1 locks Bayonetta -> arms linger timer and sends ackMask=0b11 (ACKing Roy!).
+				td1.Arm(1000ull, 250ull);
+				const uint8_t peer1StaleAckForRoy = td1.LocalAckMask();
+				BFG_CHECK(peer1StaleAckForRoy == 0x03u);
+				BFG_CHECK(!td1.ShouldComplete(1000ull));
+
+				// Peer 0 unlocks Roy locally BEFORE Peer 1's packet arrives.
+				td0.OnLocalUnlocked();
+				// Peer 1's in-flight packet arrives while Peer 0 is UNLOCKED (acceptAckForLocal=false).
+				td0.OnPeerTerminal(1u, peer1StaleAckForRoy, /*acceptAckForLocal=*/false);
+				BFG_CHECK(td0.AllPeersReceived());
+				BFG_CHECK(td0.peerAckedUsMask == 0u);
+				BFG_CHECK(!td0.AllPeersAckedUs());
+				BFG_CHECK(!ShouldAdvertiseS4cpPeerLockAck(false, td0.receivedPeerMask));
+
+				// Peer 0's unlock reaches Peer 1 -> completely disarms Peer 1 (no Roy launch!).
+				td1.OnPeerUnlocked(0u);
+				BFG_CHECK(!td1.AllPeersReceived());
+				BFG_CHECK(!td1.AllPeersAckedUs());
+				BFG_CHECK(!td1.armed && !td1.completed);
+				BFG_CHECK(!td1.ShouldComplete(2000ull));
+
+				// Peer 0 picks Sonic and re-locks -> must wait for Peer 1's fresh post-Sonic ACK.
+				BFG_CHECK(ShouldAdvertiseS4cpPeerLockAck(true, td0.receivedPeerMask));
+				td0.Arm(1200ull, 250ull);
+				BFG_CHECK(!td0.AllPeersAckedUs());
+				BFG_CHECK(!td0.ShouldComplete(1200ull));
+
+				// Peer 1 receives Sonic + Peer 0's ACK -> Peer 1 completes and sends fresh ACK burst.
+				td1.OnPeerTerminal(0u, td0.LocalAckMask(), /*acceptAckForLocal=*/true);
+				td1.Arm(1235ull, 250ull);
+				BFG_CHECK(td1.AllPeersAckedUs());
+				BFG_CHECK(td1.ShouldComplete(1235ull));
+
+				// Peer 0 receives Peer 1's fresh post-Sonic ACK -> both launch with Sonic + Bayonetta!
+				td0.OnPeerTerminal(1u, td1.LocalAckMask(), /*acceptAckForLocal=*/true);
+				BFG_CHECK(td0.AllPeersAckedUs());
+				BFG_CHECK(td0.ShouldComplete(1270ull));
+
+				// (c) Dropped unlock packet (pickChangedWhileLocked): invalidates stale ACK and disarms.
+				MutualAckTeardownState tdDrop{};
+				tdDrop.Reset(1u, 0x01u);
+				tdDrop.OnPeerTerminal(0u, 0x03u, true);
+				tdDrop.Arm(3000ull, 250ull);
+				BFG_CHECK(tdDrop.AllPeersAckedUs());
+				tdDrop.OnPeerUnlocked(0u);
+				tdDrop.OnPeerTerminal(0u, 0x03u, /*acceptAckForLocal=*/false);
+				BFG_CHECK(tdDrop.AllPeersReceived());
+				BFG_CHECK(!tdDrop.AllPeersAckedUs());
+				BFG_CHECK(!tdDrop.armed && !tdDrop.completed);
+
+				// (d) Locked nametag/KeyConfig resync invalidates stale peerAckedUsMask.
+				MutualAckTeardownState tdResync{};
+				tdResync.Reset(0u, 0x02u);
+				tdResync.OnPeerTerminal(1u, 0x03u, true);
+				tdResync.Arm(4000ull, 250ull);
+				BFG_CHECK(tdResync.AllPeersAckedUs());
+				tdResync.OnLocalPayloadChanged();
+				BFG_CHECK(tdResync.AllPeersReceived());
+				BFG_CHECK(!tdResync.AllPeersAckedUs());
+				BFG_CHECK(!tdResync.armed && !tdResync.completed);
+
+				// (e) 4P Room S4CP partial unlock clears only the unlocking peer's bits.
+				MutualAckTeardownState td4p{};
+				td4p.Reset(0u, 0x0Eu); // Peers 1, 2, 3
+				td4p.OnPeerTerminal(1u, 0x0Fu, true);
+				td4p.OnPeerTerminal(2u, 0x0Fu, true);
+				td4p.OnPeerTerminal(3u, 0x0Fu, true);
+				td4p.Arm(5000ull, 250ull);
+				BFG_CHECK(td4p.AllPeersReceived() && td4p.AllPeersAckedUs());
+				td4p.OnPeerUnlocked(2u);
+				BFG_CHECK(td4p.receivedPeerMask == 0x0Au);
+				BFG_CHECK(td4p.peerAckedUsMask == 0x0Au);
+				BFG_CHECK(!td4p.AllPeersReceived() && !td4p.AllPeersAckedUs());
+				BFG_CHECK(!td4p.armed && !td4p.completed);
+
+				// (f) Post-commit unlock lockout once ALL peers + local are locked.
+				BFG_CHECK(ResolveCssUnselectFighterAction(true, true, State::LocalCssIdle, SM::Unranked, false, true, true, false) ==
+					CssUnselectFighterAction::UnreadyAndAllowUnselect);
+				BFG_CHECK(ResolveCssUnselectFighterAction(true, true, State::LocalCssIdle, SM::Unranked, false, true, true, true) ==
+					CssUnselectFighterAction::BlockWithError);
+				BFG_CHECK(ResolveCssUnselectFighterAction(true, true, State::LocalCssIdle, SM::Direct, false, true, true, true) ==
+					CssUnselectFighterAction::BlockWithError);
+				BFG_CHECK(ResolveCssUnselectFighterAction(true, true, State::LocalCssIdle, SM::Teams, true, false, true, false) ==
+					CssUnselectFighterAction::UnreadyAndAllowUnselect);
+				BFG_CHECK(ResolveCssUnselectFighterAction(true, true, State::LocalCssIdle, SM::Teams, true, false, true, true) ==
+					CssUnselectFighterAction::BlockWithError);
+			}
+
+			// 5. Bug 1B behavioral proof: 4P KeyConfig CRC divergence & Mii S4SK envelope unwrap.
+			{
+				using namespace Smash4Online;
+				MatchSetup s4pA{};
+				s4pA.stageId = 29u;
+				s4pA.stageForm = 0u;
+				s4pA.teamBattle = true;
+				s4pA.matchSeed = 0x39a5724751ab64cfULL;
+				for (int i = 0; i < 4; ++i)
+				{
+					s4pA.players[static_cast<size_t>(i)].active = true;
+					s4pA.players[static_cast<size_t>(i)].fighterId = static_cast<uint8_t>(10 + i);
+					s4pA.players[static_cast<size_t>(i)].padSlot = static_cast<int8_t>(i);
+					s4pA.players[static_cast<size_t>(i)].teamId = static_cast<uint8_t>(i % 2);
+					s4pA.players[static_cast<size_t>(i)].hasKeyConfig = true;
+					s4pA.players[static_cast<size_t>(i)].keyConfig[0] = static_cast<uint8_t>(i + 1);
+				}
+				MatchSetup s4pB = s4pA;
+				s4pB.players[2].keyConfig[12] = 0x09u; // KeyConfig drift on Slot 2
+				const std::array<uint8_t, 32> manifest{};
+				const EffectiveHandicapPolicy hcPol{};
+				const uint64_t kA = ComputeMatchSetupKeyPure(s4pA, 0x01u, manifest, 1u, 10u, 0u, false, true, false, hcPol);
+				const uint64_t kB = ComputeMatchSetupKeyPure(s4pB, 0x01u, manifest, 1u, 10u, 0u, false, true, false, hcPol);
+				BFG_CHECK(kA != kB);
+
+				// Inner Mii S4AB bytes preserved through S4SK envelope unwrap.
+				const std::array<uint8_t, 6> fakeInner{ 'S', '4', 'A', 'B', 1u, 2u };
+				std::vector<uint8_t> envBlob;
+				BFG_CHECK(Rollback::EncodeHandshakeSetupKeyBlob(kA, 29u, 0u, s4pA.matchSeed, fakeInner.data(), fakeInner.size(), envBlob));
+				const uint8_t* unwrappedPtr = nullptr;
+				size_t unwrappedLen = 0u;
+				Rollback::UnwrapHandshakeSetupKeyBlob(envBlob.data(), envBlob.size(), unwrappedPtr, unwrappedLen);
+				BFG_CHECK(unwrappedPtr != nullptr && unwrappedLen == fakeInner.size());
+				BFG_CHECK(std::memcmp(unwrappedPtr, fakeInner.data(), fakeInner.size()) == 0);
+			}
+
+			// 6. DesyncReportWriter setup forensics wiring & serialization (additive, backward-compatible, zero PII).
+			BFG_CHECK(sessSrc.find("payload.hasSetupKey = true;") != std::string::npos);
+			BFG_CHECK(sessSrc.find("payload.hasGcSlotMask = true;") != std::string::npos);
+			BFG_CHECK(sessSrc.find("payload.hasRulesSummary = true;") != std::string::npos);
+			BFG_CHECK(sessSrc.find("pv.keyConfigCrc32 =") != std::string::npos);
+			{
+				ForGloryOnline::DesyncReport::DesyncReportPayload baseP{};
+				baseP.matchId = "620225557_g1";
+				baseP.desyncFrame = 240;
+				const std::string baseJson = ForGloryOnline::DesyncReport::SerializeDesyncReportJson(baseP);
+				BFG_CHECK(baseJson.find("\"setupKey\"") == std::string::npos);
+				BFG_CHECK(baseJson.find("\"gcSlotMask\"") == std::string::npos);
+				BFG_CHECK(baseJson.find("\"rules\"") == std::string::npos);
+
+				ForGloryOnline::DesyncReport::DesyncReportPayload richP = baseP;
+				richP.hasSetupKey = true;
+				richP.setupKey = 0x1122334455667788ULL;
+				richP.hasGcSlotMask = true;
+				richP.gcSlotMask = 0x01u;
+				richP.hasRulesSummary = true;
+				richP.rulesSummary.style = 1u;
+				richP.rulesSummary.damageRatio = 10u;
+				richP.rulesSummary.itemFrequency = 0u;
+				richP.rulesSummary.handicapMode = 2u;
+				richP.rulesSummary.teamAttack = true;
+				richP.rulesSummary.pauseEnabled = false;
+				richP.rulesSummary.customSpecialsEnabled = false;
+				ForGloryOnline::DesyncReport::PlayerSidecarView pv0{};
+				pv0.slot = 0;
+				pv0.isLocal = true;
+				pv0.fighterId = 53u;
+				pv0.handicapIdx = 3u;
+				pv0.hasPadInfo = true;
+				pv0.padSlot = 9;
+				pv0.padType = 0u;
+				pv0.hasKeyConfig = true;
+				pv0.keyConfigCrc32 = 0xdeadbeefu;
+				richP.players.push_back(pv0);
+
+				const std::string richJson = ForGloryOnline::DesyncReport::SerializeDesyncReportJson(richP);
+				BFG_CHECK(!richJson.empty() && richJson.size() < ForGloryOnline::DesyncReport::kMaxReportBytes);
+				BFG_CHECK(richJson.find("\"setupKey\":\"0x1122334455667788\"") != std::string::npos);
+				BFG_CHECK(richJson.find("\"gcSlotMask\":1") != std::string::npos);
+				BFG_CHECK(richJson.find("\"handicapMode\":2") != std::string::npos);
+				BFG_CHECK(richJson.find("\"padSlot\":9") != std::string::npos);
+				BFG_CHECK(richJson.find("\"hasKeyConfig\":true") != std::string::npos);
+				BFG_CHECK(richJson.find("\"keyConfigCrc32\":\"0xdeadbeef\"") != std::string::npos);
+			}
+
+			std::printf("  [PASS] Suite 121: #618/#619 S4CP Teardown Race, Pre-Connect S4SK Ordering & DesyncReport Setup Forensics\n");
+		}
+		// =========================================================================
+		// Suite 122: #626-#630 MeleeViewResultScene::initControllers (0x02181DCC)
+		//            Single-Viewer Coupled Invariant (slot->0x344 != -1 ==> slot->0x340 != NULL)
+		// =========================================================================
+		{
+			using namespace Smash4Online;
+			using namespace Smash4Online::Addresses;
+
+			struct MockGuestMem
+			{
+				uint32_t baseVa = 0x13000000u;
+				std::vector<uint8_t> bytes;
+				explicit MockGuestMem(size_t size) : bytes(size, 0u) {}
+
+				bool IsAccessible(uint32_t va, uint32_t len) const noexcept
+				{
+					if (va < baseVa || len > bytes.size())
+						return false;
+					const uint64_t off = static_cast<uint64_t>(va - baseVa);
+					return off + static_cast<uint64_t>(len) <= bytes.size();
+				}
+				uint8_t ReadU8(uint32_t va) const noexcept
+				{
+					return bytes[va - baseVa];
+				}
+				uint32_t ReadBE32(uint32_t va) const noexcept
+				{
+					const size_t o = va - baseVa;
+					return (static_cast<uint32_t>(bytes[o]) << 24) |
+					       (static_cast<uint32_t>(bytes[o + 1]) << 16) |
+					       (static_cast<uint32_t>(bytes[o + 2]) << 8) |
+					       static_cast<uint32_t>(bytes[o + 3]);
+				}
+				void WriteU8(uint32_t va, uint8_t v) noexcept
+				{
+					bytes[va - baseVa] = v;
+				}
+				void WriteBE32(uint32_t va, uint32_t v) noexcept
+				{
+					const size_t o = va - baseVa;
+					bytes[o] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+					bytes[o + 1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+					bytes[o + 2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+					bytes[o + 3] = static_cast<uint8_t>(v & 0xFFu);
+				}
+			};
+
+			// Helper modeling the exact retail 0x021886E4..0x0218870C (updateStatsScroll) &
+			// 0x02187A38..0x02187A48 coupled deref invariant on guest memory.
+			auto checkRetailStatsScrollAndClearSafe = [](const MockGuestMem& mem, uint32_t sceneVa, bool forcedPerPlayerZero) {
+				const bool isSingleViewer = (mem.ReadU8(sceneVa + kResultSceneIsSingleViewerOff) != 0u);
+				const bool isPerPlayerReady = (!isSingleViewer && !forcedPerPlayerZero);
+				const uint32_t slotsVa = mem.ReadBE32(sceneVa + kResultSceneSlotsPtrOff);
+				const uint32_t rawCnt = mem.ReadBE32(sceneVa + kResultSceneSlotCountOff);
+				const uint32_t cnt = (rawCnt > kResultSceneMaxSlots) ? kResultSceneMaxSlots : rawCnt;
+				std::array<ResultSceneSlotControllerPair, kResultSceneMaxSlots> pairs{};
+				for (uint32_t i = 0u; i < cnt; ++i)
+				{
+					const uint32_t slotVa = slotsVa + i * kResultSceneSlotStride;
+					pairs[i].ctrlPtr = mem.ReadBE32(slotVa + kResultSceneSlotCtrlPtrOff);
+					pairs[i].padId = mem.ReadBE32(slotVa + kResultSceneSlotPadIdOff);
+				}
+				return VerifyResultSceneSlotControllerInvariant(isPerPlayerReady, pairs.data(), cnt);
+			};
+
+			// (a) RED regression proof of v0.3.42 (#626-#630) + GREEN fix across 2P, 4P, and 8P matches:
+			for (uint32_t numPlayers : { 2u, 4u, 8u })
+			{
+				MockGuestMem mem(0x4000u);
+				const uint32_t sceneVa = mem.baseVa + 0x100u;
+				const uint32_t slotsVa = mem.baseVa + 0x800u;
+				mem.WriteU8(sceneVa + kResultSceneIsSingleViewerOff, 0u);
+				mem.WriteBE32(sceneVa + kResultSceneSlotsPtrOff, slotsVa);
+				mem.WriteBE32(sceneVa + kResultSceneSlotCountOff, numPlayers);
+				for (uint32_t i = 0u; i < numPlayers; ++i)
+				{
+					const uint32_t slotVa = slotsVa + i * kResultSceneSlotStride;
+					mem.WriteBE32(slotVa + kResultSceneSlotCtrlPtrOff, 0u);
+					mem.WriteBE32(slotVa + kResultSceneSlotPadIdOff, i); // human pad ports 0..N-1
+				}
+
+				// v0.3.42 bug: forcing isPerPlayerReadyMode==0 without clearing slot->0x344 violates
+				// the retail invariant (NULL deref at 0x0218870C and 0x02187A48!).
+				BFG_CHECK(!checkRetailStatsScrollAndClearSafe(mem, sceneVa, /*forcedPerPlayerZero=*/true));
+
+				// Structural fix at initControllers (0x02181DCC) when ViewingResults:
+				const auto res = ApplyResultSceneSingleViewerInit(
+					MatchLifecyclePhase::ViewingResults,
+					sceneVa,
+					[&](uint32_t va, uint32_t len) noexcept { return mem.IsAccessible(va, len); },
+					[&](uint32_t va) noexcept { return mem.ReadBE32(va); },
+					[&](uint32_t va, uint8_t v) noexcept { mem.WriteU8(va, v); },
+					[&](uint32_t va, uint32_t v) noexcept { mem.WriteBE32(va, v); });
+				BFG_CHECK(res.applied);
+				BFG_CHECK(res.clearedSlots == numPlayers);
+				BFG_CHECK(mem.ReadU8(sceneVa + kResultSceneIsSingleViewerOff) == 1u);
+				for (uint32_t i = 0u; i < numPlayers; ++i)
+				{
+					const uint32_t slotVa = slotsVa + i * kResultSceneSlotStride;
+					BFG_CHECK(mem.ReadBE32(slotVa + kResultSceneSlotCtrlPtrOff) == 0u);
+					BFG_CHECK(mem.ReadBE32(slotVa + kResultSceneSlotPadIdOff) == kResultSceneNoPadId);
+				}
+				// Retail 0x021886E4 and 0x02187A38 invariant now holds natively!
+				BFG_CHECK(checkRetailStatsScrollAndClearSafe(mem, sceneVa, /*forcedPerPlayerZero=*/false));
+				BFG_CHECK(checkRetailStatsScrollAndClearSafe(mem, sceneVa, /*forcedPerPlayerZero=*/true));
+			}
+
+			// (b) Boundary & hostile pointer safety: null/low/OOB thisPtr, bad slotsBase, slotCount=0, slotCount>8.
+			{
+				MockGuestMem mem(0x4000u);
+				auto isAcc = [&](uint32_t va, uint32_t len) noexcept { return mem.IsAccessible(va, len); };
+				auto rd32 = [&](uint32_t va) noexcept { return mem.ReadBE32(va); };
+				auto wr8 = [&](uint32_t va, uint8_t v) noexcept { mem.WriteU8(va, v); };
+				auto wr32 = [&](uint32_t va, uint32_t v) noexcept { mem.WriteBE32(va, v); };
+
+				// Null / below-MEM2 / uint32-wrap / unmapped thisPtr
+				BFG_CHECK(!ApplyResultSceneSingleViewerInit(MatchLifecyclePhase::ViewingResults, 0u, isAcc, rd32, wr8, wr32).applied);
+				BFG_CHECK(!ApplyResultSceneSingleViewerInit(MatchLifecyclePhase::ViewingResults, 0x00100000u, isAcc, rd32, wr8, wr32).applied);
+				BFG_CHECK(!ApplyResultSceneSingleViewerInit(MatchLifecyclePhase::ViewingResults, 0xFFFFFF00u, isAcc, rd32, wr8, wr32).applied);
+				BFG_CHECK(!ApplyResultSceneSingleViewerInit(MatchLifecyclePhase::ViewingResults, 0x15000000u, isAcc, rd32, wr8, wr32).applied);
+
+				// Bad / unmapped slotsBase with slotCount=2 MUST fail closed and NOT set this->0x150!
+				const uint32_t sceneVa = mem.baseVa + 0x100u;
+				mem.WriteU8(sceneVa + kResultSceneIsSingleViewerOff, 0u);
+				mem.WriteBE32(sceneVa + kResultSceneSlotsPtrOff, 0u);
+				mem.WriteBE32(sceneVa + kResultSceneSlotCountOff, 2u);
+				BFG_CHECK(!ApplyResultSceneSingleViewerInit(MatchLifecyclePhase::ViewingResults, sceneVa, isAcc, rd32, wr8, wr32).applied);
+				BFG_CHECK(mem.ReadU8(sceneVa + kResultSceneIsSingleViewerOff) == 0u);
+
+				mem.WriteBE32(sceneVa + kResultSceneSlotsPtrOff, 0xFFFFF000u);
+				BFG_CHECK(!ApplyResultSceneSingleViewerInit(MatchLifecyclePhase::ViewingResults, sceneVa, isAcc, rd32, wr8, wr32).applied);
+				BFG_CHECK(mem.ReadU8(sceneVa + kResultSceneIsSingleViewerOff) == 0u);
+
+				// slotCount == 0 succeeds safely without touching slotsBase
+				mem.WriteBE32(sceneVa + kResultSceneSlotsPtrOff, 0u);
+				mem.WriteBE32(sceneVa + kResultSceneSlotCountOff, 0u);
+				const auto zeroRes = ApplyResultSceneSingleViewerInit(MatchLifecyclePhase::ViewingResults, sceneVa, isAcc, rd32, wr8, wr32);
+				BFG_CHECK(zeroRes.applied && zeroRes.clearedSlots == 0u);
+				BFG_CHECK(mem.ReadU8(sceneVa + kResultSceneIsSingleViewerOff) == 1u);
+
+				// slotCount > 8 clamps to 8 and NEVER overwrites memory past slot 7!
+				const uint32_t slotsVa = mem.baseVa + 0x800u;
+				const uint32_t sentinelVa = slotsVa + kResultSceneMaxSlots * kResultSceneSlotStride + kResultSceneSlotPadIdOff;
+				mem.WriteU8(sceneVa + kResultSceneIsSingleViewerOff, 0u);
+				mem.WriteBE32(sceneVa + kResultSceneSlotsPtrOff, slotsVa);
+				mem.WriteBE32(sceneVa + kResultSceneSlotCountOff, 15u);
+				for (uint32_t i = 0u; i < kResultSceneMaxSlots; ++i)
+					mem.WriteBE32(slotsVa + i * kResultSceneSlotStride + kResultSceneSlotPadIdOff, i + 1u);
+				mem.WriteBE32(sentinelVa, 0xCAFEBABEu);
+				const auto clampRes = ApplyResultSceneSingleViewerInit(MatchLifecyclePhase::ViewingResults, sceneVa, isAcc, rd32, wr8, wr32);
+				BFG_CHECK(clampRes.applied && clampRes.clearedSlots == kResultSceneMaxSlots);
+				BFG_CHECK(mem.ReadBE32(sentinelVa) == 0xCAFEBABEu);
+			}
+
+			// (c) Non-ViewingResults phases (offline / menus / active match / returning) MUST remain 100% untouched!
+			for (MatchLifecyclePhase nonViewPhase : {
+				     MatchLifecyclePhase::Disabled,
+				     MatchLifecyclePhase::CssInteractive,
+				     MatchLifecyclePhase::InMatchActive,
+				     MatchLifecyclePhase::MatchEndedPendingExit,
+				     MatchLifecyclePhase::ReturningToCss })
+			{
+				MockGuestMem mem(0x2000u);
+				const uint32_t sceneVa = mem.baseVa + 0x100u;
+				const uint32_t slotsVa = mem.baseVa + 0x800u;
+				mem.WriteU8(sceneVa + kResultSceneIsSingleViewerOff, 0u);
+				mem.WriteBE32(sceneVa + kResultSceneSlotsPtrOff, slotsVa);
+				mem.WriteBE32(sceneVa + kResultSceneSlotCountOff, 2u);
+				mem.WriteBE32(slotsVa + kResultSceneSlotPadIdOff, 0u);
+				mem.WriteBE32(slotsVa + kResultSceneSlotStride + kResultSceneSlotPadIdOff, 9u);
+				const auto r = ApplyResultSceneSingleViewerInit(
+					nonViewPhase,
+					sceneVa,
+					[&](uint32_t va, uint32_t len) noexcept { return mem.IsAccessible(va, len); },
+					[&](uint32_t va) noexcept { return mem.ReadBE32(va); },
+					[&](uint32_t va, uint8_t v) noexcept { mem.WriteU8(va, v); },
+					[&](uint32_t va, uint32_t v) noexcept { mem.WriteBE32(va, v); });
+				BFG_CHECK(!r.applied && r.clearedSlots == 0u);
+				BFG_CHECK(mem.ReadU8(sceneVa + kResultSceneIsSingleViewerOff) == 0u);
+				BFG_CHECK(mem.ReadBE32(slotsVa + kResultSceneSlotPadIdOff) == 0u);
+				BFG_CHECK(mem.ReadBE32(slotsVa + kResultSceneSlotStride + kResultSceneSlotPadIdOff) == 9u);
+			}
+
+			// (d) Fail-closed HookResultIsPerPlayerReadyMode guard: never overrides unless initControllers ran.
+			BFG_CHECK(ShouldOverrideResultIsPerPlayerReadyMode(MatchLifecyclePhase::ViewingResults, true, true));
+			BFG_CHECK(!ShouldOverrideResultIsPerPlayerReadyMode(MatchLifecyclePhase::ViewingResults, false, true));
+			BFG_CHECK(!ShouldOverrideResultIsPerPlayerReadyMode(MatchLifecyclePhase::ViewingResults, true, false));
+			BFG_CHECK(!ShouldOverrideResultIsPerPlayerReadyMode(MatchLifecyclePhase::Disabled, true, true));
+
+			// (e) Source-wiring proof: Smash4Addresses.h + Smash4MatchHooks.cpp register 0x02181DCC & call ApplyResultSceneSingleViewerInit.
+			{
+				auto readSrc = [](const char* rel) {
+					std::ifstream ifs(fs::path(CEMU_REPO_ROOT_DIR) / rel, std::ios::binary);
+					BFG_CHECK(ifs.is_open());
+					std::ostringstream oss;
+					oss << ifs.rdbuf();
+					return oss.str();
+				};
+				const std::string addrSrc = readSrc("src/Cafe/Online/Smash4/Smash4Addresses.h");
+				const std::string hooksSrc = readSrc("src/Cafe/Online/Smash4/Smash4MatchHooks.cpp");
+				BFG_CHECK(addrSrc.find("0x02181DCCu") != std::string::npos);
+				BFG_CHECK(addrSrc.find("MeleeViewResultScene::initControllers") != std::string::npos);
+				BFG_CHECK(hooksSrc.find("HookResultInitControllers") != std::string::npos);
+				BFG_CHECK(hooksSrc.find("ApplyResultSceneSingleViewerInit(") != std::string::npos);
+				BFG_CHECK(hooksSrc.find("ShouldOverrideResultIsPerPlayerReadyMode(") != std::string::npos);
+			}
+
+			std::printf("  [PASS] Suite 122: #626-#630 MeleeViewResultScene::initControllers (0x02181DCC) Single-Viewer Coupled Invariant\n");
+		}
+		// =========================================================================
+		// Suite 123: Room Show Results (showRes=1) Clean-Detach P2 Race Fix
+		//            Suppresses outbound kDisconnect when enterViewingResults=true
+		//            and gates ViewingResults on mid-match disconnect latch only.
+		// =========================================================================
+		{
+			using Smash4Online::ResolveResultsDetachPeerDisconnect;
+			using Smash4Online::ShouldEnterViewingResultsOnCleanDetach;
+			using Smash4Online::ShouldSendDisconnectBurstOnRollbackDisengage;
+
+			// 1) Policy truth table: Bo1 Room showRes=1 (bo3Next=false, stayPaired=false,
+			//    enterViewingResults=true) MUST suppress kDisconnect burst on clean detach,
+			//    while aborts (cleanMatchResultDetach=false) and non-Results non-paired ends MUST still send.
+			BFG_CHECK(!ShouldSendDisconnectBurstOnRollbackDisengage(
+				/*preserveTransport=*/false, /*cleanMatchResultDetach=*/true,
+				/*bo3Next=*/false, /*stayPaired=*/false, /*enterViewingResults=*/true));
+			BFG_CHECK(ShouldSendDisconnectBurstOnRollbackDisengage(
+				/*preserveTransport=*/false, /*cleanMatchResultDetach=*/true,
+				/*bo3Next=*/false, /*stayPaired=*/false, /*enterViewingResults=*/false));
+			BFG_CHECK(ShouldSendDisconnectBurstOnRollbackDisengage(
+				/*preserveTransport=*/false, /*cleanMatchResultDetach=*/false,
+				/*bo3Next=*/false, /*stayPaired=*/false, /*enterViewingResults=*/true));
+
+			// ViewingResults clean-detach gating: all 7 invariants checked independently
+			// (including sticky mid-match peer disconnect and latched in-game desync).
+			BFG_CHECK(ShouldEnterViewingResultsOnCleanDetach(
+				/*inRoom=*/true, /*autoSkip=*/false, /*midMatchDisc=*/false,
+				/*aborting=*/false, /*desyncDetected=*/false, /*saltyRunback=*/false, /*outcomeAllows=*/true));
+			BFG_CHECK(!ShouldEnterViewingResultsOnCleanDetach(
+				/*inRoom=*/false, false, false, false, false, false, true));
+			BFG_CHECK(!ShouldEnterViewingResultsOnCleanDetach(
+				true, /*autoSkip=*/true, false, false, false, false, true));
+			BFG_CHECK(!ShouldEnterViewingResultsOnCleanDetach(
+				true, false, /*midMatchDisc=*/true, false, false, false, true));
+			BFG_CHECK(!ShouldEnterViewingResultsOnCleanDetach(
+				true, false, false, /*aborting=*/true, false, false, true));
+			{
+				const bool desyncEnter = ShouldEnterViewingResultsOnCleanDetach(
+					true, false, false, false, /*desyncDetected=*/true, false, true);
+				BFG_CHECK(!desyncEnter);
+				BFG_CHECK(ShouldSendDisconnectBurstOnRollbackDisengage(
+					/*preserveTransport=*/false, /*cleanMatchResultDetach=*/true,
+					/*bo3Next=*/false, /*stayPaired=*/false, desyncEnter));
+			}
+			BFG_CHECK(!ShouldEnterViewingResultsOnCleanDetach(
+				true, false, false, false, false, /*saltyRunback=*/true, true));
+			BFG_CHECK(!ShouldEnterViewingResultsOnCleanDetach(
+				true, false, false, false, false, false, /*outcomeAllows=*/false));
+
+			auto openLoopbackPair = [](uint32_t sessionId,
+			                           Rollback::WiiuNetAdapter& peerA,
+			                           Rollback::WiiuNetAdapter& peerB) -> bool {
+				Rollback::WiiuNetConfig cfgA{};
+				cfgA.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+				cfgA.sessionId = sessionId;
+				cfgA.localSlot = 0;
+				cfgA.numPlayers = 2;
+				cfgA.localDelay = 1;
+				cfgA.maxRollback = 8;
+				cfgA.gcMode = true;
+				cfgA.enableEarlyInputs = false;
+				cfgA.bindHost = "127.0.0.1";
+				cfgA.disconnectTimeoutUs = 4'000'000ull;
+
+				Rollback::WiiuNetConfig cfgB = cfgA;
+				cfgB.localSlot = 1;
+
+				std::string errA, errB;
+				if (!peerA.OpenSocket(cfgA, errA) || !peerB.OpenSocket(cfgB, errB))
+					return false;
+				const uint16_t portA = peerA.BoundPort();
+				const uint16_t portB = peerB.BoundPort();
+				if (portA == 0u || portB == 0u)
+					return false;
+				if (!peerA.SetPeer(wiiunet::PeerEndpoint{ 1, "127.0.0.1", portB }, errA) ||
+				    !peerB.SetPeer(wiiunet::PeerEndpoint{ 0, "127.0.0.1", portA }, errB))
+					return false;
+				bool okA = false, okB = false;
+				std::thread tA([&] { okA = peerA.CompleteHandshake(errA, true); });
+				std::thread tB([&] { okB = peerB.CompleteHandshake(errB, true); });
+				tA.join();
+				tB.join();
+				return okA && okB;
+			};
+
+			Rollback::PadInput neutral{};
+			neutral.hasRawGC = true;
+			neutral.rawGC = GameCube::PadStatus::Neutral();
+
+			// 2) Live 2-peer loopback reproducing the 23ms P1-detaches-before-P2 Bo1 Room showRes=1 race:
+			//    P1 detaches cleanly with bo3Next=false, stayPaired=false, enterViewingResults=true.
+			//    P1 flushes tail and suppresses kDisconnect; P2 finishes 25ms+ later with zero
+			//    peerDisconnected and BOTH P1 and P2 enter ViewingResults cleanly.
+			{
+				Rollback::WiiuNetAdapter peerA;
+				Rollback::WiiuNetAdapter peerB;
+				BFG_CHECK(openLoopbackPair(0x34330123u, peerA, peerB));
+				std::vector<Rollback::WiiuNetAdvanceOp> opsA, opsB;
+				for (int f = 0; f < 16; ++f)
+				{
+					const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+					BFG_CHECK(peerA.StepSession(neutral, nowUs, [](int32_t) { return true; }, opsA, /*blockingWait=*/true));
+					BFG_CHECK(peerB.StepSession(neutral, nowUs, [](int32_t) { return true; }, opsB, /*blockingWait=*/true));
+				}
+				// P1 runs slightly ahead and reaches clean MatchResult detach first.
+				for (int f = 0; f < 4; ++f)
+				{
+					const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+					BFG_CHECK(peerA.StepSession(neutral, nowUs, [](int32_t) { return true; }, opsA, /*blockingWait=*/false));
+				}
+				const bool p1EnterResults = ShouldEnterViewingResultsOnCleanDetach(
+					/*inRoom=*/true, /*autoSkip=*/false, /*midMatchDisc=*/false,
+					/*aborting=*/false, /*desyncDetected=*/false, /*saltyRunback=*/false, /*outcomeAllows=*/true);
+				BFG_CHECK(p1EnterResults);
+				BFG_CHECK(peerA.FlushMatchEndInputTail(Smash4Online::kMatchEndTailFlushFrames) ==
+				          Smash4Online::kMatchEndTailFlushFrames);
+				const bool p1SendBurst = ShouldSendDisconnectBurstOnRollbackDisengage(
+					/*preserveTransport=*/false, /*cleanMatchResultDetach=*/true,
+					/*bo3Next=*/false, /*stayPaired=*/false, p1EnterResults);
+				BFG_CHECK(!p1SendBurst);
+				peerA.Shutdown(p1SendBurst);
+
+				// P2 finishes Slot 0x71 ~25ms later with zero false peerDisconnected.
+				std::this_thread::sleep_for(std::chrono::milliseconds(25));
+				for (int f = 0; f < 6; ++f)
+				{
+					const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+					peerB.PollNetwork(nowUs);
+					BFG_CHECK(!peerB.IsDisconnected());
+					BFG_CHECK(peerB.StepSession(neutral, nowUs, [](int32_t) { return true; }, opsB, /*blockingWait=*/false));
+				}
+				peerB.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+				BFG_CHECK(!peerB.IsDisconnected());
+				BFG_CHECK(!ResolveResultsDetachPeerDisconnect(
+					false, peerB.IsDisconnected(), peerB.IsPostMatchFastDetachTimedOut()));
+				const bool p2EnterResults = ShouldEnterViewingResultsOnCleanDetach(
+					/*inRoom=*/true, /*autoSkip=*/false, /*midMatchDisc=*/false,
+					/*aborting=*/false, /*desyncDetected=*/false, /*saltyRunback=*/false, /*outcomeAllows=*/true);
+				BFG_CHECK(p2EnterResults);
+				peerB.Shutdown(/*sendDisconnectBurst=*/false);
+			}
+
+			// 3) Asymmetric defense-in-depth: if an older peer sends kDisconnect AFTER MatchResult
+			//    (midMatchPeerDisconnectedThisGame == false), P2 still enters ViewingResults;
+			//    genuine mid-match disconnect (midMatchPeerDisconnectedThisGame == true) skips Results.
+			{
+				Rollback::WiiuNetAdapter peerA;
+				Rollback::WiiuNetAdapter peerB;
+				BFG_CHECK(openLoopbackPair(0x34330124u, peerA, peerB));
+				std::vector<Rollback::WiiuNetAdvanceOp> opsA, opsB;
+				for (int f = 0; f < 10; ++f)
+				{
+					const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+					BFG_CHECK(peerA.StepSession(neutral, nowUs, [](int32_t) { return true; }, opsA, /*blockingWait=*/true));
+					BFG_CHECK(peerB.StepSession(neutral, nowUs, [](int32_t) { return true; }, opsB, /*blockingWait=*/true));
+				}
+				peerA.Shutdown(/*sendDisconnectBurst=*/true);
+				const auto t0 = std::chrono::steady_clock::now();
+				while (!peerB.IsDisconnected() &&
+				       std::chrono::duration_cast<std::chrono::milliseconds>(
+				           std::chrono::steady_clock::now() - t0).count() < 500)
+				{
+					peerB.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				BFG_CHECK(peerB.IsDisconnected());
+				// Post-GAME! clean detach (no mid-match latch): still enters ViewingResults.
+				BFG_CHECK(ShouldEnterViewingResultsOnCleanDetach(
+					true, false, /*midMatchDisc=*/false, false, false, false, true));
+				// Genuine mid-match disconnect (sticky across MatchEndedPendingExit): skips Results.
+				BFG_CHECK(!ShouldEnterViewingResultsOnCleanDetach(
+					true, false, /*midMatchDisc=*/true, false, false, false, true));
+				peerB.Shutdown(/*sendDisconnectBurst=*/false);
+			}
+
+			// 4) Source wiring: sticky g_midMatchPeerDisconnectedThisGame is NOT cleared by
+			//    MatchEndedPendingExit or RecordMatchResultFromGuestLocked, and Smash4Session.cpp
+			//    computes ShouldEnterViewingResultsOnCleanDetach (with midMatchPeerDisc + g_desyncDetectedInGame)
+			//    BEFORE ShouldSendDisconnectBurstOnRollbackDisengage and passes enterViewingResults.
+			{
+				auto readSrc = [](const char* rel) {
+					std::ifstream ifs(fs::path(CEMU_REPO_ROOT_DIR) / rel, std::ios::binary);
+					BFG_CHECK(ifs.is_open());
+					std::ostringstream oss;
+					oss << ifs.rdbuf();
+					return oss.str();
+				};
+				const std::string sessSrc = readSrc("src/Cafe/Online/Smash4/Smash4Session.cpp");
+				const std::string stateSrc = readSrc("src/Cafe/Online/Smash4/Smash4State.cpp");
+				const std::string setupSrc = readSrc("src/Cafe/Online/Smash4/Smash4MatchSetup.cpp");
+
+				const size_t enterPos = sessSrc.find("ShouldEnterViewingResultsOnCleanDetach(");
+				const size_t burstPos = sessSrc.find("ShouldSendDisconnectBurstOnRollbackDisengage(");
+				BFG_CHECK(enterPos != std::string::npos);
+				BFG_CHECK(burstPos != std::string::npos);
+				BFG_CHECK(enterPos < burstPos);
+				const std::string enterSlice = sessSrc.substr(enterPos, 320u);
+				BFG_CHECK(enterSlice.find("midMatchPeerDisc") != std::string::npos);
+				BFG_CHECK(enterSlice.find("g_desyncDetectedInGame") != std::string::npos);
+				const std::string burstSlice = sessSrc.substr(burstPos, 260u);
+				BFG_CHECK(burstSlice.find("enterViewingResults") != std::string::npos);
+				BFG_CHECK(sessSrc.find("g_midMatchPeerDisconnectedThisGame = true;") != std::string::npos);
+
+				// RecordMatchResultFromGuestLocked must NOT clear g_midMatchPeerDisconnectedThisGame.
+				BFG_CHECK(setupSrc.find("g_midMatchPeerDisconnectedThisGame") == std::string::npos);
+
+				// TransitionPhaseLocked(MatchEndedPendingExit) must NOT clear g_midMatchPeerDisconnectedThisGame,
+				// while LaunchingMatch MUST reset it.
+				const size_t launchPos = stateSrc.find("if (next == MatchLifecyclePhase::LaunchingMatch)");
+				const size_t endedPos = stateSrc.find("else if (next == MatchLifecyclePhase::MatchEndedPendingExit)");
+				const size_t viewPos = stateSrc.find("else if (next == MatchLifecyclePhase::ViewingResults)");
+				BFG_CHECK(launchPos != std::string::npos && endedPos != std::string::npos && viewPos != std::string::npos);
+				BFG_CHECK(launchPos < endedPos && endedPos < viewPos);
+				const std::string launchSlice = stateSrc.substr(launchPos, endedPos - launchPos);
+				const std::string endedSlice = stateSrc.substr(endedPos, viewPos - endedPos);
+				BFG_CHECK(launchSlice.find("g_midMatchPeerDisconnectedThisGame = false;") != std::string::npos);
+				BFG_CHECK(endedSlice.find("g_midMatchPeerDisconnectedThisGame") == std::string::npos);
+			}
+
+			std::printf("  [PASS] Suite 123: Room Show Results (showRes=1) Clean-Detach P2 Race Fix\n");
+		}
+		{
+			std::printf("[124/124] TestTrainingModpackParityAndFailClosedFirewall...\n");
+			using namespace ForGloryOnline::Hygiene;
+			using namespace Smash4Online;
+
+			// 1) SpotPass & Boot Dialog Suppression in Training Mode (1:1 with regular 4Glory)
+			{
+				const auto pol = EvaluatePlaybackColdBootPolicy(
+					/*cliReplayEnabled=*/false,
+					/*spectateEnabled=*/false,
+					/*bootToOnlinePending=*/false,
+					/*suppressBootDialogs=*/true);
+				BFG_CHECK(pol.bypassBootSpotPass);
+				BFG_CHECK(!pol.rewriteTitleToMenuSeq);
+				BFG_CHECK(!pol.wantWifiViewOnMenuBoot);
+				BFG_CHECK(!pol.isPlaybackBoot);
+			}
+
+			// 2) Online Submenu Defense-in-Depth Firewall (MenuViewWifiScene + MenuViewWifiAnyoneScene)
+			BFG_CHECK(ResolveOnlineSubmenuClickGate(0x1010F20Cu, true, true) ==
+				MainMenuOnlineClickGate::BlockTrainingModpack);
+			BFG_CHECK(ResolveOnlineSubmenuClickGate(0x1010F05Cu, true, true) ==
+				MainMenuOnlineClickGate::BlockTrainingModpack);
+			BFG_CHECK(ResolveOnlineSubmenuClickGate(0x1010F20Cu, true, false) ==
+				MainMenuOnlineClickGate::BlockOfflineOnly);
+			BFG_CHECK(ResolveOnlineSubmenuClickGate(0x1010F20Cu, false, false) ==
+				MainMenuOnlineClickGate::AllowNormalFlow);
+			BFG_CHECK(ResolveOnlineSubmenuClickGate(kVtblMenuViewMain, true, true) ==
+				MainMenuOnlineClickGate::AllowNormalFlow);
+
+			// 3) Offline Input Delay & Offline CSS Mii Specials active in Training Mode scenes
+			BFG_CHECK(ForGloryOnline::IsOfflineMatchGameplayScene("TrainingScene"));
+			BFG_CHECK(ForGloryOnline::IsOfflineMatchGameplayScene("MeleeTrainingScene"));
+			for (uint8_t miiFid : { uint8_t{ 1u }, uint8_t{ 2u }, uint8_t{ 3u } })
+			{
+				BFG_CHECK(ShouldShowOfflineCssMiiSpecialsPill(
+					OfflineCssSceneKind::Training,
+					/*slotIdx=*/0,
+					/*onlineCssSession=*/false,
+					/*inMeleeScene=*/false,
+					/*inRuleFlow=*/false,
+					/*nativePopupOpen=*/false,
+					CodePromptKind::None,
+					/*slotKind=*/2u,
+					/*coinPlaced=*/true,
+					/*fighterId=*/miiFid, // Mii Brawler/Swordfighter/Gunner
+					/*subDialogOpen=*/false));
+			}
+
+			// 4) Live CoreBackend in --training-modpack:
+			//    - Reads uid from user.json (for local tag-selection.json & cloud-tags-seed.json)
+			//    - Strips play_key, mmServer, accountsUrl, relays; opens ZERO UDP/HTTP/chat sockets
+			//    - STILL processes live local IPC (input-display.json, input-delay.json, music-off.json)
+			//    - STILL rejects join-room.json, StartSearch, RoomCreate, RoomJoin, TakeCompletedMatch
+			struct ScopedTmParityGuard
+			{
+				bool prevCli = false;
+				std::vector<std::pair<std::string, std::optional<std::string>>> saved;
+				ScopedTmParityGuard()
+				{
+					prevCli = IsTrainingModpackCliFlagSet();
+					const char* keys[] = {
+						"FORGLORY_OFFLINE_TRAINING_MODPACK",
+						"FORGLORY_ONLINE",
+						"FORGLORY_MATCHMAKING",
+						"FORGLORY_BOOT_TO_ONLINE",
+						"FORGLORY_INPUT_DISPLAY",
+						"FORGLORY_OFFLINE_INPUT_DELAY",
+						"FORGLORY_MATCH_OFFLINE_DELAY",
+					};
+					for (const char* k : keys)
+					{
+						const char* cur = std::getenv(k);
+						saved.emplace_back(k, cur ? std::optional<std::string>(cur) : std::nullopt);
+					}
+				}
+				~ScopedTmParityGuard()
+				{
+					SetTrainingModpackCliFlag(prevCli);
+					for (const auto& [k, v] : saved)
+					{
+#if defined(_WIN32)
+						_putenv_s(k.c_str(), v.has_value() ? v->c_str() : "");
+#else
+						if (v.has_value()) setenv(k.c_str(), v->c_str(), 1);
+						else unsetenv(k.c_str());
+#endif
+					}
+				}
+				static void SetEnv(const char* k, const char* v)
+				{
+#if defined(_WIN32)
+					_putenv_s(k, v ? v : "");
+#else
+					if (v && v[0]) setenv(k, v, 1);
+					else unsetenv(k);
+#endif
+				}
+			};
+
+			const fs::path tmParityDir = fs::temp_directory_path() / "forglory_tm_parity_suite124";
+			std::error_code ec;
+			fs::remove_all(tmParityDir, ec);
+			fs::create_directories(tmParityDir, ec);
+			{
+				std::ofstream uf(tmParityDir / "user.json", std::ios::binary);
+				uf << R"({"uid":"uid_training_124","displayName":"Clark","connectCode":"CLRK#124","playKey":"secret_play_key","mmServer":"127.0.0.1:43199","accountsUrl":"http://127.0.0.1:43198"})";
+			}
+
+			{
+				ScopedTmParityGuard guard;
+				SetTrainingModpackCliFlag(true);
+				ScopedTmParityGuard::SetEnv("FORGLORY_OFFLINE_TRAINING_MODPACK", "1");
+				ScopedTmParityGuard::SetEnv("FORGLORY_ONLINE", "0");
+				ScopedTmParityGuard::SetEnv("FORGLORY_MATCHMAKING", "0");
+				ScopedTmParityGuard::SetEnv("FORGLORY_BOOT_TO_ONLINE", "0");
+				ScopedTmParityGuard::SetEnv("FORGLORY_INPUT_DISPLAY", "on");
+				ScopedTmParityGuard::SetEnv("FORGLORY_OFFLINE_INPUT_DELAY", "3");
+				ScopedTmParityGuard::SetEnv("FORGLORY_MATCH_OFFLINE_DELAY", "1");
+
+				static std::atomic<int> s_inputDisplayEvents{ 0 };
+				static std::atomic<bool> s_lastInputDisplayEnabled{ true };
+				static std::atomic<int> s_musicOffEvents{ 0 };
+				static std::atomic<bool> s_lastMusicOff{ false };
+				static std::atomic<int> s_offlineDelayEvents{ 0 };
+				static std::atomic<int> s_lastOfflineDelay{ -1 };
+				s_inputDisplayEvents.store(0);
+				s_lastInputDisplayEnabled.store(true);
+				s_musicOffEvents.store(0);
+				s_lastMusicOff.store(false);
+				s_offlineDelayEvents.store(0);
+				s_lastOfflineDelay.store(-1);
+
+				ForGloryOnline::CoreBackend::SetInputDisplayChangedCallback(
+					[](const smash4_online::input_display::InputDisplayConfig& cfg) noexcept {
+						s_lastInputDisplayEnabled.store(cfg.enabled);
+						s_inputDisplayEvents.fetch_add(1);
+					});
+				ForGloryOnline::CoreBackend::SetMuteMusicChangedCallback(
+					[](bool muted) noexcept {
+						s_lastMusicOff.store(muted);
+						s_musicOffEvents.fetch_add(1);
+					});
+				ForGloryOnline::CoreBackend::SetOfflineDelayChangedCallback(
+					[](const ForGloryOnline::OfflineDelayPolicyConfig& off,
+					   const ForGloryOnline::DelayPolicyConfig&,
+					   std::optional<int>) noexcept {
+						s_lastOfflineDelay.store(off.explicitFrames);
+						s_offlineDelayEvents.fetch_add(1);
+					});
+
+				const uint64_t mmTxBefore = ForGloryOnline::CoreBackend::GetMmPacketsSent();
+				ForGloryOnline::CoreBackend::Init(
+					tmParityDir.string(), "127.0.0.1", 43199u, "http://127.0.0.1:43198");
+				BFG_CHECK(ForGloryOnline::CoreBackend::IsTrainingModpackLaunch());
+				BFG_CHECK(ForGloryOnline::CoreBackend::IsOfflineOnlyLaunch());
+				BFG_CHECK(!ForGloryOnline::CoreBackend::IsMmSocketOpenForTest());
+
+				// Local uid preserved for tag-selection.json / cloud-tags-seed.json lookup
+				const auto acc = ForGloryOnline::CoreBackend::GetAccountInfo();
+				BFG_CHECK(acc.loggedIn);
+				BFG_CHECK(acc.uid == "uid_training_124");
+
+				// Write live local IPC files AND a hostile join-room.json, then pump GameAliveBeat().
+				{
+					std::ofstream idf(tmParityDir / "input-display.json", std::ios::binary);
+					idf << R"({"version":1,"id":"tm-id-1","enabled":false,"corner":"bl","width":150,"opacity":0.85,"replays":false,"everyone":false})";
+				}
+				{
+					std::ofstream mof(tmParityDir / "music-off.json", std::ios::binary);
+					mof << R"({"version":1,"id":"tm-mo-1","musicOff":true})";
+				}
+				{
+					std::ofstream dlf(tmParityDir / "input-delay.json", std::ios::binary);
+					dlf << R"({"version":1,"id":"tm-dl-1","offlineDelay":4})";
+				}
+				{
+					std::ofstream jrf(tmParityDir / "join-room.json", std::ios::binary);
+					jrf << R"({"version":1,"id":"tm-jr-1","kind":"queue","code":"unranked"})";
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(180));
+				ForGloryOnline::CoreBackend::GameAliveBeat();
+				std::this_thread::sleep_for(std::chrono::milliseconds(40));
+				ForGloryOnline::CoreBackend::GameAliveBeat();
+
+				// Live local IPC hot-reload works in Training Mode for Input Display, Mute Music, and Offline Delay!
+				BFG_CHECK(s_inputDisplayEvents.load() >= 1);
+				BFG_CHECK(!s_lastInputDisplayEnabled.load());
+				BFG_CHECK(s_musicOffEvents.load() >= 1);
+				BFG_CHECK(s_lastMusicOff.load());
+				BFG_CHECK(s_offlineDelayEvents.load() >= 1);
+				BFG_CHECK(s_lastOfflineDelay.load() == 4);
+
+				// All online endpoints & sockets remain 100% fail-closed!
+				BrawlOnlineCore::MatchHandover ho{};
+				BFG_CHECK(!ForGloryOnline::CoreBackend::TakeCompletedMatch(ho));
+				BFG_CHECK(!ForGloryOnline::CoreBackend::StartSearch(BrawlOnlineCore::SearchMode::Ranked, ""));
+				BFG_CHECK(!ForGloryOnline::CoreBackend::StartSearch(BrawlOnlineCore::SearchMode::Direct, "CLRK#124"));
+				BFG_CHECK(!ForGloryOnline::CoreBackend::RoomCreate(/*isPublic=*/true, /*teams=*/false));
+				std::string roomErr;
+				BFG_CHECK(!ForGloryOnline::CoreBackend::RoomJoin("ABCD", &roomErr));
+				BFG_CHECK(!ForGloryOnline::CoreBackend::IsMmSocketOpenForTest());
+				BFG_CHECK(ForGloryOnline::CoreBackend::GetMmPacketsSent() == mmTxBefore);
+				BFG_CHECK(!ForGloryOnline::CoreBackend::IsOfficialRulesetsFetchInFlightForTest());
+				ForGloryOnline::CoreBackend::NotifyMatchSessionEnded();
+				ForGloryOnline::CoreBackend::RoomNotifyReturnedToLobby();
+				BFG_CHECK(!ForGloryOnline::CoreBackend::IsMmSocketOpenForTest());
+
+				// Transport fails closed in Training Mode
+				if (auto* tr = ForGloryOnline::CoreBackend::GetTransportAdapter())
+				{
+					BFG_CHECK(!tr->StartSession(0ull, 0ull, 100u));
+				}
+
+				ForGloryOnline::CoreBackend::SetInputDisplayChangedCallback(nullptr);
+				ForGloryOnline::CoreBackend::SetMuteMusicChangedCallback(nullptr);
+				ForGloryOnline::CoreBackend::SetOfflineDelayChangedCallback(nullptr);
+				ForGloryOnline::CoreBackend::Shutdown();
+			}
+
+			// 5) Source audit: HookBootSeqEnterState passes suppressBootDialogs -> SpotPass skipped
+			//    even when bootToOnlinePending is false (Training Mode / Offline Mode).
+			{
+				std::ifstream ifs(fs::path(CEMU_REPO_ROOT_DIR) / "src/Cafe/Online/Smash4/Smash4BootAndMenu.cpp", std::ios::binary);
+				BFG_CHECK(ifs.is_open());
+				std::ostringstream oss;
+				oss << ifs.rdbuf();
+				const std::string bootSrc = oss.str();
+				BFG_CHECK(bootSrc.find("ForGloryOnline::Extensions::IsSkipNotificationsEnabled()") != std::string::npos);
+				BFG_CHECK(bootSrc.find("ResolveOnlineSubmenuClickGate(") != std::string::npos);
+			}
+
+			fs::remove_all(tmParityDir, ec);
+			std::printf("  [PASS] Suite 124: Training Mode Save/Boot/Input/IPC Parity & Fail-Closed Online Firewall\n");
+		}
+		{
+			// Suite 125: LOTM#276 RoomWatch exit (Slots 0..3, needCssModeRebuild=false/true),
+			// watching/sittingOut -> active CssCoin visibility + cursor+0x20 attachment invariant,
+			// and 1v1 CSS RSO-INV-5 preservation.
+			using namespace Smash4Online;
+
+			// 1. RoomWatch exit restore slot across 1v1, Room Slots 0..3, and 5P-8P bench slots 4..7:
+			BFG_CHECK(ResolveRoomWatchExitRestoreSlot(false, false, -1, -1) == 0);
+			BFG_CHECK(ResolveRoomWatchExitRestoreSlot(false, true, 1, 1) == 0);
+			for (int s = 0; s < 4; ++s)
+			{
+				BFG_CHECK(ResolveRoomWatchExitRestoreSlot(true, true, s, 0) == s);
+				BFG_CHECK(ResolveRoomWatchExitRestoreSlot(true, false, -1, s) == s);
+			}
+			for (int b = 4; b < 8; ++b)
+				BFG_CHECK(ResolveRoomWatchExitRestoreSlot(true, true, b, 1) == -1);
+
+			// 2. RoomWatch exit post-restore plan resets Room slot transition for BOTH rebuild=false and true:
+			const auto rwRoomSameMode = ResolveRoomWatchExitPostRestorePlan(true, true, true, true, true, true);
+			BFG_CHECK(!rwRoomSameMode.needCssModeRebuild);
+			BFG_CHECK(rwRoomSameMode.resetRoomSlotTransitionOnRestore);
+			const auto rwRoomRebuild = ResolveRoomWatchExitPostRestorePlan(true, true, true, true, true, false);
+			BFG_CHECK(rwRoomRebuild.needCssModeRebuild);
+			BFG_CHECK(rwRoomRebuild.resetRoomSlotTransitionOnRestore);
+			const auto rw1v1SameMode = ResolveRoomWatchExitPostRestorePlan(true, true, true, true, false, false);
+			BFG_CHECK(!rw1v1SameMode.needCssModeRebuild);
+			BFG_CHECK(!rw1v1SameMode.resetRoomSlotTransitionOnRestore);
+
+			// 3. Active Human slot CssCoin health invariant (cross_f.rpx 0x0289FBD4 + 0x0289D020):
+			for (int s = 0; s < 4; ++s)
+			{
+				const uint32_t coinVa = 0x20002000u + static_cast<uint32_t>(s) * 0x100u;
+				// Healthy held empty coin:
+				BFG_CHECK(IsRoomActiveHumanCssCoinHealthy(2u, 0xFFu, static_cast<uint8_t>(s), s, true, coinVa, coinVa, true, true));
+				// Healthy placed fighter coin:
+				BFG_CHECK(IsRoomActiveHumanCssCoinHealthy(2u, 4u, 0xFFu, s, true, 0u, coinVa, true, true));
+				// LOTM#276 broken state: kind=2, fid=0xFF, cursor active, heldCoin non-null, but coin hidden / padSlot unbound!
+				BFG_CHECK(!IsRoomActiveHumanCssCoinHealthy(2u, 0xFFu, static_cast<uint8_t>(s), s, true, coinVa, coinVa, false, false));
+				BFG_CHECK(!IsRoomActiveHumanCssCoinHealthy(2u, 0xFFu, static_cast<uint8_t>(s), s, true, coinVa, coinVa, true, false));
+				BFG_CHECK(!IsRoomActiveHumanCssCoinHealthy(2u, 0xFFu, static_cast<uint8_t>(s), s, true, 0u, coinVa, true, true));
+				BFG_CHECK(!IsRoomActiveHumanCssCoinHealthy(2u, 0xFFu, static_cast<uint8_t>(s), s, false, coinVa, coinVa, true, true));
+				BFG_CHECK(!IsRoomActiveHumanCssCoinHealthy(2u, 0xFFu, static_cast<uint8_t>(s), s, true, coinVa + 0x40u, coinVa, true, true));
+				BFG_CHECK(!IsRoomActiveHumanCssCoinHealthy(1u, 0xFFu, 0xFFu, s, true, 0u, coinVa, false, true));
+
+				// Recovery predicates catch hidden/unbound empty coin on Slots 0..3 and never disturb placed fighters:
+				BFG_CHECK(ShouldRebindLocalRoomSlotAfterSitOut(22u, false, false, false, 2u, 0xFFu, true, 2u, false, false));
+				BFG_CHECK(ShouldRebindLocalRoomSlotAfterSitOut(22u, false, false, false, 2u, 0xFFu, true, 2u, true, false));
+				BFG_CHECK(!ShouldRebindLocalRoomSlotAfterSitOut(22u, false, false, false, 2u, 0xFFu, true, 2u, true, true));
+				BFG_CHECK(!ShouldRebindLocalRoomSlotAfterSitOut(22u, false, false, true, 2u, 4u, false, 2u, false, false));
+				BFG_CHECK(ShouldRecoverUnheldEmptyRoomCoin(true, s, false, 2u, 0xFFu, true, false, 30u, false, false));
+				BFG_CHECK(ShouldRecoverUnheldEmptyRoomCoin(true, s, false, 2u, 0xFFu, true, false, 30u, true, false));
+				BFG_CHECK(!ShouldRecoverUnheldEmptyRoomCoin(true, s, false, 2u, 0xFFu, true, false, 30u, true, true));
+				BFG_CHECK(!ShouldRecoverUnheldEmptyRoomCoin(true, s, false, 2u, 4u, false, false, 30u, false, false));
+			}
+
+			// 4. 1v1 CSS RSO-INV-5 preserved across all pad sources:
+			for (auto src : { LocalPadSource::Vpad, LocalPadSource::GameCube, LocalPadSource::Kpad })
+			{
+				const auto cold1v1 = BuildOnlineCssEntryPadSlots(0, /*slotAlreadyHuman=*/false, src, 0u, 0u);
+				for (uint8_t ps : cold1v1)
+					BFG_CHECK(ps == 0xFFu);
+				const auto human1v1 = BuildOnlineCssEntryPadSlots(0, /*slotAlreadyHuman=*/true, src, 0u, 0u);
+				BFG_CHECK(human1v1[0] != 0xFFu);
+				for (size_t i = 1u; i < human1v1.size(); ++i)
+					BFG_CHECK(human1v1[i] == 0xFFu);
+			}
+
+			std::printf("  [PASS] Suite 125: LOTM#276 RoomWatch Exit / Sit-Out CssCoin Visibility & Attachment Invariant\n");
+		}
+		// =========================================================================
+		// Suite 126: Room CSS Post-Match Return Slot Preservation & Atomic Coin/Lock
+		//            Broadcast Gating (Zero Blank Flash / Zero Spurious 0xFF Wipe)
+		// =========================================================================
+		{
+			using namespace Smash4Online;
+
+			// 1. ResolveOnlineCssOtherSlotSeed: active occupied Room remote slots preserve
+			//    authoritative fid/cid/team across HookPushCss, HookCssNormalSetupLayout,
+			//    and HookCssUpdate firstFrame; empty/sittingOut/watching/bench/1v1 clear.
+			{
+				// Active occupied remote Room slot in FFA preserves fighter + costume, team=0.
+				const auto activeFfa = ResolveOnlineCssOtherSlotSeed(
+					/*isRoom=*/true, /*inRoom=*/true, /*slot=*/1u, /*slotPresent=*/true,
+					/*occupied=*/true, /*sittingOut=*/false, /*watching=*/false,
+					/*roomFid=*/35u, /*roomCid=*/3u, /*wantTeams=*/false, /*roomTeam=*/2u,
+					/*gameNumber=*/2u, /*roomStatus=*/0u);
+				BFG_CHECK(activeFfa.kind == 2u);
+				BFG_CHECK(activeFfa.fighterId == 35u);
+				BFG_CHECK(activeFfa.costumeId == 3u);
+				BFG_CHECK(activeFfa.team == 0u);
+
+				// Active occupied remote Room slot in Teams preserves fighter + costume + team.
+				const auto activeTeam = ResolveOnlineCssOtherSlotSeed(
+					true, true, 0u, true, true, false, false,
+					13u, 7u, true, 1u, 3u, 0u);
+				BFG_CHECK(activeTeam.kind == 2u);
+				BFG_CHECK(activeTeam.fighterId == 13u);
+				BFG_CHECK(activeTeam.costumeId == 7u);
+				BFG_CHECK(activeTeam.team == 1u);
+
+				// Occupied remote Room slot with fid=0xFF (not yet picked) clears to Empty.
+				const auto unpicked = ResolveOnlineCssOtherSlotSeed(
+					true, true, 2u, true, true, false, false,
+					0xFFu, 0u, true, 1u, 1u, 0u);
+				BFG_CHECK(unpicked.kind == 1u && unpicked.fighterId == 0xFFu && unpicked.costumeId == 0u);
+
+				// Sitting-out remote Room slot clears to Empty even if stale fid is present.
+				const auto sittingOut = ResolveOnlineCssOtherSlotSeed(
+					true, true, 2u, true, true, /*sittingOut=*/true, false,
+					35u, 4u, true, 2u, 2u, 0u);
+				BFG_CHECK(sittingOut.kind == 1u && sittingOut.fighterId == 0xFFu && sittingOut.costumeId == 0u);
+
+				// Watching/spectating remote Room slot clears to Empty.
+				const auto watching = ResolveOnlineCssOtherSlotSeed(
+					true, true, 3u, true, true, false, /*watching=*/true,
+					24u, 4u, false, 0u, 2u, 0u);
+				BFG_CHECK(watching.kind == 1u && watching.fighterId == 0xFFu && watching.costumeId == 0u);
+
+				// Empty/unoccupied Room slot clears cleanly including team=0.
+				const auto emptySlot = ResolveOnlineCssOtherSlotSeed(
+					true, true, 2u, true, /*occupied=*/false, false, false,
+					4u, 1u, true, 2u, 2u, 0u);
+				BFG_CHECK(emptySlot.kind == 1u && emptySlot.fighterId == 0xFFu &&
+				          emptySlot.costumeId == 0u && emptySlot.team == 0u);
+
+				// Out-of-range bench slots 4..7 ALWAYS clear cleanly to Empty.
+				for (uint32_t s = 4u; s < 8u; ++s)
+				{
+					const auto bench = ResolveOnlineCssOtherSlotSeed(
+						true, true, s, true, true, false, false,
+						35u, 3u, true, 1u, 2u, 0u);
+					BFG_CHECK(bench.kind == 1u && bench.fighterId == 0xFFu &&
+					          bench.costumeId == 0u && bench.team == 0u);
+				}
+
+				// Joining / not yet inRoom clears cleanly.
+				const auto notInRoom = ResolveOnlineCssOtherSlotSeed(
+					true, /*inRoom=*/false, 0u, true, true, false, false,
+					35u, 3u, true, 1u, 2u, 0u);
+				BFG_CHECK(notInRoom.kind == 1u && notInRoom.fighterId == 0xFFu &&
+				          notInRoom.costumeId == 0u && notInRoom.team == 0u);
+
+				// Non-room 1v1 / 2v2 ALWAYS clears remote slots cleanly.
+				const auto nonRoom = ResolveOnlineCssOtherSlotSeed(
+					/*isRoom=*/false, true, 1u, true, true, false, false,
+					35u, 3u, true, 1u, 2u, 0u);
+				BFG_CHECK(nonRoom.kind == 1u && nonRoom.fighterId == 0xFFu &&
+				          nonRoom.costumeId == 0u && nonRoom.team == 0u);
+			}
+
+			// 2. ResolveOnlineCssEntryCoinState: atomic entry-frame coin state resolution.
+			{
+				// Returning from match with placed fighter (kind=2, fid=13, holder=0xFF, cid=7).
+				const auto placed = ResolveOnlineCssEntryCoinState(
+					/*localSlot=*/0, /*localSittingOutOrWatching=*/false,
+					/*slotKind=*/2u, /*slotFid=*/13u, /*slotHolder=*/0xFFu, /*slotCid=*/7u);
+				BFG_CHECK(placed.coinPlaced && placed.fighterId == 13u && placed.costumeId == 7u);
+
+				// Guest returning in slot 1 with placed fighter.
+				const auto guestPlaced = ResolveOnlineCssEntryCoinState(
+					1, false, 2u, 35u, 0xFFu, 3u);
+				BFG_CHECK(guestPlaced.coinPlaced && guestPlaced.fighterId == 35u && guestPlaced.costumeId == 3u);
+
+				// Fresh CSS entry with coin held in hand (holder != 0xFF) -> coinPlaced=false.
+				const auto held = ResolveOnlineCssEntryCoinState(
+					0, false, 2u, 13u, /*slotHolder=*/0u, 7u);
+				BFG_CHECK(!held.coinPlaced && held.fighterId == 0xFFu && held.costumeId == 0u);
+
+				// Empty / unpicked slot (kind=1 or fid=0xFF) -> coinPlaced=false.
+				const auto unpicked = ResolveOnlineCssEntryCoinState(
+					0, false, 2u, 0xFFu, 0xFFu, 0u);
+				BFG_CHECK(!unpicked.coinPlaced && unpicked.fighterId == 0xFFu);
+				const auto emptyKind = ResolveOnlineCssEntryCoinState(
+					0, false, 1u, 13u, 0xFFu, 0u);
+				BFG_CHECK(!emptyKind.coinPlaced && emptyKind.fighterId == 0xFFu);
+
+				// Sitting-out / watching or bench slot -> coinPlaced=false even if slot memory had a fighter.
+				const auto sitOut = ResolveOnlineCssEntryCoinState(
+					1, /*localSittingOutOrWatching=*/true, 2u, 35u, 0xFFu, 3u);
+				BFG_CHECK(!sitOut.coinPlaced && sitOut.fighterId == 0xFFu);
+				const auto benchSlot = ResolveOnlineCssEntryCoinState(
+					4, false, 2u, 35u, 0xFFu, 3u);
+				BFG_CHECK(!benchSlot.coinPlaced && benchSlot.fighterId == 0xFFu);
+			}
+
+			// 3. ResolveRoomCssLockBroadcast & ComputeRoomCssLocalLockSignature: single-source
+			//    change-driven broadcast without spurious 0xFF/0 wipe or 60 Hz spam.
+			{
+				// Signature never returns 0u sentinel even for all-zero inputs.
+				BFG_CHECK(ComputeRoomCssLocalLockSignature(false, 0u, 0u, 0u, 0u) != 0u);
+
+				// Post-match return frame 1: coin already placed -> emits real (fid, cid), never 0xFF/0.
+				const auto d1 = ResolveRoomCssLockBroadcast(
+					/*inRoom=*/true, /*localRoomSlot=*/0, /*mockActive=*/false,
+					/*coinPlaced=*/true, /*liveFid=*/24u, /*canonicalLiveCid=*/4u,
+					/*localReady=*/false, /*gameNumber=*/3u, /*stocks=*/3u,
+					/*lastReportedCoinPlaced=*/false, /*lastReportedFid=*/0xFFu,
+					/*lastReportedCid=*/0u, /*lastReportedReady=*/false, /*lastLockSig=*/0u);
+				BFG_CHECK(d1.shouldSend && d1.reportFid == 24u && d1.reportCid == 4u && d1.lockSig != 0u);
+
+				// Identical next frame: zero spam.
+				const auto d2 = ResolveRoomCssLockBroadcast(
+					true, 0, false, true, 24u, 4u, false, 3u, 3u,
+					true, d1.reportFid, d1.reportCid, false, d1.lockSig);
+				BFG_CHECK(!d2.shouldSend);
+
+				// Costume alt change (c4 -> c5): emits immediately.
+				const auto d3 = ResolveRoomCssLockBroadcast(
+					true, 0, false, true, 24u, 5u, false, 3u, 3u,
+					true, d1.reportFid, d1.reportCid, false, d1.lockSig);
+				BFG_CHECK(d3.shouldSend && d3.reportFid == 24u && d3.reportCid == 5u);
+
+				// Coin pickup (coinPlaced=false): emits 0xFF/0 once; hovering another fighter while unplaced does NOT re-send.
+				const auto d4 = ResolveRoomCssLockBroadcast(
+					true, 0, false, false, 24u, 5u, false, 3u, 3u,
+					true, d3.reportFid, d3.reportCid, false, d3.lockSig);
+				BFG_CHECK(d4.shouldSend && d4.reportFid == 0xFFu && d4.reportCid == 0u);
+				const auto d5 = ResolveRoomCssLockBroadcast(
+					true, 0, false, false, 35u, 3u, false, 3u, 3u,
+					false, d4.reportFid, d4.reportCid, false, d4.lockSig);
+				BFG_CHECK(!d5.shouldSend);
+
+				// Game number increment or stocks change or reset sentinel (0u) triggers clean re-sync.
+				const auto dGame = ResolveRoomCssLockBroadcast(
+					true, 0, false, true, 24u, 5u, false, 4u, 3u,
+					true, d3.reportFid, d3.reportCid, false, d3.lockSig);
+				BFG_CHECK(dGame.shouldSend && dGame.reportFid == 24u && dGame.reportCid == 5u);
+				const auto dStocks = ResolveRoomCssLockBroadcast(
+					true, 0, false, true, 24u, 5u, false, 3u, 2u,
+					true, d3.reportFid, d3.reportCid, false, d3.lockSig);
+				BFG_CHECK(dStocks.shouldSend);
+				const auto dReset = ResolveRoomCssLockBroadcast(
+					true, 0, false, true, 24u, 5u, false, 3u, 3u,
+					true, d3.reportFid, d3.reportCid, false, 0u);
+				BFG_CHECK(dReset.shouldSend);
+
+				// Bench / invalid slot, !inRoom, or mockActive never broadcast.
+				BFG_CHECK(!ResolveRoomCssLockBroadcast(
+					true, 4, false, true, 24u, 5u, false, 3u, 3u, false, 0xFFu, 0u, false, 0u).shouldSend);
+				BFG_CHECK(!ResolveRoomCssLockBroadcast(
+					false, 0, false, true, 24u, 5u, false, 3u, 3u, false, 0xFFu, 0u, false, 0u).shouldSend);
+				BFG_CHECK(!ResolveRoomCssLockBroadcast(
+					true, 0, true, true, 24u, 5u, false, 3u, 3u, false, 0xFFu, 0u, false, 0u).shouldSend);
+			}
+
+			// 4. Source-wiring proof:
+			//    (a) ApplyOnlineCssRulesAndAutoJoin and HookPushCss both seed non-local Room
+			//        slots via ResolveOnlineCssOtherSlotSeed (never blindly wiping them to kind=1).
+			//    (b) HookCssUpdate probes ResolveOnlineCssEntryCoinState BEFORE setting g_onCssLive=true
+			//        and publishes g_localCoinPlaced atomically in the same lock as g_onCssLive=true.
+			//    (c) HookCssUpdate is the single CSS broadcaster via ResolveRoomCssLockBroadcast,
+			//        and Smash4Session.cpp no longer emits RoomSetLocalLock from the swap thread.
+			{
+				auto readSrc = [](const char* rel) {
+					std::ifstream ifs(fs::path(CEMU_REPO_ROOT_DIR) / rel, std::ios::binary);
+					BFG_CHECK(ifs.is_open());
+					std::ostringstream oss;
+					oss << ifs.rdbuf();
+					return oss.str();
+				};
+				const std::string cssSrc = readSrc("src/Cafe/Online/Smash4/Smash4Css.cpp");
+				const std::string hooksSrc = readSrc("src/Cafe/Online/Smash4/Smash4MatchHooks.cpp");
+				const std::string sessSrc = readSrc("src/Cafe/Online/Smash4/Smash4Session.cpp");
+
+				// (a) ApplyOnlineCssRulesAndAutoJoin uses ResolveOnlineCssOtherSlotSeed.
+				const size_t applyPos = cssSrc.find("void ApplyOnlineCssRulesAndAutoJoin(bool clearRemoteSlots)");
+				const size_t msbtPos = cssSrc.find("void UpdateOnlineCssMsbtOverrides()");
+				BFG_CHECK(applyPos != std::string::npos && msbtPos != std::string::npos && applyPos < msbtPos);
+				const std::string applySlice = cssSrc.substr(applyPos, msbtPos - applyPos);
+				BFG_CHECK(applySlice.find("ResolveOnlineCssOtherSlotSeed(") != std::string::npos);
+
+				// HookPushCss uses ResolveOnlineCssOtherSlotSeed and resets g_cssLastRoomLockSig.
+				BFG_CHECK(hooksSrc.find("ResolveOnlineCssOtherSlotSeed(") != std::string::npos);
+				const size_t retResetPos = hooksSrc.find("g_lastReportedRoomCoinPlaced = false;");
+				BFG_CHECK(retResetPos != std::string::npos);
+				BFG_CHECK(hooksSrc.substr(retResetPos, 260u).find("g_cssLastRoomLockSig = 0u;") != std::string::npos);
+
+				// (b) HookCssUpdate probes ResolveOnlineCssEntryCoinState BEFORE g_onCssLive = true
+				//     and writes g_localCoinPlaced = entryCoin.coinPlaced inside the same lock block.
+				const size_t hookUpdPos = cssSrc.find("HookCssUpdate(");
+				BFG_CHECK(hookUpdPos != std::string::npos);
+				const size_t entryProbePos = cssSrc.find("ResolveOnlineCssEntryCoinState(", hookUpdPos);
+				const size_t liveTruePos = cssSrc.find("g_onCssLive = true;", hookUpdPos);
+				const size_t atomicCoinPos = cssSrc.find("g_localCoinPlaced = entryCoin.coinPlaced;", hookUpdPos);
+				BFG_CHECK(entryProbePos != std::string::npos);
+				BFG_CHECK(liveTruePos != std::string::npos);
+				BFG_CHECK(atomicCoinPos != std::string::npos);
+				BFG_CHECK(entryProbePos < liveTruePos);
+				BFG_CHECK(liveTruePos < atomicCoinPos);
+				BFG_CHECK((atomicCoinPos - liveTruePos) < 600u);
+
+				// (c) HookCssUpdate uses ResolveRoomCssLockBroadcast; Smash4Session.cpp swap thread
+				//     no longer races with RoomSetLocalLock(localReadySnap, ...).
+				BFG_CHECK(cssSrc.find("ResolveRoomCssLockBroadcast(") != std::string::npos);
+				BFG_CHECK(sessSrc.find("BrawlOnlineCore::RoomSetLocalLock(localReadySnap") == std::string::npos);
+				BFG_CHECK(sessSrc.find("BrawlOnlineCore::RoomSetLocalLock(ready, snap.gameNumber") != std::string::npos);
+			}
+
+			std::printf("  [PASS] Suite 126: Room CSS Post-Match Return Slot Preservation & Atomic Coin/Lock Broadcast\n");
+		}
+		// =========================================================================
+		// Suite 127: Chat Auto-Close live IPC parser & hot-reload callback
+		// =========================================================================
+		{
+			std::string parsedId;
+			bool parsedAutoClose = false;
+			BFG_CHECK(ForGloryOnline::CoreBackend::ParseChatAutoCloseIpcJson(
+				R"({"version":1,"id":"req-1","autoClose":true,"createdAt":"2027-01-01T23:30:00Z"})",
+				parsedId, parsedAutoClose));
+			BFG_CHECK(parsedId == "req-1" && parsedAutoClose == true);
+
+			BFG_CHECK(ForGloryOnline::CoreBackend::ParseChatAutoCloseIpcJson(
+				R"({"version":1,"id":"req-2","autoClose":false})",
+				parsedId, parsedAutoClose));
+			BFG_CHECK(parsedId == "req-2" && parsedAutoClose == false);
+
+			// Reject malformed / wrong version / non-boolean autoClose / missing id.
+			BFG_CHECK(!ForGloryOnline::CoreBackend::ParseChatAutoCloseIpcJson("", parsedId, parsedAutoClose));
+			BFG_CHECK(!ForGloryOnline::CoreBackend::ParseChatAutoCloseIpcJson(
+				R"({"version":2,"id":"req-3","autoClose":true})", parsedId, parsedAutoClose));
+			BFG_CHECK(!ForGloryOnline::CoreBackend::ParseChatAutoCloseIpcJson(
+				R"({"version":1,"id":"","autoClose":true})", parsedId, parsedAutoClose));
+			BFG_CHECK(!ForGloryOnline::CoreBackend::ParseChatAutoCloseIpcJson(
+				R"({"version":1,"id":"req-4","autoClose":"yes"})", parsedId, parsedAutoClose));
+
+			// Live IPC hot-reload callback via online/chat-autoclose.json + dedup by id.
+			static int s_chatAutoCloseCbCalls = 0;
+			static bool s_chatAutoCloseLastVal = false;
+			s_chatAutoCloseCbCalls = 0;
+			s_chatAutoCloseLastVal = false;
+			auto onAutoClose = [](bool v) noexcept {
+				++s_chatAutoCloseCbCalls;
+				s_chatAutoCloseLastVal = v;
+			};
+
+			const fs::path ipcDir = fs::temp_directory_path() / "forglory_chat_autoclose_ipc_test";
+			std::error_code ec;
+			fs::remove_all(ipcDir, ec);
+			fs::create_directories(ipcDir, ec);
+			ForGloryOnline::CoreBackend::Init(ipcDir.string(), "127.0.0.1", 0, "http://127.0.0.1:0", {});
+			ForGloryOnline::CoreBackend::SetChatAutoCloseChangedCallback(onAutoClose);
+
+			auto writeIpc = [&](const std::string& json) {
+				std::ofstream ofs(ipcDir / "chat-autoclose.json", std::ios::binary | std::ios::trunc);
+				BFG_CHECK(ofs.is_open());
+				ofs << json;
+			};
+
+			writeIpc(R"({"version":1,"id":"ac-1","autoClose":true})");
+			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+			BFG_CHECK(s_chatAutoCloseCbCalls == 1 && s_chatAutoCloseLastVal == true);
+
+			// Duplicate id is ignored cleanly.
+			writeIpc(R"({"version":1,"id":"ac-1","autoClose":false})");
+			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+			BFG_CHECK(s_chatAutoCloseCbCalls == 1 && s_chatAutoCloseLastVal == true);
+
+			// New id hot-reloads to false.
+			writeIpc(R"({"version":1,"id":"ac-2","autoClose":false})");
+			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+			BFG_CHECK(s_chatAutoCloseCbCalls == 2 && s_chatAutoCloseLastVal == false);
+
+			ForGloryOnline::CoreBackend::SetChatAutoCloseChangedCallback(nullptr);
+			ForGloryOnline::CoreBackend::Shutdown();
+			fs::remove_all(ipcDir, ec);
+			std::printf("  [PASS] Suite 127: Chat Auto-Close live IPC parser & hot-reload callback\n");
+		}
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 127 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

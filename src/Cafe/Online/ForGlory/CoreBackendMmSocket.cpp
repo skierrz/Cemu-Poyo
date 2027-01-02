@@ -1623,6 +1623,8 @@ namespace ForGloryOnline::CoreBackend
 
 		bool MmUdpSocket::EnsureOpenWithLocalPort(uint16_t preferredLocalPort)
 		{
+			if (ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+				return false;
 			if (m_sock != wiiunet::udp::kBadSock && m_peerResolved)
 			{
 				if (preferredLocalPort == 0u || LocalPort() == preferredLocalPort)
@@ -1774,6 +1776,8 @@ namespace ForGloryOnline::CoreBackend
 
 		bool MmUdpSocket::SendDatagram(const uint8_t* data, size_t len) noexcept
 		{
+			if (ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+				return false;
 			if (!data || len == 0u || !EnsureOpen())
 				return false;
 			const int sent = ::sendto(

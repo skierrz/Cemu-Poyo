@@ -37,6 +37,7 @@ namespace ForGloryOnline::OnlineChatUi
 		bool isMe = false;
 		bool hasKey = true;
 		bool hidden = false;
+		bool typing = false;
 		int color = 0; // 0=P1 red, 1=P2 blue, 2=P3 yellow, 3=P4 green
 		std::string staffBadge; // "", "owner", "dev", or "gm" (server-authoritative, opt-in)
 	};
@@ -100,6 +101,7 @@ namespace ForGloryOnline::OnlineChatUi
 		ImFont* fallbackFont = nullptr;
 
 		std::function<bool(const std::string&)> sendFn;
+		std::function<void(bool)> typingSignalFn;
 		std::function<void(const std::string&, bool)> setHiddenFn;
 		std::function<bool(const std::string&)> isHiddenFn;
 		std::function<bool(const std::string&)> reportFn;
@@ -125,6 +127,20 @@ namespace ForGloryOnline::OnlineChatUi
 	// Explicitly expand or collapse the chat window (e.g. harness). Thread-safe.
 	void SetForceOpen(bool open) noexcept;
 
+	// Live hot-reloadable preference: auto-collapse open chat on screen transitions
+	// without interrupting active typing. Thread-safe.
+	void SetAutoCloseOnScreenChange(bool enabled) noexcept;
+	bool IsAutoCloseOnScreenChangeEnabled() noexcept;
+
+	// True when `text` contains at least one non-whitespace character (drives typing indicator).
+	bool HasNonWhitespaceInput(std::string_view text) noexcept;
+
+	// Formats active non-hidden remote peers typing for the chat header / collapsed pill, e.g.:
+	//   0 peers -> ""
+	//   1 peer  -> "Alice is typing." / "Alice is typing.." / "Alice is typing..."
+	//   2+ peers -> "2 players are typing." / "2 players are typing.." / "2 players are typing..."
+	std::string FormatTypingIndicator(const std::vector<MemberInfo>& members, int dotPhase, size_t maxNameChars = 20u);
+
 	// Authoritative collapse preference and transient override state machine.
 	// `userCollapsed` is the single source of truth for minimized vs expanded and is
 	// mutated ONLY by initial config load (chat-ui.ini) or an explicit user toggle
@@ -137,6 +153,8 @@ namespace ForGloryOnline::OnlineChatUi
 		bool hasForceOverride = false;
 		bool forceCollapsed = false;
 		bool stageSelectAutoCollapsed = false;
+		bool screenChangeAutoCollapsed = false;
+		bool deferredAutoClose = false;
 		bool ignoredAutoCollapsed = false;
 		bool peek = false;
 
@@ -160,6 +178,7 @@ namespace ForGloryOnline::OnlineChatUi
 		bool isSpectate = false;
 		bool allIgnored = false;
 		bool wasTyping = false;
+		bool autoCloseOnScreenChange = false;
 		uint64_t groupNumber = 0;
 
 		bool userToggled = false;
@@ -182,7 +201,7 @@ namespace ForGloryOnline::OnlineChatUi
 			return false;
 		if (st.hasForceOverride)
 			return st.forceCollapsed;
-		if (st.stageSelectAutoCollapsed || st.ignoredAutoCollapsed)
+		if (st.stageSelectAutoCollapsed || st.screenChangeAutoCollapsed || st.ignoredAutoCollapsed)
 			return true;
 		return st.userCollapsed;
 	}
@@ -193,6 +212,8 @@ namespace ForGloryOnline::OnlineChatUi
 		st.hasForceOverride = false;
 		st.forceCollapsed = false;
 		st.stageSelectAutoCollapsed = false;
+		st.screenChangeAutoCollapsed = false;
+		st.deferredAutoClose = false;
 		st.ignoredAutoCollapsed = false;
 		st.peek = false;
 		st.lastEffectiveCollapsed = targetCollapsed;
@@ -201,8 +222,9 @@ namespace ForGloryOnline::OnlineChatUi
 	CollapseStepResult StepCollapseState(CollapseState& st, const CollapseStepInput& in) noexcept;
 
 	// Crisp BrawlOnline-parity chat & top-left Ping font pixel height calculator (exact BrawlOnline
-	// OnlineChatUI.cpp formula: clamp(13 * (logicalH / 720)^0.30, 12, 18) * dpi * pct / 100).
-	// Produces 13.0px at 720p, ~14.7px at 1080p, ~16.0px at 1440p, capped at 18.0px at 4K (100% DPI).
+	// OnlineChatUI.cpp formula: clamp(13 * (logicalH / 720)^0.30, 12, 18) * effDpi * pct / 100).
+	// Produces 13.0px at 720p, ~14.7px at 1080p, ~16.0px at 1440p; above 1440p (e.g. 4K where Cemu
+	// may report dpiScale = 1.0), scales effective DPI with max(dpi, safeH / 1080) for ~29.4px at 4K.
 	inline float ComputeChatFontPx(float safeH, float dpiScale, int textSizePercent = 100) noexcept
 	{
 		constexpr float kFontBasePx = 13.0f;
@@ -212,8 +234,9 @@ namespace ForGloryOnline::OnlineChatUi
 		constexpr float kMaxFontPx = 18.0f;
 		const float dpi = (std::isfinite(dpiScale) && dpiScale > 0.0f) ? std::clamp(dpiScale, 0.5f, 4.0f) : 1.0f;
 		const float h = (std::isfinite(safeH) && safeH > 1.0f) ? std::clamp(safeH, 1.0f, 16384.0f) : kFontBaseHeight;
-		const float logicalH = std::max(h / dpi, 1.0f);
-		const float basePx = dpi * std::clamp(
+		const float effDpi = (h > 1440.0f) ? std::clamp(std::max(dpi, h / 1080.0f), 0.5f, 4.0f) : dpi;
+		const float logicalH = std::max(h / effDpi, 1.0f);
+		const float basePx = effDpi * std::clamp(
 			kFontBasePx * std::pow(logicalH / kFontBaseHeight, kFontGrowth),
 			kMinFontPx, kMaxFontPx);
 		const int pct = std::clamp(textSizePercent, 70, 200);

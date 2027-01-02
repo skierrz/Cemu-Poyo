@@ -201,13 +201,36 @@ namespace ForGloryOnline
 		return cfg;
 	}
 
+	// Minimum live-match jitter headroom (ms) assumed when a short idle pre-match probe
+	// reads artificially quiet (e.g. 0.5-1.5 ms before 60 FPS gameplay begins, #616).
+	// Contributes at most 2 * 3.0 = 6.0 ms effective RTT margin on low-jitter probes and
+	// zero extra penalty once real measured or retained jitter is >= 3.0 ms.
+	inline constexpr float kMinLiveJitterHeadroomMs = 3.0f;
+
+	inline float ComputeEffectiveRttMs(float rttMs, float jitterMs) noexcept
+	{
+		if (!(rttMs > 0.0f) || !std::isfinite(rttMs))
+			return 0.0f;
+		const float safeJitter = (std::isfinite(jitterMs) && jitterMs > 0.0f)
+			? std::clamp(jitterMs, 0.0f, 150.0f)
+			: 0.0f;
+		const float headroomJitter = std::max(safeJitter, kMinLiveJitterHeadroomMs);
+		return rttMs + 2.0f * headroomJitter;
+	}
+
 	// Pure, unit-testable local input delay selector (0..6f).
 	// - Fixed mode: clamped fixedFrames (0..6).
-	// - Auto mode: ping + 2x jitter P95 curves when peer rttMs > 0
-	//   (effectiveRttMs = rttMs + 2.0 * jitterMs). On Normal, 50+ ms effective RTT
-	//   (>= 25 ms one-way wire latency = 1.5f + ~0.5f average 60fps poll phase ~= 2.0+ frames)
-	//   selects >= 2f so 50+ ms links never drop to 1f, while clean low-jitter LAN/regional
-	//   and fast NA links (< 50 ms effective RTT, e.g. 15-40 ms + low jitter) cleanly pick 1f.
+	// - Auto mode: ping + 2x max(jitter, kMinLiveJitterHeadroomMs) P95 curves when peer
+	//   rttMs > 0, calibrated to 59.941 FPS frame physics (1 RTT-frame = 33.37 ms, 2f-deep
+	//   rollback onset at (delay + 0.5) * 33.37 ms -> ~50 / 83 / 117 / 150 / 184 ms).
+	//   Normal steps cleanly by 35 ms (<50 / <85 / <120 / <155 / <190 ms):
+	//   - Clean LAN / low-ping regional (<44 ms RTT, e.g. 15-35 ms + low jitter) stays 1f.
+	//   - Borderline 44-78 ms links (e.g. 47 ms + 0.8 ms pre-match probe) select 2f instead
+	//     of suffering ~24% rollbacks at 1f when live in-match jitter rises.
+	//   - 79-113 ms links (e.g. 91 ms RTT) select 3f instead of 25-48% rollbacks / 2f-deep
+	//     spikes at 2f.
+	//   - Profiles maintain strict ordering (1 <= Aggressive <= Normal <= Smooth <= 6) with
+	//     adjacent spread <= 1f everywhere.
 	//   Falls back cleanly to clamped mmDefaultDelay when RTT is unknown (<= 0 or non-finite).
 	inline int ComputeEffectiveLocalDelay(DelayMode mode,
 	                                      AutoDelayProfile profile,
@@ -223,39 +246,39 @@ namespace ForGloryOnline
 		if (!(rttMs > 0.0f) || !std::isfinite(rttMs))
 			return std::clamp<int>(mmDefaultDelay, kMinInputDelayFrames, kMaxInputDelayFrames);
 
-		const float safeJitter = (std::isfinite(jitterMs) && jitterMs > 0.0f)
-			? std::clamp(jitterMs, 0.0f, 150.0f)
-			: 0.0f;
-		const float effRttMs = rttMs + 2.0f * safeJitter;
+		const float effRttMs = ComputeEffectiveRttMs(rttMs, jitterMs);
 
 		int delay = 2;
 		switch (profile)
 		{
 		case AutoDelayProfile::Aggressive:
-			if (effRttMs <= 65.0f)       delay = 1;
-			else if (effRttMs <= 115.0f) delay = 2;
-			else if (effRttMs <= 160.0f) delay = 3;
-			else                         delay = 4;
+			if (effRttMs < 66.0f)        delay = 1;
+			else if (effRttMs < 105.0f)  delay = 2;
+			else if (effRttMs < 145.0f)  delay = 3;
+			else if (effRttMs < 185.0f)  delay = 4;
+			else if (effRttMs < 225.0f)  delay = 5;
+			else                         delay = 6;
 			if (numPlayers >= 3 && delay == 1 && effRttMs >= 45.0f)
 				delay = 2;
 			return delay;
 		case AutoDelayProfile::Smooth:
-			if (effRttMs <= 35.0f)       return 1;
-			if (effRttMs <= 75.0f)       return 2;
-			if (effRttMs <= 115.0f)      return 3;
-			if (effRttMs <= 155.0f)      return 4;
-			if (effRttMs <= 200.0f)      return 5;
+			if (effRttMs < 35.0f)        return 1;
+			if (effRttMs < 70.0f)        return 2;
+			if (effRttMs < 105.0f)       return 3;
+			if (effRttMs < 140.0f)       return 4;
+			if (effRttMs < 175.0f)       return 5;
 			return 6;
 		case AutoDelayProfile::Normal:
 		default:
 			if (effRttMs < 50.0f)        delay = 1;
-			else if (effRttMs <= 100.0f) delay = 2;
-			else if (effRttMs <= 140.0f) delay = 3;
-			else if (effRttMs <= 180.0f) delay = 4;
-			else if (effRttMs <= 230.0f) delay = 5;
+			else if (effRttMs < 85.0f)   delay = 2;
+			else if (effRttMs < 120.0f)  delay = 3;
+			else if (effRttMs < 155.0f)  delay = 4;
+			else if (effRttMs < 190.0f)  delay = 5;
 			else                         delay = 6;
 			// 3P/4P WAN meshes amplify asymmetric 1f vs 2f rollback thrashing (3 simultaneous
-			// peer links); keep true <35ms LAN at 1f while stepping >=35ms multi-peer WAN to 2f.
+			// peer links); keep true <29ms LAN (<35ms effRtt) at 1f while stepping >=35ms
+			// multi-peer WAN to 2f.
 			if (numPlayers >= 3 && delay == 1 && effRttMs >= 35.0f)
 				delay = 2;
 			return delay;

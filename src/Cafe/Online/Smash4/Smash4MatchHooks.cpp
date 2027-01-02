@@ -2214,13 +2214,54 @@ namespace Smash4Online::Detail
 	}
 
 	// Opt-in Room Show Results Screen (USA v304):
-	// Returning 0 from MeleeViewResultScene::isPerPlayerReadyMode (0x02181D68) switches
-	// check_slot_button (0x02185630) from per-slot polling to all-connected-pad polling so
-	// ANY local controller (GC ports 1..4, Pro, GamePad, Wiimote) can advance Results cleanly
-	// without waiting for remote peers' slots.
+	// MeleeViewResultScene::onEnter (0x02182360) runs setupResultData (0x02180C54) and immediately
+	// calls initControllers (0x02181DCC). Setting this->0x150 = 1 and clearing every slot's
+	// padPortIndex (slot->0x344 = -1, slot->0x340 = NULL) BEFORE initControllers runs preserves
+	// retail's coupled invariant (slot->0x344 != -1 ==> slot->0x340 != NULL), preventing NULL
+	// dereferences in updateStatsScroll (0x0218870C) and 0x02187A48 while natively switching
+	// isPerPlayerReadyMode (0x02181D68), canSaveReplay (0x02186DD8), canViewProfile (0x02181FA4),
+	// and gold-reward footer (0x02183D14) to single-viewer all-controller mode.
+	PoyoBridge::GuestHookAction HookResultInitControllers(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		const MatchLifecyclePhase phase = GetMatchLifecyclePhase();
+		const uint32_t sceneVa = ctx.gpr[3];
+		const auto outcome = ApplyResultSceneSingleViewerInit(
+			phase,
+			sceneVa,
+			[](uint32_t va, uint32_t bytes) noexcept { return memory_isAddressRangeAccessible(va, bytes); },
+			[](uint32_t va) noexcept { return ReadBE32(va); },
+			[](uint32_t va, uint8_t v) noexcept { WriteU8(va, v); },
+			[](uint32_t va, uint32_t v) noexcept { WriteBE32(va, v); });
+		if (outcome.applied)
+		{
+			g_resultSingleViewerAppliedSceneVa.store(sceneVa, std::memory_order_release);
+			cemuLog_log(LogType::Force,
+				"[Smash4Online] MeleeViewResultScene::initControllers armed single-viewer invariant (scene=0x{:08x}, clearedSlots={})",
+				sceneVa, outcome.clearedSlots);
+		}
+		else if (phase == MatchLifecyclePhase::ViewingResults)
+		{
+			g_resultSingleViewerAppliedSceneVa.store(0u, std::memory_order_release);
+			cemuLog_log(LogType::Force,
+				"[Smash4Online] MeleeViewResultScene::initControllers failed validation (scene=0x{:08x}) - failing closed to retail mode",
+				sceneVa);
+		}
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
+	// Belt-and-suspenders guard on MeleeViewResultScene::isPerPlayerReadyMode (0x02181D68):
+	// fails closed unless HookResultInitControllers already enforced this->0x150 = 1 and
+	// slot[i]->0x344 = -1 for this scene instance so 0x0218870C / 0x02187A48 can never deref NULL.
 	PoyoBridge::GuestHookAction HookResultIsPerPlayerReadyMode(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
-		if (GetMatchLifecyclePhase() == MatchLifecyclePhase::ViewingResults)
+		const uint32_t sceneVa = ctx.gpr[3];
+		const bool appliedForScene =
+			sceneVa != 0u &&
+			g_resultSingleViewerAppliedSceneVa.load(std::memory_order_acquire) == sceneVa;
+		if (ShouldOverrideResultIsPerPlayerReadyMode(
+		        GetMatchLifecyclePhase(),
+		        g_hasResultInitControllersHook,
+		        appliedForScene))
 		{
 			ctx.gpr[3] = 0u;
 			return PoyoBridge::GuestHookAction::Return;
@@ -2915,6 +2956,7 @@ namespace Smash4Online::Detail
 		}
 		else if (GetMatchLifecyclePhase() == MatchLifecyclePhase::ViewingResults)
 		{
+			g_resultSingleViewerAppliedSceneVa.store(0u, std::memory_order_release);
 			{
 				std::lock_guard lk(g_mtx);
 				const ExitDisposition disp = g_exitDisposition;
@@ -2983,6 +3025,7 @@ namespace Smash4Online::Detail
 		}
 		else if (GetMatchLifecyclePhase() == MatchLifecyclePhase::ViewingResults)
 		{
+			g_resultSingleViewerAppliedSceneVa.store(0u, std::memory_order_release);
 			{
 				std::lock_guard lk(g_mtx);
 				const ExitDisposition disp = g_exitDisposition;
@@ -3140,6 +3183,7 @@ namespace Smash4Online::Detail
 			Smash4Spectate::OnRoomWatchGuestMatchExit(/*reachedCss=*/true);
 		if (!roomWatchSuppress && GetMatchLifecyclePhase() == MatchLifecyclePhase::ViewingResults)
 		{
+			g_resultSingleViewerAppliedSceneVa.store(0u, std::memory_order_release);
 			{
 				std::lock_guard lk(g_mtx);
 				const ExitDisposition disp = g_exitDisposition;
@@ -3257,31 +3301,33 @@ namespace Smash4Online::Detail
 				{
 					if (s == retSlot)
 						continue;
-					uint8_t oKind = 1u;
-					uint8_t oFid = 0xFFu;
-					uint8_t oCid = 0u;
-					uint8_t oTeam = 0u;
-					if (rmRet.inRoom && s < static_cast<int>(rmRet.slots.size()))
-					{
-						const auto& sl = rmRet.slots[s];
-						ResolveRoomPostMatchOtherSlotSeed(
-							true, sl.occupied, sl.sittingOut, sl.watching,
-							sl.fighterId, sl.costumeId, rmRet.set.game, rmRet.roomStatus,
-							oKind, oFid, oCid);
-						oTeam = wantTeamsRet ? sl.team : 0u;
-					}
+					const bool slotPresent = rmRet.inRoom && s < static_cast<int>(rmRet.slots.size());
+					const auto seed = ResolveOnlineCssOtherSlotSeed(
+						true,
+						rmRet.inRoom,
+						static_cast<uint32_t>(s),
+						slotPresent,
+						slotPresent ? rmRet.slots[s].occupied : false,
+						slotPresent ? rmRet.slots[s].sittingOut : false,
+						slotPresent ? rmRet.slots[s].watching : false,
+						slotPresent ? rmRet.slots[s].fighterId : 0xFFu,
+						slotPresent ? rmRet.slots[s].costumeId : 0u,
+						wantTeamsRet,
+						slotPresent ? rmRet.slots[s].team : 0u,
+						rmRet.set.game,
+						rmRet.roomStatus);
 					const uint32_t sbOther = kVaCssSelectionBlock + static_cast<uint32_t>(s) * kCssSlotStride;
 					if (IsGuestWritable(sbOther + 0x18u, 0x44u))
 					{
-						WriteU8(sbOther + 0x18u + 0x02u, oFid);
+						WriteU8(sbOther + 0x18u + 0x02u, seed.fighterId);
 						WriteU8(sbOther + 0x18u + 0x03u, 0xFFu);
-						WriteU8(sbOther + 0x18u + 0x04u, oCid);
-						WriteU8(sbOther + 0x18u + 0x05u, oTeam);
-						WriteU8(sbOther + 0x18u + 0x06u, oKind);
-						WriteU8(sbOther + 0x18u + 0x07u, oFid);
-						WriteU8(sbOther + 0x18u + 0x08u, oCid);
+						WriteU8(sbOther + 0x18u + 0x04u, seed.costumeId);
+						WriteU8(sbOther + 0x18u + 0x05u, seed.team);
+						WriteU8(sbOther + 0x18u + 0x06u, seed.kind);
+						WriteU8(sbOther + 0x18u + 0x07u, seed.fighterId);
+						WriteU8(sbOther + 0x18u + 0x08u, seed.costumeId);
 						WriteU8(sbOther + 0x18u + 0x09u, static_cast<uint8_t>(s));
-						ClearNonMiiCssSlotCustomMoveFields(sbOther, oKind, oFid, roomCustomFightersRet);
+						ClearNonMiiCssSlotCustomMoveFields(sbOther, seed.kind, seed.fighterId, roomCustomFightersRet);
 					}
 					WriteLocalCssSlotNameTagUtf16Be(s, {});
 				}
@@ -3386,6 +3432,7 @@ namespace Smash4Online::Detail
 				g_lastReportedRoomCoinPlaced = false;
 				g_lastReportedRoomCoinFid = 0xFFu;
 				g_lastReportedRoomCoinCid = 0u;
+				g_cssLastRoomLockSig = 0u;
 				g_finalizeWinnerSeen = false;
 				g_matchEndedSeen = false;
 				ResetMatchEndGateLocked();
@@ -4522,6 +4569,10 @@ namespace Smash4Online
 			kVaBattleHudClosePause, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u });
 		g_hasApplyCustomSlotEquipment = PoyoBridge::VerifyGuestSig4(
 			kVaApplyCustomSlotEquipment, kSig4ApplyCustomSlotEquipment);
+		g_hasResultInitControllersHook = PoyoBridge::VerifyGuestSig4(
+			kVaResultInitControllers, kSig4ResultInitControllers);
+		if (g_hasResultInitControllersHook)
+			PoyoBridge::RegisterGuestHook(kVaResultInitControllers, &HookResultInitControllers, nullptr, false);
 		g_hasResultIsPerPlayerReadyHook = PoyoBridge::VerifyGuestSig4(
 			kVaResultIsPerPlayerReadyMode, kSig4ResultIsPerPlayerReadyMode);
 		if (g_hasResultIsPerPlayerReadyHook)

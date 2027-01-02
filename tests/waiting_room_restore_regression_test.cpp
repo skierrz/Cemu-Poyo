@@ -523,6 +523,274 @@ namespace
 			}
 		}
 	}
+	// 7. LOTM#276: RoomWatch exit / sit-out / watching -> active CSS token (`CssCoin`) loss regression.
+	//    Retail cross_f.rpx CursorManager::syncFromCssSelectionBlock (0x0289FBD4) computes
+	//    CssCoin::setVisible(coins[s], (padSlots[s] != 0xFF) || (fid != 0xFF)) for Human (kind=2)
+	//    slots (0x0289FD28..0x0289FDE8), and CssCursor::update (0x0289D034) skips heldCoin whenever
+	//    !CssCoin::isVisible(heldCoin). Hardcoding WriteCssPadSlotsToGuest(0, ...) on RoomWatch exit
+	//    wipes padSlots[1..3]=0xFF, and skipping padSlot binding before CommitSlotEntry on
+	//    watching/sittingOut -> active leaves Slots 1..3 with an open card, live cursor, and
+	//    permanently hidden CssCoin.
+	void TestRoomWatchExitSlotRestoreAndCssCoinAttachment()
+	{
+		using namespace Smash4Online;
+
+		// 7a. ResolveRoomWatchExitRestoreSlot: 1v1 always 0; Room uses authoritative localSlot 0..3
+		//     (never hardcoding 0), -1 for benched (>= 4) or unassigned, fallback to lastRoomLocalSlot
+		//     only when RoomSnapshot is not yet inRoom.
+		WR_CHECK(ResolveRoomWatchExitRestoreSlot(false, false, -1, -1) == 0);
+		WR_CHECK(ResolveRoomWatchExitRestoreSlot(false, true, 2, 3) == 0);
+		for (int s = 0; s < 4; ++s)
+		{
+			WR_CHECK(ResolveRoomWatchExitRestoreSlot(true, true, s, 0) == s);
+			WR_CHECK(ResolveRoomWatchExitRestoreSlot(true, true, s, -1) == s);
+			WR_CHECK(ResolveRoomWatchExitRestoreSlot(true, false, -1, s) == s);
+		}
+		WR_CHECK(ResolveRoomWatchExitRestoreSlot(true, true, 4, 1) == -1);
+		WR_CHECK(ResolveRoomWatchExitRestoreSlot(true, true, 7, 2) == -1);
+		WR_CHECK(ResolveRoomWatchExitRestoreSlot(true, true, -1, 1) == -1);
+		WR_CHECK(ResolveRoomWatchExitRestoreSlot(true, false, -1, -1) == -1);
+
+		// 7b. ResolveRoomWatchExitPostRestorePlan: BOTH needCssModeRebuild == false AND true in Room
+		//     mode MUST set resetRoomSlotTransitionOnRestore == true so HookCssUpdate re-runs full
+		//     -1 -> localSlot cursor/pad/coin/nametag attachment after BaseSnapshot rewind.
+		{
+			const RoomWatchExitPostRestorePlan noRebuildRoom = ResolveRoomWatchExitPostRestorePlan(
+				true, true, true, true, /*inRoomSessionMode=*/true, /*baseSnapshotCssBuiltForRoom=*/true);
+			WR_CHECK(!noRebuildRoom.needCssModeRebuild);
+			WR_CHECK(noRebuildRoom.resetRoomSlotTransitionOnRestore);
+
+			const RoomWatchExitPostRestorePlan rebuildRoom = ResolveRoomWatchExitPostRestorePlan(
+				true, true, true, true, /*inRoomSessionMode=*/true, /*baseSnapshotCssBuiltForRoom=*/false);
+			WR_CHECK(rebuildRoom.needCssModeRebuild);
+			WR_CHECK(rebuildRoom.resetRoomSlotTransitionOnRestore);
+
+			const RoomWatchExitPostRestorePlan noRebuild1v1 = ResolveRoomWatchExitPostRestorePlan(
+				true, true, true, true, /*inRoomSessionMode=*/false, /*baseSnapshotCssBuiltForRoom=*/false);
+			WR_CHECK(!noRebuild1v1.needCssModeRebuild);
+			WR_CHECK(!noRebuild1v1.resetRoomSlotTransitionOnRestore);
+		}
+
+		// 7c. Retail cross_f.rpx CursorManager::syncFromCssSelectionBlock (0x0289FBD4) +
+		//     CssCursor::update (0x0289D020) model across ALL slots 0..3:
+		//     proves hidden/detached coin bug reproduction AND structural recovery on
+		//     RoomWatch exit (needCssModeRebuild=false/true), watching -> active, sittingOut -> active.
+		struct RetailCssSim
+		{
+			std::array<uint8_t, 4> kind{ 1u, 1u, 1u, 1u };
+			std::array<uint8_t, 4> fid{ 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+			std::array<uint8_t, 4> holderSlot{ 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+			std::array<uint8_t, 4> padSlots{ 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+			std::array<bool, 4> cursorActive{ false, false, false, false };
+			std::array<uint32_t, 4> cursorHeldCoin{ 0u, 0u, 0u, 0u };
+			std::array<uint32_t, 4> coinPtr{ 0x20001000u, 0x20001100u, 0x20001200u, 0x20001300u };
+			std::array<bool, 4> coinVisible{ false, false, false, false };
+
+			// Exact mirror of cross_f.rpx 0x0289FBD4..0x028A00C4
+			void SyncFromCssSelectionBlock()
+			{
+				for (int s = 0; s < 4; ++s)
+					cursorHeldCoin[s] = 0u;
+				for (int s = 0; s < 4; ++s)
+				{
+					bool wantVis = false;
+					if (kind[s] == 0u)
+						wantVis = true;
+					else if (kind[s] == 2u)
+						wantVis = (padSlots[s] != 0xFFu) || (fid[s] != 0xFFu); // 0x0289FD28..0x0289FD48
+					coinVisible[s] = wantVis; // 0x0289FDE8
+				}
+				for (int s = 0; s < 4; ++s)
+				{
+					const uint8_t h = holderSlot[s];
+					if (h < 4u && cursorActive[h])
+						cursorHeldCoin[h] = coinPtr[s]; // 0x028A0034..0x028A0050
+				}
+			}
+
+			void CommitSlotEntry(int s, bool heldEmpty, uint8_t k, uint8_t f)
+			{
+				kind[s] = k;
+				fid[s] = f;
+				holderSlot[s] = (heldEmpty && k == 2u && f == 0xFFu) ? static_cast<uint8_t>(s) : 0xFFu;
+				SyncFromCssSelectionBlock();
+			}
+
+			// Exact mirror of CssCursor::update (0x0289D028..0x0289D03C): renders held token iff non-null & visible
+			bool CursorDrawsHeldToken(int s) const
+			{
+				if (!cursorActive[s] || cursorHeldCoin[s] == 0u)
+					return false;
+				return cursorHeldCoin[s] == coinPtr[s] && coinVisible[s];
+			}
+		};
+
+		// First prove the old bug reproduces LOTM#276 on Slots 1..3:
+		for (int slot = 1; slot < 4; ++slot)
+		{
+			RetailCssSim sim;
+			sim.cursorActive[slot] = true;
+			sim.kind[slot] = 2u;
+			sim.fid[slot] = 0xFFu;
+			sim.holderSlot[slot] = static_cast<uint8_t>(slot);
+			// Old buggy RoomWatch exit hardcoded WriteCssPadSlotsToGuest(0, true) -> padSlots[slot] = 0xFF!
+			sim.padSlots = { 0u, 0xFFu, 0xFFu, 0xFFu };
+			// Any remote panel commit triggers syncFromCssSelectionBlock across all 4 slots:
+			sim.CommitSlotEntry(0, false, 2u, 4u);
+			WR_CHECK(sim.kind[slot] == 2u);
+			WR_CHECK(sim.cursorActive[slot]);
+			WR_CHECK(sim.cursorHeldCoin[slot] == sim.coinPtr[slot]); // non-null heldCoin fooled old predicate!
+			WR_CHECK(!sim.coinVisible[slot]);                        // HIDDEN by 0x0289FD28..0x0289FDE8!
+			WR_CHECK(!sim.CursorDrawsHeldToken(slot));
+			WR_CHECK(!IsRoomActiveHumanCssCoinHealthy(
+				sim.kind[slot], sim.fid[slot], sim.holderSlot[slot], slot,
+				sim.cursorActive[slot], sim.cursorHeldCoin[slot], sim.coinPtr[slot],
+				sim.coinVisible[slot], sim.padSlots[slot] != 0xFFu));
+
+			// New predicate immediately detects hidden/unbound coin even when coinHeld == true && lastCommittedKind == 2:
+			WR_CHECK(ShouldRebindLocalRoomSlotAfterSitOut(
+				22u, false, false, false, sim.kind[slot], sim.fid[slot],
+				/*coinHeld=*/true, /*lastCommittedKind=*/2u,
+				sim.coinVisible[slot], sim.padSlots[slot] != 0xFFu));
+			WR_CHECK(ShouldRecoverUnheldEmptyRoomCoin(
+				true, slot, false, sim.kind[slot], sim.fid[slot],
+				/*coinHeld=*/true, false, 30u,
+				sim.coinVisible[slot], sim.padSlots[slot] != 0xFFu));
+
+			// Fixed AttachLocalRoomSlotHeldCoin binds padSlots[slot] BEFORE CommitSlotEntry:
+			sim.padSlots.fill(0xFFu);
+			sim.padSlots[slot] = 12u;
+			sim.cursorActive[slot] = true;
+			sim.CommitSlotEntry(slot, /*heldEmpty=*/true, /*kind=*/2u, /*fid=*/0xFFu);
+			WR_CHECK(sim.CursorDrawsHeldToken(slot));
+			WR_CHECK(IsRoomActiveHumanCssCoinHealthy(
+				sim.kind[slot], sim.fid[slot], sim.holderSlot[slot], slot,
+				sim.cursorActive[slot], sim.cursorHeldCoin[slot], sim.coinPtr[slot],
+				sim.coinVisible[slot], sim.padSlots[slot] != 0xFFu));
+			// Once healthy, recovery predicates immediately settle to false (no 60Hz churn):
+			WR_CHECK(!ShouldRebindLocalRoomSlotAfterSitOut(
+				23u, false, false, false, sim.kind[slot], sim.fid[slot],
+				true, 2u, sim.coinVisible[slot], sim.padSlots[slot] != 0xFFu));
+			WR_CHECK(!ShouldRecoverUnheldEmptyRoomCoin(
+				true, slot, false, sim.kind[slot], sim.fid[slot],
+				true, false, 30u, sim.coinVisible[slot], sim.padSlots[slot] != 0xFFu));
+		}
+
+		// Prove watching -> active & sittingOut -> active across ALL slots 0..3
+		// for BOTH active-cursor and inactive-cursor initial states:
+		for (int slot = 0; slot < 4; ++slot)
+		{
+			for (bool wasCursorActive : { false, true })
+			{
+				RetailCssSim sim;
+				sim.cursorActive[slot] = wasCursorActive;
+				sim.padSlots.fill(0xFFu);
+				// While watching / sittingOut, commitRoomPanel sets Empty (kind=1):
+				sim.CommitSlotEntry(slot, false, 1u, 0xFFu);
+				WR_CHECK(!sim.coinVisible[slot]);
+				WR_CHECK(sim.cursorHeldCoin[slot] == 0u);
+				WR_CHECK(ShouldRebindLocalRoomSlotAfterSitOut(
+					22u, false, false, false, sim.kind[slot], sim.fid[slot],
+					false, 1u, sim.coinVisible[slot], sim.padSlots[slot] != 0xFFu));
+
+				// AttachLocalRoomSlotHeldCoin: bind padSlot -> activate cursor -> CommitSlotEntry(heldEmpty=true, 2, 0xFF)
+				sim.padSlots.fill(0xFFu);
+				sim.padSlots[slot] = 0u;
+				sim.cursorActive[slot] = true;
+				sim.CommitSlotEntry(slot, true, 2u, 0xFFu);
+				WR_CHECK(sim.CursorDrawsHeldToken(slot));
+				WR_CHECK(IsRoomActiveHumanCssCoinHealthy(
+					sim.kind[slot], sim.fid[slot], sim.holderSlot[slot], slot,
+					sim.cursorActive[slot], sim.cursorHeldCoin[slot], sim.coinPtr[slot],
+					sim.coinVisible[slot], sim.padSlots[slot] != 0xFFu));
+			}
+		}
+
+		// 7d. 1v1 CSS RSO-INV-5 untouched:
+		{
+			const auto cold1v1 = BuildOnlineCssEntryPadSlots(0, /*slotAlreadyHuman=*/false, LocalPadSource::Vpad, 0u, 0u);
+			for (size_t i = 0; i < cold1v1.size(); ++i)
+				WR_CHECK(cold1v1[i] == 0xFFu);
+			const auto human1v1 = BuildOnlineCssEntryPadSlots(0, /*slotAlreadyHuman=*/true, LocalPadSource::Vpad, 0u, 0u);
+			WR_CHECK(human1v1[0] == 0u);
+			for (size_t i = 1; i < human1v1.size(); ++i)
+				WR_CHECK(human1v1[i] == 0xFFu);
+			WR_CHECK(!ShouldRecoverUnheldEmptyRoomCoin(false, 0, false, 2u, 0xFFu, false, false, 30u, false, false));
+		}
+
+		// 7e. Structural wiring on Smash4Session.cpp RoomWatch exit block:
+		//     - Must NEVER hardcode WriteCssPadSlotsToGuest(0, ...) on RoomWatch exit.
+		//     - Must resolve authoritative localSlot via ResolveRoomWatchExitRestoreSlot.
+		//     - Must reset g_lastRoomLocalSlot = -1 via rwPlan.resetRoomSlotTransitionOnRestore
+		//       (covering BOTH needCssModeRebuild == false and true in Rooms).
+		{
+			const std::string sessionPath =
+				std::string(CEMU_REPO_ROOT_DIR) + "/src/Cafe/Online/Smash4/Smash4Session.cpp";
+			std::ifstream ifs(sessionPath);
+			WR_CHECK(ifs.good());
+			if (ifs.good())
+			{
+				std::ostringstream oss;
+				oss << ifs.rdbuf();
+				const std::string src = oss.str();
+				const size_t startPos = src.find("Smash4Spectate::ConsumePendingRoomWatchExit");
+				WR_CHECK(startPos != std::string::npos);
+				if (startPos != std::string::npos)
+				{
+					const size_t endPos = src.find("// 3. Process pending Match Launch", startPos);
+					WR_CHECK(endPos != std::string::npos && endPos > startPos);
+					if (endPos != std::string::npos && endPos > startPos)
+					{
+						const std::string block = src.substr(startPos, endPos - startPos);
+						WR_CHECK(block.find("WriteCssPadSlotsToGuest(0,") == std::string::npos);
+						WR_CHECK(block.find("ResolveRoomWatchExitRestoreSlot(") != std::string::npos);
+						WR_CHECK(block.find("resetRoomSlotTransitionOnRestore") != std::string::npos);
+					}
+				}
+			}
+		}
+
+		// 7f. Structural wiring on Smash4Css.cpp watching/sittingOut -> active coin attachment:
+		//     - Must inspect live CssCoin visibility (IsLocalCoinVisibleForSlot) and guest
+		//       GameState+0x4AC pad slot binding (IsLocalPadSlotBoundForSlot).
+		//     - Must route sit-out/watching return & empty-coin recovery through
+		//       AttachLocalRoomSlotHeldCoin so GameState+0x4AC[localSlot] is written BEFORE
+		//       kVaCommitSlotEntry.
+		{
+			const std::string cssPath =
+				std::string(CEMU_REPO_ROOT_DIR) + "/src/Cafe/Online/Smash4/Smash4Css.cpp";
+			std::ifstream ifs(cssPath);
+			WR_CHECK(ifs.good());
+			if (ifs.good())
+			{
+				std::ostringstream oss;
+				oss << ifs.rdbuf();
+				const std::string src = oss.str();
+				WR_CHECK(src.find("IsLocalCoinVisibleForSlot(") != std::string::npos);
+				WR_CHECK(src.find("IsLocalPadSlotBoundForSlot(") != std::string::npos);
+				WR_CHECK(src.find("AttachLocalRoomSlotHeldCoin(") != std::string::npos);
+				const size_t fnPos = src.find("static void AttachLocalRoomSlotHeldCoin(");
+				WR_CHECK(fnPos != std::string::npos);
+				if (fnPos != std::string::npos)
+				{
+					const size_t fnEnd = src.find("PoyoBridge::GuestHookAction HookCssCoinMoveToward", fnPos);
+					WR_CHECK(fnEnd != std::string::npos && fnEnd > fnPos);
+					if (fnEnd != std::string::npos && fnEnd > fnPos)
+					{
+						const std::string fnBody = src.substr(fnPos, fnEnd - fnPos);
+						const size_t padPos = fnBody.find("WriteCssPadSlotsToGuestWithPad(");
+						const size_t curPos = fnBody.find("EnsureLocalRoomCursorActive(");
+						const size_t commitPos = fnBody.find("kVaCommitSlotEntry");
+						WR_CHECK(padPos != std::string::npos);
+						WR_CHECK(curPos != std::string::npos);
+						WR_CHECK(commitPos != std::string::npos);
+						WR_CHECK(padPos < commitPos);
+						WR_CHECK(curPos < commitPos);
+					}
+				}
+			}
+		}
+	}
 }
 
 int main()
@@ -533,6 +801,7 @@ int main()
 	TestHonestBeforeStageSelectAndZeroDodgeNameMask();
 	TestRoomWatchExitRollbackDisengageAndCssRebuild();
 	TestPreMatchMismatchAbortCleanup();
+	TestRoomWatchExitSlotRestoreAndCssCoinAttachment();
 
 	if (g_failures != 0)
 	{

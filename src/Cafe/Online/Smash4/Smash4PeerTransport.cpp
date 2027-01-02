@@ -1240,6 +1240,18 @@ namespace Smash4Online::Detail
 
 
 
+	void NotifyS4cpLocalUnlocked() noexcept
+	{
+		std::lock_guard slk(g_s4cpMtx);
+		g_s4cpTeardown.OnLocalUnlocked();
+	}
+
+	void NotifyS4cpLocalPayloadChanged() noexcept
+	{
+		std::lock_guard slk(g_s4cpMtx);
+		g_s4cpTeardown.OnLocalPayloadChanged();
+	}
+
 	void SendS4cpPacket() noexcept
 	{
 		PreMatchPacket pkt{};
@@ -1411,7 +1423,7 @@ namespace Smash4Online::Detail
 		if (!g_s4cpSock.IsOpen() || g_s4cpRemotes.empty())
 			return;
 		const uint8_t ackMask = g_s4cpTeardown.LocalAckMask();
-		if (g_s4cpTeardown.receivedPeerMask != 0u)
+		if (ForGloryOnline::Hygiene::ShouldAdvertiseS4cpPeerLockAck(myLockedSnap, g_s4cpTeardown.receivedPeerMask))
 		{
 			pkt.reserved[1] |= ForGloryOnline::Hygiene::kS4cpFlagPeerLockAck;
 			pkt.stageVote = ackMask;
@@ -2091,6 +2103,9 @@ namespace Smash4Online::Detail
 			PublishRollbackSlotPadTypesFromSetup(setup);
 			const auto slotPadTypes = ExtractSlotPadTypesFromSetup(setup);
 			const uint8_t gcMask = g_gcSlotMask.load(std::memory_order_acquire);
+#if defined(ENABLE_4GLORY_PLUGIN)
+			(void)StampLocalHandshakeSetupKeyBlobForLaunch(setup, ho.localSlot, gcMask);
+#endif
 			if (auto err = ConfigureGameplayNetForActiveEngine(ho, gcMask, &slotPadTypes))
 			{
 				cemuLog_log(LogType::Force, "[Smash4Online] Match handover netplay configure failed: {}", *err);
@@ -2519,7 +2534,6 @@ namespace Smash4Online::Detail
 							((rx.reserved[1] & ForGloryOnline::Hygiene::kS4cpFlagPeerLockAck) != 0u)
 								? rx.stageVote
 								: 0u;
-						g_s4cpTeardown.OnPeerTerminal(rx.slot, peerAckMask);
 						const uint8_t peerPortCol = ForGloryOnline::Hygiene::UnpackS4cpPortColor(rx.reserved[0], rx.reserved[1]);
 						const uint8_t peerCtrl = PreMatchPacket::UnpackCtrlType(rx.reserved[0]);
 						const uint8_t peerPadType = (peerCtrl == 2u) ? 3u : ((peerCtrl == 3u) ? 4u : 0u);
@@ -2541,6 +2555,11 @@ namespace Smash4Online::Detail
 							pSlot.hasKeyConfig != peerHasKc ||
 							pSlot.keyConfig != peerKc ||
 							pSlot.nametag != peerCustomTag;
+						const bool pickChangedWhileLocked = pSlot.locked && slotChanged;
+						if (pickChangedWhileLocked)
+							g_s4cpTeardown.OnPeerUnlocked(rx.slot);
+						const bool acceptAckForLocal = g_charPickMyLocked && !pickChangedWhileLocked;
+						g_s4cpTeardown.OnPeerTerminal(rx.slot, peerAckMask, acceptAckForLocal);
 						const bool wasAllPeersLocked = g_charPickPeerLocked;
 						pSlot.locked = true;
 						pSlot.fighterId = rx.fighterId;
@@ -2616,7 +2635,21 @@ namespace Smash4Online::Detail
 							g_charPickPeerFighter = rx.fighterId;
 							g_charPickPeerCostume = rx.costumeId;
 							if (wasLocked)
-								g_s4cpTeardown.armed = false;
+								g_s4cpTeardown.OnPeerUnlocked(rx.slot);
+							peerChanged = true;
+						}
+					}
+					else if (g_charPickActive && g_inRoomSessionMode)
+					{
+						auto& pSlot = g_charPickPeerSlots[rx.slot];
+						if (pSlot.locked)
+						{
+							pSlot.locked = false;
+							pSlot.handicapLocked = false;
+							pSlot.customSpecialsLocked = false;
+							g_charPickLockedPeerMask &= static_cast<uint8_t>(~(1u << rx.slot));
+							g_charPickPeerLocked = false;
+							g_s4cpTeardown.OnPeerUnlocked(rx.slot);
 							peerChanged = true;
 						}
 					}
@@ -3171,42 +3204,6 @@ namespace Smash4Online::Detail
 				g_forceClear1v1P2Panel.store(true, std::memory_order_release);
 			}
 			CloseS4cpSocket();
-#if defined(ENABLE_4GLORY_PLUGIN)
-			if (IsForGloryMode())
-			{
-				const int mySlotBlob = std::clamp(ho.localSlot, 0, 7);
-				const auto& lpBlob = setup.players[mySlotBlob];
-				if (IsMiiUiFighter(lpBlob.fighterId))
-				{
-					smash4_online::CustomMiiSyncRecord rec{};
-					const uint8_t cls = static_cast<uint8_t>(lpBlob.fighterId - 1u);
-					if (lpBlob.hasMii)
-					{
-						rec.mii_class = cls;
-						rec.voice = lpBlob.miiVoice;
-						rec.hat_id = lpBlob.miiHatId;
-						rec.outfit_id = lpBlob.miiOutfitId;
-						rec.fav_color = lpBlob.miiFavColor;
-						rec.flags = lpBlob.miiCustomSize ? smash4_online::kMiiSyncFlagCustomSize : 0u;
-						rec.ffl_store_data = lpBlob.miiStoreData;
-						if (!smash4_online::scrub_custom_mii_sync_record_name(rec) ||
-						    !smash4_online::sanitize_custom_mii_sync_record(rec, setup.allowCustomMiiSize))
-							(void)smash4_online::build_default_custom_mii_sync_record(cls, rec);
-					}
-					else
-					{
-						(void)smash4_online::build_default_custom_mii_sync_record(cls, rec);
-					}
-					std::vector<uint8_t> appBlob;
-					if (smash4_online::encode_handshake_app_blob(nullptr, &rec, appBlob, setup.allowCustomMiiSize))
-						ForGloryOnline::CoreBackend::SetLocalHandshakeAppBlob(appBlob.data(), appBlob.size());
-				}
-				else
-				{
-					ForGloryOnline::CoreBackend::SetLocalHandshakeAppBlob(nullptr, 0u);
-				}
-			}
-#endif
 			cemuLog_log(LogType::Force, "[Smash4S4CP] Both players locked (acked={}) - advancing to Stage Select (skipStrike={})",
 				ackedByPeer ? 1 : 0, skipStrike ? 1 : 0);
 			{
@@ -3239,6 +3236,9 @@ namespace Smash4Online::Detail
 				PublishRollbackSlotPadTypesFromSetup(setup);
 				const auto slotPadTypes = ExtractSlotPadTypesFromSetup(setup);
 				const uint8_t gcMask = g_gcSlotMask.load(std::memory_order_acquire);
+#if defined(ENABLE_4GLORY_PLUGIN)
+				(void)StampLocalHandshakeSetupKeyBlobForLaunch(setup, ho.localSlot, gcMask);
+#endif
 				if (auto err = ConfigureGameplayNetForActiveEngine(ho, gcMask, &slotPadTypes))
 				{
 					cemuLog_log(LogType::Force, "[Smash4S4CP] Post-char-pick netplay configure failed: {}", *err);
@@ -3737,17 +3737,6 @@ namespace Smash4Online::Detail
 					hasLocalMiiPkt = true;
 					localPkt.reserved[1] |= 0x04u;
 				}
-				// Publish canonical S4M2 into WiiuNet handshake localAppBlob for Cemu-Poyo <-> 4glory-jit crossplay!
-				if (IsForGloryMode())
-				{
-					std::vector<uint8_t> appBlob;
-					if (smash4_online::encode_handshake_app_blob(nullptr, &rec, appBlob, setup.allowCustomMiiSize))
-						ForGloryOnline::CoreBackend::SetLocalHandshakeAppBlob(appBlob.data(), appBlob.size());
-				}
-			}
-			else if (IsForGloryMode())
-			{
-				ForGloryOnline::CoreBackend::SetLocalHandshakeAppBlob(nullptr, 0u);
 			}
 #endif
 		};
@@ -4044,10 +4033,25 @@ namespace Smash4Online::Detail
 			{
 				if (barrier.applyItemMaskFallback)
 				{
-					std::lock_guard lk(g_mtx);
-					const uint8_t timedOutFreq = receivedRoomItemFreq;
-					ResolveS4imTimeoutFallback(inRoomMode, g_roomRules.itemFrequency, g_roomRules.itemSwitchMask);
-					receivedRoomItemFreq = g_roomRules.itemFrequency;
+					RoomRulesConfig fallbackRules{};
+					uint8_t timedOutFreq = 0u;
+					{
+						std::lock_guard lk(g_mtx);
+						timedOutFreq = receivedRoomItemFreq;
+						ResolveS4imTimeoutFallback(inRoomMode, g_roomRules.itemFrequency, g_roomRules.itemSwitchMask);
+						receivedRoomItemFreq = g_roomRules.itemFrequency;
+						fallbackRules = g_roomRules;
+					}
+					if (inRoomMode && BrawlOnlineCore::IsAvailable() && g_coreInited)
+					{
+						const auto curRm = GetEffectiveRoomSnapshot();
+						BrawlOnlineCore::RoomRulesSnapshot wr = curRm.rules;
+						wr.valid = true;
+						wr.itemFrequency = fallbackRules.itemFrequency;
+						wr.itemSwitchMask = fallbackRules.itemSwitchMask;
+						BrawlOnlineCore::RoomSetRules(wr);
+						RefreshSyncedRoomRulesSignatureSilently();
+					}
 					cemuLog_log(LogType::Force,
 						"[Smash4S4IM] Timed out waiting for Host S4IM after 2500ms (itemFreq={}, inRoom={}) - failing closed to items OFF",
 						static_cast<unsigned>(timedOutFreq),
@@ -4273,6 +4277,7 @@ namespace Smash4Online::Detail
 						if (g_roomRules.itemFrequency == 0u)
 						{
 							g_roomRules.itemSwitchMask = { 0u, 0u, 0u };
+							itemMaskGraceDeadline = std::chrono::steady_clock::time_point::max();
 						}
 						else if (!receivedItemMask &&
 						         itemMaskGraceDeadline == std::chrono::steady_clock::time_point::max())

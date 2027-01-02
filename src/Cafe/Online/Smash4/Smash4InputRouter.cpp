@@ -1698,7 +1698,7 @@ namespace Smash4Online
 							std::lock_guard lk(g_mtx);
 							tab = std::clamp(g_roomRulesTab, 0, 2);
 						}
-						const int maxRows = (tab == 0) ? 6 : ((tab == 1) ? 9 : 10);
+						const int maxRows = (tab == 0) ? 6 : 10;
 						int cur = 0;
 						{
 							std::lock_guard lk(g_mtx);
@@ -2022,6 +2022,7 @@ namespace Smash4Online
 				bool pairedRematchLocked = false;
 				bool charPickActiveCopy = false;
 				bool charPickMyLockedCopy = false;
+				bool charPickPeerLockedCopy = false;
 				bool pairedCssLocalReadyCopy = false;
 				std::string pairedOppLocked;
 				std::chrono::steady_clock::time_point searchStartCopy{};
@@ -2031,6 +2032,7 @@ namespace Smash4Online
 					                      (g_pairedRematchState == PairedRematchState::ActiveOnCss);
 					charPickActiveCopy = g_charPickActive;
 					charPickMyLockedCopy = g_charPickMyLocked;
+					charPickPeerLockedCopy = g_charPickPeerLocked;
 					pairedCssLocalReadyCopy = g_pairedCssLocalReady;
 					pairedOppLocked = g_pairedOpponentName;
 					searchStartCopy = g_searchStartedAt;
@@ -2040,7 +2042,7 @@ namespace Smash4Online
 				const bool canUnready =
 					(ResolveCssUnselectFighterAction(
 						true, true, curState, snap.searchMode, inRoom,
-						pairedRematchLocked, charPickMyLockedCopy) ==
+						pairedRematchLocked, charPickMyLockedCopy, charPickPeerLockedCopy) ==
 					 CssUnselectFighterAction::UnreadyAndAllowUnselect);
 
 				// When a native CSS sub-widget (Nametag dropdown / Name Entry / Mii picker) is open,
@@ -2117,6 +2119,7 @@ namespace Smash4Online
 									g_onlineCssLock = false;
 									g_cssMsbtRefreshPending = true;
 								}
+								NotifyS4cpLocalUnlocked();
 								SendS4cpPacket();
 								BumpFilterSnapEpoch();
 								UpdateOnlineCssMsbtOverrides();
@@ -2139,6 +2142,7 @@ namespace Smash4Online
 									g_cssCoinEntrySnapPending = false;
 									g_cssMsbtRefreshPending = true;
 								}
+								NotifyS4cpLocalUnlocked();
 								SendS4cpPacket();
 								BumpFilterSnapEpoch();
 								UpdateOnlineCssMsbtOverrides();
@@ -2395,12 +2399,13 @@ namespace Smash4Online
 					const uint32_t miiSlotBase = kVaCssSelectionBlock + static_cast<uint32_t>(localSlot) * kCssSlotStride;
 					const uint8_t miiSlotKind = ReadU8(miiSlotBase + 0x1Eu);
 					const uint8_t miiLocalFid = ReadU8(miiSlotBase + 0x18u + 0x02u);
+					const bool isModdedGame = IsActiveSmash4GameModded();
 					bool roomAllowsAllFighterEditor = false;
 					{
 						std::lock_guard lk(g_mtx);
 						roomAllowsAllFighterEditor = inRoom &&
 							smash4_online::CssFighterLoadoutOverride::is_editor_visible(
-								true, g_roomRules.customFighters, g_roomRules.casual, miiLocalFid) &&
+								true, g_roomRules.customFighters, g_roomRules.casual, miiLocalFid, isModdedGame) &&
 							(!IsMiiUiFighter(miiLocalFid) || g_roomRules.casual.equipment_mode != 0u);
 					}
 					const bool eligibleFighter = IsMiiUiFighter(miiLocalFid) || roomAllowsAllFighterEditor;

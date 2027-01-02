@@ -129,6 +129,7 @@ namespace Smash4Online::Detail
 			g_viewingResultsFrames = 0u;
 			g_viewingResultsBo3 = false;
 			g_viewingResultsPendingRoomReturn = false;
+			g_resultSingleViewerAppliedSceneVa.store(0u, std::memory_order_release);
 			g_recordedResultForGame = 0u;
 			g_finalizeWinnerSeen = false;
 			g_matchEndedSeen = false;
@@ -136,6 +137,7 @@ namespace Smash4Online::Detail
 			g_resultUpdateTicks = 0u;
 			g_gameEndSlowMoCompleted = false;
 			g_peerDisconnectedLatched = false;
+			g_midMatchPeerDisconnectedThisGame = false;
 			g_disconnectCountdownFrames = 0;
 			g_lrasHoldFrames = 0;
 			g_lrasLastSimFrame = UINT64_MAX;
@@ -152,6 +154,7 @@ namespace Smash4Online::Detail
 		else if (next == MatchLifecyclePhase::ViewingResults)
 		{
 			g_viewingResultsFrames = 0u;
+			g_resultSingleViewerAppliedSceneVa.store(0u, std::memory_order_release);
 			g_peerDisconnectedLatched = false;
 			g_remoteLrasAbortLatched = false;
 			g_disconnectCountdownFrames = 0;
@@ -169,10 +172,6 @@ namespace Smash4Online::Detail
 		if (next != MatchLifecyclePhase::StageStriking)
 		{
 			g_onlineMenuTransitionState.sssPreBuildSetup.store(false, std::memory_order_release);
-		}
-		else if (next == MatchLifecyclePhase::CssInteractive)
-		{
-			g_exitDisposition = ExitDisposition::None;
 		}
 		if (next == MatchLifecyclePhase::RoomWatching)
 		{
@@ -248,8 +247,10 @@ namespace Smash4Online::Detail
 	bool g_hasPopupManagerForceClose = false;
 	bool g_hasBattleHudClosePause = false;
 	bool g_hasApplyCustomSlotEquipment = false;
+	bool g_hasResultInitControllersHook = false;
 	bool g_hasResultIsPerPlayerReadyHook = false;
 	bool g_hasResultCanSaveReplayHook = false;
+	std::atomic<uint32_t> g_resultSingleViewerAppliedSceneVa{ 0u };
 	uint32_t g_viewingResultsFrames = 0u;
 	bool g_viewingResultsBo3 = false;
 	bool g_viewingResultsPendingRoomReturn = false;
@@ -454,6 +455,7 @@ namespace Smash4Online::Detail
 	NativeRuleModalEditTracker g_nativeRuleModalEdits{};
 	bool g_cssMiiSpecialsBaselineLoaded = false;
 	std::string g_cssMiiSpecialsActiveCreateIdHex;
+	std::array<uint8_t, 4> g_cssMiiSpecialsActiveBaseline{ 0u, 0u, 0u, 0u };
 	CssMiiSpecialsPickerState g_cssMiiSpecialsPicker{};
 	bool g_cssMiiSpecialsGuestWritePending = false;
 	std::vector<PendingCssMiiSpecialsUiEvent> g_pendingCssMiiSpecialsEvents;
@@ -930,6 +932,7 @@ namespace Smash4Online::Detail
 	int32_t g_lrasAbortSimFrame = -1;
 	bool g_remoteLrasAbortLatched = false;
 	bool g_peerDisconnectedLatched = false;
+	bool g_midMatchPeerDisconnectedThisGame = false;
 	int g_disconnectCountdownFrames = 0;
 	bool g_finalizeWinnerSeen = false;
 	bool g_matchEndedSeen = false;
@@ -1174,6 +1177,23 @@ namespace Smash4Online::Detail
 	void UpdateCharaMakeEditorSyncScene(std::string_view targetScene) noexcept
 	{
 		g_sceneLoadBakeWindow.OnSceneChange(targetScene);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsCharaMakeEditorSyncCompileScene(targetScene))
+		{
+			std::lock_guard lk(g_mtx);
+			g_cssMiiSpecialsBaselineLoaded = false;
+			g_cssMiiSpecialsOverride.clear();
+			g_cssMiiSpecialsActiveCreateIdHex.clear();
+			g_cssMiiSpecialsActiveBaseline = { 0u, 0u, 0u, 0u };
+			for (auto& sl : g_offlineCssMiiSlots)
+			{
+				sl.baselineLoaded = false;
+				sl.override.clear();
+				sl.activeCreateIdHex.clear();
+				sl.activeBaselineSpecials = { 0u, 0u, 0u, 0u };
+			}
+		}
+#endif
 	}
 
 	void ResetCharaMakeEditorSyncScene() noexcept

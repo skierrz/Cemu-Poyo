@@ -1355,6 +1355,9 @@ namespace Rollback
 			m_nextFrameWallUs = nowUs;
 			m_lastLiveFrameStartUs = nowUs;
 			m_lastPaceThrottleSlackUs = 0u;
+			m_overrunRecoveryDebtUs = 0u;
+			m_nonPrepaidLiveStartUs = 0u;
+			m_expectingNonPrepaidLiveStart = false;
 			m_prevFrameNominalPeriodUs = m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683ull;
 			m_prevFrameHadSchedule = false;
 			m_prevFrameRollbackOrStall = false;
@@ -1657,6 +1660,9 @@ namespace Rollback
 			m_prepaidResimStartUs = 0u;
 			m_prepaidResimFrames = 0u;
 			m_prepaidFlushesThisFrame = 0u;
+			m_overrunRecoveryDebtUs = 0u;
+			m_nonPrepaidLiveStartUs = 0u;
+			m_expectingNonPrepaidLiveStart = false;
 			m_deferredLocal.Clear();
 			m_lastLiveSubmitUs = 0u;
 			m_lastLiveFrameBoundaryUs = 0u;
@@ -2493,12 +2499,16 @@ namespace Rollback
 			m_holdRxActive = false;
 			m_deferredLocal.Clear();
 			m_lastPaceThrottleSlackUs = 0u;
+			m_overrunRecoveryDebtUs = 0u;
+			m_nonPrepaidLiveStartUs = 0u;
+			m_expectingNonPrepaidLiveStart = false;
 			PollNetwork(NowUs(), /*holdRx=*/false);
 			Rollback::SetCurrentFrameDueNs(0LL);
 			return;
 		}
 
 		uint64_t frameStartUs = m_nextFrameWallUs;
+		uint64_t frameScheduledDueUs = m_nextFrameWallUs;
 		uint64_t periodUs = baseUs;
 		int32_t scheduledPaceDeltaUs = 0;
 		bool allowPrepaidRollback = false;
@@ -2506,9 +2516,10 @@ namespace Rollback
 		if (m_prepaidResimActive)
 		{
 			// Pre-paid PacedSleepLead rollback resims finished inside the sleep slack (#324).
-			// Keep m_nextFrameWallUs anchored across minor (< baseUs) overruns so steady 59.941 FPS
-			// cadence does not slip, preserve drift delta accounting, and only suppress ownLate on
-			// the next frame when an actual overrun occurred.
+			// Absorb minor (< baseUs) overruns into bounded soft-slew recovery debt so Frame N+1
+			// bleeds off the phase shift smoothly (<= 500 us/f) instead of snapping back 3-5 ms
+			// in one 12-13 ms crunch frame, while preserving true pre-slew scheduledDueUs for
+			// PresentHold and steady 59.941 FPS cadence.
 			const uint64_t nowUs = NowUs();
 			uint64_t resimBurstUs = 0ull;
 			if (m_prepaidResimStartUs != 0u && nowUs > m_prepaidResimStartUs && m_prepaidResimFrames > 0u)
@@ -2549,18 +2560,23 @@ namespace Rollback
 			g_activeSlowPaceRate.store(audioSlowRate, std::memory_order_release);
 
 			const PrepaidDeferredRecovery rec = ResolvePrepaidDeferredDueUs(
-				nowUs, m_pendingLiveDueUs, baseUs, m_pendingLivePaceDeltaUs, livePaceDeltaUs);
+				nowUs, m_pendingLiveDueUs, baseUs, m_pendingLivePaceDeltaUs, livePaceDeltaUs, m_overrunRecoveryDebtUs);
 			const uint32_t executedPrepaidFrames = m_prepaidResimFrames;
 			if (executedPrepaidFrames > 0u)
 			{
 				std::lock_guard ioLk(m_ioMtx);
 				m_perf.NotePrepaidBurst(rec.overran, rec.severeClamp);
 			}
+			if (rec.severeClamp)
+				m_overrunRecoveryDebtUs = 0ull;
+			else if (rec.addedOverrunDebtUs > 0ull)
+				m_overrunRecoveryDebtUs += rec.addedOverrunDebtUs;
 			const uint64_t preservedPeriod = (m_pendingLivePeriodUs > 0ull) ? m_pendingLivePeriodUs : baseUs;
 			m_prepaidResimActive = false;
 			m_prepaidResimStartUs = 0u;
 			m_prepaidResimFrames = 0u;
 			m_nextFrameWallUs = rec.nextFrameWallUs;
+			frameScheduledDueUs = rec.scheduledDueUs;
 			m_pendingLiveDueUs = 0u;
 			m_pendingLivePeriodUs = baseUs;
 			m_pendingLivePaceDeltaUs = 0;
@@ -2585,6 +2601,9 @@ namespace Rollback
 			m_prepaidFlushesThisFrame = 0u;
 			m_deferredLocal.Clear();
 			m_lastPaceThrottleSlackUs = 0u;
+			const uint64_t nonPrepaidLiveStartUs = m_nonPrepaidLiveStartUs;
+			m_nonPrepaidLiveStartUs = 0u;
+			m_expectingNonPrepaidLiveStart = false;
 			const uint64_t nowEntryUs = NowUs();
 			int hardStallFrames = 0;
 			bool discreteCatchup = false;
@@ -2664,11 +2683,40 @@ namespace Rollback
 				m_nextFrameWallUs = now;
 				m_lastLiveFrameStartUs = now;
 				m_lastPaceThrottleSlackUs = 0u;
+				m_overrunRecoveryDebtUs = 0u;
 				m_prevFrameHadSchedule = false;
 				m_prevFrameRollbackOrStall = true;
 				m_liveFrameInheritedOverrun = false;
 				Rollback::SetCurrentFrameDueNs(static_cast<int64_t>(m_nextFrameWallUs) * 1000LL);
 				return;
+			}
+
+			const bool inSpecialPace = isDisconnected || (hardStallFrames > 0) ||
+			                           (followingNow && speedScaleNow < 0.999);
+			if (inSpecialPace)
+			{
+				m_overrunRecoveryDebtUs = 0u;
+			}
+			else
+			{
+				// Soft-slew recovery for non-prepaid rollback bursts whose resimulation shifted
+				// live Frame N start past m_nextFrameWallUs: absorb up to bounded debt headroom
+				// so Frame N+1 recovers smoothly instead of snapping back in one 12-13 ms frame.
+				if (nonPrepaidLiveStartUs > m_nextFrameWallUs)
+				{
+					const uint64_t shiftUs = nonPrepaidLiveStartUs - m_nextFrameWallUs;
+					if (shiftUs <= baseUs)
+					{
+						const uint64_t absorbedUs =
+							AbsorbOverrunRecoveryDebtUs(m_overrunRecoveryDebtUs, shiftUs, baseUs);
+						m_nextFrameWallUs += absorbedUs;
+					}
+				}
+				if (m_overrunRecoveryDebtUs > 0ull)
+				{
+					periodUs = ApplyOverrunRecoverySlewUs(
+						periodUs, baseUs, paceDeltaUs, m_overrunRecoveryDebtUs);
+				}
 			}
 
 			frameStartUs = m_nextFrameWallUs;
@@ -2684,7 +2732,9 @@ namespace Rollback
 			else if (now0 > m_nextFrameWallUs + baseUs)
 			{
 				m_nextFrameWallUs = now0;
+				m_overrunRecoveryDebtUs = 0u;
 			}
+			frameScheduledDueUs = m_nextFrameWallUs;
 			m_liveFrameInheritedOverrun = prevWasRollbackOrStall && (now0 > m_nextFrameWallUs);
 			m_prevFrameNominalPeriodUs = periodUs;
 			m_prevFrameHadSchedule = true;
@@ -2775,11 +2825,13 @@ namespace Rollback
 			if (waitNow >= wakeTargetUs)
 				continue;
 			const uint64_t remToWakeUs = wakeTargetUs - waitNow;
-			if (remToWakeUs > 1000ull)
+			const uint64_t sliceUs = ResolvePacingPollSliceUs(
+				remToWakeUs, allowPrepaidRollback, m_emaBurstMs, m_pacingTimer.IsHighResolution());
+			if (sliceUs > 0ull)
 			{
-				// High-resolution CPU-idle wait in <= 1 ms slices so PollNetwork and PacedSleepLead
-				// stay responsive without coarse Sleep/WSAPoll 1-2 ms Windows scheduler sawtooth.
-				const uint64_t sliceUs = std::min<uint64_t>(remToWakeUs - 500ull, 1000ull);
+				// High-resolution CPU-idle wait (<= 500 us inside the critical pre-overrun window
+				// on high-res waitable timers, <= 1 ms elsewhere) so PollNetwork and PacedSleepLead
+				// pick up late packets promptly without coarse Sleep/WSAPoll scheduler sawtooth.
 				(void)m_pacingTimer.WaitUntilSteadyUs(waitNow + sliceUs, /*spinTailUs=*/0ull, &m_stopRequested);
 			}
 			else
@@ -2801,7 +2853,7 @@ namespace Rollback
 				m_holdRxActive = false;
 		}
 		m_lastLiveFrameStartUs = NowUs();
-		Rollback::SetCurrentFrameDueNs(static_cast<int64_t>(m_nextFrameWallUs) * 1000LL);
+		Rollback::SetCurrentFrameDueNs(static_cast<int64_t>(frameScheduledDueUs) * 1000LL);
 	}
 
 	bool WiiuNetAdapter::StepSession(const PadInput& localInput,
@@ -3017,6 +3069,9 @@ namespace Rollback
 			SetMenuLoadGrace(false);
 			m_nextFrameWallUs = doneUs;
 			m_lastLiveFrameStartUs = doneUs;
+			m_overrunRecoveryDebtUs = 0u;
+			m_nonPrepaidLiveStartUs = 0u;
+			m_expectingNonPrepaidLiveStart = false;
 			Rollback::SetCurrentFrameDueNs(static_cast<int64_t>(doneUs) * 1000LL);
 			m_prevFrameNominalPeriodUs = m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683ull;
 			m_prevFrameHadSchedule = false;
@@ -3141,12 +3196,18 @@ namespace Rollback
 			// Reset pacing baseline after a network stall so the remote wait never counts as own_late.
 			m_nextFrameWallUs = lastCurUs;
 			m_lastLiveFrameStartUs = lastCurUs;
+			m_overrunRecoveryDebtUs = 0u;
+			m_nonPrepaidLiveStartUs = 0u;
+			m_expectingNonPrepaidLiveStart = false;
 			Rollback::SetCurrentFrameDueNs(static_cast<int64_t>(lastCurUs) * 1000LL);
 			m_prevFrameHadSchedule = false;
 		}
 		if (plan.need_rollback || plan.stalled || stallingRecorded)
 			m_prevFrameRollbackOrStall = true;
 		m_prevFrameRolledBack = plan.need_rollback;
+		m_nonPrepaidLiveStartUs = 0u;
+		m_expectingNonPrepaidLiveStart =
+			plan.need_rollback && (plan.resim_count > 0) && plan.advance_new_frame;
 
 		if (m_stopRequested.load(std::memory_order_acquire) || plan.step_count <= 0)
 			return false;
@@ -3427,6 +3488,9 @@ namespace Rollback
 			m_nextFrameWallUs = nowUs;
 			m_lastLiveFrameStartUs = nowUs;
 			m_lastPaceThrottleSlackUs = 0u;
+			m_overrunRecoveryDebtUs = 0u;
+			m_nonPrepaidLiveStartUs = 0u;
+			m_expectingNonPrepaidLiveStart = false;
 			m_prevFrameNominalPeriodUs = m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683ull;
 			m_prevFrameHadSchedule = false;
 			m_prevFrameRollbackOrStall = false;
@@ -3767,7 +3831,8 @@ namespace Rollback
 			}
 		}
 
-		// Select the worst active remote peer by effective P95 RTT (rtt + 2 * jitter) across ALL peers.
+		// Select the worst active remote peer by effective P95 RTT (rtt + 2 * max(jitter, 3ms))
+		// across ALL peers so multi-peer worst-link selection matches ComputeEffectiveLocalDelay.
 		float worstScore = -1.0f;
 		float worstRtt = 0.0f;
 		float worstJit = 0.0f;
@@ -3779,7 +3844,8 @@ namespace Rollback
 			float jit = 0.0f;
 			if (!SampleVerifiedPeerRttAndJitterForSlot(s, rtt, jit))
 				continue;
-			const float score = rtt + 2.0f * jit;
+			const float safeJit = (std::isfinite(jit) && jit > 0.0f) ? std::clamp(jit, 0.0f, 150.0f) : 0.0f;
+			const float score = rtt + 2.0f * std::max(safeJit, 3.0f);
 			if (score > worstScore)
 			{
 				worstScore = score;
@@ -3961,6 +4027,9 @@ namespace Rollback
 			m_nextFrameWallUs = nowUs;
 			m_lastLiveFrameStartUs = nowUs;
 			m_lastPaceThrottleSlackUs = 0u;
+			m_overrunRecoveryDebtUs = 0u;
+			m_nonPrepaidLiveStartUs = 0u;
+			m_expectingNonPrepaidLiveStart = false;
 			m_prevFrameNominalPeriodUs = m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683ull;
 			m_prevFrameHadSchedule = false;
 			m_prevFrameRollbackOrStall = false;

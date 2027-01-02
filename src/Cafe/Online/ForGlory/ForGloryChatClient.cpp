@@ -58,11 +58,19 @@ namespace
 	constexpr size_t kSendPerMinute = 30u;
 	constexpr uint32_t kMaxOutboxHeadRetries = 5u;
 	constexpr auto kKeyResendInterval = std::chrono::seconds(3);
+	constexpr auto kPendingKeyWaitTimeout = std::chrono::seconds(8);
 	constexpr auto kDropLogInterval = std::chrono::seconds(2);
 	constexpr auto kRejoinTimeout = std::chrono::seconds(100);
 	constexpr auto kIgnorePollInterval = std::chrono::seconds(1);
+	constexpr auto kTypingHeartbeatInterval = std::chrono::milliseconds(1500);
+	constexpr auto kTypingPeerExpiry = std::chrono::milliseconds(3000);
 	constexpr double kReceiveBurst = 8.0;
 	constexpr double kReceivePerSecond = 1.5;
+
+	bool IsEphemeralTypingCommandJson(std::string_view json) noexcept
+	{
+		return json.find("\"chat-typing\"") != std::string_view::npos;
+	}
 
 	std::string NormalizeUuidLower(std::string_view raw)
 	{
@@ -561,6 +569,8 @@ void ChatClient::Shutdown()
 	WipeString(m_playKey);
 	WipeString(m_connToken);
 	m_streamReady = false;
+	m_serverSupportsTyping = false;
+	ClearLocalTypingLocked();
 	m_rejoinDue = false;
 	m_rejoinSentAt.reset();
 	m_identity.reset();
@@ -580,6 +590,8 @@ void ChatClient::ResetForTesting(const std::filesystem::path& onlineDir, const s
 	m_baseUrl.clear();
 	WipeString(m_connToken);
 	m_streamReady = false;
+	m_serverSupportsTyping = true;
+	ClearLocalTypingLocked();
 	m_identity.reset();
 	m_identityHex.clear();
 	m_kind = GroupKind::None;
@@ -776,6 +788,8 @@ void ChatClient::LeaveLocked()
 {
 	m_postSetGraceGroup.clear();
 	m_postSetGraceExpiresAt.reset();
+	ClearLocalTypingLocked();
+	PruneTypingOutboxLocked();
 	if (m_kind == GroupKind::None)
 		return;
 	WipeKeysLocked();
@@ -854,7 +868,9 @@ void ChatClient::AwaitRejoinLocked()
 			CC::Wipe(m.pair->data(), m.pair->size());
 		m.pair.reset();
 		m.lastSeq = 0;
+		m.typingExpiresAt.reset();
 	}
+	ClearLocalTypingLocked();
 	++m_serial;
 }
 
@@ -883,6 +899,28 @@ void ChatClient::QueueOutboxLocked(const std::string& json)
 		return;
 	m_outbox.push_back(json);
 	m_outboxCv.notify_one();
+}
+
+void ChatClient::PruneTypingOutboxLocked()
+{
+	m_outbox.erase(
+		std::remove_if(m_outbox.begin(), m_outbox.end(), [](const std::string& entry) {
+			return IsEphemeralTypingCommandJson(entry);
+		}),
+		m_outbox.end());
+}
+
+void ChatClient::QueueTypingOutboxLocked(const std::string& json)
+{
+	PruneTypingOutboxLocked();
+	QueueOutboxLocked(json);
+}
+
+void ChatClient::ClearLocalTypingLocked()
+{
+	m_localTypingActive = false;
+	m_lastTypingSentAt.reset();
+	m_lastTypingSentGroup.clear();
 }
 
 void ChatClient::QueueKeyLocked(Clock::time_point now)
@@ -951,6 +989,14 @@ bool ChatClient::AnyReaderLocked() const
 		[](const MemberState& m) { return m.pair.has_value(); });
 }
 
+bool ChatClient::HasOtherMemberAwaitingKeyLocked() const
+{
+	if (m_kind == GroupKind::None || m_rejoinDue || m_rejoinSentAt)
+		return false;
+	return std::any_of(m_members.begin(), m_members.end(),
+		[this](const MemberState& m) { return m.uid != m_you && !m.pair; });
+}
+
 std::string ChatClient::CodeLocked() const
 {
 	if (m_kind == GroupKind::Room)
@@ -989,11 +1035,32 @@ std::string ChatClient::NameOfLocked(std::string_view uid) const
 	return m ? m->name : std::string("that player");
 }
 
-void ChatClient::ProcessPendingLocked()
+void ChatClient::ProcessPendingLocked(Clock::time_point now)
 {
+	if (m_pending.empty())
+		return;
+	if (m_kind == GroupKind::None || !m_identity)
+	{
+		m_pending.clear();
+		return;
+	}
+	if (!AnyReaderLocked())
+	{
+		if (HasOtherMemberAwaitingKeyLocked())
+		{
+			if ((now - m_pending.front().queuedAt) < kPendingKeyWaitTimeout)
+				return;
+			m_pending.clear();
+			AddSystemLineLocked("Nobody can read chat yet.");
+			return;
+		}
+		m_pending.clear();
+		AddSystemLineLocked("Nobody can read chat yet.");
+		return;
+	}
 	while (!m_pending.empty())
 	{
-		std::string text = std::move(m_pending.front());
+		std::string text = std::move(m_pending.front().text);
 		m_pending.pop_front();
 		if (m_kind == GroupKind::None || !m_identity)
 			break;
@@ -1025,6 +1092,16 @@ void ChatClient::ProcessPendingLocked()
 
 bool ChatClient::OnServerMessage(const std::string& packet)
 {
+	return OnServerMessageAt(packet, Clock::now());
+}
+
+bool ChatClient::OnServerMessageAtForTest(const std::string& packet, Clock::time_point now)
+{
+	return OnServerMessageAt(packet, now);
+}
+
+bool ChatClient::OnServerMessageAt(const std::string& packet, Clock::time_point now)
+{
 	if (packet.empty() || packet.size() > kMaxPacketBytes)
 		return false;
 	if (!Hygiene::ValidateJsonNestingDepth(packet))
@@ -1041,7 +1118,6 @@ bool ChatClient::OnServerMessage(const std::string& packet)
 	if (!type->starts_with("chat-"))
 		return false;
 
-	const auto now = Clock::now();
 	std::string dropLog;
 	bool handled = true;
 	{
@@ -1060,6 +1136,9 @@ bool ChatClient::OnServerMessage(const std::string& packet)
 		WipeString(m_connToken);
 		m_connToken = *token;
 		m_streamReady = true;
+		const picojson::value* typingCap = GetField(o, "typingSupported");
+		m_serverSupportsTyping = (typingCap != nullptr && typingCap->is<bool>() && typingCap->get<bool>());
+		ClearLocalTypingLocked();
 		if (m_kind == GroupKind::Match && m_rejoinDue)
 			QueueRejoinLocked(now);
 		else if (m_kind != GroupKind::None && m_key)
@@ -1213,7 +1292,7 @@ bool ChatClient::OnServerMessage(const std::string& packet)
 		const MemberState* me = FindMemberLocked(m_localUid);
 		if (me && (!me->kx || *me->kx != m_key->publicKey))
 			QueueKeyLocked(now);
-		ProcessPendingLocked();
+		ProcessPendingLocked(now);
 		++m_serial;
 		return true;
 	}
@@ -1288,6 +1367,7 @@ bool ChatClient::OnServerMessage(const std::string& packet)
 			goto done_on_server_msg;
 		}
 		++m_counters.accepted;
+		m->typingExpiresAt.reset();
 		StoredLine l{};
 		l.view.kind = 0u;
 		l.view.uid = m->uid;
@@ -1302,11 +1382,45 @@ bool ChatClient::OnServerMessage(const std::string& packet)
 		goto done_on_server_msg;
 	}
 
+	if (*type == "chat-typing")
+	{
+		const auto group = GetStr(o, "group", kMaxGroupIdBytes);
+		const auto from = GetStr(o, "from", 36u);
+		const picojson::value* typingVal = GetField(o, "typing");
+		if (!group || !from || !typingVal || !typingVal->is<bool>())
+		{
+			++m_counters.dropJson;
+			goto done_on_server_msg;
+		}
+		MemberState* m = (m_kind == GroupKind::None || *group != m_group) ? nullptr : FindMemberLocked(*from);
+		if (!m || m->uid == m_you)
+			goto done_on_server_msg;
+		const bool isTyping = typingVal->get<bool>();
+		const bool wasTyping = m->typingExpiresAt.has_value() && now < *m->typingExpiresAt;
+		if (isTyping)
+		{
+			m->typingExpiresAt = now + kTypingPeerExpiry;
+			if (!wasTyping)
+				++m_serial;
+		}
+		else if (m->typingExpiresAt.has_value())
+		{
+			m->typingExpiresAt.reset();
+			if (wasTyping)
+				++m_serial;
+		}
+		goto done_on_server_msg;
+	}
+
 	if (*type == "chat-error")
 	{
 		const auto err = GetStr(o, "error", kMaxErrorBytes);
 		const auto op = GetStr(o, "op", 32u);
-		if (op && *op == "chat-rejoin")
+		if (op && *op == "chat-typing")
+		{
+			// Ephemeral typing errors never surface as chat system lines.
+		}
+		else if (op && *op == "chat-rejoin")
 		{
 			if (m_rejoinSentAt)
 				LeaveLocked();
@@ -1366,7 +1480,7 @@ std::vector<std::string> ChatClient::TakeOutboxAt(Clock::time_point now)
 		if (!me || !me->kx || *me->kx != m_key->publicKey)
 			QueueKeyLocked(now);
 	}
-	ProcessPendingLocked();
+	ProcessPendingLocked(now);
 	std::vector<std::string> out(
 		std::make_move_iterator(m_outbox.begin()),
 		std::make_move_iterator(m_outbox.end()));
@@ -1393,6 +1507,14 @@ void ChatClient::ExpirePostSetGraceTimerForTest()
 		*m_postSetGraceExpiresAt = Clock::now() - std::chrono::seconds(1);
 }
 
+void ChatClient::ExpirePendingKeyWaitTimerForTest()
+{
+	std::lock_guard lk(m_mtx);
+	const auto expiredAt = Clock::now() - kPendingKeyWaitTimeout - std::chrono::seconds(1);
+	for (PendingMessage& pm : m_pending)
+		pm.queuedAt = expiredAt;
+}
+
 size_t ChatClient::DispatchOutboxBatch(const std::vector<std::string>& batch,
                                        const std::function<bool(const std::string&)>& sendFn,
                                        bool& hadFailureOut)
@@ -1408,6 +1530,11 @@ size_t ChatClient::DispatchOutboxBatch(const std::vector<std::string>& batch,
 			++sentCount;
 			std::lock_guard lk(m_mtx);
 			m_outboxHeadFailCount = 0u;
+			continue;
+		}
+		if (IsEphemeralTypingCommandJson(batch[i]))
+		{
+			// Drop ephemeral typing updates on transient failure rather than stalling real messages.
 			continue;
 		}
 		hadFailureOut = true;
@@ -1537,7 +1664,7 @@ ChatClient::SendResult ChatClient::Send(const std::string& text)
 	(void)TickPostSetGraceLocked(now);
 	if (m_kind == GroupKind::None || !m_identity)
 		return SendResult::NoGroup;
-	if (!AnyReaderLocked())
+	if (!AnyReaderLocked() && !HasOtherMemberAwaitingKeyLocked())
 		return SendResult::NoReaders;
 	while (!m_sentTimes.empty() && (now - m_sentTimes.front()) > std::chrono::minutes(1))
 		m_sentTimes.pop_front();
@@ -1547,7 +1674,7 @@ ChatClient::SendResult ChatClient::Send(const std::string& text)
 		return SendResult::TooFast;
 
 	m_sentTimes.push_back(now);
-	m_pending.push_back(*cleaned);
+	m_pending.push_back(PendingMessage{ *cleaned, now });
 
 	StoredLine l{};
 	l.view.kind = 1u;
@@ -1558,8 +1685,68 @@ ChatClient::SendResult ChatClient::Send(const std::string& text)
 	l.view.color = ColorOfLocked(m_you);
 	l.view.staffBadge = me ? me->staffBadge : std::string{};
 	AddLineLocked(std::move(l));
-	ProcessPendingLocked();
+	ClearLocalTypingLocked();
+	PruneTypingOutboxLocked();
+	ProcessPendingLocked(now);
 	return SendResult::Sent;
+}
+
+void ChatClient::SetLocalTyping(bool active)
+{
+	SetLocalTypingAt(active, Clock::now());
+}
+
+void ChatClient::SetLocalTypingAtForTest(bool active, Clock::time_point now)
+{
+	SetLocalTypingAt(active, now);
+}
+
+void ChatClient::SetLocalTypingAt(bool active, Clock::time_point now)
+{
+	std::lock_guard lk(m_mtx);
+	(void)TickPostSetGraceLocked(now);
+	if (!m_serverSupportsTyping || m_kind == GroupKind::None || m_group.empty())
+	{
+		ClearLocalTypingLocked();
+		return;
+	}
+	if (active)
+	{
+		const bool hasOtherMember = std::any_of(m_members.begin(), m_members.end(),
+			[&](const MemberState& m) { return m.uid != m_you; });
+		if (!hasOtherMember)
+		{
+			ClearLocalTypingLocked();
+			return;
+		}
+		const bool sameGroup = (m_lastTypingSentGroup == m_group);
+		if (m_localTypingActive && sameGroup && m_lastTypingSentAt &&
+		    (now - *m_lastTypingSentAt) < kTypingHeartbeatInterval)
+		{
+			return;
+		}
+		picojson::object o;
+		o["type"] = picojson::value("chat-typing");
+		o["group"] = picojson::value(m_group);
+		o["typing"] = picojson::value(true);
+		QueueTypingOutboxLocked(picojson::value(o).serialize());
+		m_localTypingActive = true;
+		m_lastTypingSentAt = now;
+		m_lastTypingSentGroup = m_group;
+	}
+	else if (m_localTypingActive)
+	{
+		const bool shouldSendStop = (m_lastTypingSentGroup == m_group);
+		ClearLocalTypingLocked();
+		if (shouldSendStop)
+		{
+			picojson::object o;
+			o["type"] = picojson::value("chat-typing");
+			o["group"] = picojson::value(m_group);
+			o["typing"] = picojson::value(false);
+			QueueTypingOutboxLocked(picojson::value(o).serialize());
+		}
+	}
 }
 
 void ChatClient::AddNotice(std::string_view text)
@@ -1674,10 +1861,30 @@ bool ChatClient::Report(const std::string& uid, const std::string& reason)
 
 BrawlOnlineCore::ChatViewSnapshot ChatClient::GetView(uint64_t knownSerial, bool& changedOut)
 {
-	const auto now = Clock::now();
+	return GetViewAt(knownSerial, changedOut, Clock::now());
+}
+
+BrawlOnlineCore::ChatViewSnapshot ChatClient::GetViewAtForTest(uint64_t knownSerial, bool& changedOut, Clock::time_point now)
+{
+	return GetViewAt(knownSerial, changedOut, now);
+}
+
+BrawlOnlineCore::ChatViewSnapshot ChatClient::GetViewAt(uint64_t knownSerial, bool& changedOut, Clock::time_point now)
+{
 	std::lock_guard lk(m_mtx);
 	(void)TickPostSetGraceLocked(now);
 	LoadHiddenLocked();
+	bool typingExpired = false;
+	for (MemberState& m : m_members)
+	{
+		if (m.typingExpiresAt && now >= *m.typingExpiresAt)
+		{
+			m.typingExpiresAt.reset();
+			typingExpired = true;
+		}
+	}
+	if (typingExpired)
+		++m_serial;
 	changedOut = (m_serial != knownSerial);
 	BrawlOnlineCore::ChatViewSnapshot snap{};
 	snap.active = (m_kind != GroupKind::None);
@@ -1698,6 +1905,7 @@ BrawlOnlineCore::ChatViewSnapshot ChatClient::GetView(uint64_t knownSerial, bool
 		cm.isMe = (m.uid == m_you);
 		cm.hasKey = m.kx.has_value();
 		cm.hidden = m_hidden.contains(m.uid);
+		cm.typing = m.typingExpiresAt.has_value() && now < *m.typingExpiresAt;
 		cm.color = static_cast<int>(i % kChatColorSlots);
 		cm.staffBadge = m.staffBadge;
 		snap.members.push_back(std::move(cm));
@@ -1734,8 +1942,8 @@ void ChatClient::StopTransport()
 		std::lock_guard hlk(m_handleMtx);
 		if (m_activeTransfer)
 			m_activeTransfer->Cancel();
-		if (m_outboxActiveTransfer)
-			m_outboxActiveTransfer->Cancel();
+		if (m_outboxTransfer)
+			m_outboxTransfer->Cancel();
 	}
 	// Acquire m_mtx once after setting m_stopRequested so neither worker misses the notify.
 	{
@@ -1747,6 +1955,19 @@ void ChatClient::StopTransport()
 		m_streamThread.join();
 	if (m_outboxThread.joinable())
 		m_outboxThread.join();
+	CloseOutboxSessionHandles();
+}
+
+void ChatClient::CloseOutboxSessionHandles()
+{
+	std::unique_ptr<CurlHttp::Transfer> oldTransfer;
+	{
+		std::lock_guard hlk(m_handleMtx);
+		oldTransfer = std::move(m_outboxTransfer);
+		m_outboxConnBaseUrl.clear();
+		m_outboxConnUa.clear();
+	}
+	// Destroy outside m_handleMtx.
 }
 
 bool ChatClient::PostChatCommandSync(const std::string& baseUrl, const std::string& connToken, const std::string& bodyJson)
@@ -1776,23 +1997,45 @@ bool ChatClient::PostChatCommandSync(const std::string& baseUrl, const std::stri
 	req.body = bodyJson;
 	req.connectTimeoutMs = 3000u;
 	req.totalTimeoutMs = 5000u;
-	// The HTTP status is the whole answer; do not wait for a response body.
-	req.onResponse = [](int) { return false; };
+	// Drain the small JSON response body (capped at 4 KiB) so libcurl keeps the
+	// HTTP/1.1 Keep-Alive connection pooled in m_outboxTransfer's CURLM cache.
+	req.maxBodyBytes = 4096u;
 	req.shouldAbort = [&]() { return m_stopRequested.load(std::memory_order_acquire); };
 
-	CurlHttp::Transfer transfer;
+	// Reuse a persistent CurlHttp::Transfer (CURLM connection cache) per (baseUrl, UA) so
+	// chat-key, chat-typing, and chat-send POSTs complete in 1 RTT instead of paying a cold
+	// TLS handshake per POST across Windows, Linux, and macOS.
+	CurlHttp::Transfer* transfer = nullptr;
 	{
-		std::lock_guard hlk(m_handleMtx);
-		if (m_stopRequested.load(std::memory_order_acquire))
-			return false;
-		m_outboxActiveTransfer = &transfer;
+		bool needOpen = false;
+		{
+			std::lock_guard hlk(m_handleMtx);
+			if (m_stopRequested.load(std::memory_order_acquire))
+				return false;
+			needOpen = (!m_outboxTransfer || m_outboxConnBaseUrl != baseUrl || m_outboxConnUa != req.userAgent);
+			if (!needOpen)
+				transfer = m_outboxTransfer.get();
+		}
+		if (needOpen)
+		{
+			CloseOutboxSessionHandles();
+			auto freshTransfer = std::make_unique<CurlHttp::Transfer>();
+			std::lock_guard hlk(m_handleMtx);
+			if (m_stopRequested.load(std::memory_order_acquire))
+				return false;
+			m_outboxTransfer = std::move(freshTransfer);
+			m_outboxConnBaseUrl = baseUrl;
+			m_outboxConnUa = req.userAgent;
+			transfer = m_outboxTransfer.get();
+		}
 	}
-	const CurlHttp::Response resp = transfer.Perform(req);
-	{
-		std::lock_guard hlk(m_handleMtx);
-		m_outboxActiveTransfer = nullptr;
-	}
+	const CurlHttp::Response resp = transfer->Perform(req);
 	const bool ok = (resp.status >= 200 && resp.status < 300);
+	if (!ok || resp.cancelled)
+	{
+		// Reset persistent CURLM handle on any error so the next attempt opens cleanly.
+		CloseOutboxSessionHandles();
+	}
 	if (!ok && !m_stopRequested.load(std::memory_order_acquire) && !resp.cancelled)
 	{
 		EmitLog("[ForGlory:Chat] POST /v1/chat/send failed (http=" + std::to_string(resp.status) +
@@ -1811,8 +2054,13 @@ void ChatClient::OutboxThreadMain()
 		{
 			std::unique_lock lk(m_mtx);
 			m_outboxCv.wait_for(lk, std::chrono::milliseconds(250), [&]() {
-				return m_stopRequested.load(std::memory_order_acquire) ||
-				       (m_streamReady && !m_connToken.empty() && (!m_outbox.empty() || !m_pending.empty() || m_rejoinDue));
+				if (m_stopRequested.load(std::memory_order_acquire))
+					return true;
+				if (!m_streamReady || m_connToken.empty())
+					return false;
+				const bool pendingActionable =
+					!m_pending.empty() && (AnyReaderLocked() || !HasOtherMemberAwaitingKeyLocked());
+				return !m_outbox.empty() || pendingActionable || m_rejoinDue;
 			});
 			if (m_stopRequested.load(std::memory_order_acquire))
 				break;
@@ -1843,6 +2091,7 @@ void ChatClient::OutboxThreadMain()
 			});
 		}
 	}
+	CloseOutboxSessionHandles();
 }
 
 void ChatClient::StreamThreadMain()

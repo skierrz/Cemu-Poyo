@@ -510,6 +510,7 @@ namespace ForGloryOnline::CoreBackend
 		uint64_t g_lastRoomRosterCatchupReqMs = 0u;
 		uint8_t g_hostDesiredRoomMaxPlayers = 0u;
 		uint8_t g_hostDesiredRoomMaxRetries = 0u;
+		uint8_t g_hostPreTeamsRoomMaxPlayers = 0u;
 		struct RoomRotationClientState
 		{
 			bool capProbeSent = false;
@@ -577,6 +578,7 @@ namespace ForGloryOnline::CoreBackend
 			outHostCapPending = false;
 			if (!g_room.isHost)
 			{
+				g_hostPreTeamsRoomMaxPlayers = 0u;
 				g_room.maxPlayers = authoritativeMaxP;
 				return;
 			}
@@ -646,6 +648,7 @@ namespace ForGloryOnline::CoreBackend
 			g_lastRoomRosterCatchupReqMs = 0u;
 			g_hostDesiredRoomMaxPlayers = 0u;
 			g_hostDesiredRoomMaxRetries = 0u;
+			g_hostPreTeamsRoomMaxPlayers = 0u;
 			g_roomRotation.capProbeSent = false;
 			g_lastNotEnoughPlayersLogMs = 0u;
 			g_roomLobbySync.Reset();
@@ -1284,6 +1287,8 @@ namespace ForGloryOnline::CoreBackend
 			if (g_room.localSlot >= 0)
 				g_room.isHost = (g_room.localSlot == g_room.hostSlot);
 			const bool newlyPromotedToHost = (!wasRoomHost && g_room.isHost && g_room.localSlot == 0);
+			if (!g_room.isHost || (!wasRoomHost && g_room.isHost))
+				g_hostPreTeamsRoomMaxPlayers = 0u;
 			if (roster.hasRotationExt)
 			{
 				g_roomRotation.serverConfirmedCapable = true;
@@ -1963,10 +1968,18 @@ namespace ForGloryOnline::CoreBackend
 					else if (eqMode == "global") def.rules.equipmentMode = 2u;
 					else def.rules.equipmentMode = 0u;
 
+					bool fAllowEq = false;
+					bool allowEqVal = getBoolFrom(rulesObj, "allowEquipStats", false, &fAllowEq);
+					if (!fAllowEq) allowEqVal = getBoolFrom(rulesObj, "allow_equip_stats", false, &fAllowEq);
+
 					bool fCap = false;
-					int64_t cap = getIntFrom(rulesObj, "equipStatCap", 200, &fCap);
-					if (!fCap) cap = getIntFrom(rulesObj, "equip_stat_cap", 200, &fCap);
-					def.rules.equipStatCap = static_cast<uint8_t>(std::clamp<int64_t>(cap, 0, 200));
+					int64_t cap = getIntFrom(rulesObj, "equipStatCap", 0, &fCap);
+					if (!fCap) cap = getIntFrom(rulesObj, "equip_stat_cap", 0, &fCap);
+					const uint8_t parsedCap = static_cast<uint8_t>(std::clamp<int64_t>(cap, 0, 200));
+
+					smash4_online::RoomCasualRules parsedCasual{};
+					parsedCasual.equipment_mode = def.rules.equipmentMode;
+					parsedCasual.equip_stat_cap = parsedCap;
 
 					const picojson::object* geqObj = nullptr;
 					if (rulesObj)
@@ -1996,11 +2009,42 @@ namespace ForGloryOnline::CoreBackend
 							}
 						}
 						eq.canonicalize(smash4_online::kMaxEquipStatCap);
-						def.rules.globalEquipAttack = eq.attack;
-						def.rules.globalEquipDefense = eq.defense;
-						def.rules.globalEquipSpeed = eq.speed;
-						def.rules.globalEquipBonuses = eq.bonus_ids;
+						parsedCasual.global_equipment = eq;
 					}
+					if (parsedCasual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kPlayerCustom))
+					{
+						if (fAllowEq)
+						{
+							parsedCasual.allow_equip_stats = allowEqVal;
+							if (!allowEqVal)
+								parsedCasual.equip_stat_cap = 0u;
+							else if (!fCap)
+								parsedCasual.equip_stat_cap = smash4_online::kDefaultEnabledEquipStatCap;
+						}
+						else if (fCap && parsedCap > 0u)
+						{
+							parsedCasual.allow_equip_stats = true;
+						}
+						else
+						{
+							parsedCasual.allow_equip_stats = false;
+							parsedCasual.equip_stat_cap = 0u;
+						}
+					}
+					else if (parsedCasual.equipment_mode == static_cast<uint8_t>(smash4_online::EquipmentPolicyMode::kHostGlobal))
+					{
+						parsedCasual.allow_equip_stats = fAllowEq
+							? allowEqVal
+							: !smash4_online::is_retail_default_global_stats(parsedCasual.global_equipment);
+					}
+					parsedCasual.canonicalize();
+					def.rules.equipmentMode = parsedCasual.equipment_mode;
+					def.rules.allowEquipStats = parsedCasual.allow_equip_stats;
+					def.rules.equipStatCap = parsedCasual.equip_stat_cap;
+					def.rules.globalEquipAttack = parsedCasual.global_equipment.attack;
+					def.rules.globalEquipDefense = parsedCasual.global_equipment.defense;
+					def.rules.globalEquipSpeed = parsedCasual.global_equipment.speed;
+					def.rules.globalEquipBonuses = parsedCasual.global_equipment.bonus_ids;
 
 					const picojson::object* spObj = nullptr;
 					if (rulesObj)
@@ -2183,6 +2227,8 @@ namespace ForGloryOnline::CoreBackend
 		{
 			if (g_onlineDir.empty())
 				return;
+			if (!force && g_userJsonLoaded && IsActiveMatchForNonBlockingIpcLocked())
+				return;
 			const uint64_t now = MonotonicNowMs();
 			if (!force && g_userJsonLoaded && (now - g_lastUserCheckMs) < 1000u)
 				return;
@@ -2229,8 +2275,17 @@ namespace ForGloryOnline::CoreBackend
 			const std::string prevTag = g_userIdentity.effective_player_tag();
 
 			smash4_online::UserIdentity parsed{};
+			const bool isTrainingIsolated =
+				g_trainingModpackLaunch || ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess();
 			if (smash4_online::parse_user_identity_json(text, parsed))
 			{
+				if (isTrainingIsolated)
+				{
+					// Fail-closed Training Mode isolation: keep ONLY local identity metadata
+					// (uid_str/display_name/connect_code) for local tag-selection.json and
+					// cloud-tags-seed.json lookup; strip all online auth tokens and endpoints.
+					parsed.play_key.clear();
+				}
 				g_userIdentity = std::move(parsed);
 				g_userJsonMtime = mtime;
 				g_userJsonLoaded = true;
@@ -2240,6 +2295,12 @@ namespace ForGloryOnline::CoreBackend
 				g_userIdentity = {};
 				g_userJsonMtime = mtime;
 				g_userJsonLoaded = false;
+			}
+
+			if (isTrainingIsolated)
+			{
+				g_chatConfigDirty = false;
+				return;
 			}
 
 			picojson::value root;
@@ -2397,6 +2458,12 @@ namespace ForGloryOnline::CoreBackend
 				std::lock_guard lk(g_mtx);
 				if (!g_initialized || !g_chatConfigDirty)
 					return;
+				if (g_offlineOnlyLaunch || g_trainingModpackLaunch ||
+				    ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+				{
+					g_chatConfigDirty = false;
+					return;
+				}
 				ConfigureChatClientSnapshotLocked(
 					chatOnlineDir, chatUid, chatPlayKey, chatBaseUrl, clientVer, startChatTransport);
 			}
@@ -2891,6 +2958,7 @@ namespace ForGloryOnline::CoreBackend
 			w.casual.sd_penalty_2 = g_room.rules.sdPenalty2;
 			w.casual.sudden_death_mode = g_room.rules.suddenDeathMode;
 			w.casual.equipment_mode = g_room.rules.equipmentMode;
+			w.casual.allow_equip_stats = g_room.rules.allowEquipStats;
 			w.casual.equip_stat_cap = g_room.rules.equipStatCap;
 			w.casual.global_equipment.attack = g_room.rules.globalEquipAttack;
 			w.casual.global_equipment.defense = g_room.rules.globalEquipDefense;
@@ -3080,6 +3148,7 @@ namespace ForGloryOnline::CoreBackend
 			g_room.rules.sdPenalty2 = decoded.casual.sd_penalty_2;
 			g_room.rules.suddenDeathMode = decoded.casual.sudden_death_mode;
 			g_room.rules.equipmentMode = decoded.casual.equipment_mode;
+			g_room.rules.allowEquipStats = decoded.casual.allow_equip_stats;
 			g_room.rules.equipStatCap = decoded.casual.equip_stat_cap;
 			g_room.rules.globalEquipAttack = decoded.casual.global_equipment.attack;
 			g_room.rules.globalEquipDefense = decoded.casual.global_equipment.defense;
@@ -4077,6 +4146,7 @@ namespace ForGloryOnline::CoreBackend
 								g_room.rules.sdPenalty2 = s4rxCfg.casual.sd_penalty_2;
 								g_room.rules.suddenDeathMode = s4rxCfg.casual.sudden_death_mode;
 								g_room.rules.equipmentMode = s4rxCfg.casual.equipment_mode;
+								g_room.rules.allowEquipStats = s4rxCfg.casual.allow_equip_stats;
 								g_room.rules.equipStatCap = s4rxCfg.casual.equip_stat_cap;
 								g_room.rules.globalEquipAttack = s4rxCfg.casual.global_equipment.attack;
 								g_room.rules.globalEquipDefense = s4rxCfg.casual.global_equipment.defense;
@@ -4711,6 +4781,7 @@ namespace ForGloryOnline::CoreBackend
 	void Init(const std::string& onlineDir, const std::string& mmHost, uint16_t mmPort,
 	          const std::string& accountsUrl, BrawlOnlineCore::HostCallbacks callbacks)
 	{
+		Detail::StopIpcDiskWorker();
 		{
 			std::lock_guard cbLk(Detail::g_cbMtx);
 			Detail::g_callbacks = std::move(callbacks);
@@ -4850,6 +4921,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_lastOnlineDelayFrames.reset();
 		Detail::g_lastDelayIpcReqId.clear();
 		Detail::g_lastMusicOffIpcReqId.clear();
+		Detail::g_lastChatAutoCloseIpcReqId.clear();
 		Detail::g_lastClipHotkeyIpcReqId.clear();
 		Detail::g_clipHotkeyConfig = smash4_online::ClipHotkeyConfig{};
 		if (const char* clipEnv = Detail::LookupEnv4Glory("CLIP_HOTKEY"); clipEnv && clipEnv[0])
@@ -4887,6 +4959,14 @@ namespace ForGloryOnline::CoreBackend
 			std::getenv("FORGLORY_OFFLINE_TRAINING_MODPACK"));
 		Detail::g_trainingModpackLaunch = trainingModpackLaunch;
 		Detail::g_offlineOnlyLaunch = offlineOnlyLaunch;
+		if (trainingModpackLaunch)
+		{
+			Detail::g_mmHost.clear();
+			Detail::g_mmPort = 0u;
+			Detail::g_accountsUrl.clear();
+			Detail::g_userIdentity.play_key.clear();
+			Detail::g_chatConfigDirty = false;
+		}
 		if (!offlineOnlyLaunch)
 		{
 			if (Detail::g_manualPort == 0u)
@@ -4923,7 +5003,8 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_initialized = true;
 		if (!offlineOnlyLaunch)
 			Detail::TickPresenceHeartbeatLocked(true);
-		Detail::WriteGameStatusLocked(true);
+		Detail::WriteGameStatusLocked(true, /*forceSync=*/true);
+		const std::filesystem::path ipcWorkerDir = Detail::g_onlineDir;
 
 		// Configure invisible E2EE chat client (loads/creates chat-identity.key + chat-hidden.json,
 		// opens persistent WinHTTP NDJSON stream to {base}/v1/chat/stream when online credentials exist).
@@ -4939,6 +5020,7 @@ namespace ForGloryOnline::CoreBackend
 				chatOnlineDir, chatUid, chatPlayKey, chatBaseUrl, clientVer, startChatTransport);
 		}
 		lk.unlock();
+		Detail::StartIpcDiskWorker(ipcWorkerDir);
 		if (!offlineOnlyLaunch)
 		{
 			ForGloryOnline::GlobalChatClient().SetLogCallback(&Detail::EmitLog);
@@ -4966,6 +5048,7 @@ namespace ForGloryOnline::CoreBackend
 		ForGloryOnline::GlobalChatClient().Shutdown();
 		ShutdownRoomWatch();
 		Detail::StopHttpWorker();
+		Detail::StopIpcDiskWorker();
 		std::lock_guard lk(Detail::g_mtx);
 		if (Detail::g_initialized)
 		{
@@ -5382,7 +5465,8 @@ namespace ForGloryOnline::CoreBackend
 	bool TakeCompletedMatch(BrawlOnlineCore::MatchHandover& out)
 	{
 		std::lock_guard lk(Detail::g_mtx);
-		if (!Detail::g_initialized)
+		if (!Detail::g_initialized || Detail::g_offlineOnlyLaunch || Detail::g_trainingModpackLaunch ||
+		    ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
 			return false;
 		Detail::FlushAndPumpMmLocked();
 		if (!Detail::g_hasStoredAssignment || Detail::g_handoverConsumed)
@@ -5753,6 +5837,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_room.maxPlayers = desiredCap;
 		Detail::g_hostDesiredRoomMaxPlayers = desiredCap;
 		Detail::g_hostDesiredRoomMaxRetries = 0u;
+		Detail::g_hostPreTeamsRoomMaxPlayers = 0u;
 		Detail::g_lastRoomRosterCatchupReqMs = Detail::MonotonicNowMs();
 		Detail::SendRoomMemberStateLocked(/*wantsRoster=*/true, /*force=*/true);
 		if (Detail::g_initialized)
@@ -5765,13 +5850,14 @@ namespace ForGloryOnline::CoreBackend
 		std::lock_guard lk(Detail::g_mtx);
 		if (!Detail::g_room.inRoom || !Detail::g_room.isHost)
 			return false;
+		const bool wasTeams = Detail::g_room.teams;
 		Detail::g_room.teamsMode = mode;
 		Detail::g_room.teams = (mode != BrawlOnlineCore::RoomTeamsMode::Ffa);
 		Detail::g_room.teamColors = (mode == BrawlOnlineCore::RoomTeamsMode::Teams || mode == BrawlOnlineCore::RoomTeamsMode::RandomTeams);
 		Detail::g_room.randomTeams = (mode == BrawlOnlineCore::RoomTeamsMode::RandomTeams || mode == BrawlOnlineCore::RoomTeamsMode::RainbowRandom);
-		if (Detail::g_room.teams)
+		const uint8_t maxAllowed = static_cast<uint8_t>(wiiunet::kMaxPlayers);
+		if (!wasTeams && Detail::g_room.teams)
 		{
-			const uint8_t maxAllowed = static_cast<uint8_t>(wiiunet::kMaxPlayers);
 			uint8_t desiredCap = Detail::g_room.maxPlayers;
 			if (desiredCap < 4u)
 				desiredCap = std::min<uint8_t>(4u, maxAllowed);
@@ -5779,11 +5865,74 @@ namespace ForGloryOnline::CoreBackend
 				desiredCap = std::min<uint8_t>(static_cast<uint8_t>(desiredCap + 1u), maxAllowed);
 			if (Detail::g_room.maxPlayers != desiredCap)
 			{
+				Detail::g_hostPreTeamsRoomMaxPlayers = std::clamp<uint8_t>(Detail::g_room.maxPlayers, 2u, maxAllowed);
+				const size_t needSlots = std::max<size_t>(4u, static_cast<size_t>(desiredCap));
+				if (Detail::g_room.slots.size() < needSlots)
+				{
+					const size_t oldSz = Detail::g_room.slots.size();
+					Detail::g_room.slots.resize(needSlots);
+					for (size_t i = oldSz; i < needSlots; ++i)
+						Detail::g_room.slots[i].team = static_cast<uint8_t>(i & 1u);
+				}
 				Detail::SyncHostContiguousOpenSlotsLocked(desiredCap);
 				Detail::g_room.maxPlayers = desiredCap;
 			}
+			else
+			{
+				Detail::g_hostPreTeamsRoomMaxPlayers = 0u;
+			}
 			Detail::g_hostDesiredRoomMaxPlayers = desiredCap;
 			Detail::g_hostDesiredRoomMaxRetries = 0u;
+		}
+		else if (Detail::g_room.teams)
+		{
+			uint8_t desiredCap = Detail::g_room.maxPlayers;
+			if (desiredCap < 4u)
+				desiredCap = std::min<uint8_t>(4u, maxAllowed);
+			else if ((desiredCap % 2u) != 0u)
+				desiredCap = std::min<uint8_t>(static_cast<uint8_t>(desiredCap + 1u), maxAllowed);
+			if (Detail::g_room.maxPlayers != desiredCap)
+			{
+				const size_t needSlots = std::max<size_t>(4u, static_cast<size_t>(desiredCap));
+				if (Detail::g_room.slots.size() < needSlots)
+				{
+					const size_t oldSz = Detail::g_room.slots.size();
+					Detail::g_room.slots.resize(needSlots);
+					for (size_t i = oldSz; i < needSlots; ++i)
+						Detail::g_room.slots[i].team = static_cast<uint8_t>(i & 1u);
+				}
+				Detail::SyncHostContiguousOpenSlotsLocked(desiredCap);
+				Detail::g_room.maxPlayers = desiredCap;
+				Detail::g_hostDesiredRoomMaxPlayers = desiredCap;
+				Detail::g_hostDesiredRoomMaxRetries = 0u;
+			}
+		}
+		else if (wasTeams && !Detail::g_room.teams)
+		{
+			if (Detail::g_hostPreTeamsRoomMaxPlayers >= 2u)
+			{
+				uint8_t minOccupiedCap = 2u;
+				uint8_t occupiedCnt = 0u;
+				for (size_t i = 0u; i < Detail::g_room.slots.size(); ++i)
+				{
+					if (Detail::g_room.slots[i].occupied)
+					{
+						++occupiedCnt;
+						if (static_cast<uint8_t>(i + 1u) > minOccupiedCap)
+							minOccupiedCap = static_cast<uint8_t>(i + 1u);
+					}
+				}
+				if (occupiedCnt > minOccupiedCap)
+					minOccupiedCap = occupiedCnt;
+				const uint8_t restoreCap = std::clamp<uint8_t>(
+					std::max<uint8_t>(Detail::g_hostPreTeamsRoomMaxPlayers, minOccupiedCap),
+					2u, maxAllowed);
+				Detail::g_hostPreTeamsRoomMaxPlayers = 0u;
+				Detail::SyncHostContiguousOpenSlotsLocked(restoreCap);
+				Detail::g_room.maxPlayers = restoreCap;
+				Detail::g_hostDesiredRoomMaxPlayers = restoreCap;
+				Detail::g_hostDesiredRoomMaxRetries = 0u;
+			}
 		}
 		Detail::g_lastRoomRosterCatchupReqMs = Detail::MonotonicNowMs();
 		Detail::SendRoomMemberStateLocked(/*wantsRoster=*/true, /*force=*/true);
@@ -6343,6 +6492,11 @@ namespace ForGloryOnline::CoreBackend
 	{
 		Detail::ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/false);
 		std::lock_guard lk(Detail::g_mtx);
+		if (Detail::g_offlineOnlyLaunch || Detail::g_trainingModpackLaunch ||
+		    ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+		{
+			return;
+		}
 		// Set/session ended (leave opponent, unpair, final game of set, disconnect, or room match end):
 		// send POST /v1/live/{id}/stop once so ended streams never linger as zombies.
 		Detail::StopSpectateUploaderLocked(Detail::g_replayFramesRecorded, /*completed=*/true, /*sendStop=*/true);
@@ -6500,7 +6654,9 @@ namespace ForGloryOnline::CoreBackend
 	void RoomNotifyReturnedToLobby()
 	{
 		std::lock_guard lk(Detail::g_mtx);
-		if (!Detail::g_initialized || !Detail::g_room.inRoom || Detail::g_room.code.empty())
+		if (!Detail::g_initialized || Detail::g_offlineOnlyLaunch || Detail::g_trainingModpackLaunch ||
+		    ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess() ||
+		    !Detail::g_room.inRoom || Detail::g_room.code.empty())
 			return;
 		if (Detail::g_searchMode == BrawlOnlineCore::SearchMode::Direct && !Detail::g_activeDirectCode.empty())
 			return;

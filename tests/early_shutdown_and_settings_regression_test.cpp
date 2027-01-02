@@ -154,6 +154,19 @@ namespace
 		const size_t schedEndPos = shutdownFn.find("OSSchedulerEnd");
 		ES_CHECK(joinPos != std::string::npos && schedEndPos != std::string::npos && joinPos < schedEndPos);
 		ES_CHECK(initGameFn.find("IsLaunchShutdownRequested") != std::string::npos);
+
+		// #707: _LaunchTitleThread may abort mid-IOSU-startup when WM_CLOSE arrives early;
+		// ShutdownTitle MUST call TitleStop() in reverse order ONLY on s_startedIosuModules
+		// (never on unstarted modules whose CafeStaticData::Allocate() never ran).
+		const std::string launchThreadFn = ExtractFunctionBody(cafeSrc, "void _LaunchTitleThread()");
+		ES_CHECK(!launchThreadFn.empty());
+		ES_CHECK(launchFn.find("s_startedIosuModules.clear()") != std::string::npos);
+		const size_t startCallPos = launchThreadFn.find("module->TitleStart()");
+		const size_t pushStartedPos = launchThreadFn.find("s_startedIosuModules.push_back(module)");
+		ES_CHECK(startCallPos != std::string::npos && pushStartedPos != std::string::npos && startCallPos < pushStartedPos);
+		ES_CHECK(shutdownFn.find("s_startedIosuModules.rbegin()") != std::string::npos);
+		ES_CHECK(shutdownFn.find("s_startedIosuModules.clear()") != std::string::npos);
+		ES_CHECK(shutdownFn.find("s_iosuModules.rbegin()") == std::string::npos);
 	}
 
 	void TestMainWindowNullGameListInvariants(const std::filesystem::path& repoRoot)

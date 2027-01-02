@@ -14,6 +14,7 @@
 // All public methods are thread-safe. Crypto and HTTP run off the CPU/GPU thread.
 
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
+#include "Cafe/Online/ForGlory/CurlHttp.h"
 #include "Cafe/Online/ForGlory/ForGloryChatCrypto.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
 
@@ -36,14 +37,11 @@
 
 namespace ForGloryOnline
 {
-	namespace CurlHttp
-	{
-		class Transfer;
-	}
-
 	class ChatClient
 	{
 	public:
+		using Clock = std::chrono::steady_clock;
+
 		enum class SendResult : uint8_t
 		{
 			Sent = 0,
@@ -137,6 +135,10 @@ namespace ForGloryOnline
 		// Send a message to the current E2EE chat group.
 		SendResult Send(const std::string& text);
 
+		// Notify the active chat group that the local player is actively typing (throttled ~1.5s,
+		// edge-triggered stop on false, zero DB persistence).
+		void SetLocalTyping(bool active);
+
 		// Append a local grey system notice (never sent over the wire).
 		void AddNotice(std::string_view text);
 
@@ -160,14 +162,16 @@ namespace ForGloryOnline
 
 		// Deterministic test reset (stops transport, wipes state, sets onlineDir & uid without starting threads).
 		void ResetForTesting(const std::filesystem::path& onlineDir, const std::string& localUid);
-		// Deterministic test hooks for transient HTTP failure requeue & unacked chat-key retry.
+		// Deterministic test hooks for transient HTTP failure requeue, unacked chat-key retry, pending-key wait, & typing timers.
 		size_t FlushOutboxWithSenderForTest(std::function<bool(const std::string&)> sender);
 		void ExpireKeyResendTimerForTest();
 		void ExpirePostSetGraceTimerForTest();
+		void ExpirePendingKeyWaitTimerForTest();
+		void SetLocalTypingAtForTest(bool active, Clock::time_point now);
+		bool OnServerMessageAtForTest(const std::string& packet, Clock::time_point now);
+		BrawlOnlineCore::ChatViewSnapshot GetViewAtForTest(uint64_t knownSerial, bool& changedOut, Clock::time_point now);
 
 	private:
-		using Clock = std::chrono::steady_clock;
-
 		enum class GroupKind : uint8_t
 		{
 			None = 0,
@@ -188,6 +192,7 @@ namespace ForGloryOnline
 			std::vector<std::pair<ChatCrypto::Key32, uint64_t>> pastKeys;
 			double tokens = 8.0;
 			Clock::time_point refilled{};
+			std::optional<Clock::time_point> typingExpiresAt;
 		};
 
 		struct StoredLine
@@ -196,6 +201,12 @@ namespace ForGloryOnline
 			uint64_t seq = 0;
 			ChatCrypto::Sig64 sig{};
 			std::string raw;
+		};
+
+		struct PendingMessage
+		{
+			std::string text;
+			Clock::time_point queuedAt{};
 		};
 
 		struct FileStamp
@@ -208,6 +219,7 @@ namespace ForGloryOnline
 
 		void StartTransportLocked();
 		void StopTransport();
+		void CloseOutboxSessionHandles();
 		void StreamThreadMain();
 		void OutboxThreadMain();
 		bool PostChatCommandSync(const std::string& baseUrl, const std::string& connToken, const std::string& bodyJson);
@@ -231,13 +243,20 @@ namespace ForGloryOnline
 		void AddLineLocked(StoredLine line);
 		void AddSystemLineLocked(std::string text);
 		void QueueOutboxLocked(const std::string& json);
+		void QueueTypingOutboxLocked(const std::string& json);
+		void PruneTypingOutboxLocked();
+		void ClearLocalTypingLocked();
+		bool OnServerMessageAt(const std::string& packet, Clock::time_point now);
+		void SetLocalTypingAt(bool active, Clock::time_point now);
+		BrawlOnlineCore::ChatViewSnapshot GetViewAt(uint64_t knownSerial, bool& changedOut, Clock::time_point now);
 		void QueueKeyLocked(Clock::time_point now);
 		void QueueRejoinLocked(Clock::time_point now);
-		void ProcessPendingLocked();
+		void ProcessPendingLocked(Clock::time_point now);
 		MemberState* FindMemberLocked(std::string_view uid);
 		const MemberState* FindMemberLocked(std::string_view uid) const;
 		int ColorOfLocked(std::string_view uid) const;
 		bool AnyReaderLocked() const;
+		bool HasOtherMemberAwaitingKeyLocked() const;
 		std::string CodeLocked() const;
 		std::string TitleLocked() const;
 		std::string NameOfLocked(std::string_view uid) const;
@@ -250,6 +269,11 @@ namespace ForGloryOnline
 		std::string m_appVersion = "0.3.15-cemu-poyo";
 		std::string m_connToken;
 		bool m_streamReady = false;
+		bool m_serverSupportsTyping = false;
+
+		bool m_localTypingActive = false;
+		std::optional<Clock::time_point> m_lastTypingSentAt;
+		std::string m_lastTypingSentGroup;
 
 		std::unique_ptr<ChatCrypto::Identity> m_identity;
 		std::string m_identityHex;
@@ -262,7 +286,7 @@ namespace ForGloryOnline
 		std::optional<Clock::time_point> m_keySentAt;
 		uint64_t m_seq = 0;
 
-		std::deque<std::string> m_pending;
+		std::deque<PendingMessage> m_pending;
 		std::deque<std::string> m_outbox;
 		uint32_t m_outboxHeadFailCount = 0u;
 		std::deque<Clock::time_point> m_sentTimes;
@@ -294,7 +318,9 @@ namespace ForGloryOnline
 		std::thread m_outboxThread;
 		std::mutex m_handleMtx;
 		CurlHttp::Transfer* m_activeTransfer = nullptr;
-		CurlHttp::Transfer* m_outboxActiveTransfer = nullptr;
+		std::unique_ptr<CurlHttp::Transfer> m_outboxTransfer;
+		std::string m_outboxConnBaseUrl;
+		std::string m_outboxConnUa;
 	};
 
 	ChatClient& GlobalChatClient();

@@ -1466,6 +1466,14 @@ namespace ForGloryOnline::Extensions
 		return State().armed.load(std::memory_order_acquire);
 	}
 
+	bool IsSkipNotificationsEnabled() noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return true;
+		return st.saveUnlock.skip_notifications_enabled();
+	}
+
 	void OnSceneChange(std::string_view sceneName) noexcept
 	{
 		auto& st = State();

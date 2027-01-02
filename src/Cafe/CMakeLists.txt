@@ -631,6 +631,9 @@ if (ENABLE_VULKAN)
     HW/Latte/Renderer/Vulkan/VulkanRendererCore.cpp
     HW/Latte/Renderer/Vulkan/VulkanRenderer.cpp
     HW/Latte/Renderer/Vulkan/VulkanRenderer.h
+    HW/Latte/Renderer/Vulkan/VulkanShaderProbe.cpp
+    HW/Latte/Renderer/Vulkan/VulkanShaderProbe.h
+    HW/Latte/Renderer/Vulkan/VulkanShaderProbePolicy.h
     HW/Latte/Renderer/Vulkan/VulkanSurfaceCopy.cpp
     HW/Latte/Renderer/Vulkan/VulkanTextureReadback.h
   )

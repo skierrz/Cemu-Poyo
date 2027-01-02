@@ -8,6 +8,7 @@
 
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
+#include "Cafe/Online/Smash4/Smash4Addresses.h"
 #include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
 #include "Cafe/Online/Smash4/Smash4RoomCodeUi.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
@@ -1455,6 +1456,117 @@ namespace Smash4Online
 		if (remFrames > smash4_online::kViewingResultsBo3CountdownShowFrames)
 			return 0;
 		return static_cast<int>((remFrames + 59u) / 60u);
+	}
+
+	// Retail MeleeViewResultScene (USA v304) coupled slot invariant:
+	//   setupResultData (0x02180C54) sets this->0x150 = isReplay(ruleSetup) and, for each slot,
+	//   slot->0x344 = (isHuman && !this->0x150) ? padSlot : -1.
+	//   initControllers (0x02181DCC) then calls isPerPlayerReadyMode (0x02181D68):
+	//     - If != 0: allocates slot->0x340 for every slot with slot->0x344 != -1.
+	//     - If == 0: populates all 26 all-port pollers in this->0x300 and leaves slot->0x340 == NULL.
+	//   Two unguarded retail dereferences rely solely on (slot->0x344 != -1 ==> slot->0x340 != NULL):
+	//     1. updateStatsScroll (0x02188690): 0x021886E4 checks slot->0x344 != -1, then 0x0218870C reads *(slot->0x340).
+	//     2. 0x021879E4: 0x02187A38 checks slot->0x344 != -1, then 0x02187A48 reads *(slot->0x340).
+	// Setting this->0x150 = 1 and clearing slot[i]->0x344 = -1 (and slot[i]->0x340 = 0) at
+	// initControllers (0x02181DCC) entry enforces the exact retail single-viewer invariant across
+	// 0x02181D68, 0x02186DD8 (canSaveReplay), 0x02181FA4, 0x02183D14, 0x02187A38, and 0x021886E4.
+	struct ResultSceneSingleViewerInitOutcome
+	{
+		bool applied = false;
+		uint32_t clearedSlots = 0u;
+	};
+
+	inline constexpr bool ShouldApplyResultSceneSingleViewerInit(MatchLifecyclePhase phase) noexcept
+	{
+		return phase == MatchLifecyclePhase::ViewingResults;
+	}
+
+	inline constexpr bool ShouldOverrideResultIsPerPlayerReadyMode(
+		MatchLifecyclePhase phase,
+		bool hasInitControllersHook,
+		bool singleViewerAppliedForScene) noexcept
+	{
+		return phase == MatchLifecyclePhase::ViewingResults &&
+		       hasInitControllersHook &&
+		       singleViewerAppliedForScene;
+	}
+
+	struct ResultSceneSlotControllerPair
+	{
+		uint32_t ctrlPtr = 0u;
+		uint32_t padId = 0xFFFFFFFFu;
+	};
+
+	inline constexpr bool VerifyResultSceneSlotControllerInvariant(
+		bool isPerPlayerReadyMode,
+		const ResultSceneSlotControllerPair* slots,
+		uint32_t slotCount) noexcept
+	{
+		if (slotCount == 0u)
+			return true;
+		if (!slots)
+			return false;
+		const uint32_t n = (slotCount > Addresses::kResultSceneMaxSlots)
+			? Addresses::kResultSceneMaxSlots
+			: slotCount;
+		for (uint32_t i = 0u; i < n; ++i)
+		{
+			// Retail 0x021886E4..0x0218870C and 0x02187A38..0x02187A48 unconditionally
+			// dereference *(uint32_t*)slot.ctrlPtr whenever slot.padId != -1.
+			if (!isPerPlayerReadyMode &&
+			    slots[i].padId != Addresses::kResultSceneNoPadId &&
+			    slots[i].ctrlPtr == 0u)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	template <typename IsAccessibleFn, typename ReadBE32Fn, typename WriteU8Fn, typename WriteBE32Fn>
+	inline ResultSceneSingleViewerInitOutcome ApplyResultSceneSingleViewerInit(
+		MatchLifecyclePhase phase,
+		uint32_t sceneVa,
+		IsAccessibleFn&& isAccessible,
+		ReadBE32Fn&& readBE32,
+		WriteU8Fn&& writeU8,
+		WriteBE32Fn&& writeBE32) noexcept
+	{
+		ResultSceneSingleViewerInitOutcome out{};
+		if (!ShouldApplyResultSceneSingleViewerInit(phase))
+			return out;
+		if (sceneVa < 0x10000000u ||
+		    sceneVa > (UINT32_MAX - Addresses::kResultSceneMinAccessibleBytes) ||
+		    !isAccessible(sceneVa, Addresses::kResultSceneMinAccessibleBytes))
+		{
+			return out;
+		}
+		const uint32_t slotsBase = readBE32(sceneVa + Addresses::kResultSceneSlotsPtrOff);
+		const uint32_t rawSlotCount = readBE32(sceneVa + Addresses::kResultSceneSlotCountOff);
+		const uint32_t slotCount = (rawSlotCount > Addresses::kResultSceneMaxSlots)
+			? Addresses::kResultSceneMaxSlots
+			: rawSlotCount;
+		if (slotCount > 0u)
+		{
+			const uint32_t totalSlotBytes = slotCount * Addresses::kResultSceneSlotStride;
+			if (slotsBase < 0x10000000u ||
+			    slotsBase > (UINT32_MAX - totalSlotBytes) ||
+			    !isAccessible(slotsBase, totalSlotBytes))
+			{
+				// Fail closed: never set this->0x150 = 1 if slot->0x344 cannot be cleared to -1.
+				return out;
+			}
+		}
+		writeU8(sceneVa + Addresses::kResultSceneIsSingleViewerOff, 1u);
+		for (uint32_t i = 0u; i < slotCount; ++i)
+		{
+			const uint32_t slotVa = slotsBase + i * Addresses::kResultSceneSlotStride;
+			writeBE32(slotVa + Addresses::kResultSceneSlotCtrlPtrOff, 0u);
+			writeBE32(slotVa + Addresses::kResultSceneSlotPadIdOff, Addresses::kResultSceneNoPadId);
+		}
+		out.applied = true;
+		out.clearedSlots = slotCount;
+		return out;
 	}
 
 	// Scope post-SceneReplace PopupManager battle cleanup strictly to transitions leaving MeleeScene
@@ -5264,6 +5376,7 @@ namespace Smash4Online
 	void SetPingCheckThresholdMs(uint32_t ms);
 	void TriggerTestDesync(bool enabled);
 	bool SendChatText(const std::string& text);
+	void NotifyChatTyping(bool active);
 	bool InjectPeerChatMessage(const std::string& sender, const std::string& code, const std::string& text, int color);
 	bool ReportChatUser(const std::string& uid, const std::string& reason = {});
 	void SetChatUserHidden(const std::string& uid, bool hidden);
@@ -6675,6 +6788,136 @@ namespace Smash4Online
 		outCid = 0u;
 	}
 
+	struct OnlineCssOtherSlotSeed
+	{
+		uint8_t kind = 1u;
+		uint8_t fighterId = 0xFFu;
+		uint8_t costumeId = 0u;
+		uint8_t team = 0u;
+	};
+
+	// Resolve how a non-local CSS slot (0..7) should be seeded during HookPushCss and
+	// ApplyOnlineCssRulesAndAutoJoin(true). In an active Room, active occupied remote
+	// slots (0..3) preserve their authoritative fighter/costume/team via
+	// ResolveRoomPostMatchOtherSlotSeed so Match -> CSS returns do not flash opponents
+	// blank/Empty before cssF == 18; empty, sitting-out, watching, out-of-range (4..7),
+	// or non-room (1v1/2v2) slots clear cleanly to Empty (kind=1, 0xFF, 0).
+	inline constexpr OnlineCssOtherSlotSeed ResolveOnlineCssOtherSlotSeed(
+		bool isRoom,
+		bool inRoom,
+		uint32_t slot,
+		bool slotPresent,
+		bool occupied,
+		bool sittingOut,
+		bool watching,
+		uint8_t roomFid,
+		uint8_t roomCid,
+		bool wantTeams,
+		uint8_t roomTeam,
+		uint32_t gameNumber,
+		uint8_t roomStatus) noexcept
+	{
+		OnlineCssOtherSlotSeed out{};
+		if (!isRoom || !inRoom || slot >= 4u || !slotPresent)
+			return out;
+		ResolveRoomPostMatchOtherSlotSeed(
+			true, occupied, sittingOut, watching,
+			roomFid, roomCid, gameNumber, roomStatus,
+			out.kind, out.fighterId, out.costumeId);
+		out.team = (wantTeams && occupied) ? roomTeam : 0u;
+		return out;
+	}
+
+	struct CssEntryCoinState
+	{
+		bool coinPlaced = false;
+		uint8_t fighterId = 0xFFu;
+		uint8_t costumeId = 0u;
+	};
+
+	// Resolve the local coin placement state observed on CSS entry (firstFrame) so
+	// HookCssUpdate can publish g_onCssLive = true and g_localCoinPlaced atomically
+	// under g_mtx with zero cross-thread window showing stale coinPlaced=false.
+	inline constexpr CssEntryCoinState ResolveOnlineCssEntryCoinState(
+		int localSlot,
+		bool localSittingOutOrWatching,
+		uint8_t slotKind,
+		uint8_t slotFid,
+		uint8_t slotHolder,
+		uint8_t slotCid) noexcept
+	{
+		CssEntryCoinState out{};
+		if (localSlot >= 0 && localSlot < 4 && !localSittingOutOrWatching &&
+		    IsCssSlotRememberedPlaced(slotKind, slotFid, slotHolder))
+		{
+			out.coinPlaced = true;
+			out.fighterId = slotFid;
+			out.costumeId = slotCid;
+		}
+		return out;
+	}
+
+	struct RoomCssLockBroadcastDecision
+	{
+		bool shouldSend = false;
+		uint8_t reportFid = 0xFFu;
+		uint8_t reportCid = 0u;
+		uint32_t lockSig = 0u;
+	};
+
+	inline constexpr uint32_t ComputeRoomCssLocalLockSignature(
+		bool localReady,
+		uint32_t gameNumber,
+		uint8_t reportFid,
+		uint8_t reportCid,
+		uint8_t stocks) noexcept
+	{
+		const uint32_t sig =
+			(localReady ? 0x80000000u : 0u) ^
+			((gameNumber & 0xFFu) << 20) ^
+			(static_cast<uint32_t>(reportFid) << 12) ^
+			(static_cast<uint32_t>(reportCid) << 4) ^
+			static_cast<uint32_t>(stocks & 0x0Fu);
+		// Reserve 0u as the explicit uninitialized / force-resync sentinel.
+		return (sig == 0u) ? 1u : sig;
+	}
+
+	// Single-source decision for Room CSS local fighter/costume/ready broadcast in
+	// HookCssUpdate. Eliminates the cross-thread swap-loop vs HookCssUpdate race where
+	// OnSwap could observe g_onCssLive=true with stale g_localCoinPlaced=false and emit
+	// a spurious 0xFF/0 wipe to mm.
+	inline constexpr RoomCssLockBroadcastDecision ResolveRoomCssLockBroadcast(
+		bool inRoom,
+		int localRoomSlot,
+		bool mockActive,
+		bool coinPlaced,
+		uint8_t liveFid,
+		uint8_t canonicalLiveCid,
+		bool localReady,
+		uint32_t gameNumber,
+		uint8_t stocks,
+		bool lastReportedCoinPlaced,
+		uint8_t lastReportedFid,
+		uint8_t lastReportedCid,
+		bool lastReportedReady,
+		uint32_t lastLockSig) noexcept
+	{
+		RoomCssLockBroadcastDecision out{};
+		if (!inRoom || localRoomSlot < 0 || localRoomSlot >= 4 || mockActive)
+			return out;
+		out.reportFid = coinPlaced ? liveFid : 0xFFu;
+		out.reportCid = coinPlaced ? canonicalLiveCid : 0u;
+		out.lockSig = ComputeRoomCssLocalLockSignature(
+			localReady, gameNumber, out.reportFid, out.reportCid, stocks);
+		out.shouldSend =
+			(out.lockSig != lastLockSig) ||
+			(coinPlaced != lastReportedCoinPlaced) ||
+			(out.reportFid != lastReportedFid) ||
+			(out.reportCid != lastReportedCid) ||
+			(localReady != lastReportedReady);
+		return out;
+	}
+
 	// Remote occupied Room players' picked fighters render in their respective Room slots
 	// on Game 1+ whenever they are not sitting out or watching (no blind-pick blank cards).
 	inline constexpr bool ShouldRenderRemoteRoomSlotFighter(
@@ -6793,6 +7036,37 @@ namespace Smash4Online
 		return !cursorActive;
 	}
 
+	// Structural retail cross_f.rpx CursorManager::syncFromCssSelectionBlock (0x0289FBD4)
+	// + CssCursor::update (0x0289D020) active Human Room slot CssCoin health invariant:
+	// an active Human slot (kind==2) is healthy iff EITHER a fighter is cleanly placed
+	// (liveFid != 0xFF && holderSlot == 0xFF) OR the local cursor actively holds the slot's
+	// own visible CssCoin with GameState+0x4AC[localSlot] bound (so 0x0289FD28..0x0289FDE8
+	// never hides the coin via CssCoin::setVisible(coin, 0)).
+	inline constexpr bool IsRoomActiveHumanCssCoinHealthy(
+		uint8_t kind,
+		uint8_t liveFid,
+		uint8_t holderSlot,
+		int localSlot,
+		bool cursorActive,
+		uint32_t heldCoinPtr,
+		uint32_t expectedCoinPtr,
+		bool coinVisible,
+		bool padSlotBound) noexcept
+	{
+		if (kind != 2u || localSlot < 0 || localSlot >= 4)
+			return false;
+		if (liveFid != 0xFFu && holderSlot == 0xFFu)
+			return true;
+		if (liveFid != 0xFFu)
+			return false;
+		return cursorActive &&
+		       heldCoinPtr >= 0x10000000u &&
+		       heldCoinPtr == expectedCoinPtr &&
+		       coinVisible &&
+		       padSlotBound &&
+		       holderSlot == static_cast<uint8_t>(localSlot);
+	}
+
 	inline constexpr bool ShouldRecoverUnheldEmptyRoomCoin(
 		bool inRoom,
 		int localSlotIdx,
@@ -6801,13 +7075,15 @@ namespace Smash4Online
 		uint8_t liveFid,
 		bool coinHeld,
 		bool mockActive,
-		uint32_t cssF) noexcept
+		uint32_t cssF,
+		bool coinVisible = true,
+		bool padSlotBound = true) noexcept
 	{
 		if (!inRoom || localSlotIdx < 0 || localSlotIdx >= 4 || localSittingOutOrWatching || mockActive)
 			return false;
 		if (kind0 != 2u || cssF < kRoomCssCursorReadyFrame || (cssF % 15u) != 0u)
 			return false;
-		return (liveFid == 0xFFu && !coinHeld);
+		return (liveFid == 0xFFu && (!coinHeld || !coinVisible || !padSlotBound));
 	}
 
 	// Backward-compatible combined predicate: returns true only when an active Human slot has
@@ -6886,8 +7162,10 @@ namespace Smash4Online
 	}
 
 	// When a local Room player is active (NOT sittingOut && NOT watching) and has no placed coin,
-	// determine whether HookCssUpdate must immediately call CommitSlotEntry(kind=2, isLocalHeldEmpty=true, fid=0xFF)
-	// to restore the Human slot and place the coin back into cursor0's hand (e.g. sitOut 1 -> 0).
+	// determine whether HookCssUpdate must immediately re-bind GameState+0x4AC[localSlot],
+	// activate cursors[localSlot], and call CommitSlotEntry(kind=2, isLocalHeldEmpty=true, fid=0xFF)
+	// so retail CursorManager::syncFromCssSelectionBlock (0x0289FBD4) shows coins[localSlot]
+	// and attaches it to cursor+0x20 (covering sitOut/watching -> active and RoomWatch return).
 	inline constexpr bool ShouldRebindLocalRoomSlotAfterSitOut(
 		uint32_t cssF,
 		bool mockActive,
@@ -6896,11 +7174,15 @@ namespace Smash4Online
 		uint8_t kind0,
 		uint8_t liveFid,
 		bool coinHeld,
-		uint8_t lastCommittedKind) noexcept
+		uint8_t lastCommittedKind,
+		bool coinVisible = true,
+		bool padSlotBound = true) noexcept
 	{
 		if (cssF < kRoomCssCursorReadyFrame || mockActive || localSittingOutOrWatching || coinPlaced)
 			return false;
 		if (kind0 != 2u)
+			return true;
+		if (liveFid == 0xFFu && (!coinVisible || !padSlotBound))
 			return true;
 		return (liveFid == 0xFFu && !coinHeld && lastCommittedKind != 2u);
 	}
@@ -7999,6 +8281,7 @@ namespace Smash4Online
 		wr.sdPenalty2 = casual.sd_penalty_2;
 		wr.suddenDeathMode = casual.sudden_death_mode;
 		wr.equipmentMode = casual.equipment_mode;
+		wr.allowEquipStats = casual.allow_equip_stats;
 		wr.equipStatCap = casual.equip_stat_cap;
 		wr.globalEquipAttack = casual.global_equipment.attack;
 		wr.globalEquipDefense = casual.global_equipment.defense;
@@ -8132,6 +8415,86 @@ namespace Smash4Online
 				return candidate;
 		}
 		return "Set " + std::to_string(smash4_online::kMaxFighterLoadoutPresetsPerFighter);
+	}
+
+	// Preserves live guest CSS premade custom specials (entry92[0x0C..0x0F]) unless the
+	// 4Glory Loadout Editor holds authoritative specials (loaded from non-default saved
+	// fighter_loadouts.json or actively edited/loaded/reset in the Loadout Editor).
+	inline constexpr std::array<uint8_t, 4> ResolveRoomLocalNonMiiCustomSpecials(
+		bool customSpecialsEnabled,
+		uint8_t fighterId,
+		const std::array<uint8_t, 4>& liveGuestSpecials,
+		bool hasLoadout,
+		bool loadoutSpecialsAuthoritative,
+		const std::array<uint8_t, 4>& loadoutSpecials) noexcept
+	{
+		if (customSpecialsEnabled && !IsMiiUiFighter(fighterId) &&
+		    hasLoadout && loadoutSpecialsAuthoritative)
+		{
+			return smash4_online::clamp_mii_specials(loadoutSpecials);
+		}
+		return liveGuestSpecials;
+	}
+
+	// Loads <Online>/fighter_loadouts.json at most once after onlineDir is populated.
+	// Crucially does NOT latch loadedFlag=true when onlineDir is still empty at early boot.
+	inline bool TryLoadFighterLoadoutsOnce(
+		bool& loadedFlag,
+		std::string_view onlineDir,
+		smash4_online::FighterLoadoutsStore& store) noexcept
+	{
+		if (loadedFlag)
+			return true;
+		if (onlineDir.empty())
+			return false;
+		loadedFlag = true;
+		smash4_online::FighterLoadoutsStore loaded{};
+		if (smash4_online::load_fighter_loadouts_file(std::filesystem::path(onlineDir), loaded))
+		{
+			store = std::move(loaded);
+			return true;
+		}
+		return false;
+	}
+
+	struct LoadoutPresetsViewport
+	{
+		size_t totalRows = 2u;   // 2 + min(presetCount, 8) -> 2..10
+		size_t startRow = 0u;    // first visible row index (0..totalRows-visibleRows)
+		size_t visibleRows = 2u; // min(totalRows, maxVisibleRows)
+		bool hasMoreAbove = false;
+		bool hasMoreBelow = false;
+	};
+
+	inline constexpr LoadoutPresetsViewport ComputeLoadoutPresetsViewport(
+		size_t presetCount,
+		size_t focusedRow,
+		size_t currentScrollStart = 0u,
+		size_t maxVisibleRows = 6u) noexcept
+	{
+		const size_t clampedPresets = (presetCount <= smash4_online::kMaxFighterLoadoutPresetsPerFighter)
+			? presetCount
+			: smash4_online::kMaxFighterLoadoutPresetsPerFighter;
+		const size_t total = 2u + clampedPresets;
+		const size_t vis = (maxVisibleRows == 0u)
+			? total
+			: ((total < maxVisibleRows) ? total : maxVisibleRows);
+		const size_t maxStart = (total > vis) ? (total - vis) : 0u;
+		const size_t foc = (focusedRow < total) ? focusedRow : (total - 1u);
+		size_t start = (currentScrollStart <= maxStart) ? currentScrollStart : maxStart;
+		if (foc < start)
+			start = foc;
+		else if (foc >= start + vis)
+			start = foc - vis + 1u;
+		if (start > maxStart)
+			start = maxStart;
+		return LoadoutPresetsViewport{
+			total,
+			start,
+			vis,
+			start > 0u,
+			(start + vis) < total
+		};
 	}
 
 	// 4xM match-wide 3-frame Input Buffer handicap table (verified against retail 0x100B0258,
@@ -8491,11 +8854,15 @@ namespace Smash4Online
 		BrawlOnlineCore::SearchMode mode,
 		bool inRoom,
 		bool pairedRematchActive,
-		bool charPickMyLocked) noexcept
+		bool charPickMyLocked,
+		bool charPickAllPeersLocked = false) noexcept
 	{
 		if (!isOnlineCss)
 			return CssUnselectFighterAction::RunOriginal;
 		if (curState == State::LaunchingMatch || curState == State::StageStriking)
+			return CssUnselectFighterAction::BlockWithError;
+		if (charPickMyLocked && charPickAllPeersLocked &&
+		    (pairedRematchActive || curState == State::RankedCharPick || inRoom))
 			return CssUnselectFighterAction::BlockWithError;
 		if (!inRoom && !pairedRematchActive && charPickMyLocked &&
 		    (curState == State::RankedCharPick || mode == BrawlOnlineCore::SearchMode::Ranked))
@@ -8893,6 +9260,25 @@ namespace Smash4Online
 		return inRoomSessionMode != baseSnapshotCssBuiltForRoom;
 	}
 
+	// Resolve the authoritative local CSS slot (0..3, or -1 if awaiting/benched) when
+	// restoring BaseSnapshot back to CSS after RoomWatch or Waiting Room exit.
+	// - 1v1 modes always target Slot 0 (preserving RSO-INV-5).
+	// - Room modes use the live RoomSnapshot localSlot (0..3) when inRoom, falling back
+	//   to lastRoomLocalSlot (0..3) only when RoomSnapshot has not populated yet, or -1
+	//   for benched slots (>= 4) / unassigned guests. Never hardcode Slot 0 in Rooms!
+	inline constexpr int ResolveRoomWatchExitRestoreSlot(
+		bool inRoomSessionMode,
+		bool roomInRoom,
+		int roomLocalSlot,
+		int lastRoomLocalSlot) noexcept
+	{
+		if (!inRoomSessionMode)
+			return 0;
+		if (roomInRoom)
+			return (roomLocalSlot >= 0 && roomLocalSlot < 4) ? roomLocalSlot : -1;
+		return (lastRoomLocalSlot >= 0 && lastRoomLocalSlot < 4) ? lastRoomLocalSlot : -1;
+	}
+
 	struct RoomWatchExitPostRestorePlan
 	{
 		bool disengageRollbackAfterRestore = false;
@@ -8902,6 +9288,7 @@ namespace Smash4Online
 		bool markCssEntryLive = false;
 		bool restoreNameTagNow = false;
 		bool armCssSceneReplace = false;
+		bool resetRoomSlotTransitionOnRestore = false;
 	};
 
 	// Pure decision helper for RoomWatch -> Room CSS exit after the optional BaseSnapshot
@@ -8911,7 +9298,9 @@ namespace Smash4Online
 	// restore path when leaving gameplay or when rollback is active) so menus never run
 	// uncapped at 2-4x speed. Likewise, if BaseSnapshot was captured in a different CSS
 	// mode (e.g. 2-panel Direct/Ranked 1v1 before joining a 3P-8P Room), arm a clean
-	// Room 4-panel CSS rebuild instead of staying live on a stale 2-panel CSS.
+	// Room 4-panel CSS rebuild instead of staying live on a stale 2-panel CSS. In Room
+	// mode, BaseSnapshot restore rewinds guest padSlots/cursors/coins, so BOTH rebuild and
+	// non-rebuild paths reset g_lastRoomLocalSlot = -1 to re-enter full Room slot binding.
 	inline constexpr RoomWatchExitPostRestorePlan ResolveRoomWatchExitPostRestorePlan(
 		bool hadLeftCss,
 		bool restoreAttempted,
@@ -8932,6 +9321,7 @@ namespace Smash4Online
 			plan.markCssEntryLive = !plan.needCssModeRebuild;
 			plan.restoreNameTagNow = !plan.needCssModeRebuild;
 			plan.armCssSceneReplace = plan.needCssModeRebuild;
+			plan.resetRoomSlotTransitionOnRestore = plan.needCssModeRebuild || inRoomSessionMode;
 		}
 		else if (hadLeftCss)
 		{
@@ -9011,6 +9401,167 @@ namespace Smash4Online
 		out.modeLabel = rawModeLabel.empty() ? std::string("ONLINE") : std::string(rawModeLabel);
 		out.statusLine = rawStatusLine.empty() ? std::string("Searching for opponent") : std::string(rawStatusLine);
 		out.cancelTail = " to cancel";
+		return out;
+	}
+
+	// Pure single-source-of-truth vertical band for the Waiting Room / Practice Queue top banner
+	// (`RenderPracticeQueuePill`), matching ViewportCtx (`smallSz = clamp(gh * 0.0210, 12, 46)`,
+	// `sz = smallSz * 0.90`, `bSz = sz * 0.94`, `badgeH = ceil(bSz * 1.32)`,
+	// `pillH = round(badgeH + 22 * sc)`, `py0 = round(gy + 0.032 * gh)`).
+	struct WaitingRoomBannerVerticalBand
+	{
+		bool active = false;
+		float topY = 0.0f;
+		float height = 0.0f;
+		float bottomY = 0.0f;
+	};
+
+	inline WaitingRoomBannerVerticalBand ComputeWaitingRoomBannerVerticalBand(
+		bool inPracticeQueue,
+		float gy,
+		float gh,
+		float sc,
+		float smallSz = 0.0f) noexcept
+	{
+		WaitingRoomBannerVerticalBand out{};
+		if (!inPracticeQueue || gh <= 0.0f)
+			return out;
+		const float effSc = (sc > 0.0f) ? sc : std::clamp(gh / 720.0f, 0.55f, 3.0f);
+		const float effSmallSz = (smallSz > 0.0f) ? smallSz : std::clamp(gh * 0.0210f, 12.0f, 46.0f);
+		const float sz = effSmallSz * 0.90f;
+		const float bSz = sz * 0.94f;
+		const float badgeH = std::ceil(bSz * 1.32f);
+		const float pillH = std::round(badgeH + 22.0f * effSc);
+		const float py0 = std::round(gy + 0.032f * gh);
+		out.active = true;
+		out.topY = py0;
+		out.height = pillH;
+		out.bottomY = py0 + pillH;
+		return out;
+	}
+
+	// Pure vertical placement and compact sizing for top-center / CSS transient toasts
+	// (`RenderRoomRulesToast`). Whenever the Waiting Room / Practice Queue top banner is active,
+	// stacks compactly (~0.85x tighter pill) strictly below the banner (`bannerBottom + 8 * sc`)
+	// so no transient toast ever collides with or renders behind the top banner.
+	struct TransientToastLayout
+	{
+		bool compactBelowWaitingBanner = false;
+		float fontSize = 0.0f;
+		float padX = 0.0f;
+		float dotRadius = 0.0f;
+		float topY = 0.0f;
+		float height = 0.0f;
+		float bottomY = 0.0f;
+		float maxWidth = 0.0f;
+		float bannerBottomY = 0.0f;
+		float minBannerGap = 0.0f;
+	};
+
+	inline TransientToastLayout ComputeTransientToastLayout(
+		bool onOnlineCss,
+		bool inPracticeQueue,
+		float gy,
+		float gw,
+		float gh,
+		float sc,
+		float smallSz = 0.0f) noexcept
+	{
+		TransientToastLayout out{};
+		const float effSc = (sc > 0.0f) ? sc : std::clamp(gh / 720.0f, 0.55f, 3.0f);
+		const float effSmallSz = (smallSz > 0.0f) ? smallSz : std::clamp(gh * 0.0210f, 12.0f, 46.0f);
+		const float baseFontSz = effSmallSz * 0.92f;
+
+		if (inPracticeQueue)
+		{
+			const auto banner = ComputeWaitingRoomBannerVerticalBand(true, gy, gh, effSc, effSmallSz);
+			const float gap = std::round(8.0f * effSc);
+			out.compactBelowWaitingBanner = true;
+			out.fontSize = std::max(11.0f, baseFontSz * 0.85f);
+			out.padX = std::round(13.0f * effSc);
+			out.dotRadius = std::max(2.0f, 2.5f * effSc);
+			out.height = std::round(out.fontSize + 10.0f * effSc);
+			out.maxWidth = gw * 0.48f;
+			out.bannerBottomY = banner.bottomY;
+			out.minBannerGap = gap;
+			out.topY = std::round(banner.bottomY + gap);
+			out.bottomY = out.topY + out.height;
+			return out;
+		}
+
+		out.compactBelowWaitingBanner = false;
+		out.fontSize = baseFontSz;
+		out.padX = 16.0f * effSc;
+		out.dotRadius = 3.0f * effSc;
+		out.height = std::round(out.fontSize + 14.0f * effSc);
+		out.maxWidth = gw * 0.56f;
+		out.topY = onOnlineCss ? std::round(gy + 0.805f * gh) : std::round(gy + 0.032f * gh);
+		out.bottomY = out.topY + out.height;
+		return out;
+	}
+
+	// Pure copy-feedback plan for Room Code copy triggers across Waiting Room, CSS, Room Rules,
+	// and Ctrl+C. Suppresses the redundant transient toast whenever an inline green "[Copied!]"
+	// button is already visible on screen.
+	struct RoomCodeCopyFeedbackPlan
+	{
+		bool shouldCopyClipboard = false;
+		bool activateInlineCopiedFlash = false;
+		bool emitToast = false;
+		std::string toastText;
+	};
+
+	inline constexpr bool IsInlineRoomCodeCopyButtonVisible(
+		RoomCodeSurface surface,
+		bool dispVisible,
+		bool dispIsInviteOnly,
+		bool dispCanCopy,
+		bool modalOrChatOpen,
+		bool quickChatOpen,
+		CssChromePlacementMode cssChromeMode,
+		bool hasCssHeaderLine1) noexcept
+	{
+		if (!dispVisible || dispIsInviteOnly || !dispCanCopy)
+			return false;
+		switch (surface)
+		{
+		case RoomCodeSurface::WaitingRoom:
+			return true;
+		case RoomCodeSurface::RoomRules:
+			return !quickChatOpen;
+		case RoomCodeSurface::CssHeader:
+			if (cssChromeMode == CssChromePlacementMode::NativeBtn08)
+				return !modalOrChatOpen;
+			if (cssChromeMode == CssChromePlacementMode::TopRightSafeZone)
+				return hasCssHeaderLine1;
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	inline RoomCodeCopyFeedbackPlan ResolveRoomCodeCopyFeedback(
+		const RoomCodeDisplayState& disp,
+		bool inlineCopiedButtonVisible)
+	{
+		RoomCodeCopyFeedbackPlan out{};
+		if (disp.isInviteOnly)
+		{
+			out.emitToast = !disp.copyToastText.empty();
+			out.toastText = disp.copyToastText;
+			return out;
+		}
+		if (!disp.canCopy || disp.sanitizedCode.empty())
+		{
+			return out;
+		}
+		out.shouldCopyClipboard = true;
+		out.activateInlineCopiedFlash = true;
+		if (!inlineCopiedButtonVisible && !disp.copyToastText.empty())
+		{
+			out.emitToast = true;
+			out.toastText = disp.copyToastText;
+		}
 		return out;
 	}
 
@@ -10294,21 +10845,47 @@ namespace Smash4Online
 	}
 
 	// Suppress outbound rollback kDisconnect bursts when disengaging cleanly after MatchResult
-	// into a paired rematch (Unranked/Direct stayPaired) or Bo3/Bo5/Bo7 next game (bo3Next).
-	// Emitting kDisconnect while a peer is 5-15 frames behind finishing Slot 0x71 GAME!/TIME!
-	// falsely trips peerDisconnected=true on the lagging peer and drops stayPaired (#495).
+	// into a paired rematch (Unranked/Direct stayPaired), Bo3/Bo5/Bo7 next game (bo3Next), or
+	// opt-in Room Results Screen (enterViewingResults). Emitting kDisconnect while a peer is
+	// 5-15 frames behind finishing Slot 0x71 GAME!/TIME! falsely trips peerDisconnected=true
+	// on the lagging peer and drops stayPaired (#495) or kicks the lagging peer out of Results.
 	// Keep kDisconnect bursts active for genuine aborts, exits, cancels, and non-paired endings.
 	inline constexpr bool ShouldSendDisconnectBurstOnRollbackDisengage(
 		bool preserveTransport,
 		bool cleanMatchResultDetach,
 		bool bo3Next,
-		bool stayPaired) noexcept
+		bool stayPaired,
+		bool enterViewingResults = false) noexcept
 	{
 		if (preserveTransport)
 			return false;
-		if (cleanMatchResultDetach && (bo3Next || stayPaired))
+		if (cleanMatchResultDetach && (bo3Next || stayPaired || enterViewingResults))
 			return false;
 		return true;
+	}
+
+	// Decide whether a clean MatchResult rollback detach enters native MeleeViewResultScene
+	// (opt-in Room Show Results Screen). Mid-match peer disconnects (sticky for the full game
+	// even if GAME!/TIME! latches during the 90f countdown), L+R+A+START / desync aborts,
+	// latched in-game desyncs, Salty Runback, autoSkipResults, non-room modes, and No-Contest /
+	// multi-winner outcomes always skip Results. A late post-GAME! transport kDisconnect from a
+	// peer that detached milliseconds earlier must not kick a peer that reached clean MatchResult.
+	inline constexpr bool ShouldEnterViewingResultsOnCleanDetach(
+		bool inRoomSessionMode,
+		bool autoSkipResults,
+		bool midMatchPeerDisconnectedThisGame,
+		bool abortingToCss,
+		bool desyncDetectedInGame,
+		bool saltyRunback,
+		bool outcomeAllowsResults) noexcept
+	{
+		return inRoomSessionMode &&
+		       !autoSkipResults &&
+		       !midMatchPeerDisconnectedThisGame &&
+		       !abortingToCss &&
+		       !desyncDetectedInGame &&
+		       !saltyRunback &&
+		       outcomeAllowsResults;
 	}
 
 	// Distinguish a genuine opponent disconnect (mid-match latch or explicit post-MatchResult
@@ -13708,6 +14285,23 @@ namespace Smash4Online
 		return MainMenuOnlineClickGate::AllowNormalFlow;
 	}
 
+	// Defense-in-depth fail-closed guard for Online submenu views (MenuViewWifiScene 0x1010F20C
+	// and MenuViewWifiAnyoneScene 0x1010F05C) if ever reached during Training Modpack or explicit
+	// Offline Mode launches.
+	inline constexpr MainMenuOnlineClickGate ResolveOnlineSubmenuClickGate(
+		uint32_t viewVtbl,
+		bool offlineOnlyLaunch,
+		bool trainingModpackLaunch) noexcept
+	{
+		if (viewVtbl != 0x1010F20Cu && viewVtbl != 0x1010F05Cu)
+			return MainMenuOnlineClickGate::AllowNormalFlow;
+		if (trainingModpackLaunch)
+			return MainMenuOnlineClickGate::BlockTrainingModpack;
+		if (offlineOnlyLaunch)
+			return MainMenuOnlineClickGate::BlockOfflineOnly;
+		return MainMenuOnlineClickGate::AllowNormalFlow;
+	}
+
 	inline constexpr const char* ResolveOfflineMainMenuOnlineNoticeText(
 		bool trainingModpackLaunch) noexcept
 	{
@@ -14365,6 +14959,13 @@ namespace Smash4Online
 	inline bool IsVanillaOfficialGameSlug(std::string_view slug) noexcept
 	{
 		return slug.empty() || slug == "vanilla" || slug == "smash4" || slug == "default";
+	}
+
+	inline bool IsModdedSmash4Game(std::string_view activeGameSlug,
+	                               std::string_view activeModName) noexcept
+	{
+		return !IsVanillaOfficialGameSlug(activeGameSlug) ||
+		       !IsVanillaOfficialGameSlug(activeModName);
 	}
 
 	inline bool IsVanillaRanked1v1BayoClauseEligible(
@@ -15374,11 +15975,12 @@ namespace Smash4Online
 	inline PlaybackColdBootPolicy EvaluatePlaybackColdBootPolicy(
 		bool cliReplayEnabled,
 		bool spectateEnabled,
-		bool bootToOnlinePending) noexcept
+		bool bootToOnlinePending,
+		bool suppressBootDialogs = false) noexcept
 	{
 		PlaybackColdBootPolicy p{};
 		p.isPlaybackBoot = cliReplayEnabled || spectateEnabled;
-		p.bypassBootSpotPass = bootToOnlinePending || p.isPlaybackBoot;
+		p.bypassBootSpotPass = bootToOnlinePending || p.isPlaybackBoot || suppressBootDialogs;
 		p.rewriteTitleToMenuSeq = bootToOnlinePending || p.isPlaybackBoot;
 		p.wantWifiViewOnMenuBoot = bootToOnlinePending && !p.isPlaybackBoot;
 		p.treatCssAsOnline = p.isPlaybackBoot;

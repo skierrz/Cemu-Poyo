@@ -397,15 +397,21 @@ namespace
 	void TestBrawlOnlineFontScaleAndRenderedRect()
 	{
 		// Exact BrawlOnline OnlineChatUI.cpp scale: 13.0px at 720p, ~14.7px at 1080p,
-		// ~16.0px at 1440p, capped at 18.0px at 4K (100% OS DPI).
+		// ~16.0px at 1440p; above 1440p (e.g. 4K where Cemu reports dpiScale = 1.0), scales
+		// effective DPI with max(dpi, safeH / 1080) for ~29.4px (2x 1080p proportion).
 		const float px720 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(720.0f, 1.0f, 100);
 		const float px1080 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(1080.0f, 1.0f, 100);
 		const float px1440 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(1440.0f, 1.0f, 100);
 		const float px4k = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(2160.0f, 1.0f, 100);
+		const float px4kDpi2 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(2160.0f, 2.0f, 100);
+		const float px4kDpi25 = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(2160.0f, 2.5f, 100);
 		CHAT_CHECK(std::fabs(px720 - 13.0f) < 0.05f);
 		CHAT_CHECK(px1080 > 14.4f && px1080 < 15.0f);
 		CHAT_CHECK(px1440 > 15.7f && px1440 < 16.3f);
-		CHAT_CHECK(std::fabs(px4k - 18.0f) < 0.05f);
+		CHAT_CHECK(std::fabs(px4k - (2.0f * px1080)) < 0.05f);
+		CHAT_CHECK(px4k > 28.8f && px4k < 30.0f);
+		CHAT_CHECK(std::fabs(px4k - px4kDpi2) < 0.05f);
+		CHAT_CHECK(px4kDpi25 > px4k + 2.0f);
 
 		// Hostile float safety (NaN / Inf / negative / zero).
 		const float pxNan = ForGloryOnline::OnlineChatUi::ComputeChatFontPx(
@@ -1613,10 +1619,10 @@ namespace
 			CHAT_CHECK(std::fabs(y0 - (kPad + k4xmCssOffset)) <= 1.0f);
 		}
 
-		// 2. Explicit user drag to TOP-LEFT (y = 12px on CSS):
-		//    - Stays at y = 12px on CSS (NOT pushed down by CSS topOffsetPx!).
+		// 2. Explicit user drag to TOP-LEFT (x < 11% width, y ~ 14px, overlapping B Go Back (Hold)):
+		//    - Temporarily shifts below CSS "B Go Back (Hold)" icon on CSS (never covers Back button!).
 		//    - Temporarily shifts below top-left Ping HUD during Game 1 (never covers Ping!).
-		//    - Cleanly RESTORES back to y = 12px upon returning from Game 1 -> CSS (no permanent drop!).
+		//    - Cleanly RESTORES back to user's saved y ~ 14px on Waiting Room (topOffsetPx = 0)!
 		{
 			std::filesystem::remove_all(dir, ec);
 			std::filesystem::create_directories(dir, ec);
@@ -1636,7 +1642,7 @@ namespace
 			h.StepFrame();
 			CHAT_CHECK(!win->Collapsed);
 
-			// Explicitly drag upward near top-left (y ~ 14px).
+			// Explicitly drag upward near top-left (x ~ 48px < 11% safeW, y ~ 14px).
 			const ImRect bar = win->TitleBarRect();
 			const ImVec2 dragStart(bar.Min.x + 80.0f, (bar.Min.y + bar.Max.y) * 0.5f);
 			const ImVec2 dragEnd(dragStart.x + 40.0f, dragStart.y - 108.0f);
@@ -1645,14 +1651,15 @@ namespace
 			h.StepFrame(dragEnd, true);
 			h.StepFrame(dragEnd, false);
 			h.StepFrame();
+			h.StepFrame();
 
 			bool vis = false, coll = false;
 			float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
 			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
 			CHAT_CHECK(vis && !coll);
 			const float customX = x0;
-			const float customY = y0;
-			CHAT_CHECK(customY <= 24.0f); // User dragged above CSS offset -> respected on CSS!
+			// On CSS, top-left custom drag overlapping B Go Back (Hold) MUST clamp below topOffsetPx!
+			CHAT_CHECK(y0 >= (kPad + kVanillaCssOffset - 1.0f));
 
 			// Enter Game 1 In-Match -> temporarily clears top-left Ping HUD!
 			h.frame.onCss = false;
@@ -1668,7 +1675,7 @@ namespace
 			h.ClickAt(ImVec2((x0 + x1) * 0.5f, (y0 + y1) * 0.5f));
 			h.StepFrame();
 
-			// Return to CSS -> MUST restore exact user-dragged customY (zero downward creep)!
+			// Return to CSS -> stays cleanly below B Go Back (Hold) while preserving customX!
 			h.frame.inMatch = false;
 			h.frame.onCss = true;
 			h.frame.topOffsetPx = kVanillaCssOffset;
@@ -1677,7 +1684,18 @@ namespace
 			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
 			CHAT_CHECK(vis && !coll);
 			CHAT_CHECK(std::fabs(x0 - customX) <= 1.5f);
-			CHAT_CHECK(std::fabs(y0 - customY) <= 1.5f);
+			CHAT_CHECK(y0 >= (kPad + kVanillaCssOffset - 1.0f));
+
+			// Enter Waiting Room (non-CSS, non-Match, topOffsetPx = 0) -> restores exact user-dragged y <= 24px!
+			h.frame.onCss = false;
+			h.frame.inMatch = false;
+			h.frame.topOffsetPx = 0.0f;
+			h.StepFrame();
+			h.StepFrame();
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK(vis && !coll);
+			CHAT_CHECK(std::fabs(x0 - customX) <= 1.5f);
+			CHAT_CHECK(y0 <= 24.0f);
 		}
 
 		// 3. Explicit user drag to TOP-RIGHT (x > 1100, y ~ 16px):
@@ -2380,33 +2398,83 @@ namespace
 			}
 		}
 
-		// I6: Minimized -> T peek -> Match start / Stage Select / Spectate / Group change always folds back!
+		// I6: Minimized -> T peek:
+		//   - When NOT typing (wasTyping=false), Match start / Stage Select / Spectate / Group / Session end folds back!
+		//   - When actively typing (wasTyping=true), Match start / Stage Select NEVER cuts off typing mid-message
+		//     (arms deferredAutoClose and folds cleanly as soon as typing finishes); hard context switches
+		//     (Spectate / Group change / Session end) still fold immediately.
 		for (int transitionKind = 0; transitionKind < 5; ++transitionKind)
 		{
-			CollapseState st{};
-			ApplyExplicitUserToggle(st, true);
-			CollapseStepInput css{};
-			css.active = true; css.onCss = true; css.groupNumber = 1u;
-			CHAT_CHECK(StepCollapseState(st, css).collapsed == true);
+			// (a) Not actively typing -> always folds immediately.
+			{
+				CollapseState st{};
+				ApplyExplicitUserToggle(st, true);
+				CollapseStepInput css{};
+				css.active = true; css.onCss = true; css.groupNumber = 1u;
+				CHAT_CHECK(StepCollapseState(st, css).collapsed == true);
 
-			CollapseStepInput act = css;
-			act.activateReq = true;
-			CHAT_CHECK(StepCollapseState(st, act).collapsed == false);
-			CHAT_CHECK(st.peek && st.userCollapsed);
+				CollapseStepInput act = css;
+				act.activateReq = true;
+				CHAT_CHECK(StepCollapseState(st, act).collapsed == false);
+				CHAT_CHECK(st.peek && st.userCollapsed);
 
-			CollapseStepInput next = css;
-			next.wasTyping = true;
-			if (transitionKind == 0)      { next.onCss = false; next.inMatch = true; }        // Match start
-			else if (transitionKind == 1) { next.onCss = false; next.onStageSelect = true; }  // Stage Select
-			else if (transitionKind == 2) { next.isSpectate = true; }                         // Enter Spectate
-			else if (transitionKind == 3) { next.groupNumber = 2u; }                          // Group change
-			else                          { next.active = false; }                            // Session end
-			const CollapseStepResult res = StepCollapseState(st, next);
-			CHAT_CHECK(!st.peek);
-			CHAT_CHECK(st.userCollapsed == true);
-			CHAT_CHECK(res.collapsed == true);
-			if (transitionKind < 4)
-				CHAT_CHECK(res.clearTypingForSceneChange);
+				CollapseStepInput next = css;
+				next.wasTyping = false;
+				if (transitionKind == 0)      { next.onCss = false; next.inMatch = true; }        // Match start
+				else if (transitionKind == 1) { next.onCss = false; next.onStageSelect = true; }  // Stage Select
+				else if (transitionKind == 2) { next.isSpectate = true; }                         // Enter Spectate
+				else if (transitionKind == 3) { next.groupNumber = 2u; }                          // Group change
+				else                          { next.active = false; }                            // Session end
+				const CollapseStepResult res = StepCollapseState(st, next);
+				CHAT_CHECK(!st.peek);
+				CHAT_CHECK(st.userCollapsed == true);
+				CHAT_CHECK(res.collapsed == true);
+			}
+
+			// (b) Actively typing -> same-session Match start / Stage Select preserves typing focus and defers fold!
+			{
+				CollapseState st{};
+				ApplyExplicitUserToggle(st, true);
+				CollapseStepInput css{};
+				css.active = true; css.onCss = true; css.groupNumber = 1u;
+				CHAT_CHECK(StepCollapseState(st, css).collapsed == true);
+
+				CollapseStepInput act = css;
+				act.activateReq = true;
+				CHAT_CHECK(StepCollapseState(st, act).collapsed == false);
+
+				CollapseStepInput next = css;
+				next.wasTyping = true;
+				if (transitionKind == 0)      { next.onCss = false; next.inMatch = true; }
+				else if (transitionKind == 1) { next.onCss = false; next.onStageSelect = true; }
+				else if (transitionKind == 2) { next.isSpectate = true; }
+				else if (transitionKind == 3) { next.groupNumber = 2u; }
+				else                          { next.active = false; }
+				const CollapseStepResult res = StepCollapseState(st, next);
+				CHAT_CHECK(st.userCollapsed == true);
+				if (transitionKind < 2)
+				{
+					CHAT_CHECK(st.peek);
+					CHAT_CHECK(st.deferredAutoClose);
+					CHAT_CHECK(res.collapsed == false);
+					CHAT_CHECK(!res.clearTypingForSceneChange);
+
+					// Finishing typing immediately folds chat cleanly.
+					CollapseStepInput done = next;
+					done.wasTyping = false;
+					const CollapseStepResult doneRes = StepCollapseState(st, done);
+					CHAT_CHECK(!st.peek);
+					CHAT_CHECK(!st.deferredAutoClose);
+					CHAT_CHECK(doneRes.collapsed == true);
+				}
+				else
+				{
+					CHAT_CHECK(!st.peek);
+					CHAT_CHECK(res.collapsed == true);
+					if (transitionKind < 4)
+						CHAT_CHECK(res.clearTypingForSceneChange);
+				}
+			}
 			++reachedPeekFoldOnMatchStart;
 		}
 
@@ -2486,6 +2554,452 @@ namespace
 		ForGloryOnline::OnlineChatUi::SetChatKey("`T`");
 		std::printf("[PASS] TestChatKeyHotkeysAndFunctionKeys\n");
 	}
+
+	void TestResizeWithoutMoveOptionsResetPositionAnd4KScale()
+	{
+		const std::filesystem::path dir =
+			std::filesystem::temp_directory_path() / "forglory_chat_ui_resize_reset_4k_test";
+		std::error_code ec;
+		std::filesystem::remove_all(dir, ec);
+		std::filesystem::create_directories(dir, ec);
+
+		constexpr float kSafeH = 1080.0f;
+		constexpr float kScale = 1.0f;
+		const float kPad = std::round(8.0f * kScale);
+		const float kVanillaCssOffset = std::round(kSafeH * 0.105f); // 113px
+		const float kMatchPingOffset =
+			ForGloryOnline::OnlineChatUi::ComputeTopLeftChatOffsetBelowPing(kSafeH, kScale);
+
+		// 1. Resizing auto-anchored chat in Waiting Room (topOffsetPx = 0) must NOT latch customPos=1:
+		//    Must continue tracking topOffsetPx across CSS (B Go Back) and Match (Ping)!
+		{
+			Harness h;
+			ForGloryOnline::OnlineChatUi::Reset();
+			ForGloryOnline::OnlineChatUi::Configure(dir);
+			h.frame.onCss = false;
+			h.frame.inMatch = false;
+			h.frame.onStageSelect = false;
+			h.frame.topOffsetPx = 0.0f;
+			h.StepFrame();
+			h.StepFrame();
+
+			ImGuiWindow* win = h.ChatWindow();
+			CHAT_CHECK(win != nullptr);
+			h.ClickAt(h.CollapseButtonCenter(win));
+			h.StepFrame();
+			h.StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+
+			bool vis = false, coll = false;
+			float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK(vis && !coll);
+			const float origW = x1 - x0;
+			const float origH = y1 - y0;
+			CHAT_CHECK(std::fabs(y0 - kPad) <= 1.0f);
+
+			// Drag bottom-right resize grip without moving top-left position.
+			const ImVec2 gripStart(x1 - 4.0f, y1 - 4.0f);
+			const ImVec2 gripEnd(gripStart.x + 80.0f, gripStart.y + 60.0f);
+			h.StepFrame(gripStart, false);
+			h.StepFrame(gripStart, true);
+			h.StepFrame(gripEnd, true);
+			h.StepFrame(gripEnd, false);
+			h.StepFrame();
+			h.StepFrame();
+
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK((x1 - x0) > origW + 50.0f);
+			CHAT_CHECK((y1 - y0) > origH + 40.0f);
+			const float resizedW = x1 - x0;
+			const float resizedH = y1 - y0;
+
+			// Persisted chat-ui.ini MUST keep customPos = 0!
+			const std::string iniAfterResize = ReadIniFile(dir);
+			CHAT_CHECK(iniAfterResize.find("ChatWindow = 4 ") != std::string::npos);
+			CHAT_CHECK(iniAfterResize.find(" 0 0\n") != std::string::npos);
+
+			// Transition Waiting Room -> CSS -> chat MUST shift cleanly below B Go Back (Hold)
+			// while preserving the resized dimensions!
+			h.frame.onCss = true;
+			h.frame.topOffsetPx = kVanillaCssOffset;
+			h.StepFrame();
+			h.StepFrame();
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK(vis && !coll);
+			CHAT_CHECK(std::fabs(y0 - (kPad + kVanillaCssOffset)) <= 1.0f);
+			CHAT_CHECK(std::fabs((x1 - x0) - resizedW) <= 2.0f);
+			CHAT_CHECK(std::fabs((y1 - y0) - resizedH) <= 2.0f);
+
+			// Transition CSS -> Match -> tracks top-left Ping offset cleanly!
+			h.frame.onCss = false;
+			h.frame.inMatch = true;
+			h.frame.topOffsetPx = kMatchPingOffset;
+			h.StepFrame();
+			h.StepFrame();
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK(vis && !coll);
+			CHAT_CHECK(std::fabs(y0 - (kPad + kMatchPingOffset)) <= 1.0f);
+		}
+
+		// 2. Options -> Increase font size updates auto-anchored size cleanly (no customPos latch),
+		//    and Options -> Reset position clears customPos=true back to DefaultGeometry & saves ini!
+		{
+			std::filesystem::remove_all(dir, ec);
+			std::filesystem::create_directories(dir, ec);
+			Harness h;
+			ForGloryOnline::OnlineChatUi::Reset();
+			ForGloryOnline::OnlineChatUi::Configure(dir);
+			h.frame.onCss = true;
+			h.frame.inMatch = false;
+			h.frame.topOffsetPx = kVanillaCssOffset;
+			h.StepFrame();
+			h.StepFrame();
+
+			ImGuiWindow* win = h.ChatWindow();
+			CHAT_CHECK(win != nullptr);
+			h.ClickAt(h.CollapseButtonCenter(win));
+			h.StepFrame();
+			h.StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+
+			bool vis = false, coll = false;
+			float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			const float defaultW = x1 - x0;
+
+			// Open Options menu and click "Increase font size" (first item in popup).
+			auto openOptionsMenu = [&]() -> ImGuiWindow* {
+				const ImRect mb = win->MenuBarRect();
+				h.ClickAt(ImVec2(mb.Min.x + 26.0f, (mb.Min.y + mb.Max.y) * 0.5f));
+				h.StepFrame();
+				ImGuiContext* g = ImGui::GetCurrentContext();
+				if (g && !g->OpenPopupStack.empty())
+					return g->OpenPopupStack.back().Window;
+				return nullptr;
+			};
+
+			ImGuiWindow* optPop = openOptionsMenu();
+			CHAT_CHECK(optPop != nullptr);
+			h.ClickAt(ImVec2(optPop->Pos.x + optPop->Size.x * 0.5f, optPop->Pos.y + 12.0f));
+			h.StepFrame();
+			h.StepFrame();
+			// Close popup by clicking neutral background outside chat.
+			h.ClickAt(ImVec2(1800.0f, 900.0f));
+			h.StepFrame();
+			h.StepFrame();
+
+			// Auto-anchored chat grew cleanly for the larger fontPx without latching customPos=1!
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK((x1 - x0) > defaultW + 10.0f);
+			CHAT_CHECK(std::fabs(y0 - (kPad + kVanillaCssOffset)) <= 1.0f);
+
+			// Drag chat to center-right -> latches customPos = 1 in chat-ui.ini.
+			const ImRect bar = win->TitleBarRect();
+			const ImVec2 dragStart(bar.Min.x + 80.0f, (bar.Min.y + bar.Max.y) * 0.5f);
+			const ImVec2 dragEnd(dragStart.x + 700.0f, dragStart.y + 260.0f);
+			h.StepFrame(dragStart, false);
+			h.StepFrame(dragStart, true);
+			h.StepFrame(dragEnd, true);
+			h.StepFrame(dragEnd, false);
+			h.StepFrame();
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK(x0 > 600.0f && y0 > 300.0f);
+			CHAT_CHECK(ReadIniFile(dir).find(" 0 1\n") != std::string::npos);
+
+			// Open Options menu and click "Reset position" (bottom item in popup).
+			optPop = openOptionsMenu();
+			CHAT_CHECK(optPop != nullptr);
+			h.ClickAt(ImVec2(optPop->Pos.x + optPop->Size.x * 0.5f, optPop->Pos.y + optPop->Size.y - 12.0f));
+			h.StepFrame();
+			h.StepFrame();
+
+			// Window MUST immediately return to top-left DefaultGeometry and save customPos = 0!
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK(vis && !coll);
+			CHAT_CHECK(std::fabs(x0 - kPad) <= 1.5f);
+			CHAT_CHECK(std::fabs(y0 - (kPad + kVanillaCssOffset)) <= 1.5f);
+			CHAT_CHECK(ReadIniFile(dir).find(" 0 0\n") != std::string::npos);
+
+			// Verify subsequent Waiting Room -> CSS transition tracks topOffsetPx cleanly again.
+			h.frame.onCss = false;
+			h.frame.topOffsetPx = 0.0f;
+			h.StepFrame();
+			h.StepFrame();
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK(std::fabs(y0 - kPad) <= 1.5f);
+		}
+
+		// 3. 4K (3840x2160) with low Cemu dpiScale = 1.0 renders proportional chat dimensions (not tiny 18px).
+		{
+			std::filesystem::remove_all(dir, ec);
+			std::filesystem::create_directories(dir, ec);
+			Harness h;
+			ImGuiIO& io = ImGui::GetIO();
+			io.DisplaySize = ImVec2(3840.0f, 2160.0f);
+			ForGloryOnline::OnlineChatUi::Reset();
+			ForGloryOnline::OnlineChatUi::Configure(dir);
+			h.frame.safeW = 3840.0f;
+			h.frame.safeH = 2160.0f;
+			h.frame.scale = 1.0f;
+			h.frame.onCss = true;
+			h.frame.topOffsetPx = std::round(2160.0f * 0.105f);
+			h.StepFrame();
+			h.StepFrame();
+
+			ForGloryOnline::OnlineChatUi::SetForceOpen(true);
+			h.StepFrame();
+			h.StepFrame();
+			bool vis = false, coll = false;
+			float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			CHAT_CHECK(vis && !coll);
+			// At 29.4px font, 22*fontPx ~ 646px wide and 12*fontPx ~ 352px tall (vs ~396x216 when broken at 18px).
+			CHAT_CHECK((x1 - x0) > 580.0f);
+			CHAT_CHECK((y1 - y0) > 300.0f);
+			CHAT_CHECK(y0 >= h.frame.topOffsetPx + 7.0f);
+		}
+
+		std::filesystem::remove_all(dir, ec);
+		std::printf("[PASS] TestResizeWithoutMoveOptionsResetPositionAnd4KScale\n");
+	}
+	void TestTypingIndicatorFormatterAndLocalSignal()
+	{
+		using namespace ForGloryOnline::OnlineChatUi;
+
+		// 1. Pure formatter: 0 peers, 1 peer (animated dots 0/1/2), 2+ peers, ignores self/hidden, deduplicates UIDs.
+		std::vector<MemberInfo> members;
+		members.push_back({ "me", "Clark", "CLRK#111", true, true, false, true, 0 });
+		members.push_back({ "u1", "Alice", "ALIC#101", false, true, false, false, 1 });
+		CHAT_CHECK(FormatTypingIndicator(members, 0).empty()); // self typing is never shown
+
+		members[1].typing = true;
+		CHAT_CHECK(FormatTypingIndicator(members, 0) == "Alice is typing.");
+		CHAT_CHECK(FormatTypingIndicator(members, 1) == "Alice is typing..");
+		CHAT_CHECK(FormatTypingIndicator(members, 2) == "Alice is typing...");
+		CHAT_CHECK(FormatTypingIndicator(members, 5) == "Alice is typing...");
+
+		// Duplicate UID is deduplicated.
+		members.push_back({ "u1", "Alice", "ALIC#101", false, true, false, true, 1 });
+		CHAT_CHECK(FormatTypingIndicator(members, 2) == "Alice is typing...");
+
+		// Hidden peer is never shown.
+		members.push_back({ "u2", "HiddenPeer", "HID#999", false, true, true, true, 2 });
+		CHAT_CHECK(FormatTypingIndicator(members, 2) == "Alice is typing...");
+
+		// Second visible peer switches to multi-peer format.
+		members.push_back({ "u3", "Bob", "BOB#202", false, true, false, true, 3 });
+		CHAT_CHECK(FormatTypingIndicator(members, 0) == "2 players are typing.");
+		CHAT_CHECK(FormatTypingIndicator(members, 1) == "2 players are typing..");
+		CHAT_CHECK(FormatTypingIndicator(members, 2) == "2 players are typing...");
+
+		// Third visible peer -> "3 players are typing..."
+		members.push_back({ "u4", "Charlie", "CHAR#303", false, true, false, true, 0 });
+		CHAT_CHECK(FormatTypingIndicator(members, 2) == "3 players are typing...");
+
+		// Long name is cleanly truncated without double ellipses.
+		std::vector<MemberInfo> longMembers;
+		longMembers.push_back({ "u9", "SuperLongPlayerTagNameBeyondTwentyChars", "LONG#999", false, true, false, true, 1 });
+		CHAT_CHECK(FormatTypingIndicator(longMembers, 2, 12u) == "SuperLongPla is typing...");
+
+		// Whitespace check.
+		CHAT_CHECK(!HasNonWhitespaceInput(""));
+		CHAT_CHECK(!HasNonWhitespaceInput("   \t\r\n  "));
+		CHAT_CHECK(HasNonWhitespaceInput(" g "));
+
+		// 2. Live ImGui Display(): local typingSignalFn fires true ONLY when focused + non-empty,
+		//    false on whitespace-only, false on send, and false on Esc/blur; peer typing renders cleanly
+		//    in both collapsed and expanded states.
+		Harness h;
+		bool lastTypingSignal = false;
+		int trueCount = 0;
+		h.frame.typingSignalFn = [&](bool t) {
+			lastTypingSignal = t;
+			if (t) ++trueCount;
+		};
+		h.frame.members[1].typing = true; // peer actively typing
+
+		// Collapsed state renders peer typing badge beside "> Chat (T)" cleanly.
+		h.StepFrame();
+		CHAT_CHECK(h.ChatWindow() != nullptr && h.ChatWindow()->Collapsed);
+		CHAT_CHECK(!lastTypingSignal);
+
+		// Press T -> focused but empty input -> typingSignal must remain false!
+		Activate();
+		h.StepFrame();
+		h.StepFrame();
+		CHAT_CHECK(IsTyping());
+		CHAT_CHECK(!lastTypingSignal);
+
+		// Type whitespace only -> still false!
+		ImGui::GetIO().AddInputCharacter(' ');
+		h.StepFrame();
+		CHAT_CHECK(!lastTypingSignal);
+
+		// Type real text -> typingSignal becomes true!
+		ImGui::GetIO().AddInputCharacter('g');
+		ImGui::GetIO().AddInputCharacter('g');
+		h.StepFrame();
+		CHAT_CHECK(IsTyping());
+		CHAT_CHECK(lastTypingSignal);
+		CHAT_CHECK(trueCount >= 1);
+
+		// Press Enter -> sends message, clears input -> typingSignal immediately drops to false!
+		ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, true);
+		h.StepFrame();
+		ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, false);
+		h.StepFrame();
+		CHAT_CHECK(h.sentMessages.size() == 1u && h.sentMessages[0] == "gg");
+		CHAT_CHECK(!lastTypingSignal);
+
+			// Type again then press Esc -> blur drops typingSignal to false!
+		h.StepFrame();
+		ImGui::GetIO().AddInputCharacter('h');
+		h.StepFrame();
+		CHAT_CHECK(lastTypingSignal);
+		ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, true);
+		h.StepFrame();
+		ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, false);
+		h.StepFrame();
+		CHAT_CHECK(!IsTyping());
+		CHAT_CHECK(!lastTypingSignal);
+
+		std::printf("[PASS] TestTypingIndicatorFormatterAndLocalSignal\n");
+	}
+
+	void TestChatAutoClosePolicyAndTypingFocusGuard()
+	{
+		using namespace ForGloryOnline::OnlineChatUi;
+
+		// 1. Pure state machine tests for autoCloseOnScreenChange = true.
+		{
+			CollapseState st{};
+			ApplyExplicitUserToggle(st, false); // player expanded chat
+
+			CollapseStepInput css{};
+			css.active = true;
+			css.onCss = true;
+			css.groupNumber = 1u;
+			css.autoCloseOnScreenChange = true;
+			CHAT_CHECK(StepCollapseState(st, css).collapsed == false);
+
+			// CSS -> Match (not typing) -> auto-collapses without mutating userCollapsed!
+			CollapseStepInput match = css;
+			match.onCss = false;
+			match.inMatch = true;
+			const auto rMatch = StepCollapseState(st, match);
+			CHAT_CHECK(rMatch.collapsed == true);
+			CHAT_CHECK(st.screenChangeAutoCollapsed == true);
+			CHAT_CHECK(st.userCollapsed == false); // I1 preserved!
+
+			// Player expands during match -> opens cleanly.
+			CollapseStepInput reopen = match;
+			reopen.userToggled = true;
+			reopen.userToggleTargetCollapsed = false;
+			CHAT_CHECK(StepCollapseState(st, reopen).collapsed == false);
+			CHAT_CHECK(!st.screenChangeAutoCollapsed);
+
+			// Match -> CSS while actively typing -> NEVER cuts off typing!
+			CollapseStepInput backCss = match;
+			backCss.inMatch = false;
+			backCss.onCss = true;
+			backCss.wasTyping = true;
+			const auto rTyping = StepCollapseState(st, backCss);
+			CHAT_CHECK(rTyping.collapsed == false);
+			CHAT_CHECK(!rTyping.clearTypingForSceneChange);
+			CHAT_CHECK(st.deferredAutoClose == true);
+
+			// As soon as typing finishes (send/Esc/blur), deferred auto-close collapses cleanly!
+			CollapseStepInput afterTyping = backCss;
+			afterTyping.wasTyping = false;
+			const auto rDone = StepCollapseState(st, afterTyping);
+			CHAT_CHECK(rDone.collapsed == true);
+			CHAT_CHECK(!st.deferredAutoClose);
+			CHAT_CHECK(st.screenChangeAutoCollapsed == true);
+
+			// Toggling autoCloseOnScreenChange OFF live restores expanded preference immediately!
+			CollapseStepInput disableLive = afterTyping;
+			disableLive.autoCloseOnScreenChange = false;
+			const auto rLiveOff = StepCollapseState(st, disableLive);
+			CHAT_CHECK(rLiveOff.collapsed == false);
+			CHAT_CHECK(!st.screenChangeAutoCollapsed);
+		}
+
+		// 2. CSS -> Stage Select -> Match with autoCloseOnScreenChange=true stays collapsed on Match!
+		{
+			CollapseState st{};
+			ApplyExplicitUserToggle(st, false);
+			CollapseStepInput css{};
+			css.active = true; css.onCss = true; css.groupNumber = 1u; css.autoCloseOnScreenChange = true;
+			CHAT_CHECK(StepCollapseState(st, css).collapsed == false);
+
+			CollapseStepInput sss = css;
+			sss.onCss = false; sss.onStageSelect = true;
+			CHAT_CHECK(StepCollapseState(st, sss).collapsed == true);
+
+			CollapseStepInput match = sss;
+			match.onStageSelect = false; match.inMatch = true;
+			CHAT_CHECK(StepCollapseState(st, match).collapsed == true);
+			CHAT_CHECK(st.userCollapsed == false);
+		}
+
+		// 3. Full ImGui Harness integration test: autoCloseOnScreenChange live toggle + mid-message send!
+		{
+			Harness h;
+			SetAutoCloseOnScreenChange(true);
+			CHAT_CHECK(IsAutoCloseOnScreenChangeEnabled());
+
+			h.frame.onCss = true;
+			h.frame.inMatch = false;
+			h.StepFrame();
+			h.StepFrame();
+			ImGuiWindow* win = h.ChatWindow();
+			CHAT_CHECK(win != nullptr && win->Collapsed);
+
+			// Expand chat explicitly on CSS, focus input, and start typing mid-message.
+			h.ClickAt(h.CollapseButtonCenter(win));
+			h.StepFrame();
+			h.StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+			Activate();
+			h.StepFrame();
+			h.StepFrame();
+			ImGui::GetIO().AddInputCharacter('g');
+			ImGui::GetIO().AddInputCharacter('l');
+			h.StepFrame();
+			CHAT_CHECK(IsTyping());
+			CHAT_CHECK(!win->Collapsed);
+
+			// Match starts mid-message! Must NOT cut off typing or collapse yet!
+			h.frame.onCss = false;
+			h.frame.inMatch = true;
+			h.StepFrame();
+			CHAT_CHECK(IsTyping());
+			CHAT_CHECK(!win->Collapsed);
+
+			// Player finishes typing "hf" and presses Enter -> sends "glhf", releases focus, and auto-collapses!
+			ImGui::GetIO().AddInputCharacter('h');
+			ImGui::GetIO().AddInputCharacter('f');
+			h.StepFrame();
+			ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, true);
+			h.StepFrame();
+			ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, false);
+			h.StepFrame();
+			h.StepFrame();
+			CHAT_CHECK(h.sentMessages.size() == 1u && h.sentMessages[0] == "glhf");
+			CHAT_CHECK(!IsTyping());
+			CHAT_CHECK(win->Collapsed);
+
+			// Live toggle OFF restores expanded preference on next frame!
+			SetAutoCloseOnScreenChange(false);
+			CHAT_CHECK(!IsAutoCloseOnScreenChangeEnabled());
+			h.StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+		}
+
+		std::printf("[PASS] TestChatAutoClosePolicyAndTypingFocusGuard\n");
+	}
+
 } // namespace
 
 int main()
@@ -2512,6 +3026,9 @@ int main()
 	TestExhaustiveCollapseStateMachineInvariants();
 	TestStringBufDynamicGrowthAndShrink();
 	TestChatKeyHotkeysAndFunctionKeys();
-	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (22/22)\n");
+	TestResizeWithoutMoveOptionsResetPositionAnd4KScale();
+	TestTypingIndicatorFormatterAndLocalSignal();
+	TestChatAutoClosePolicyAndTypingFocusGuard();
+	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (25/25)\n");
 	return 0;
 }

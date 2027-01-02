@@ -470,6 +470,17 @@ namespace Smash4Online::Detail
 			out);
 	}
 
+	bool StampLocalHandshakeSetupKeyBlobForLaunch(const MatchSetup& setup, int localSlot, uint8_t gcSlotMask) noexcept
+	{
+		if (!IsForGloryMode() || !setup.startNetSession)
+			return false;
+		std::vector<uint8_t> s4skBlob;
+		if (!BuildLocalHandshakeSetupKeyBlob(setup, localSlot, gcSlotMask, s4skBlob))
+			return false;
+		ForGloryOnline::CoreBackend::SetLocalHandshakeAppBlob(s4skBlob.data(), s4skBlob.size());
+		return true;
+	}
+
 	void ResetLocalCrossplayDigestCache() noexcept
 	{
 		auto& cache = CrossplayDigestCache();
@@ -1031,7 +1042,7 @@ namespace Smash4Online::Detail
 			WriteUtf16BeNametag(mpBase, p.nametag);
 
 			// Deterministic custom specials (+0x1D0..+0x1D3) & equipment (strictly neutral outside Rooms
-			// or when equipment_mode == Off; SLAJ/SLHG zero-stat fast path; full retail 0x03012270 for stats).
+			// or when equipment_mode == Off; SLHG/Smooth Lander zero-stat fast path; full retail 0x03012270 for stats).
 			const bool allowSpecialsForSlot = setup.customSpecialsEnabled || IsMiiUiFighterId(p.fighterId);
 			std::array<uint8_t, 4> resolvedSp{ 0u, 0u, 0u, 0u };
 			for (uint32_t i = 0u; i < 4u; ++i)
@@ -2161,11 +2172,16 @@ namespace Smash4Online::Detail
 				{
 					std::array<uint8_t, 4> loadoutSp{};
 					smash4_online::EquipmentLoadout loadoutEq{};
-					if (ReadLocalCssFighterLoadout(dst.fighterId, loadoutSp, loadoutEq))
+					bool loadoutSpAuth = false;
+					const bool hasLoadout = ReadLocalCssFighterLoadout(
+						dst.fighterId, loadoutSp, loadoutEq, &loadoutSpAuth);
+					if (hasLoadout)
 					{
 						if (s.customSpecialsEnabled && !IsMiiUiFighterId(dst.fighterId))
 						{
-							dst.customSpecials = loadoutSp;
+							dst.customSpecials = ResolveRoomLocalNonMiiCustomSpecials(
+								true, dst.fighterId, dst.customSpecials,
+								true, loadoutSpAuth, loadoutSp);
 							dst.hasCustomSpecials = true;
 						}
 						dst.equipment = s.casual.resolve_slot_equipment(true, loadoutEq);

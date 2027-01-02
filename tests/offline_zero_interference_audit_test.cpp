@@ -773,6 +773,97 @@ namespace
 
 		std::filesystem::remove_all(tmpDir, ec);
 	}
+
+	// Suite 8: Training Modpack Save Unlock + Boot Dialog Suppression + Random Stage Switch Seeding
+	void TestSuite8_TrainingModpackSaveUnlockSpotPassAndStageSwitch()
+	{
+		using namespace smash4_online::plugins;
+		using namespace smash4_online::plugins::save_layout;
+
+		// 1. Training Mode / Offline Mode SpotPass & Boot Dialog Suppression Policy:
+		//    Passing suppressBootDialogs=true skips BootSequenceScene state 5 (SpotPass)
+		//    WITHOUT rewriting TitleSequenceScene -> MenuSequenceScene or booting to Online!
+		const auto tmBoot = S4::EvaluatePlaybackColdBootPolicy(
+			/*cliReplayEnabled=*/false,
+			/*spectateEnabled=*/false,
+			/*bootToOnlinePending=*/false,
+			/*suppressBootDialogs=*/true);
+		CHECK(tmBoot.bypassBootSpotPass, "Training Mode suppresses BootViewNetworkConfirmScene (SpotPass)");
+		CHECK(!tmBoot.rewriteTitleToMenuSeq, "Training Mode does not hijack Title screen to Online");
+		CHECK(!tmBoot.wantWifiViewOnMenuBoot, "Training Mode does not open Wifi menu on boot");
+		CHECK(!tmBoot.isPlaybackBoot, "Training Mode is not playback boot");
+
+		// 2. SaveUnlockPlugin unlocks 100% roster/stages/customs AND clears SpotPass/eShop/menu-NEW
+		//    notice bits in live system_data.bin + adjacent account_data.bin on BootViewUpdateAutoGetScene.
+		{
+			GuestSaveMockHost host;
+			host.AddRegion(GuestSaveMockHost::kSysBufVa + kAccountDataInLiveBlockOff, kAccountDataSize);
+			std::vector<uint8_t> sys(kSystemDataSize, 0u);
+			WriteBe32Vec(sys, 0x00u, kSystemDataSize);
+			WriteBe32Vec(sys, 0x04u, kFormatVersion);
+			sys[0x001074u] = 0x02u;
+			std::memset(sys.data() + 0x001075u, 0xFF, 35u);
+			host.LoadSys(sys);
+
+			std::vector<uint8_t> acc(kAccountDataSize, 0u);
+			WriteBe32Vec(acc, 0x00u, kAccountDataSize);
+			WriteBe32Vec(acc, 0x04u, kFormatVersion);
+			// Fresh save has SpotPass prompt bit (0x80000000) and menu NEW dots set!
+			WriteBe32Vec(acc, kAccountFlagsOff, kAccountSpotPassPromptBit | kAccountMenuNewDotsClearMask);
+			CHECK(host.write_bytes(GuestSaveMockHost::kSysBufVa + kAccountDataInLiveBlockOff, acc.data(), acc.size()),
+				"Write fresh account_data.bin in live RAM");
+
+			SaveUnlockPlugin su(host);
+			su.refresh_from_env();
+			CHECK(su.unlock_all_enabled(), "SaveUnlockPlugin unlock_all enabled by default in Training Mode");
+			CHECK(su.skip_notifications_enabled(), "SaveUnlockPlugin skip_notifications enabled by default");
+			CHECK(su.should_suppress_empty_sd_during_boot(), "Empty-SD boot dialog suppressed during boot phase");
+
+			su.on_scene_change("BootViewUpdateAutoGetScene");
+			CHECK(su.has_unlock_overlay_applied(), "SaveUnlockPlugin applied 100% live unlocks at boot");
+			const auto patchedSys = host.DumpSys();
+			CHECK(get_save_bitfield(patchedSys.data(), patchedSys.size(), kFightersOff, 0u, kFightersStride) == 0x7u,
+				"Unlockable base fighters unlocked");
+			CHECK(get_save_bitfield(patchedSys.data(), patchedSys.size(), kStagesOff, 0u, kStagesStride) == 0x7u,
+				"Unlockable base stages unlocked");
+			const uint32_t accFlags = host.read_be32(
+				GuestSaveMockHost::kSysBufVa + kAccountDataInLiveBlockOff + kAccountFlagsOff);
+			CHECK((accFlags & kAccountSpotPassPromptBit) == 0u, "SpotPass prompt bit cleared in account_data.bin");
+			CHECK((accFlags & kAccountFlagsSeenMask) == kAccountFlagsSeenMask, "First-time account notice bits marked seen");
+		}
+
+		// 3. ModRulesetPlugin seeds competitive Vanilla Random Stage Switch on Training Mode
+		//    with isolated training_local_rules.json and preserves customized switches untouched.
+		const auto tmpDir = std::filesystem::temp_directory_path() / "cemu_offline_audit_tm_seed";
+		std::error_code ec;
+		std::filesystem::remove_all(tmpDir, ec);
+		std::filesystem::create_directories(tmpDir, ec);
+		{
+			GuestSaveMockHost host;
+			host.SetManifest({});
+			host.SetEnv("MOD_KEY", "training-modpack");
+			host.SetEnv("OFFLINE_TRAINING_MODPACK", "1");
+			host.SetOnlineDir(tmpDir);
+			std::vector<uint8_t> factorySys(kSystemDataSize, 0u);
+			WriteBe32Vec(factorySys, 0x00u, kSystemDataSize);
+			WriteBe32Vec(factorySys, 0x04u, kFormatVersion);
+			factorySys[0x001074u] = 0x02u;
+			std::memset(factorySys.data() + 0x001075u, 0xFF, 35u);
+			host.LoadSys(factorySys);
+
+			ModRulesetPlugin mr(host);
+			mr.set_vanilla_local_seeding_enabled(true);
+			CHECK(mr.install_hooks(), "Training Modpack ModRulesetPlugin hooks install");
+			(void)mr.resolve_from_host_context();
+			CHECK(mr.is_vanilla_local_seed_eligible(), "Training Modpack eligible for Vanilla Random Stage Switch seeding");
+			mr.set_online_mode(false);
+			mr.on_scene_change("SingleTrainingSeqCtrlScene");
+			const auto after = host.DumpSys();
+			CHECK(after[0x001074u] == 0u, "Training Modpack seeds Items OFF on factory-default save");
+			CHECK((after[0x00107Eu] & 0x06u) == 0x06u, "Training Modpack seeds BF + FD on Random Stage Switch");
+		}
+		std::filesystem::remove_all(tmpDir, ec);
+	}
 } // namespace
 
 int main()
@@ -784,12 +875,13 @@ int main()
 	TestSuite5_TriggerFixModAgnosticMatrix();
 	TestSuite6_IntentionalOfflineBehaviorsIntact();
 	TestSuite7_PreExistingSaveRandomStageSeedingAcrossMods();
+	TestSuite8_TrainingModpackSaveUnlockSpotPassAndStageSwitch();
 
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "offline_zero_interference_audit_test FAILED (%d failures)\n", g_failures);
 		return 1;
 	}
-	std::printf("offline_zero_interference_audit_test PASSED (7/7 suites)\n");
+	std::printf("offline_zero_interference_audit_test PASSED (8/8 suites)\n");
 	return 0;
 }

@@ -8,6 +8,7 @@
 // can exhaustively verify Vulkan specification compliance (VUID parity) and
 // every device-creation fallback transition directly.
 
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanDeviceFault.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineLibrary.h"
 
 #include <vulkan/vulkan_core.h>
@@ -232,6 +233,7 @@ namespace VulkanDeviceConfig
 		bool graphics_pipeline_library = false;
 		bool extended_dynamic_state = false;
 		bool extended_dynamic_state2 = false;
+		bool device_fault = false;
 	};
 
 	struct QueriedFeatureSupport
@@ -245,9 +247,11 @@ namespace VulkanDeviceConfig
 		bool runningUnderWine = false;
 		const char* gplEnvValue = nullptr;
 		const char* gplLtoEnvValue = nullptr;
+		const char* deviceFaultEnvValue = nullptr;
 		bool requestStatelessGpl = false;
 		bool forceStatelessGplEnv = false;
 		bool explicitDynamicRendering = false;
+		bool empiricalProbeActive = true;
 
 		bool shaderFloat16Feature = false;
 		bool pipelineCreationCacheControlFeature = false;
@@ -271,6 +275,7 @@ namespace VulkanDeviceConfig
 		bool graphicsPipelineLibraryFastLinkingProp = false;
 		bool graphicsPipelineLibraryIndependentInterpProp = false;
 		bool shaderRoundingModeRTEFloat32Prop = false;
+		bool deviceFaultFeature = false;
 	};
 
 	struct ResolvedDeviceConfig
@@ -298,10 +303,14 @@ namespace VulkanDeviceConfig
 		bool graphics_pipeline_library = false;
 		bool extended_dynamic_state = false;
 		bool extended_dynamic_state2 = false;
+		bool device_fault = false;
 		bool stateless_gpl = false;
 		bool legacy_gpl = false;
 		bool pre_turing_nvidia = false;
 		bool nvidia_r570_r589_driver = false;
+		bool broken_mesa_radv = false;
+		bool hw_can_stateless_gpl = false;
+		bool hw_can_legacy_gpl = false;
 		VulkanGpl::CapabilityResult gplCap{};
 
 		bool UseLto() const noexcept
@@ -335,7 +344,8 @@ namespace VulkanDeviceConfig
 				UseAttachmentFeedbackLoop() ||
 				graphics_pipeline_library ||
 				extended_dynamic_state ||
-				extended_dynamic_state2;
+				extended_dynamic_state2 ||
+				device_fault;
 		}
 	};
 
@@ -450,6 +460,28 @@ namespace VulkanDeviceConfig
 			ext.shader_float16_int8;
 	}
 
+	// Returns true for pre-Pascal NVIDIA GPUs (Kepler GK1xx 0x0FC0..0x12FF and
+	// Maxwell GM10x/GM20x 0x1340..0x17FD, e.g. GTX 750 Ti / 960 / 970 / 980 Ti)
+	// on the proprietary NVIDIA driver. Excludes Pascal Tesla GP100 (0x15F7..0x15F9)
+	// and leaves all consumer Pascal GP102/104/106/107/108 (0x1B00..0x1DFF) and
+	// Turing+ GPUs untouched.
+	inline constexpr bool IsPrePascalNvidia(
+		VkDriverId driverId,
+		uint32_t vendorId,
+		uint32_t deviceId) noexcept
+	{
+		const bool isNvidiaProprietary =
+			(driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY) ||
+			(driverId == static_cast<VkDriverId>(0) && vendorId == 0x10DEu);
+		if (!isNvidiaProprietary)
+			return false;
+		if (deviceId == 0u || deviceId >= 0x1B00u)
+			return false;
+		if (deviceId >= 0x15F7u && deviceId <= 0x15F9u)
+			return false; // Pascal Tesla GP100
+		return true;
+	}
+
 	// Returns true for pre-Turing NVIDIA GPUs (Kepler / Maxwell / Pascal, GTX 7xx/9xx/10xx)
 	// on the proprietary NVIDIA driver. All consumer pre-Turing NVIDIA GPUs report
 	// VkPhysicalDeviceShaderFloat16Int8Features::shaderFloat16 == VK_FALSE, whereas all
@@ -552,11 +584,42 @@ namespace VulkanDeviceConfig
 		out.pre_turing_nvidia = preTuringNvidia;
 		const bool nvidiaR570ToR589Driver = IsBrokenNvidiaR570ToR589Driver(q.driverId, q.driverVersion, q.vendorId);
 		out.nvidia_r570_r589_driver = nvidiaR570ToR589Driver;
+		const bool isBrokenMesaRadv =
+			(q.driverId == VK_DRIVER_ID_MESA_RADV) &&
+			VulkanGpl::IsBrokenMesaRadvVersion(q.driverVersion);
+		out.broken_mesa_radv = isBrokenMesaRadv;
+
+		// Enforce the proven hardware/driver safety ceiling monotonically even when
+		// empirical shader probing is active: the empirical probe may ONLY demote
+		// below this ceiling (never promote unverified/blocked drivers above it).
+		if (q.runningUnderWine && out.gplCap.ltoEnvToggle != VulkanGpl::EnvToggle::ForceOn)
+			out.gplCap.ltoEnabled = false;
 
 		const bool hasVaryingBudget =
 			q.maxVertexOutputComponents >= 128u &&
 			q.maxFragmentInputComponents >= 128u;
-		const bool statelessGplAutoAllowed = out.gplCap.driverAllowed && !preTuringNvidia && !nvidiaR570ToR589Driver;
+		out.hw_can_legacy_gpl =
+			gplExtSupported &&
+			q.graphicsPipelineLibraryFeature &&
+			q.graphicsPipelineLibraryFastLinkingProp &&
+			!isBrokenMesaRadv &&
+			(out.gplCap.envToggle != VulkanGpl::EnvToggle::ForceOff) &&
+			!q.explicitDynamicRendering;
+		out.hw_can_stateless_gpl =
+			q.requestStatelessGpl &&
+			out.dynamic_rendering &&
+			out.extended_dynamic_state &&
+			out.extended_dynamic_state2 &&
+			gplExtSupported &&
+			q.graphicsPipelineLibraryFeature &&
+			q.graphicsPipelineLibraryFastLinkingProp &&
+			q.graphicsPipelineLibraryIndependentInterpProp &&
+			hasVaryingBudget &&
+			!isBrokenMesaRadv &&
+			(out.gplCap.envToggle != VulkanGpl::EnvToggle::ForceOff);
+
+		const bool statelessGplAutoAllowed =
+			out.gplCap.driverAllowed && !preTuringNvidia && !nvidiaR570ToR589Driver;
 		const bool statelessGplAllowed =
 			(out.gplCap.envToggle != VulkanGpl::EnvToggle::ForceOff) &&
 			(q.forceStatelessGplEnv || out.gplCap.envToggle == VulkanGpl::EnvToggle::ForceOn || statelessGplAutoAllowed);
@@ -586,7 +649,45 @@ namespace VulkanDeviceConfig
 		out.graphics_pipeline_library = out.stateless_gpl || out.legacy_gpl;
 		out.pipeline_library = out.graphics_pipeline_library;
 
+		out.device_fault =
+			ext.device_fault &&
+			q.deviceFaultFeature &&
+			VulkanDeviceFault::IsDeviceFaultEnvEnabled(q.deviceFaultEnvValue);
+
 		return out;
+	}
+
+	// Strictly monotonic demotion from stateless_gpl -> legacy_gpl (strips dynamic_rendering,
+	// EDS1, and EDS2 unless dynamic rendering was explicitly forced).
+	inline void DemoteConfigToLegacyGpl(
+		ResolvedDeviceConfig& cfg,
+		bool explicitDynamicRendering = false) noexcept
+	{
+		cfg.stateless_gpl = false;
+		if (!explicitDynamicRendering)
+			cfg.dynamic_rendering = false;
+		cfg.extended_dynamic_state = false;
+		cfg.extended_dynamic_state2 = false;
+		cfg.legacy_gpl = !cfg.dynamic_rendering && cfg.gplCap.enabled;
+		cfg.graphics_pipeline_library = cfg.legacy_gpl;
+		cfg.pipeline_library = cfg.legacy_gpl;
+	}
+
+	// Strictly monotonic demotion to monolithic pipelines (strips all GPL and EDS state).
+	inline void DemoteConfigToMonolithic(
+		ResolvedDeviceConfig& cfg,
+		bool explicitDynamicRendering = false) noexcept
+	{
+		cfg.stateless_gpl = false;
+		cfg.legacy_gpl = false;
+		cfg.graphics_pipeline_library = false;
+		cfg.pipeline_library = false;
+		if (!explicitDynamicRendering)
+			cfg.dynamic_rendering = false;
+		cfg.extended_dynamic_state = false;
+		cfg.extended_dynamic_state2 = false;
+		cfg.gplCap.enabled = false;
+		cfg.gplCap.ltoEnabled = false;
 	}
 
 	// Returns a minimal safe fallback config with all optional extensions and
@@ -671,6 +772,8 @@ namespace VulkanDeviceConfig
 			extensions.emplace_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
 		if (cfg.extended_dynamic_state2)
 			extensions.emplace_back(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
+		if (cfg.device_fault)
+			extensions.emplace_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
 		return extensions;
 	}
 
@@ -705,6 +808,8 @@ namespace VulkanDeviceConfig
 			names.emplace_back("extendedDynamicState");
 		if (cfg.extended_dynamic_state2)
 			names.emplace_back("extendedDynamicState2");
+		if (cfg.device_fault)
+			names.emplace_back("deviceFault");
 		return names;
 	}
 
@@ -725,6 +830,7 @@ namespace VulkanDeviceConfig
 		VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gplDeviceFeature{};
 		VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds1Feature{};
 		VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2Feature{};
+		VkPhysicalDeviceFaultFeaturesEXT deviceFaultFeature{};
 
 		DeviceFeatureChain() = default;
 		DeviceFeatureChain(const DeviceFeatureChain&) = delete;
@@ -747,6 +853,7 @@ namespace VulkanDeviceConfig
 			gplDeviceFeature = {};
 			eds1Feature = {};
 			eds2Feature = {};
+			deviceFaultFeature = {};
 
 			void* head = nullptr;
 
@@ -837,6 +944,15 @@ namespace VulkanDeviceConfig
 				eds2Feature.pNext = head;
 				eds2Feature.extendedDynamicState2 = VK_TRUE;
 				head = &eds2Feature;
+			}
+			if (cfg.device_fault)
+			{
+				deviceFaultFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
+				deviceFaultFeature.pNext = head;
+				deviceFaultFeature.deviceFault = VK_TRUE;
+				// Never request raw opaque vendor binary dumps (may contain arbitrary GPU memory/PII).
+				deviceFaultFeature.deviceFaultVendorBinary = VK_FALSE;
+				head = &deviceFaultFeature;
 			}
 
 			return head;

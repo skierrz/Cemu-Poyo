@@ -228,6 +228,7 @@ struct RPLDependency
 	std::string moduleName;
 	bool isMainExecutable{false};
 	bool loadAttempted{false};
+	bool hleMapped{false};
 	bool hleEntrypointCalled{false};
 	bool isCafeOSModule{false}; // name is a known Cafe OS system RPL
 	RPLModule* rplLoaderContext{}; // context of loaded module, can be nullptr for HLE COS modules

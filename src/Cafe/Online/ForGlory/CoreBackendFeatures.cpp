@@ -968,6 +968,8 @@ namespace ForGloryOnline::CoreBackend
 		                             std::function<void(smash4_online::HttpPostResponse)> cb,
 		                             uint32_t timeoutMs)
 		{
+			if (g_trainingModpackLaunch || ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+				return;
 			std::lock_guard lk(g_httpMtx);
 			if (g_httpDrainingStop)
 				return;
@@ -998,6 +1000,8 @@ namespace ForGloryOnline::CoreBackend
 		                               std::function<void(HttpRespEx)> cbEx,
 		                               uint32_t timeoutMs = 4000u)
 		{
+			if (g_trainingModpackLaunch || ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+				return;
 			std::lock_guard lk(g_httpMtx);
 			if (g_httpDrainingStop)
 				return;
@@ -2997,32 +3001,45 @@ namespace ForGloryOnline::CoreBackend
 			return false;
 		if (chat.HasActiveGroup())
 		{
+			auto collectDisabledNotices = []() {
+				std::vector<std::string> notices;
+				std::lock_guard lk(Detail::g_mtx);
+				for (size_t i = 0; i < Detail::g_peerChatDisabledSlot.size(); ++i)
+				{
+					if (!Detail::g_peerChatDisabledSlot[i])
+						continue;
+					std::string oppName = Detail::g_peerChatDisabledName[i];
+					if (oppName.empty() && Detail::g_room.inRoom && i < Detail::g_room.slots.size() &&
+					    Detail::g_room.slots[i].occupied)
+					{
+						oppName = Detail::g_room.slots[i].name;
+					}
+					notices.push_back(FormatPeerChatDisabledNotice(oppName, /*rankedBlindActive=*/false));
+				}
+				return notices;
+			};
+
 			const auto res = chat.Send(text);
 			if (res == ForGloryOnline::ChatClient::SendResult::Sent)
 			{
 				// Append grey "<Opponent> has chat disabled" notice if any connected peer signaled chat disabled.
-				std::vector<std::string> notices;
-				{
-					std::lock_guard lk(Detail::g_mtx);
-					for (size_t i = 0; i < Detail::g_peerChatDisabledSlot.size(); ++i)
-					{
-						if (!Detail::g_peerChatDisabledSlot[i])
-							continue;
-						std::string oppName = Detail::g_peerChatDisabledName[i];
-						if (oppName.empty() && Detail::g_room.inRoom && i < Detail::g_room.slots.size() &&
-						    Detail::g_room.slots[i].occupied)
-						{
-							oppName = Detail::g_room.slots[i].name;
-						}
-						notices.push_back(FormatPeerChatDisabledNotice(oppName, /*rankedBlindActive=*/false));
-					}
-				}
-				for (const auto& n : notices)
+				for (const auto& n : collectDisabledNotices())
 					chat.AddNotice(n);
 				return true;
 			}
 			if (res == ForGloryOnline::ChatClient::SendResult::NoReaders)
-				chat.AddNotice("Nobody can read chat yet.");
+			{
+				const auto notices = collectDisabledNotices();
+				if (!notices.empty())
+				{
+					for (const auto& n : notices)
+						chat.AddNotice(n);
+				}
+				else
+				{
+					chat.AddNotice("Nobody can read chat yet.");
+				}
+			}
 			else if (res == ForGloryOnline::ChatClient::SendResult::TooFast)
 				chat.AddNotice("You're sending messages too fast.");
 			return false;
@@ -3062,6 +3079,16 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_chatLastMessageMs = Detail::MonotonicNowMs();
 		++Detail::g_chatSerial;
 		return true;
+	}
+
+	void ChatSetLocalTyping(bool active)
+	{
+		if (Detail::g_localChatDisabled.load(std::memory_order_acquire))
+			return;
+		auto& chat = ForGloryOnline::GlobalChatClient();
+		if (chat.TickPostSetGrace())
+			return;
+		chat.SetLocalTyping(active);
 	}
 
 	bool ChatInjectPeerMessage(const std::string& sender, const std::string& code, const std::string& text, int color)
@@ -3454,7 +3481,8 @@ namespace ForGloryOnline::CoreBackend
 		BrawlOnlineCore::QuickChatView v{};
 		{
 			std::lock_guard lk(Detail::g_mtx);
-			QuickChatEnsureLoadedLocked(false);
+			if (Detail::g_qcOnCss && !Detail::IsActiveMatchForNonBlockingIpcLocked())
+				QuickChatEnsureLoadedLocked(false);
 			const uint64_t nowMs = QuickChatNowMs();
 			if (g_qcState.open && (nowMs - g_qcState.lastPressMs) >= kQuickChatOpenMs)
 				g_qcState.open = false;
@@ -4109,6 +4137,60 @@ namespace ForGloryOnline::CoreBackend
 		return "unknown";
 	}
 
+	std::string NormalizeMatchTelemetryShaderProbeResult(std::string_view raw)
+	{
+		const std::string clean = SanitizeMatchTelemetryPerfMode(raw, 40u);
+		if (clean.empty())
+			return {};
+		if (clean == "pass_stateless_gpl_spirv" ||
+			clean == "pass_legacy_gpl" ||
+			clean == "cached_stateless_gpl_spirv" ||
+			clean == "cached_legacy_gpl" ||
+			clean == "cached_monolithic" ||
+			clean == "demoted_legacy_gpl" ||
+			clean == "demoted_monolithic" ||
+			clean == "crashed_recovered_legacy_gpl" ||
+			clean == "crashed_recovered_monolithic" ||
+			clean == "skipped_user_override" ||
+			clean == "skipped_unsupported_hw" ||
+			clean == "skipped_broken_radv" ||
+			clean == "skipped_device_fallback")
+		{
+			return clean;
+		}
+		return {};
+	}
+
+	std::string NormalizeMatchTelemetryShaderProbeFallbackReason(std::string_view raw)
+	{
+		const std::string clean = SanitizeMatchTelemetryPerfMode(raw, 40u);
+		if (clean.empty())
+			return {};
+		if (clean == "crashed_in_probe" ||
+			clean == "missing_entry_points" ||
+			clean == "vk_resource_alloc_failed" ||
+			clean == "shader_module_create_failed" ||
+			clean == "pipeline_lib_create_failed" ||
+			clean == "pipeline_link_failed" ||
+			clean == "slow_fast_link" ||
+			clean == "queue_submit_failed" ||
+			clean == "device_lost" ||
+			clean == "fence_timeout" ||
+			clean == "q0_tex_uv_varyings" ||
+			clean == "q1_eds_cull_depth" ||
+			clean == "q2_eds_topo_stencil_kill" ||
+			clean == "q3_fo_blend" ||
+			clean == "legacy_q0_fast_link" ||
+			clean == "legacy_q1_lto_link" ||
+			clean == "legacy_slow_fast_link" ||
+			clean == "broken_mesa_radv" ||
+			clean == "injected_fault")
+		{
+			return clean;
+		}
+		return {};
+	}
+
 	std::string SanitizeMatchTelemetryPerfMode(std::string_view raw, size_t maxLen)
 	{
 		std::string out;
@@ -4419,6 +4501,42 @@ namespace ForGloryOnline::CoreBackend
 		else
 		{
 			o["shader_pipeline_mode"] = picojson::value();
+		}
+		if (payload.shaderProbeResult.has_value())
+		{
+			const std::string clean = NormalizeMatchTelemetryShaderProbeResult(*payload.shaderProbeResult);
+			o["shader_probe_result"] = clean.empty() ? picojson::value() : picojson::value(clean);
+		}
+		else
+		{
+			o["shader_probe_result"] = picojson::value();
+		}
+		if (payload.shaderProbeTimeUs.has_value())
+		{
+			const uint64_t clampedUs = std::min<uint64_t>(*payload.shaderProbeTimeUs, 60000000ull);
+			o["shader_probe_time_us"] = picojson::value(static_cast<double>(clampedUs));
+		}
+		else
+		{
+			o["shader_probe_time_us"] = picojson::value();
+		}
+		if (payload.shaderProbeFallbackReason.has_value())
+		{
+			const std::string clean = NormalizeMatchTelemetryShaderProbeFallbackReason(*payload.shaderProbeFallbackReason);
+			o["shader_probe_fallback_reason"] = clean.empty() ? picojson::value() : picojson::value(clean);
+		}
+		else
+		{
+			o["shader_probe_fallback_reason"] = picojson::value();
+		}
+		if (payload.shaderProbeSchemaVer.has_value() && *payload.shaderProbeSchemaVer > 0u)
+		{
+			const uint32_t clampedVer = std::clamp<uint32_t>(*payload.shaderProbeSchemaVer, 1u, 32767u);
+			o["shader_probe_schema_ver"] = picojson::value(static_cast<double>(clampedVer));
+		}
+		else
+		{
+			o["shader_probe_schema_ver"] = picojson::value();
 		}
 		if (payload.ramGb.has_value() && *payload.ramGb > 0u)
 			o["ram_gb"] = picojson::value(static_cast<double>(std::clamp<uint32_t>(*payload.ramGb, 1u, 16384u)));

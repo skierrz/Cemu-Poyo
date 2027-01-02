@@ -649,35 +649,38 @@ int main()
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 4,
 			std::numeric_limits<float>::infinity(), 9) == 6);
 
-		// Aggressive curve: <=65 -> 1f, <=115 -> 2f, <=160 -> 3f, >160 -> 4f.
+		// Aggressive curve (effRtt = rtt + 2*max(jit, 3.0): <66 -> 1f, <105 -> 2f, <145 -> 3f, <185 -> 4f, <225 -> 5f, >=225 -> 6f).
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 12.0f, 1) == 1);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 65.0f, 1) == 1);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 65.1f, 1) == 2);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 115.0f, 1) == 2);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 115.1f, 1) == 3);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 160.0f, 1) == 3);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 160.1f, 1) == 4);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 59.9f, 1) == 1);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 60.0f, 1) == 2);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 98.9f, 1) == 2);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 99.0f, 1) == 3);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 138.9f, 1) == 3);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 139.0f, 1) == 4);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 179.0f, 1) == 5);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 219.0f, 1) == 6);
 
-		// Normal curve: <50 -> 1f, <=100 -> 2f, <=140 -> 3f, <=180 -> 4f, <=230 -> 5f, >230 -> 6f.
-		// 50+ ms RTT (one-way >= 25ms = 1.5f + ~0.5f 60fps poll) must NEVER drop to 1f.
+		// Normal curve (effRtt = rtt + 2*max(jit, 3.0): <50 -> 1f, <85 -> 2f, <120 -> 3f, <155 -> 4f, <190 -> 5f, >=190 -> 6f).
+		// Clean <=43.9ms stays 1f; 44+ms (e.g. #616 47ms + 0.8ms probe) promotes to 2f; 79+ms (e.g. 91ms) promotes to 3f.
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 12.0f, 1) == 1);
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 24.9f, 1) == 1);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 49.9f, 1) == 1);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 50.0f, 1) == 2);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 50.1f, 1) == 2);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 100.0f, 1) == 2);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 100.1f, 1) == 3);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 140.0f, 1) == 3);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 140.1f, 1) == 4);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 180.0f, 1) == 4);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 180.1f, 1) == 5);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 230.0f, 1) == 5);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 230.1f, 1) == 6);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 43.9f, 1) == 1);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 44.0f, 1) == 2);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 47.0f, 0.8f, 1) == 2);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 78.9f, 1) == 2);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 79.0f, 1) == 3);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 91.0f, 0.8f, 1) == 3);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 113.9f, 1) == 3);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 114.0f, 1) == 4);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 148.9f, 1) == 4);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 149.0f, 1) == 5);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 183.9f, 1) == 5);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 184.0f, 1) == 6);
 
 		// #92 Regression: replay Clark's exact G1-G8 set vs Thracia 776 (44-55 ms RTT,
 		// G2 30.5 ms jitter spike, G8 brief 46.5 ms / 0.2 ms probe before 35.1 ms spike).
 		// Must NEVER drop to 1f on G8 after a lucky 2-sample probe, and must recover smoothly
-		// from G3's 3f back to 2f on G4-G8 instead of ratcheting permanently at 3f.
+		// from G3-G4's 3f back to 2f on G5-G8 instead of ratcheting permanently at 3f.
 		{
 			struct GameTrace
 			{
@@ -691,8 +694,8 @@ int main()
 				{50.2f, 2.1f, 50.2f,  3.9f, 2}, // G1
 				{51.2f, 3.9f, 53.9f, 30.5f, 2}, // G2 (jitter spikes to 30.5ms)
 				{44.0f, 0.0f, 48.9f,  6.8f, 3}, // G3 (3f -> 0 rollbacks!)
-				{54.8f, 2.9f, 52.5f,  8.2f, 2}, // G4 (recovers smoothly from 3f -> 2f)
-				{49.6f, 3.3f, 51.9f, 11.7f, 2}, // G5
+				{54.8f, 2.9f, 52.5f,  8.2f, 3}, // G4 (retained 19.8ms jitter -> eff 94.5ms -> 3f)
+				{49.6f, 3.3f, 51.9f, 11.7f, 2}, // G5 (recovers smoothly from 3f -> 2f)
 				{52.9f, 7.5f, 52.2f,  5.5f, 2}, // G6
 				{53.1f, 0.9f, 49.6f,  3.6f, 2}, // G7
 				{46.5f, 0.2f, 54.5f, 35.1f, 2}, // G8 (#92: lucky 0.2ms probe MUST stay 2f, NOT 1f!)
@@ -760,11 +763,11 @@ int main()
 		// poison PeerLinkQualityState and latch G3 (92.5ms RTT, 2.8ms jitter) into 5-6f delay.
 		{
 			ForGloryOnline::PeerLinkQualityState stacheHist{};
-			// G1 completed cleanly at ~82ms RTT, ~3.5ms steady jitter -> 2f.
+			// G1 completed cleanly at ~82ms RTT, ~3.5ms steady jitter -> 3f (physics-aligned #616).
 			const auto g1Est = stacheHist.ObserveProbe(82.0f, 3.0f);
 			FG_CHECK(ComputeEffectiveLocalDelay(
 				DelayMode::Auto, AutoDelayProfile::Normal, 2,
-				g1Est.effectiveRttMs, g1Est.effectiveJitterMs, 1) == 2);
+				g1Est.effectiveRttMs, g1Est.effectiveJitterMs, 1) == 3);
 			FG_CHECK(stacheHist.ObserveCompletedMatch(82.0f, 3.5f, 3.5f, 5400, false, 0u));
 
 			// G2 disconnects at frame 94 with a 132.2ms timeout jitter burst -> MUST be ignored!
@@ -773,12 +776,12 @@ int main()
 			FG_CHECK(!stacheHist.ObserveCompletedMatch(88.0f, 95.0f, 95.0f, 1200, false, 1u));
 			FG_CHECK(!stacheHist.ObserveCompletedMatch(88.0f, 80.0f, 80.0f, 120, false, 0u));
 
-			// G3 starts cleanly at 92.5ms RTT, 2.8ms jitter -> stays 2f (NOT 6f)!
+			// G3 starts cleanly at 92.5ms RTT, 2.8ms jitter -> stays 3f (NOT 5-6f)!
 			const auto g3Est = stacheHist.ObserveProbe(92.5f, 2.8f);
 			FG_CHECK(g3Est.retainedJitterMs < 10.0f);
 			FG_CHECK(ComputeEffectiveLocalDelay(
 				DelayMode::Auto, AutoDelayProfile::Normal, 2,
-				g3Est.effectiveRttMs, g3Est.effectiveJitterMs, 1) == 2);
+				g3Est.effectiveRttMs, g3Est.effectiveJitterMs, 1) == 3);
 
 			// Steady EWMA jitter dampens an isolated transient stall spike on a clean match.
 			float steady = 0.0f;
@@ -807,29 +810,29 @@ int main()
 			loadSpike.ObserveMatch(65.0f, 35.0f, 35.0f);
 			FG_CHECK(loadSpike.retainedJitterMs >= 34.9f);
 
-			// 3P/4P WAN auto-delay guard (prevents asymmetric 1f thrashing on 44-49ms 4P WAN links
-			// while keeping true <35ms 4P LAN at 1f and preserving 2P curves identically).
-			FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 44.0f, 1.5f, 1, 2) == 1);
-			FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 44.0f, 1.5f, 1, 3) == 2);
-			FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 44.0f, 1.5f, 1, 4) == 2);
+			// 3P/4P WAN auto-delay guard (prevents asymmetric 1f thrashing on >=29ms 4P WAN links
+			// while keeping true <29ms 4P LAN at 1f and preserving 2P curves identically).
+			FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 38.0f, 1.5f, 1, 2) == 1);
+			FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 38.0f, 1.5f, 1, 3) == 2);
+			FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 38.0f, 1.5f, 1, 4) == 2);
 			FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Normal, 2, 20.0f, 1.5f, 1, 4) == 1);
-			FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 40.0f, 1.0f, 1, 4) == 1);
-			FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 46.0f, 1.0f, 1, 4) == 2);
+			FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 35.0f, 1.0f, 1, 4) == 1);
+			FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Aggressive, 2, 40.0f, 1.0f, 1, 4) == 2);
 			FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Fixed, AutoDelayProfile::Normal, 1, 44.0f, 1.5f, 1, 4) == 1);
 		}
 
-		// Smooth curve: <=35 -> 1f, <=75 -> 2f, <=115 -> 3f, <=155 -> 4f, <=200 -> 5f, >200 -> 6f.
+		// Smooth curve (effRtt = rtt + 2*max(jit, 3.0): <35 -> 1f, <70 -> 2f, <105 -> 3f, <140 -> 4f, <175 -> 5f, >=175 -> 6f).
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 12.0f, 1) == 1);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 35.0f, 1) == 1);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 35.1f, 1) == 2);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 75.0f, 1) == 2);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 75.1f, 1) == 3);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 115.0f, 1) == 3);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 115.1f, 1) == 4);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 155.0f, 1) == 4);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 155.1f, 1) == 5);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 200.0f, 1) == 5);
-		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 200.1f, 1) == 6);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 28.9f, 1) == 1);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 29.0f, 1) == 2);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 63.9f, 1) == 2);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 64.0f, 1) == 3);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 98.9f, 1) == 3);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 99.0f, 1) == 4);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 133.9f, 1) == 4);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 134.0f, 1) == 5);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 168.9f, 1) == 5);
+		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 169.0f, 1) == 6);
 
 		// Env / CLI delay policy resolution precedence.
 		{

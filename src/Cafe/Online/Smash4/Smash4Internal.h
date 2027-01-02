@@ -443,8 +443,10 @@ namespace Smash4Online::Detail
 	extern bool g_hasPopupManagerForceClose;
 	extern bool g_hasBattleHudClosePause;
 	extern bool g_hasApplyCustomSlotEquipment;
+	extern bool g_hasResultInitControllersHook;
 	extern bool g_hasResultIsPerPlayerReadyHook;
 	extern bool g_hasResultCanSaveReplayHook;
+	extern std::atomic<uint32_t> g_resultSingleViewerAppliedSceneVa;
 	extern uint32_t g_viewingResultsFrames;
 	extern bool g_viewingResultsBo3;
 	extern bool g_viewingResultsPendingRoomReturn;
@@ -506,6 +508,7 @@ namespace Smash4Online::Detail
 	extern NativeRuleModalEditTracker g_nativeRuleModalEdits;
 	extern bool g_cssMiiSpecialsBaselineLoaded;
 	extern std::string g_cssMiiSpecialsActiveCreateIdHex;
+	extern std::array<uint8_t, 4> g_cssMiiSpecialsActiveBaseline;
 	extern CssMiiSpecialsPickerState g_cssMiiSpecialsPicker;
 	extern bool g_cssMiiSpecialsGuestWritePending;
 	extern std::vector<PendingCssMiiSpecialsUiEvent> g_pendingCssMiiSpecialsEvents;
@@ -514,6 +517,7 @@ namespace Smash4Online::Detail
 	{
 		smash4_online::CssMiiSpecialsOverride override{};
 		std::string activeCreateIdHex;
+		std::array<uint8_t, 4> activeBaselineSpecials{ 0u, 0u, 0u, 0u };
 		CssMiiSpecialsPickerState picker{};
 		bool baselineLoaded = false;
 		bool guestWritePending = false;
@@ -1086,6 +1090,7 @@ namespace Smash4Online::Detail
 	extern int32_t g_lrasAbortSimFrame;
 	extern bool g_remoteLrasAbortLatched;
 	extern bool g_peerDisconnectedLatched;
+	extern bool g_midMatchPeerDisconnectedThisGame;
 	extern int g_disconnectCountdownFrames;
 	extern bool g_finalizeWinnerSeen;
 	extern bool g_matchEndedSeen;
@@ -1179,6 +1184,7 @@ namespace Smash4Online::Detail
 	uint64_t ComputeMatchSetupKey(const MatchSetup& setup, uint8_t gcSlotMask) noexcept;
 #if defined(ENABLE_4GLORY_PLUGIN)
 	bool BuildLocalHandshakeSetupKeyBlob(const MatchSetup& setup, int localSlot, uint8_t gcSlotMask, std::vector<uint8_t>& out) noexcept;
+	bool StampLocalHandshakeSetupKeyBlobForLaunch(const MatchSetup& setup, int localSlot, uint8_t gcSlotMask) noexcept;
 	void ResetLocalCrossplayDigestCache() noexcept;
 	bool LookupLocalCrossplayDigest(int32_t frame, Rollback::DesyncDigestV2Summary& out) noexcept;
 #endif
@@ -1193,7 +1199,11 @@ namespace Smash4Online::Detail
 	void ApplyPostBuildMatchSetup(const MatchSetup& setup, PoyoBridge::GuestHookContext* ctx = nullptr) noexcept;
 	bool EnsureFighterLoadoutsLoadedLocked() noexcept;
 	void SaveFighterLoadoutsLocked() noexcept;
-	bool ReadLocalCssFighterLoadout(uint8_t fighterId, std::array<uint8_t, 4>& specialsOut, smash4_online::EquipmentLoadout& equipOut) noexcept;
+	bool IsActiveSmash4GameModded() noexcept;
+	bool ReadLocalCssFighterLoadout(uint8_t fighterId,
+	                                std::array<uint8_t, 4>& specialsOut,
+	                                smash4_online::EquipmentLoadout& equipOut,
+	                                bool* specialsAuthoritativeOut = nullptr) noexcept;
 	void CanonicalizeGuestKpadStateForMatch(const MatchSetup& setup) noexcept;
 	uint8_t DetectActiveLocalNativeKpadPadType(uint8_t* outNormalizedWpadDevType = nullptr) noexcept;
 	bool ReadLocalCssKeyConfig(std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out) noexcept;
@@ -1235,6 +1245,8 @@ namespace Smash4Online::Detail
 	void SendS4ssPeerLeaveBurst() noexcept;
 	bool PumpS4ssSocket() noexcept;
 	void SendS4cpPacket() noexcept;
+	void NotifyS4cpLocalUnlocked() noexcept;
+	void NotifyS4cpLocalPayloadChanged() noexcept;
 	void StartRankedCharPick(const BrawlOnlineCore::MatchHandover& ho, const MatchSetup& setup,
 	                         int winnerSlot, bool skipStageStrike, bool preLockLocal = false) noexcept;
 	void StartPairedRematchCss(const BrawlOnlineCore::MatchHandover& ho, const MatchSetup& prevSetup) noexcept;

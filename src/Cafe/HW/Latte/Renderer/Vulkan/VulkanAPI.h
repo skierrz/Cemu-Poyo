@@ -213,6 +213,9 @@ VKFUNC_DEVICE(vkCmdSetAttachmentFeedbackLoopEnableEXT);
 // khr_present_wait
 VKFUNC_DEVICE(vkWaitForPresentKHR);
 
+// ext_device_fault
+VKFUNC_DEVICE(vkGetDeviceFaultInfoEXT);
+
 // query
 VKFUNC_DEVICE(vkCreateQueryPool);
 VKFUNC_DEVICE(vkDestroyQueryPool);
