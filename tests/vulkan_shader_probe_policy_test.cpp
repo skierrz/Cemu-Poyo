@@ -814,44 +814,119 @@ namespace
 			EXPECT_EQ(failDec.finalFallbackReason, FallbackReason::LegacyQ0FastLink);
 		}
 
-		// 4. Pre-Turing NVIDIA (!shaderFloat16, GTX 1070 on >= 590 driver) -> strictly LegacyGpl ceiling,
-		//    NEVER promotes to stateless_gpl_spirv, clean Rung 1 pass keeps fallbackActive == false.
+		// 4. Pre-Pascal NVIDIA (Kepler / Maxwell: GTX 750 Ti 0x1380, GTX 960 0x1401, GTX 980 Ti 0x17C8)
+		//    -> strictly Monolithic ceiling (0 us probe skipped), including clamping any cached
+		//    legacy_gpl or stateless_gpl_spirv entry straight to Monolithic without a schema bump.
+		for (uint32_t maxwellDeviceId : { 0x1184u, 0x1380u, 0x1401u, 0x17C8u })
 		{
-			ProbeSafetyCeilingInput cin{};
-			cin.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
-			cin.driverVersion = makeNvVer(591, 86);
-			cin.vendorId = 0x10DEu;
-			cin.deviceId = 0x1B81u; // GTX 1070
-			cin.preTuringNvidia = true;
-			cin.hwCanStatelessGpl = true;
-			cin.hwCanLegacyGpl = true;
-			const ProbeTier ceiling = ComputeMaxAllowedProbeTier(cin);
-			EXPECT_EQ(ceiling, ProbeTier::LegacyGpl);
+			for (uint32_t nvVer : { makeNvVer(560, 94), makeNvVer(582, 78), makeNvVer(591, 86) })
+			{
+				ProbeSafetyCeilingInput cin{};
+				cin.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+				cin.driverVersion = nvVer;
+				cin.vendorId = 0x10DEu;
+				cin.deviceId = maxwellDeviceId;
+				cin.preTuringNvidia = true;
+				cin.hwCanStatelessGpl = true;
+				cin.hwCanLegacyGpl = true;
+				const ProbeTier ceiling = ComputeMaxAllowedProbeTier(cin);
+				EXPECT_EQ(ceiling, ProbeTier::Monolithic);
 
-			PreDevicePolicyInput preIn{};
-			preIn.resolvedConfig = fullCfg;
-			preIn.hwCanStatelessGpl = true;
-			preIn.hwCanLegacyGpl = true;
-			preIn.maxAllowedTier = ceiling;
-			const auto preDec = EvaluatePreDevicePolicy(preIn);
-			EXPECT_TRUE(preDec.runLiveProbe);
-			EXPECT_EQ(preDec.targetTier, ProbeTier::LegacyGpl);
+				// Cold boot skips live probe cleanly onto Monolithic (fallbackActive == false).
+				PreDevicePolicyInput coldIn{};
+				coldIn.resolvedConfig = fullCfg;
+				coldIn.hwCanStatelessGpl = true;
+				coldIn.hwCanLegacyGpl = true;
+				coldIn.maxAllowedTier = ceiling;
+				const auto coldDec = EvaluatePreDevicePolicy(coldIn);
+				EXPECT_FALSE(coldDec.runLiveProbe);
+				EXPECT_EQ(coldDec.targetTier, ProbeTier::Monolithic);
+				EXPECT_EQ(coldDec.maxAllowedTier, ProbeTier::Monolithic);
+				EXPECT_FALSE(coldDec.fallbackActive);
+				EXPECT_EQ(coldDec.finalResult, ProbeResult::SkippedUnsupportedHw);
+				EXPECT_TRUE(coldDec.commitCacheImmediately);
+				EXPECT_TRUE(coldDec.writeSidecarImmediately);
 
-			// Crash breadcrumb during Rung 1 on GTX 1070 recovers straight to Monolithic + fallbackActive == true.
-			ProbeCacheEntry crashR1{};
-			crashR1.fingerprintKey = "10de:1b81:4:93ee0000:404138:0:2";
-			crashR1.status = CacheStatus::InProgress;
-			crashR1.probingMode = ProbeTier::LegacyGpl;
-			preIn.cachedEntry = crashR1;
-			const auto crashDec = EvaluatePreDevicePolicy(preIn);
-			EXPECT_FALSE(crashDec.runLiveProbe);
-			EXPECT_EQ(crashDec.targetTier, ProbeTier::Monolithic);
-			EXPECT_EQ(crashDec.finalResult, ProbeResult::CrashedRecoveredMonolithic);
-			EXPECT_TRUE(crashDec.fallbackActive);
+				// Existing v2 cache claiming legacy_gpl (pre-fix Maxwell user) immediately clamps
+				// to Monolithic and rewrites cache + sidecar without forcing a schema bump.
+				ProbeCacheEntry cachedLegacy{};
+				cachedLegacy.fingerprintKey = "10de:17c8:4:91938000:404138:0:2";
+				cachedLegacy.status = CacheStatus::Complete;
+				cachedLegacy.activeMode = ProbeTier::LegacyGpl;
+				cachedLegacy.probeResult = ProbeResult::PassLegacyGpl;
+				PreDevicePolicyInput warmIn = coldIn;
+				warmIn.cachedEntry = cachedLegacy;
+				const auto warmDec = EvaluatePreDevicePolicy(warmIn);
+				EXPECT_FALSE(warmDec.runLiveProbe);
+				EXPECT_EQ(warmDec.targetTier, ProbeTier::Monolithic);
+				EXPECT_EQ(warmDec.maxAllowedTier, ProbeTier::Monolithic);
+				EXPECT_FALSE(warmDec.fallbackActive);
+				EXPECT_EQ(warmDec.finalResult, ProbeResult::SkippedUnsupportedHw);
+				EXPECT_TRUE(warmDec.commitCacheImmediately);
+				EXPECT_TRUE(warmDec.writeSidecarImmediately);
+			}
 		}
 
-		// 5. Verified Turing+ NVIDIA (>= 590) & non-broken Linux Mesa RADV -> StatelessGplSpirv ceiling,
+		// 4b. Consumer Pascal NVIDIA (GTX 1050 0x1C81, GTX 1060 0x1C03, GTX 1070 0x1B81,
+		//     GTX 1080 Ti 0x1B06, plus Tesla GP100 0x15F8) on 560.94, 582.78, and 591.86
+		//     -> strictly LegacyGpl ceiling (never promoted to stateless_gpl_spirv, never
+		//     downgraded to Monolithic by the pre-Pascal gate).
+		for (uint32_t pascalDeviceId : { 0x15F8u, 0x1B06u, 0x1B81u, 0x1C03u, 0x1C81u })
+		{
+			for (uint32_t nvVer : { makeNvVer(560, 94), makeNvVer(582, 78), makeNvVer(591, 86) })
+			{
+				ProbeSafetyCeilingInput cin{};
+				cin.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+				cin.driverVersion = nvVer;
+				cin.vendorId = 0x10DEu;
+				cin.deviceId = pascalDeviceId;
+				cin.preTuringNvidia = true;
+				cin.hwCanStatelessGpl = true;
+				cin.hwCanLegacyGpl = true;
+				const ProbeTier ceiling = ComputeMaxAllowedProbeTier(cin);
+				EXPECT_EQ(ceiling, ProbeTier::LegacyGpl);
+
+				PreDevicePolicyInput preIn{};
+				preIn.resolvedConfig = fullCfg;
+				preIn.hwCanStatelessGpl = true;
+				preIn.hwCanLegacyGpl = true;
+				preIn.maxAllowedTier = ceiling;
+				const auto preDec = EvaluatePreDevicePolicy(preIn);
+				EXPECT_TRUE(preDec.runLiveProbe);
+				EXPECT_EQ(preDec.targetTier, ProbeTier::LegacyGpl);
+
+				// Crash breadcrumb during Rung 1 on Pascal recovers straight to Monolithic + fallbackActive == true.
+				ProbeCacheEntry crashR1{};
+				crashR1.fingerprintKey = "10de:1b81:4:93ee0000:404138:0:2";
+				crashR1.status = CacheStatus::InProgress;
+				crashR1.probingMode = ProbeTier::LegacyGpl;
+				preIn.cachedEntry = crashR1;
+				const auto crashDec = EvaluatePreDevicePolicy(preIn);
+				EXPECT_FALSE(crashDec.runLiveProbe);
+				EXPECT_EQ(crashDec.targetTier, ProbeTier::Monolithic);
+				EXPECT_EQ(crashDec.finalResult, ProbeResult::CrashedRecoveredMonolithic);
+				EXPECT_TRUE(crashDec.fallbackActive);
+			}
+		}
+
+		// 5. Verified Turing+ NVIDIA (RTX 4080 0x2704, RTX 5080 0x2B85 on >= 590 & 560.94)
+		//    & non-broken Linux Mesa RADV -> StatelessGplSpirv ceiling,
 		//    runs Rung 0, passes stateless_gpl_spirv, demotes on fault OR runtime VK_ERROR_DEVICE_LOST!
+		for (uint32_t rtxDeviceId : { 0x2704u, 0x2B85u })
+		{
+			for (uint32_t nvVer : { makeNvVer(560, 94), makeNvVer(591, 86) })
+			{
+				ProbeSafetyCeilingInput cin{};
+				cin.driverId = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+				cin.driverVersion = nvVer;
+				cin.vendorId = 0x10DEu;
+				cin.deviceId = rtxDeviceId;
+				cin.preTuringNvidia = false;
+				cin.hwCanStatelessGpl = true;
+				cin.hwCanLegacyGpl = true;
+				EXPECT_EQ(ComputeMaxAllowedProbeTier(cin), ProbeTier::StatelessGplSpirv);
+			}
+		}
 		for (bool isRadv : { false, true })
 		{
 			ProbeSafetyCeilingInput cin{};

@@ -760,6 +760,35 @@ namespace
 			VerifyVuidConsistency(cfgMono, q.instanceApiVersion, q.deviceApiVersion);
 		}
 
+		// 1b. IsPrePascalNvidia PCI device ID boundary checks (Kepler / Maxwell vs GP100 / Pascal / Turing+).
+		{
+			// Kepler & Maxwell GM10x/GM20x -> true
+			EXPECT_TRUE(VulkanDeviceConfig::IsPrePascalNvidia(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x10DEu, 0x1184u)); // GTX 770 (Kepler)
+			EXPECT_TRUE(VulkanDeviceConfig::IsPrePascalNvidia(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x10DEu, 0x1380u)); // GTX 750 Ti (GM107)
+			EXPECT_TRUE(VulkanDeviceConfig::IsPrePascalNvidia(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x10DEu, 0x1401u)); // GTX 960 (GM206)
+			EXPECT_TRUE(VulkanDeviceConfig::IsPrePascalNvidia(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x10DEu, 0x17C8u)); // GTX 980 Ti (GM200)
+			// Vulkan 1.1 fallback (driverId == 0 with NVIDIA vendorId) -> true
+			EXPECT_TRUE(VulkanDeviceConfig::IsPrePascalNvidia(static_cast<VkDriverId>(0), 0x10DEu, 0x17C8u));
+			// Pascal Tesla GP100 exclusion (0x15F7..0x15F9) -> false
+			EXPECT_FALSE(VulkanDeviceConfig::IsPrePascalNvidia(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x10DEu, 0x15F7u));
+			EXPECT_FALSE(VulkanDeviceConfig::IsPrePascalNvidia(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x10DEu, 0x15F8u));
+			EXPECT_FALSE(VulkanDeviceConfig::IsPrePascalNvidia(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x10DEu, 0x15F9u));
+			// Consumer Pascal GP102/104/106/107 (0x1B00..0x1DFF) -> false
+			EXPECT_FALSE(VulkanDeviceConfig::IsPrePascalNvidia(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x10DEu, 0x1B00u));
+			EXPECT_FALSE(VulkanDeviceConfig::IsPrePascalNvidia(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x10DEu, 0x1B06u)); // GTX 1080 Ti
+			EXPECT_FALSE(VulkanDeviceConfig::IsPrePascalNvidia(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x10DEu, 0x1B81u)); // GTX 1070
+			EXPECT_FALSE(VulkanDeviceConfig::IsPrePascalNvidia(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x10DEu, 0x1C03u)); // GTX 1060
+			EXPECT_FALSE(VulkanDeviceConfig::IsPrePascalNvidia(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x10DEu, 0x1C81u)); // GTX 1050
+			// Turing+ -> false
+			EXPECT_FALSE(VulkanDeviceConfig::IsPrePascalNvidia(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x10DEu, 0x2704u)); // RTX 4080
+			EXPECT_FALSE(VulkanDeviceConfig::IsPrePascalNvidia(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x10DEu, 0x2B85u)); // RTX 5080
+			// Unknown deviceId == 0 or non-NVIDIA proprietary drivers -> false
+			EXPECT_FALSE(VulkanDeviceConfig::IsPrePascalNvidia(VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x10DEu, 0u));
+			EXPECT_FALSE(VulkanDeviceConfig::IsPrePascalNvidia(VK_DRIVER_ID_MESA_RADV, 0x1002u, 0x1401u));
+			EXPECT_FALSE(VulkanDeviceConfig::IsPrePascalNvidia(VK_DRIVER_ID_AMD_PROPRIETARY, 0x1002u, 0x1401u));
+			EXPECT_FALSE(VulkanDeviceConfig::IsPrePascalNvidia(static_cast<VkDriverId>(0), 0x8086u, 0x1401u));
+		}
+
 		// 2. NVIDIA Pascal fallback when shaderFloat16 query is unavailable (Vulkan 1.1, no ext, deviceId < 0x1E00).
 		{
 			auto extNoFp16 = ext;

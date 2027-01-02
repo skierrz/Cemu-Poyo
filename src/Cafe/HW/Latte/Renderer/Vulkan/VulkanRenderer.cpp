@@ -3877,6 +3877,8 @@ void VulkanRenderer::PublishOffscreenSlot()
 				const VkResult fst = vkGetFenceStatus(m_logicalDevice, slot.renderDoneFence);
 				if (fst == VK_SUCCESS)
 					fenceReady = true;
+				else if (fst == VK_ERROR_DEVICE_LOST)
+					NotifyDeviceLost("DecoupledPresent::vkGetFenceStatusRenderDone");
 			}
 			if (fenceReady && vkResetFences(m_logicalDevice, 1, &slot.renderDoneFence) == VK_SUCCESS)
 			{

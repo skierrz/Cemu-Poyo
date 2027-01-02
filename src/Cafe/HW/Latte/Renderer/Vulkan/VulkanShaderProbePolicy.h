@@ -650,7 +650,14 @@ namespace VulkanShaderProbe
 		if (!VulkanGpl::IsDriverAllowedForAutoGpl(in.driverId, in.driverVersion, in.runningUnderWine))
 			return ProbeTier::Monolithic;
 
-		// 2. Pre-Turing NVIDIA (!shaderFloat16, GTX 700/900/1000) and NVIDIA R570..R589
+		// 1b. Pre-Pascal NVIDIA (Kepler GK1xx and Maxwell GM10x/GM20x, deviceId < 0x1B00
+		//     excluding Pascal Tesla GP100 0x15F7..0x15F9) -> strictly Monolithic (Rung 2).
+		//     Legacy GPL causes first-launch VK_ERROR_DEVICE_LOST on Maxwell GPUs
+		//     (GTX 960, GTX 980 Ti), while consumer Pascal GTX 1000+ retains LegacyGpl.
+		if (VulkanDeviceConfig::IsPrePascalNvidia(in.driverId, in.vendorId, in.deviceId))
+			return ProbeTier::Monolithic;
+
+		// 2. Pre-Turing NVIDIA (Pascal GTX 1000, !shaderFloat16) and NVIDIA R570..R589
 		//    (570.00..589.99) -> ceiling is LegacyGpl (Rung 1); never test or promote to Rung 0.
 		const bool nvidiaR570ToR589 =
 			VulkanDeviceConfig::IsBrokenNvidiaR570ToR589Driver(in.driverId, in.driverVersion, in.vendorId);

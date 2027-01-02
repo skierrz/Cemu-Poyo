@@ -460,6 +460,28 @@ namespace VulkanDeviceConfig
 			ext.shader_float16_int8;
 	}
 
+	// Returns true for pre-Pascal NVIDIA GPUs (Kepler GK1xx 0x0FC0..0x12FF and
+	// Maxwell GM10x/GM20x 0x1340..0x17FD, e.g. GTX 750 Ti / 960 / 970 / 980 Ti)
+	// on the proprietary NVIDIA driver. Excludes Pascal Tesla GP100 (0x15F7..0x15F9)
+	// and leaves all consumer Pascal GP102/104/106/107/108 (0x1B00..0x1DFF) and
+	// Turing+ GPUs untouched.
+	inline constexpr bool IsPrePascalNvidia(
+		VkDriverId driverId,
+		uint32_t vendorId,
+		uint32_t deviceId) noexcept
+	{
+		const bool isNvidiaProprietary =
+			(driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY) ||
+			(driverId == static_cast<VkDriverId>(0) && vendorId == 0x10DEu);
+		if (!isNvidiaProprietary)
+			return false;
+		if (deviceId == 0u || deviceId >= 0x1B00u)
+			return false;
+		if (deviceId >= 0x15F7u && deviceId <= 0x15F9u)
+			return false; // Pascal Tesla GP100
+		return true;
+	}
+
 	// Returns true for pre-Turing NVIDIA GPUs (Kepler / Maxwell / Pascal, GTX 7xx/9xx/10xx)
 	// on the proprietary NVIDIA driver. All consumer pre-Turing NVIDIA GPUs report
 	// VkPhysicalDeviceShaderFloat16Int8Features::shaderFloat16 == VK_FALSE, whereas all
