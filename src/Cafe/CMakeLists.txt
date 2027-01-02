@@ -560,6 +560,7 @@ add_library(CemuCafe
   TitleList/TitleList.h
   TitleList/WuaCliConverter.cpp
   TitleList/WuaCliConverter.h
+  TitleList/WuaCliConverterPolicy.h
 )
 
 if (ENABLE_OPENGL)

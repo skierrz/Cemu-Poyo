@@ -1,5 +1,7 @@
 #include "Cafe/TitleList/WuaCliConverter.h"
+#include "Cafe/TitleList/WuaCliConverterPolicy.h"
 
+#include "Cafe/Filesystem/FST/FST.h"
 #include "Cafe/Filesystem/FST/KeyCache.h"
 #include "Cafe/Filesystem/fsc.h"
 #include "Cafe/TitleList/TitleInfo.h"
@@ -98,18 +100,24 @@ namespace WuaCliConverter
 		{
 			std::error_code ec;
 #if BOOST_OS_WINDOWS
-			if (const wchar_t* wraw = _wgetenv(L"CEMU_PORTABLE_DIR"); wraw && wraw[0] != L'\0')
+			for (const wchar_t* varName : { L"CEMU_PORTABLE_DIR", L"FORGLORY_CEMU_USER_DIR" })
 			{
-				fs::path p(wraw);
-				if (fs::is_directory(p, ec))
-					return p;
+				if (const wchar_t* wraw = _wgetenv(varName); wraw && wraw[0] != L'\0')
+				{
+					fs::path p(wraw);
+					if (fs::is_directory(p, ec))
+						return p;
+				}
 			}
 #endif
-			if (const char* raw = std::getenv("CEMU_PORTABLE_DIR"); raw && raw[0] != '\0')
+			for (const char* varName : { "CEMU_PORTABLE_DIR", "FORGLORY_CEMU_USER_DIR" })
 			{
-				fs::path p = _utf8ToPath(raw);
-				if (fs::is_directory(p, ec))
-					return p;
+				if (const char* raw = std::getenv(varName); raw && raw[0] != '\0')
+				{
+					fs::path p = _utf8ToPath(raw);
+					if (fs::is_directory(p, ec))
+						return p;
+				}
 			}
 			return {};
 		}
@@ -204,6 +212,36 @@ namespace WuaCliConverter
 			{
 				return fmt::format("Input path is missing or inaccessible: '{}'.", pathUtf8);
 			}
+
+			std::error_code ec;
+			const bool looksNus =
+				fmt == TitleInfo::TitleDataFormat::NUS ||
+				WuaCliConverterPolicy::ToLowerAscii(inputPath.filename().generic_string()) == "title.tmd" ||
+				(fs::is_directory(inputPath, ec) && fs::is_regular_file(inputPath / "title.tmd", ec));
+			if (looksNus)
+			{
+				const fs::path wupDir = fs::is_directory(inputPath, ec) ? inputPath : inputPath.parent_path();
+				if (!fs::is_regular_file(wupDir / "title.tik", ec))
+				{
+					return fmt::format("Decryption failed for '{}': missing title.tik in WUP folder.", pathUtf8);
+				}
+				FSTVolume::ErrorCode fstErr = FSTVolume::ErrorCode::UNKNOWN_ERROR;
+				std::unique_ptr<FSTVolume> probe(FSTVolume::OpenFromContentFolder(wupDir, &fstErr));
+				if (!probe)
+				{
+					if (fstErr == FSTVolume::ErrorCode::TITLE_TIK_MISSING)
+						return fmt::format("Decryption failed for '{}': missing title.tik in WUP folder.", pathUtf8);
+					if (fstErr == FSTVolume::ErrorCode::BAD_TITLE_TMD)
+						return fmt::format("Invalid WUP title '{}': title.tmd is corrupt or unreadable.", pathUtf8);
+					if (fstErr == FSTVolume::ErrorCode::BAD_TITLE_TIK)
+						return fmt::format("Decryption failed for '{}': title.tik is corrupt or unreadable.", pathUtf8);
+					if (fstErr == FSTVolume::ErrorCode::DISC_KEY_MISSING)
+						return fmt::format("Decryption failed for '{}': missing disc key in keys.txt.", pathUtf8);
+					return fmt::format("Decryption failed for '{}': missing .app content file, invalid title key, or corrupt WUP title.", pathUtf8);
+				}
+				return fmt::format("Invalid WUP title '{}': missing or corrupt code/app.xml, code/cos.xml, or meta/meta.xml.", pathUtf8);
+			}
+
 			return fmt::format("Unsupported or unreadable Wii U title input: '{}'.", pathUtf8);
 		}
 
@@ -214,6 +252,10 @@ namespace WuaCliConverter
 			ZArchiveWriter* zaWriter = nullptr;
 			bool isValid = false;
 			bool writeFailed = false;
+			bool readTruncated = false;
+			std::string failedFilePath;
+			uint64_t failedExpectedBytes = 0;
+			uint64_t failedCopiedBytes = 0;
 			std::vector<uint8> transferBuffer;
 			uint64_t totalInputBytes = 0;
 			uint64_t transferredInputBytes = 0;
@@ -230,7 +272,7 @@ namespace WuaCliConverter
 				const bool elapsedEnough =
 					lastReportedPercent == UINT32_MAX ||
 					(now - lastReportTime) >= std::chrono::milliseconds(250);
-				if (force || pct != lastReportedPercent && (pct > lastReportedPercent || elapsedEnough))
+				if (force || (pct != lastReportedPercent && (pct > lastReportedPercent || elapsedEnough)))
 				{
 					lastReportedPercent = pct;
 					lastReportTime = now;
@@ -251,13 +293,21 @@ namespace WuaCliConverter
 				auto* ctx = static_cast<HeadlessWriterContext*>(_ctx);
 				if (!ctx->fs || ctx->writeFailed)
 					return;
-				const sint32 written = ctx->fs->writeData(data, static_cast<sint32>(length));
-				if (written < 0 || static_cast<size_t>(written) != length)
+				const uint8_t* ptr = static_cast<const uint8_t*>(data);
+				size_t remaining = length;
+				while (remaining > 0)
 				{
-					ctx->writeFailed = true;
-					return;
+					const sint32 chunk = static_cast<sint32>(std::min<size_t>(remaining, 0x40000000u));
+					const sint32 written = ctx->fs->writeData(ptr, chunk);
+					if (written != chunk)
+					{
+						ctx->writeFailed = true;
+						return;
+					}
+					ptr += chunk;
+					remaining -= static_cast<size_t>(chunk);
+					ctx->compressedBytesWritten += static_cast<uint64_t>(chunk);
 				}
-				ctx->compressedBytesWritten += static_cast<uint64_t>(length);
 			}
 
 			bool RecursivelyCountFiles(const std::string& fscPath)
@@ -294,14 +344,23 @@ namespace WuaCliConverter
 				{
 					if (dirEntry.isFile)
 					{
-						zaWriter->StartNewFile((archivePath + dirEntry.path).c_str());
+						const std::string fullFscPath = fscPath + dirEntry.path;
+						const std::string fullArchivePath = archivePath + dirEntry.path;
 						std::unique_ptr<FSCVirtualFile> vFile(fsc_open(
-							(fscPath + dirEntry.path).c_str(),
+							fullFscPath.c_str(),
 							FSC_ACCESS_FLAG::OPEN_FILE | FSC_ACCESS_FLAG::READ_PERMISSION,
 							&fscStatus));
 						if (!vFile)
+						{
+							failedFilePath = fullArchivePath;
+							return false;
+						}
+						const uint64_t expectedFileBytes = vFile->fscQueryValueU64(FSC_QUERY_SIZE);
+						zaWriter->StartNewFile(fullArchivePath.c_str());
+						if (writeFailed)
 							return false;
 						transferBuffer.resize(64 * 1024);
+						uint64_t copiedFileBytes = 0;
 						while (true)
 						{
 							const uint32 readBytes = vFile->fscReadData(transferBuffer.data(), static_cast<uint32>(transferBuffer.size()));
@@ -310,11 +369,17 @@ namespace WuaCliConverter
 							zaWriter->AppendData(transferBuffer.data(), readBytes);
 							if (writeFailed)
 								return false;
+							copiedFileBytes += readBytes;
 							transferredInputBytes += readBytes;
-							uint32_t pct = 0;
-							if (totalInputBytes > 0)
-								pct = static_cast<uint32_t>(std::min<uint64_t>(99, (transferredInputBytes * 99ull) / totalInputBytes));
-							EmitProgress(pct, false);
+							EmitProgress(WuaCliConverterPolicy::ComputeWuaCopyPercent(transferredInputBytes, totalInputBytes), false);
+						}
+						if (copiedFileBytes != expectedFileBytes)
+						{
+							readTruncated = true;
+							failedFilePath = fullArchivePath;
+							failedExpectedBytes = expectedFileBytes;
+							failedCopiedBytes = copiedFileBytes;
+							return false;
 						}
 					}
 					else if (dirEntry.isDirectory)
@@ -376,9 +441,16 @@ namespace WuaCliConverter
 			errorOut = "No --wua-output destination path was provided.";
 			return false;
 		}
+		if (WuaCliConverterPolicy::IsOutputPathInsideAnyInput(outputPath, inputPaths))
+		{
+			errorOut = "Output .wua path must be outside all --wua-input title folders so originals stay untouched.";
+			return false;
+		}
 
 		std::vector<std::unique_ptr<TitleInfo>> titles;
 		titles.reserve(inputPaths.size());
+		std::vector<std::string> expectedRootDirs;
+		expectedRootDirs.reserve(inputPaths.size());
 		std::set<std::pair<uint64_t, uint16_t>> seenTitleVersions;
 
 		for (const auto& rawPath : inputPaths)
@@ -396,6 +468,7 @@ namespace WuaCliConverter
 				errorOut = fmt::format("Duplicate title {:016x}_v{} passed in --wua-input.", key.first, key.second);
 				return false;
 			}
+			expectedRootDirs.push_back(fmt::format("{:016x}_v{}", key.first, key.second));
 			titles.push_back(std::move(info));
 		}
 
@@ -438,10 +511,21 @@ namespace WuaCliConverter
 			if (!ctx.StoreTitle(*title))
 			{
 				ok = false;
-				errorOut = ctx.writeFailed
-					? fmt::format("I/O write failure while writing '{}'.", _pathToUtf8(outputPath))
-					: fmt::format("Failed to read/decrypt files for title {:016x}_v{} (check keys.txt / title key).",
+				if (ctx.writeFailed)
+				{
+					errorOut = fmt::format("I/O write failure while writing '{}'.", _pathToUtf8(outputPath));
+				}
+				else if (ctx.readTruncated)
+				{
+					errorOut = fmt::format(
+						"Truncated read for '{}' (read {} of {} bytes; check WUP .app files or source media).",
+						ctx.failedFilePath, ctx.failedCopiedBytes, ctx.failedExpectedBytes);
+				}
+				else
+				{
+					errorOut = fmt::format("Failed to read/decrypt files for title {:016x}_v{} (check keys.txt / title key).",
 						title->GetAppTitleId(), title->GetAppTitleVersion());
+				}
 				break;
 			}
 		}
@@ -467,15 +551,23 @@ namespace WuaCliConverter
 			return false;
 		}
 
-		// Verify the produced ZArchive opens cleanly before reporting success.
-		ZArchiveReader* reader = ZArchiveReader::OpenFromFile(outputPath);
+		// Verify the produced ZArchive opens cleanly and contains every converted title root.
+		std::unique_ptr<ZArchiveReader> reader(ZArchiveReader::OpenFromFile(outputPath));
 		if (!reader)
 		{
 			errorOut = fmt::format("Verification failed: produced archive '{}' is not a valid ZArchive.", _pathToUtf8(outputPath));
 			fs::remove(outputPath, ec);
 			return false;
 		}
-		delete reader;
+		std::string missingRoot;
+		if (!WuaCliConverterPolicy::ValidateWuaArchiveTitleRoots(*reader, expectedRootDirs, missingRoot))
+		{
+			reader.reset();
+			errorOut = fmt::format("Verification failed: produced archive '{}' is missing title root '{}'.", _pathToUtf8(outputPath), missingRoot);
+			fs::remove(outputPath, ec);
+			return false;
+		}
+		reader.reset();
 
 		ctx.EmitProgress(100u, true);
 		return true;

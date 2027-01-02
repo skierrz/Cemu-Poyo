@@ -1621,4 +1621,18 @@ if(CEMU_BUILD_TESTS)
 		${CMAKE_CURRENT_SOURCE_DIR}/src
 	)
 	add_test(NAME CemuGcUsbIsolationPolicy COMMAND CemuGcUsbIsolationPolicyTest)
+
+	add_executable(CemuWuaCliConverterTest
+		tests/wua_cli_converter_test.cpp
+	)
+	if(MSVC)
+		set_property(TARGET CemuWuaCliConverterTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	target_include_directories(CemuWuaCliConverterTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuWuaCliConverterTest PRIVATE
+		ZArchive::zarchive
+	)
+	add_test(NAME CemuWuaCliConverter COMMAND CemuWuaCliConverterTest)
 endif()
