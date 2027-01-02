@@ -8562,6 +8562,203 @@ namespace Smash4Online
 		return SssTransitionAction::RequestState2Direct;
 	}
 
+	// Retail USA v304 CharacterSelectBaseScene::update (0x020532A4) ONLY invokes
+	// checkReadyExit (0x02051D90 -> SetExitResult(2) -> 0x0204D778 cssThis+336=5) when:
+	//   - cssThis->nextState (+336) == 3 (live interactive CSS, not intro/exiting),
+	//   - sub_0205120C(cssThis) == 0 (*(0x102F72D8)+24 == 0, no active modal/sub-overlay),
+	//   - cssThis+503 == 0, cssThis+473 == 0, and cssThis+916 == 0 (0x02051C80).
+	// When any retail precondition is false, TriggerNativeCssExit can never complete;
+	// fall straight through to PopTopSceneAndState2 instead.
+	inline constexpr bool CanTriggerNativeCssReadyExit(
+		uint32_t cssNextState,
+		bool cssSubDialogBusy,
+		uint8_t cssFlag503,
+		uint8_t cssFlag473,
+		uint8_t cssFlag916) noexcept
+	{
+		return cssNextState == 3u && !cssSubDialogBusy &&
+		       cssFlag503 == 0u && cssFlag473 == 0u && cssFlag916 == 0u;
+	}
+
+	// Bounded wall-clock escalation state machine for CSS -> StageSelectScene entry.
+	// Prevents any stalled TriggerNativeCssExit (readyBanner->mc44 race or blocked
+	// CharacterSelectBaseScene::update) or stalled EnterState(2) from trapping players
+	// permanently behind the solid black "Stage Select..." pass-through curtain.
+	enum class SssEnterEscalationAction : uint8_t
+	{
+		None = 0,
+		EscalatePopToState2,
+		RetryState2Direct,
+		FailOpenToCss,
+	};
+
+	struct SssEnterTransitionTracker
+	{
+		enum class Phase : uint8_t
+		{
+			Idle = 0,
+			NativeCssExitPending,
+			PopToState2Pending,
+			AwaitingSssMount,
+			TimedOut,
+		};
+
+		static constexpr uint64_t kNativeExitEscalationMs = 1500ull;
+		static constexpr uint64_t kState2RetryIntervalMs = 1500ull;
+		static constexpr uint32_t kMaxState2Retries = 2u;
+		static constexpr uint64_t kSssMountTimeoutMs = 5000ull;
+		static constexpr uint64_t kReenterCssSettleWatchdogMs = 8000ull;
+
+		Phase phase = Phase::Idle;
+		uint64_t phaseStartedMs = 0ull;
+		uint32_t state2Retries = 0u;
+		uint64_t reenterCssArmedMs = 0ull;
+
+		void Reset() noexcept
+		{
+			phase = Phase::Idle;
+			phaseStartedMs = 0ull;
+			state2Retries = 0u;
+			reenterCssArmedMs = 0ull;
+		}
+
+		void ArmReenterCssWait(uint64_t nowMs) noexcept
+		{
+			reenterCssArmedMs = nowMs;
+		}
+
+		void ClearReenterCssWait() noexcept
+		{
+			reenterCssArmedMs = 0ull;
+		}
+
+		bool CheckReenterCssWatchdog(uint64_t nowMs, bool pausedInResultsOrMatch) noexcept
+		{
+			if (pausedInResultsOrMatch)
+			{
+				reenterCssArmedMs = nowMs;
+				return false;
+			}
+			if (reenterCssArmedMs == 0ull || nowMs < reenterCssArmedMs)
+			{
+				reenterCssArmedMs = nowMs;
+				return false;
+			}
+			return (nowMs - reenterCssArmedMs) >= kReenterCssSettleWatchdogMs;
+		}
+
+		void Begin(uint64_t nowMs, SssTransitionAction action) noexcept
+		{
+			state2Retries = 0u;
+			phaseStartedMs = nowMs;
+			if (action == SssTransitionAction::TriggerNativeCssExit)
+				phase = Phase::NativeCssExitPending;
+			else if (action == SssTransitionAction::PopTopSceneAndState2 ||
+			         action == SssTransitionAction::RequestState2Direct)
+				phase = Phase::PopToState2Pending;
+			else
+				phase = Phase::Idle;
+		}
+
+		void MarkEnterState2Seen(uint64_t nowMs) noexcept
+		{
+			if (phase == Phase::Idle)
+				return;
+			phase = Phase::AwaitingSssMount;
+			phaseStartedMs = nowMs;
+		}
+
+		bool IsActive() const noexcept
+		{
+			return phase == Phase::NativeCssExitPending ||
+			       phase == Phase::PopToState2Pending ||
+			       phase == Phase::AwaitingSssMount;
+		}
+
+		bool IsTimedOut() const noexcept
+		{
+			return phase == Phase::TimedOut;
+		}
+
+		SssEnterEscalationAction Tick(uint64_t nowMs) noexcept
+		{
+			if (phase == Phase::Idle || phase == Phase::TimedOut)
+				return SssEnterEscalationAction::None;
+			if (nowMs < phaseStartedMs)
+			{
+				phaseStartedMs = nowMs;
+				return SssEnterEscalationAction::None;
+			}
+			const uint64_t elapsed = nowMs - phaseStartedMs;
+			if (phase == Phase::NativeCssExitPending)
+			{
+				if (elapsed >= kNativeExitEscalationMs)
+				{
+					phase = Phase::PopToState2Pending;
+					phaseStartedMs = nowMs;
+					state2Retries = 0u;
+					return SssEnterEscalationAction::EscalatePopToState2;
+				}
+				return SssEnterEscalationAction::None;
+			}
+			if (phase == Phase::PopToState2Pending)
+			{
+				if (elapsed >= kState2RetryIntervalMs)
+				{
+					if (state2Retries < kMaxState2Retries)
+					{
+						++state2Retries;
+						phaseStartedMs = nowMs;
+						return SssEnterEscalationAction::RetryState2Direct;
+					}
+					phase = Phase::TimedOut;
+					phaseStartedMs = nowMs;
+					return SssEnterEscalationAction::FailOpenToCss;
+				}
+				return SssEnterEscalationAction::None;
+			}
+			// Phase::AwaitingSssMount
+			if (elapsed >= kSssMountTimeoutMs)
+			{
+				phase = Phase::TimedOut;
+				phaseStartedMs = nowMs;
+				return SssEnterEscalationAction::FailOpenToCss;
+			}
+			return SssEnterEscalationAction::None;
+		}
+	};
+
+	// Wall-clock ceiling for g_pendingReenterStageSelectAfterCss waiting on CSS settle
+	// (after leaving MeleeScene / ViewingResults) before forcing StageSelect entry or fail-open.
+	inline constexpr uint64_t kReenterSssAfterCssWatchdogMs = 8000ull;
+
+	// True throughout any active match OR unfinished Ranked/Bo3 set transition (including
+	// between-game Results, CSS pass-through, Stage Striking, and Ranked CharPick).
+	// Prevents mid-set Update Required or Maintenance popups from interrupting a live set.
+	inline constexpr bool IsInActiveOnlineMatchOrSet(
+		State st,
+		bool inMeleeScene,
+		bool inOnlineStageStrike,
+		bool pendingEnterSss,
+		bool pendingReenterSss,
+		bool pendingBo3NextGame,
+		bool charPickActive,
+		bool postStrikeCharPickActive,
+		bool rankedHasUnfinishedSet) noexcept
+	{
+		if (inMeleeScene ||
+		    st == State::InMatchRollback ||
+		    st == State::LaunchingMatch ||
+		    st == State::StageStriking ||
+		    st == State::RankedCharPick ||
+		    st == State::ViewingResults ||
+		    st == State::ReturningToCss)
+			return true;
+		return inOnlineStageStrike || pendingEnterSss || pendingReenterSss ||
+		       pendingBo3NextGame || charPickActive || postStrikeCharPickActive ||
+		       rankedHasUnfinishedSet;
+	}
+
 	// USA v304 cross_f.rpx main() (0x02C775A0: addi r3, r1, 0x8; bl 0x023A6EF0) stack-allocates
 	// AppSceneManager (seqMgr = ReadBE32(seqThis)) on Core 1's default main thread stack inside
 	// Cemu's mmuRange_CEMU_AREA (0x0E000000..0x0FBFFFFF), strictly below MEM2 (0x10000000).
@@ -12090,9 +12287,11 @@ namespace Smash4Online
 		bool sssSceneMounted,
 		bool onCssLive,
 		bool charPickActive,
-		bool pairedRematchActive) noexcept
+		bool pairedRematchActive,
+		bool enterTransitionTimedOut = false) noexcept
 	{
-		if (st == State::InMatchRollback || charPickActive || pairedRematchActive)
+		if (st == State::InMatchRollback || st == State::ViewingResults ||
+		    charPickActive || pairedRematchActive || enterTransitionTimedOut)
 			return false;
 		if (pendingReenterSss)
 			return true;

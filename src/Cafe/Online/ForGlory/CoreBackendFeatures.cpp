@@ -1099,6 +1099,75 @@ namespace ForGloryOnline::CoreBackend
 				expectedPollGen, isLeaveReport, isPingDeclined);
 		}
 
+		static std::atomic<uint32_t> g_rankedReportPostRetryDelayOverrideMs{ 0u };
+
+		static void DispatchRankedReportPostWithRetry(
+			std::string baseUrl,
+			std::string endpointPath,
+			std::string bodyJson,
+			std::vector<std::pair<std::string, std::string>> postHeaders,
+			std::string matchId,
+			std::string uid,
+			std::string playKey,
+			std::vector<std::pair<std::string, std::string>> getHeaders,
+			uint64_t pollGen,
+			bool isLeaveReport,
+			bool isPingDeclined,
+			bool isCasualReport,
+			std::string logTag,
+			uint32_t attemptIndex = 0u,
+			uint32_t initialDelayMs = 0u)
+		{
+			const std::string fullUrl = baseUrl + endpointPath;
+			auto onDone = [baseUrl, endpointPath, bodyJson, postHeaders, matchId, uid, playKey,
+			               getHeaders, pollGen, isLeaveReport, isPingDeclined, isCasualReport,
+			               logTag, attemptIndex](smash4_online::HttpPostResponse resp) mutable {
+				if (g_httpStoppingFast.load(std::memory_order_acquire))
+					return;
+				if (ForGloryOnline::ShouldRetryTransientRankedReportPost(
+				        resp.transport_ok, resp.http_status, attemptIndex))
+				{
+					const uint32_t overrideDelay =
+						g_rankedReportPostRetryDelayOverrideMs.load(std::memory_order_acquire);
+					const uint32_t delayMs = (overrideDelay > 0u)
+						? overrideDelay
+						: ForGloryOnline::RankedReportRetryDelayMs(attemptIndex);
+					EmitLog("[ForGlory:Ranked] transient HTTP failure on POST " + endpointPath +
+						" (matchId=" + matchId + " tag=" + logTag +
+						" ok=" + std::to_string(resp.transport_ok ? 1 : 0) +
+						" status=" + std::to_string(resp.http_status) +
+						(resp.error.empty() ? std::string{} : (" err=" + resp.error)) +
+						") -> retry " + std::to_string(attemptIndex + 1u) + "/" +
+						std::to_string(ForGloryOnline::kRankedReportPostMaxRetries) +
+						" in " + std::to_string(delayMs) + "ms");
+					DispatchRankedReportPostWithRetry(
+						std::move(baseUrl), std::move(endpointPath), std::move(bodyJson),
+						std::move(postHeaders), std::move(matchId), std::move(uid), std::move(playKey),
+						std::move(getHeaders), pollGen, isLeaveReport, isPingDeclined, isCasualReport,
+						std::move(logTag), attemptIndex + 1u, delayMs);
+					return;
+				}
+				if (isCasualReport)
+				{
+					if (!resp.transport_ok || resp.http_status < 200 || resp.http_status >= 300)
+					{
+						EmitLog("[ForGlory:Unranked] POST " + endpointPath + " failed (tag=" + logTag +
+							" matchId=" + matchId +
+							" status=" + std::to_string(resp.http_status) +
+							(resp.error.empty() ? std::string{} : (" err=" + resp.error)) + ")");
+					}
+					return;
+				}
+				HandleRankedReportResponse(baseUrl, matchId, uid, playKey, getHeaders, resp,
+					pollGen, isLeaveReport, isPingDeclined);
+			};
+
+			// Use rankedPollGen=0 so CancelDelayedRankedResultPolls(0) never cancels in-flight
+			// idempotent POST retries across a brief 4glory-accounts service restart.
+			EnqueueDelayedHttpRequestAsync(initialDelayMs, /*rankedPollGen=*/0u, "POST", fullUrl,
+				bodyJson, postHeaders, std::move(onDone), 5000u);
+		}
+
 		void EnqueueHttpRequestAsync(std::string method,
 		                             std::string url,
 		                             std::string bodyJson,
@@ -1254,6 +1323,16 @@ namespace ForGloryOnline::CoreBackend
 		{
 			std::lock_guard lk(g_mtx);
 			g_rankedResultBackoffOverrideMs.clear();
+		}
+
+		void SetRankedReportPostRetryDelayForTest(uint32_t delayMs) noexcept
+		{
+			g_rankedReportPostRetryDelayOverrideMs.store(delayMs, std::memory_order_release);
+		}
+
+		void ResetRankedReportPostRetryDelayForTest() noexcept
+		{
+			g_rankedReportPostRetryDelayOverrideMs.store(0u, std::memory_order_release);
 		}
 
 		bool IsHttpWorkerJoinableForTest() noexcept
@@ -2483,12 +2562,11 @@ namespace ForGloryOnline::CoreBackend
 			o["cause"] = picojson::value(res.end == 3u ? "in_game_desync" : "local_quit");
 			Detail::EmitLog("[ForGlory:Ranked] POST " + baseUrl + "/v1/ranked/report-leave (matchId=" + matchId +
 				" kind=" + std::string(res.end == 3u ? "desync" : "left") + ")");
-			Detail::EnqueueHttpRequestAsync(
-				"POST", baseUrl + "/v1/ranked/report-leave", picojson::value(o).serialize(), std::move(postHeaders),
-				[baseUrl, matchId, uid, playKey, getHeaders, pollGen](smash4_online::HttpPostResponse resp) {
-					Detail::HandleRankedReportResponse(baseUrl, matchId, uid, playKey, getHeaders, resp,
-						pollGen, /*isLeaveReport=*/true, /*isPingDeclined=*/false);
-				});
+			Detail::DispatchRankedReportPostWithRetry(
+				baseUrl, "/v1/ranked/report-leave", picojson::value(o).serialize(), std::move(postHeaders),
+				matchId, uid, playKey, getHeaders, pollGen,
+				/*isLeaveReport=*/true, /*isPingDeclined=*/false, /*isCasualReport=*/false,
+				res.end == 3u ? "desync" : "local_quit");
 			return;
 		}
 
@@ -2530,12 +2608,11 @@ namespace ForGloryOnline::CoreBackend
 		Detail::EmitLog("[ForGlory:Ranked] POST " + baseUrl + "/v1/ranked/report-game (matchId=" + matchId +
 			" game=" + std::to_string(std::max<uint32_t>(1u, res.game)) +
 			" winner=" + std::to_string(res.winner) + ")");
-		Detail::EnqueueHttpRequestAsync(
-			"POST", baseUrl + "/v1/ranked/report-game", picojson::value(o).serialize(), std::move(postHeaders),
-			[baseUrl, matchId, uid, playKey, getHeaders, pollGen](smash4_online::HttpPostResponse resp) {
-				Detail::HandleRankedReportResponse(baseUrl, matchId, uid, playKey, getHeaders, resp,
-					pollGen, /*isLeaveReport=*/false, /*isPingDeclined=*/false);
-			});
+		Detail::DispatchRankedReportPostWithRetry(
+			baseUrl, "/v1/ranked/report-game", picojson::value(o).serialize(), std::move(postHeaders),
+			matchId, uid, playKey, getHeaders, pollGen,
+			/*isLeaveReport=*/false, /*isPingDeclined=*/false, /*isCasualReport=*/false,
+			"game_" + std::to_string(std::max<uint32_t>(1u, res.game)));
 	}
 
 	void SetPublicCasualReportSinkForTest(PublicCasualReportTestSinkFn sink)
@@ -2768,20 +2845,11 @@ namespace ForGloryOnline::CoreBackend
 		Detail::EmitLog("[ForGlory:Unranked] POST " + url + " (mode=" + modeTag +
 			" matchId=" + matchId + " game=" + std::to_string(gameIdx) +
 			" winner=" + std::to_string(res.winner) + ")");
-		Detail::EnqueueHttpRequestAsync(
-			"POST",
-			url,
-			bodyJson,
-			std::move(postHeaders),
-			[modeTag, matchId, gameIdx](smash4_online::HttpPostResponse resp) {
-				if (!resp.transport_ok || resp.http_status < 200 || resp.http_status >= 300)
-				{
-					Detail::EmitLog("[ForGlory:Unranked] POST /v1/ranked/report-game failed (mode=" + modeTag +
-						" matchId=" + matchId + " game=" + std::to_string(gameIdx) +
-						" status=" + std::to_string(resp.http_status) +
-						(resp.error.empty() ? std::string{} : (" err=" + resp.error)) + ")");
-				}
-			});
+		Detail::DispatchRankedReportPostWithRetry(
+			baseUrl, "/v1/ranked/report-game", bodyJson, std::move(postHeaders),
+			matchId, uid, playKey, {}, /*pollGen=*/0u,
+			/*isLeaveReport=*/false, /*isPingDeclined=*/false, /*isCasualReport=*/true,
+			modeTag + "_g" + std::to_string(gameIdx));
 	}
 
 	void RankedOnPeerGone(bool early)
@@ -2838,12 +2906,11 @@ namespace ForGloryOnline::CoreBackend
 		o["cause"] = picojson::value(early ? "peer_disconnect_early" : "peer_disconnect");
 		Detail::EmitLog("[ForGlory:Ranked] POST " + baseUrl + "/v1/ranked/report-leave (matchId=" + matchId +
 			" kind=opponent_left early=" + std::to_string(early ? 1 : 0) + ")");
-		Detail::EnqueueHttpRequestAsync(
-			"POST", baseUrl + "/v1/ranked/report-leave", picojson::value(o).serialize(), std::move(postHeaders),
-			[baseUrl, matchId, uid, playKey, getHeaders, pollGen](smash4_online::HttpPostResponse resp) {
-				Detail::HandleRankedReportResponse(baseUrl, matchId, uid, playKey, getHeaders, resp,
-					pollGen, /*isLeaveReport=*/true, /*isPingDeclined=*/false);
-			});
+		Detail::DispatchRankedReportPostWithRetry(
+			baseUrl, "/v1/ranked/report-leave", picojson::value(o).serialize(), std::move(postHeaders),
+			matchId, uid, playKey, getHeaders, pollGen,
+			/*isLeaveReport=*/true, /*isPingDeclined=*/false, /*isCasualReport=*/false,
+			"opponent_left");
 	}
 
 	void RankedOnMatchAbort(bool isDesyncAbort, bool isPeerDiscAbort, bool isLocalLrasAbort,
@@ -2939,12 +3006,11 @@ namespace ForGloryOnline::CoreBackend
 		o["kind"] = picojson::value("ping_declined");
 		o["beforeStageSelect"] = picojson::value(true);
 		o["cause"] = picojson::value("ping_declined");
-		Detail::EnqueueHttpRequestAsync(
-			"POST", baseUrl + "/v1/ranked/report-leave", picojson::value(o).serialize(), std::move(postHeaders),
-			[baseUrl, matchId, uid, playKey, getHeaders, pollGen](smash4_online::HttpPostResponse resp) {
-				Detail::HandleRankedReportResponse(baseUrl, matchId, uid, playKey, getHeaders, resp,
-					pollGen, /*isLeaveReport=*/true, /*isPingDeclined=*/true);
-			});
+		Detail::DispatchRankedReportPostWithRetry(
+			baseUrl, "/v1/ranked/report-leave", picojson::value(o).serialize(), std::move(postHeaders),
+			matchId, uid, playKey, getHeaders, pollGen,
+			/*isLeaveReport=*/true, /*isPingDeclined=*/true, /*isCasualReport=*/false,
+			"ping_declined");
 	}
 
 	void RankedOnSearch()

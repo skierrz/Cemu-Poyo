@@ -2611,4 +2611,28 @@ namespace ForGloryOnline
 			? currentItemSwitchMask
 			: std::array<uint32_t, 3>{ 0u, 0u, 0u };
 	}
+
+	// Bounded exponential retry policy for idempotent Ranked report POSTs
+	// (/v1/ranked/report-game and /v1/ranked/report-leave) so brief 4glory-accounts
+	// restarts (502/503/504/429/transport errors) never drop mid-set or leave reports.
+	inline constexpr uint32_t kRankedReportPostMaxRetries = 4u;
+
+	inline constexpr bool ShouldRetryTransientRankedReportPost(
+		bool transportOk,
+		int httpStatus,
+		uint32_t attemptIndex,
+		uint32_t maxRetries = kRankedReportPostMaxRetries) noexcept
+	{
+		if (attemptIndex >= maxRetries)
+			return false;
+		if (!transportOk)
+			return true;
+		return httpStatus == 408 || httpStatus == 429 || (httpStatus >= 500 && httpStatus <= 599);
+	}
+
+	inline constexpr uint32_t RankedReportRetryDelayMs(uint32_t attemptIndex) noexcept
+	{
+		constexpr uint32_t kDelaysMs[4] = { 500u, 1500u, 3000u, 6000u };
+		return (attemptIndex < 4u) ? kDelaysMs[attemptIndex] : 6000u;
+	}
 } // namespace ForGloryOnline

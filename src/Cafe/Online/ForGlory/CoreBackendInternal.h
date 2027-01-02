@@ -1292,6 +1292,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 	void CancelDelayedRankedResultPolls(uint64_t onlyGen = 0u) noexcept;
 	void SetRankedResultBackoffScheduleForTest(std::vector<uint32_t> delaysMs);
 	void ResetRankedResultBackoffScheduleForTest();
+	void SetRankedReportPostRetryDelayForTest(uint32_t delayMs) noexcept;
+	void ResetRankedReportPostRetryDelayForTest() noexcept;
 	bool IsHttpWorkerJoinableForTest() noexcept;
 	size_t GetHttpQueueSizeForTest() noexcept;
 	size_t GetDelayedHttpQueueSizeForTest() noexcept;

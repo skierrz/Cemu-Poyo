@@ -911,6 +911,7 @@ namespace Smash4Online::Detail
 	std::atomic<uint64_t> g_preMatchWaitElapsedMs{ 0u };
 	bool g_pendingClearHandoverOnReturn = false;
 	bool g_pendingReenterStageSelectAfterCss = false;
+	SssEnterTransitionTracker g_sssEnterTransition{};
 	std::atomic<bool> g_pendingLrasAbort{ false };
 	std::atomic<bool> g_pendingMeleeAbortFlags{ false };
 	std::atomic<bool> g_loggedUnpausedAbort{ false };

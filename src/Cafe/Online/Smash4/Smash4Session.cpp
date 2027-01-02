@@ -2102,6 +2102,7 @@ namespace Smash4Online
 			g_hasPendingNetHandover = false;
 			g_pendingNetHandover = {};
 			g_pendingReenterStageSelectAfterCss = false;
+			g_sssEnterTransition.Reset();
 			g_deferredQueue.Clear();
 			g_searchStartedAt = {};
 			g_sssAnyonePicksCoord.Clear();
@@ -2990,17 +2991,19 @@ namespace Smash4Online
 				bool pendingReenterSss = false;
 				bool sssMounted = false;
 				bool onCssLiveNow = false;
+				bool enterSssTimedOut = false;
 				{
 					std::lock_guard lk(g_mtx);
 					pendingReenterSss = g_pendingReenterStageSelectAfterCss;
 					sssMounted = (g_sssSceneThis >= 0x10000000u);
 					onCssLiveNow = g_onCssLive;
+					enterSssTimedOut = g_sssEnterTransition.IsTimedOut();
 				}
 				const bool pendingEnterSss = g_pendingEnterStageSelect.load(std::memory_order_acquire);
 				const bool inOnlineSss = g_inOnlineStageStrike.load(std::memory_order_acquire);
 				if (ShouldShowBo3SssPassThroughCurtain(
 				        out.state, pendingReenterSss, pendingEnterSss, inOnlineSss, sssMounted, onCssLiveNow,
-				        out.charPickActive, out.pairedRematchActive))
+				        out.charPickActive, out.pairedRematchActive, enterSssTimedOut))
 				{
 					out.bootJoinCurtainAlpha = 1.0f;
 					out.bootJoinCurtainLabel = "Stage Select...";
@@ -7117,6 +7120,7 @@ namespace Smash4Online
 								std::lock_guard lk(g_mtx);
 								g_activeSetup = setup;
 								g_pendingReenterStageSelectAfterCss = true;
+								g_sssEnterTransition.ArmReenterCssWait(Smash4MonotonicNowMs());
 								TransitionPhaseLocked(MatchLifecyclePhase::CssInteractive);
 							}
 							BumpFilterSnapEpoch();
@@ -7154,12 +7158,38 @@ namespace Smash4Online
 			bool doReenterStrike = false;
 			bool doEnterPostStrikeCharPick = false;
 			bool doEnterPairedRematch = false;
+			bool reenterWatchdogExpired = false;
 			int postStrikeWinnerSlot = -1;
 			BrawlOnlineCore::MatchHandover ho{};
 			MatchSetup setup{};
 			{
 				std::lock_guard lk(g_mtx);
-				if (g_pendingReenterStageSelectAfterCss && g_hasActiveHandover &&
+				if (g_pendingReenterStageSelectAfterCss)
+				{
+					const uint64_t nowMs = Smash4MonotonicNowMs();
+					const bool pausedInResultsOrMatch =
+						(curState == State::ViewingResults || curState == State::InMatchRollback);
+					if (g_sssEnterTransition.CheckReenterCssWatchdog(nowMs, pausedInResultsOrMatch))
+					{
+						reenterWatchdogExpired = true;
+						if (g_hasActiveHandover && g_seqSceneThis >= 0x10000000u)
+						{
+							g_onlineCssLock = true;
+							ho = g_activeHandover;
+							setup = g_activeSetup;
+							g_hasPendingNetHandover = true;
+							g_pendingNetHandover = ho;
+							doReenterStrike = true;
+						}
+						else
+						{
+							g_pendingReenterStageSelectAfterCss = false;
+							g_sssEnterTransition.ClearReenterCssWait();
+							g_onlineCssLock = false;
+						}
+					}
+				}
+				if (!doReenterStrike && g_pendingReenterStageSelectAfterCss && g_hasActiveHandover &&
 				    curState == State::LocalCssIdle && g_onCssLive &&
 				    g_cssUpdateFrame >= 10u && g_cssSceneThis >= 0x10000000u)
 				{
@@ -7199,6 +7229,17 @@ namespace Smash4Online
 					setup = g_activeSetup;
 					doEnterPairedRematch = true;
 				}
+			}
+			if (reenterWatchdogExpired && !doReenterStrike)
+			{
+				cemuLog_log(LogType::Force,
+					"[Smash4Online] Bo3 reenter-SSS watchdog elapsed without active handover/seqScene -> cleared pass-through curtain cleanly");
+				BumpFilterSnapEpoch();
+			}
+			else if (reenterWatchdogExpired && doReenterStrike)
+			{
+				cemuLog_log(LogType::Force,
+					"[Smash4Online] Bo3 reenter-SSS watchdog elapsed before CSS frame 10 -> forcing direct StageSelect entry");
 			}
 			if (doEnterPostStrikeCharPick)
 			{
@@ -7330,6 +7371,7 @@ namespace Smash4Online
 				{
 					std::lock_guard lk(g_mtx);
 					g_pendingReenterStageSelectAfterCss = false;
+					g_sssEnterTransition.ClearReenterCssWait();
 				}
 				BumpFilterSnapEpoch();
 			}
@@ -7511,12 +7553,14 @@ namespace Smash4Online
 					for (auto& ps : g_activeSetup.players)
 						ps.isRandomPick = false;
 					g_pendingReenterStageSelectAfterCss = true;
+					g_sssEnterTransition.ArmReenterCssWait(Smash4MonotonicNowMs());
 					g_pairedRematchState = PairedRematchState::Idle;
 				}
 				else if (stayPaired)
 				{
 					g_pairedRematchState = PairedRematchState::PendingCssEntry;
 					g_pendingReenterStageSelectAfterCss = false;
+					g_sssEnterTransition.ClearReenterCssWait();
 				}
 				else
 				{
@@ -7525,6 +7569,7 @@ namespace Smash4Online
 					g_pairedCssLocalReady = false;
 					g_pairedCssRemoteReady = false;
 					g_pendingReenterStageSelectAfterCss = false;
+					g_sssEnterTransition.ClearReenterCssWait();
 					g_pairedRematchState = PairedRematchState::Idle;
 				}
 			}
@@ -9316,12 +9361,14 @@ namespace Smash4Online
 					for (auto& ps : g_activeSetup.players)
 						ps.isRandomPick = false;
 					g_pendingReenterStageSelectAfterCss = true;
+					g_sssEnterTransition.ArmReenterCssWait(Smash4MonotonicNowMs());
 					g_pairedRematchState = PairedRematchState::Idle;
 				}
 				else if (stayPairedNext)
 				{
 					g_pairedRematchState = PairedRematchState::PendingCssEntry;
 					g_pendingReenterStageSelectAfterCss = false;
+					g_sssEnterTransition.ClearReenterCssWait();
 				}
 				else if (clearHandover)
 				{

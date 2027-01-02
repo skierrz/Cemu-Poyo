@@ -28658,7 +28658,209 @@ int main()
 			fs::remove_all(ipcDir, ec);
 			std::printf("  [PASS] Suite 127: Chat Auto-Close live IPC parser & hot-reload callback\n");
 		}
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 127 SUITES PASSED\n");
+		// =========================================================================
+		// Suite 128: Ranked Mid-Set Stage-Select Escalation, Curtain Bounds,
+		//            Active-Set Update Immunity & Transient 502/503 Report Retry
+		// =========================================================================
+		{
+			using Smash4Online::CanTriggerNativeCssReadyExit;
+			using Smash4Online::IsInActiveOnlineMatchOrSet;
+			using Smash4Online::ShouldShowBo3SssPassThroughCurtain;
+			using Smash4Online::SssEnterEscalationAction;
+			using Smash4Online::SssEnterTransitionTracker;
+			using Smash4Online::SssTransitionAction;
+			using Smash4Online::State;
+
+			// 1) Retail USA v304 0x020532A4 exit precondition gate:
+			BFG_CHECK(CanTriggerNativeCssReadyExit(3u, false, 0u, 0u, 0u));
+			BFG_CHECK(!CanTriggerNativeCssReadyExit(1u, false, 0u, 0u, 0u)); // CSS intro state
+			BFG_CHECK(!CanTriggerNativeCssReadyExit(5u, false, 0u, 0u, 0u)); // already exiting
+			BFG_CHECK(!CanTriggerNativeCssReadyExit(3u, true,  0u, 0u, 0u)); // sub_0205120C busy
+			BFG_CHECK(!CanTriggerNativeCssReadyExit(3u, false, 1u, 0u, 0u)); // cssThis+503 busy
+			BFG_CHECK(!CanTriggerNativeCssReadyExit(3u, false, 0u, 1u, 0u)); // cssThis+473 busy
+			BFG_CHECK(!CanTriggerNativeCssReadyExit(3u, false, 0u, 0u, 1u)); // cssThis+916 busy
+
+			// 2) SssEnterTransitionTracker happy path (EnterState2 -> SSS mount -> Reset):
+			SssEnterTransitionTracker tr{};
+			BFG_CHECK(!tr.IsActive() && !tr.IsTimedOut());
+			tr.Begin(1000ull, SssTransitionAction::TriggerNativeCssExit);
+			BFG_CHECK(tr.IsActive() && !tr.IsTimedOut());
+			BFG_CHECK(tr.Tick(2499ull) == SssEnterEscalationAction::None);
+			tr.MarkEnterState2Seen(1600ull);
+			BFG_CHECK(tr.Tick(6599ull) == SssEnterEscalationAction::None);
+			tr.Reset();
+			BFG_CHECK(!tr.IsActive() && !tr.IsTimedOut());
+
+			// 3) Stalled TriggerNativeCssExit escalates -> PopTopSceneAndState2 -> 2x Retry -> FailOpenToCss:
+			tr.Begin(1000ull, SssTransitionAction::TriggerNativeCssExit);
+			BFG_CHECK(tr.Tick(2500ull) == SssEnterEscalationAction::EscalatePopToState2);
+			BFG_CHECK(tr.Tick(3999ull) == SssEnterEscalationAction::None);
+			BFG_CHECK(tr.Tick(4000ull) == SssEnterEscalationAction::RetryState2Direct);
+			BFG_CHECK(tr.state2Retries == 1u);
+			BFG_CHECK(tr.Tick(5500ull) == SssEnterEscalationAction::RetryState2Direct);
+			BFG_CHECK(tr.state2Retries == 2u);
+			BFG_CHECK(tr.Tick(7000ull) == SssEnterEscalationAction::FailOpenToCss);
+			BFG_CHECK(tr.IsTimedOut());
+			BFG_CHECK(tr.Tick(99999ull) == SssEnterEscalationAction::None);
+
+			// 4) Stalled EnterState2 mount fails open cleanly after kSssMountTimeoutMs:
+			tr.Begin(100ull, SssTransitionAction::PopTopSceneAndState2);
+			tr.MarkEnterState2Seen(200ull);
+			BFG_CHECK(tr.Tick(5199ull) == SssEnterEscalationAction::None);
+			BFG_CHECK(tr.Tick(5200ull) == SssEnterEscalationAction::FailOpenToCss);
+			BFG_CHECK(tr.IsTimedOut());
+
+			// 4b) Bo3 re-enter CSS settle watchdog pauses in ViewingResults and expires at 8000ms:
+			tr.Reset();
+			tr.ArmReenterCssWait(1000ull);
+			BFG_CHECK(!tr.CheckReenterCssWatchdog(20000ull, /*pausedInResultsOrMatch=*/true));
+			BFG_CHECK(!tr.CheckReenterCssWatchdog(27999ull, /*pausedInResultsOrMatch=*/false));
+			BFG_CHECK(tr.CheckReenterCssWatchdog(28000ull, /*pausedInResultsOrMatch=*/false));
+			tr.ClearReenterCssWait();
+
+			// 5) ShouldShowBo3SssPassThroughCurtain never obscures ViewingResults and never traps after timeout:
+			BFG_CHECK(!ShouldShowBo3SssPassThroughCurtain(
+				State::ViewingResults, true, false, false, false, false, false, false, false));
+			BFG_CHECK(ShouldShowBo3SssPassThroughCurtain(
+				State::LocalCssIdle, true, false, false, false, true, false, false, false));
+			BFG_CHECK(ShouldShowBo3SssPassThroughCurtain(
+				State::StageStriking, false, false, true, false, true, false, false, false));
+			BFG_CHECK(!ShouldShowBo3SssPassThroughCurtain(
+				State::StageStriking, false, false, true, false, true, false, false, /*enterTransitionTimedOut=*/true));
+			BFG_CHECK(!ShouldShowBo3SssPassThroughCurtain(
+				State::StageStriking, false, false, true, /*sssMounted=*/true, /*onCssLive=*/false, false, false, false));
+
+			// 6) Active Ranked Bo3 set immunity against mid-set UpdateRequired / Maintenance popups:
+			BFG_CHECK(!IsInActiveOnlineMatchOrSet(
+				State::LocalCssIdle, false, false, false, false, false, false, false, false));
+			BFG_CHECK(IsInActiveOnlineMatchOrSet(
+				State::StageStriking, false, false, false, false, false, false, false, false));
+			BFG_CHECK(IsInActiveOnlineMatchOrSet(
+				State::RankedCharPick, false, false, false, false, false, false, false, false));
+			BFG_CHECK(IsInActiveOnlineMatchOrSet(
+				State::ViewingResults, false, false, false, false, false, false, false, false));
+			BFG_CHECK(IsInActiveOnlineMatchOrSet(
+				State::ReturningToCss, false, false, false, false, false, false, false, false));
+			BFG_CHECK(IsInActiveOnlineMatchOrSet(
+				State::LocalCssIdle, false, false, false, /*pendingReenterSss=*/true, false, false, false, false));
+			BFG_CHECK(IsInActiveOnlineMatchOrSet(
+				State::LocalCssIdle, false, false, false, false, false, false, false, /*rankedHasUnfinishedSet=*/true));
+
+			// 7) Transient HTTP retry policy for idempotent Ranked POSTs:
+			BFG_CHECK(ForGloryOnline::ShouldRetryTransientRankedReportPost(false, 0, 0u));
+			BFG_CHECK(ForGloryOnline::ShouldRetryTransientRankedReportPost(true, 502, 0u));
+			BFG_CHECK(ForGloryOnline::ShouldRetryTransientRankedReportPost(true, 503, 1u));
+			BFG_CHECK(ForGloryOnline::ShouldRetryTransientRankedReportPost(true, 504, 2u));
+			BFG_CHECK(ForGloryOnline::ShouldRetryTransientRankedReportPost(true, 429, 3u));
+			BFG_CHECK(ForGloryOnline::ShouldRetryTransientRankedReportPost(true, 408, 0u));
+			BFG_CHECK(!ForGloryOnline::ShouldRetryTransientRankedReportPost(true, 502, 4u)); // capped
+			BFG_CHECK(!ForGloryOnline::ShouldRetryTransientRankedReportPost(true, 200, 0u));
+			BFG_CHECK(!ForGloryOnline::ShouldRetryTransientRankedReportPost(true, 400, 0u));
+			BFG_CHECK(!ForGloryOnline::ShouldRetryTransientRankedReportPost(true, 401, 0u));
+			BFG_CHECK(!ForGloryOnline::ShouldRetryTransientRankedReportPost(true, 403, 0u));
+			BFG_CHECK(!ForGloryOnline::ShouldRetryTransientRankedReportPost(true, 404, 0u));
+			BFG_CHECK(ForGloryOnline::RankedReportRetryDelayMs(0u) == 500u);
+			BFG_CHECK(ForGloryOnline::RankedReportRetryDelayMs(1u) == 1500u);
+			BFG_CHECK(ForGloryOnline::RankedReportRetryDelayMs(2u) == 3000u);
+			BFG_CHECK(ForGloryOnline::RankedReportRetryDelayMs(3u) == 6000u);
+
+			// 8) End-to-end loopback HTTP retry proof: POST /v1/ranked/report-game hits 502 -> 503 -> 200 OK
+			//    (simulating 4glory-accounts restart mid-Ranked-set) and succeeds without dropping the game report!
+			{
+				const fs::path retryDir = fs::temp_directory_path() / "forglory_ranked_retry_test";
+				std::error_code ec;
+				fs::remove_all(retryDir, ec);
+				fs::create_directories(retryDir, ec);
+				{
+					std::ofstream ufs(retryDir / "user.json", std::ios::binary | std::ios::trunc);
+					ufs << R"({"uid":"11111111-1111-1111-1111-111111111111","playKey":"pk_retry_test","connectCode":"TEST#123","displayName":"RetryTester"})";
+				}
+				std::atomic<int> postAttempts{ 0 };
+				std::atomic<bool> stopSrv{ false };
+#ifdef _WIN32
+				WSADATA wsa{};
+				(void)WSAStartup(MAKEWORD(2, 2), &wsa);
+				SOCKET lsock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+				BFG_CHECK(lsock != INVALID_SOCKET);
+				sockaddr_in addr{};
+				addr.sin_family = AF_INET;
+				addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+				addr.sin_port = 0;
+				BFG_CHECK(bind(lsock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+				int addrLen = sizeof(addr);
+				BFG_CHECK(getsockname(lsock, reinterpret_cast<sockaddr*>(&addr), &addrLen) == 0);
+				const uint16_t port = ntohs(addr.sin_port);
+				BFG_CHECK(listen(lsock, 8) == 0);
+
+				std::thread srvThread([lsock, &postAttempts, &stopSrv]() {
+					while (!stopSrv.load(std::memory_order_acquire))
+					{
+						fd_set rfds;
+						FD_ZERO(&rfds);
+						FD_SET(lsock, &rfds);
+						timeval tv{ 0, 50000 };
+						if (select(0, &rfds, nullptr, nullptr, &tv) <= 0)
+							continue;
+						SOCKET cs = accept(lsock, nullptr, nullptr);
+						if (cs == INVALID_SOCKET)
+							continue;
+						char reqBuf[4096]{};
+						const int n = recv(cs, reqBuf, sizeof(reqBuf) - 1, 0);
+						if (n > 0)
+						{
+							const std::string req(reqBuf, static_cast<size_t>(n));
+							if (req.find("POST /v1/ranked/report-game") != std::string::npos)
+							{
+								const int hit = postAttempts.fetch_add(1, std::memory_order_acq_rel) + 1;
+								const char* respStr =
+									(hit == 1) ? "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Gateway" :
+									(hit == 2) ? "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 19\r\nConnection: close\r\n\r\nService Unavailable" :
+									             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"status\":\"ASSIGNED\"}";
+								(void)send(cs, respStr, static_cast<int>(std::strlen(respStr)), 0);
+							}
+							else
+							{
+								const char* okStr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+								(void)send(cs, okStr, static_cast<int>(std::strlen(okStr)), 0);
+							}
+						}
+						closesocket(cs);
+					}
+					closesocket(lsock);
+				});
+
+				const std::string baseUrl = "http://127.0.0.1:" + std::to_string(port);
+				ForGloryOnline::CoreBackend::Detail::SetRankedReportPostRetryDelayForTest(25u);
+				ForGloryOnline::CoreBackend::Init(retryDir.string(), "127.0.0.1", 0, baseUrl, {});
+				BrawlOnlineCore::MatchHandover ho{};
+				ho.matchId = "m-retry-midset-001";
+				ho.mode = BrawlOnlineCore::SearchMode::Ranked;
+				ho.localSlot = 0;
+				ForGloryOnline::CoreBackend::RankedOnSessionStart(ho);
+				ForGloryOnline::CoreBackend::RankedOnStageSelect();
+				BrawlOnlineCore::ReportedGameResult g1{};
+				g1.game = 1u;
+				g1.winner = 0u;
+				g1.stageId = 29u;
+				g1.presentMask = 0x3u;
+				g1.fighterId[0] = 1u;
+				g1.fighterId[1] = 2u;
+				ForGloryOnline::CoreBackend::RankedOnGameResult(g1);
+
+				for (int i = 0; i < 120 && postAttempts.load(std::memory_order_acquire) < 3; ++i)
+					std::this_thread::sleep_for(std::chrono::milliseconds(25));
+				BFG_CHECK(postAttempts.load(std::memory_order_acquire) == 3);
+
+				ForGloryOnline::CoreBackend::Detail::ResetRankedReportPostRetryDelayForTest();
+				ForGloryOnline::CoreBackend::Shutdown();
+				stopSrv.store(true, std::memory_order_release);
+				srvThread.join();
+				fs::remove_all(retryDir, ec);
+#endif
+			}
+			std::printf("  [PASS] Suite 128: Ranked Mid-Set Stage-Select Escalation, Active-Set Immunity & 502/503 Retry\n");
+		}
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 128 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

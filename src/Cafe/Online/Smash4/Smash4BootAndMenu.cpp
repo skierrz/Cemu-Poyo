@@ -1015,10 +1015,29 @@ namespace Smash4Online::Detail
 		if (!IsForGloryMode())
 			return false;
 		const State st = g_state.load(std::memory_order_acquire);
-		const bool inActiveMatch =
-			g_inMeleeScene.load(std::memory_order_acquire) ||
-			st == State::InMatchRollback ||
-			st == State::LaunchingMatch;
+		bool pendingReenterSss = false;
+		bool pendingBo3Next = false;
+		bool charPickAct = false;
+		bool postStrikeCpAct = false;
+		{
+			std::lock_guard lk(g_mtx);
+			pendingReenterSss = g_pendingReenterStageSelectAfterCss;
+			pendingBo3Next = g_pendingBo3NextGame;
+			charPickAct = g_charPickActive;
+			postStrikeCpAct = g_postStrikeCharPick.active;
+		}
+		const bool rankedUnfinished = BrawlOnlineCore::IsAvailable() && g_coreInited &&
+		                              BrawlOnlineCore::RankedHasUnfinishedSet();
+		const bool inActiveMatch = IsInActiveOnlineMatchOrSet(
+			st,
+			g_inMeleeScene.load(std::memory_order_acquire),
+			g_inOnlineStageStrike.load(std::memory_order_acquire),
+			g_pendingEnterStageSelect.load(std::memory_order_acquire),
+			pendingReenterSss,
+			pendingBo3Next,
+			charPickAct,
+			postStrikeCpAct,
+			rankedUnfinished);
 		if (inActiveMatch)
 			return false;
 		if (allowRefresh)
@@ -1056,10 +1075,29 @@ namespace Smash4Online::Detail
 		if (!IsForGloryMode())
 			return false;
 		const State st = g_state.load(std::memory_order_acquire);
-		const bool inActiveMatch =
-			g_inMeleeScene.load(std::memory_order_acquire) ||
-			st == State::InMatchRollback ||
-			st == State::LaunchingMatch;
+		bool pendingReenterSss = false;
+		bool pendingBo3Next = false;
+		bool charPickAct = false;
+		bool postStrikeCpAct = false;
+		{
+			std::lock_guard lk(g_mtx);
+			pendingReenterSss = g_pendingReenterStageSelectAfterCss;
+			pendingBo3Next = g_pendingBo3NextGame;
+			charPickAct = g_charPickActive;
+			postStrikeCpAct = g_postStrikeCharPick.active;
+		}
+		const bool rankedUnfinished = BrawlOnlineCore::IsAvailable() && g_coreInited &&
+		                              BrawlOnlineCore::RankedHasUnfinishedSet();
+		const bool inActiveMatch = IsInActiveOnlineMatchOrSet(
+			st,
+			g_inMeleeScene.load(std::memory_order_acquire),
+			g_inOnlineStageStrike.load(std::memory_order_acquire),
+			g_pendingEnterStageSelect.load(std::memory_order_acquire),
+			pendingReenterSss,
+			pendingBo3Next,
+			charPickAct,
+			postStrikeCpAct,
+			rankedUnfinished);
 		if (inActiveMatch)
 			return false;
 		if (allowRefresh)

@@ -1066,6 +1066,14 @@ namespace Smash4Online::Detail
 	extern std::atomic<uint64_t> g_preMatchWaitElapsedMs;
 	extern bool g_pendingClearHandoverOnReturn;
 	extern bool g_pendingReenterStageSelectAfterCss;
+	extern SssEnterTransitionTracker g_sssEnterTransition;
+
+	inline uint64_t Smash4MonotonicNowMs() noexcept
+	{
+		return static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count());
+	}
 	extern std::atomic<bool> g_pendingLrasAbort;
 	extern std::atomic<bool> g_pendingMeleeAbortFlags;
 	extern std::atomic<bool> g_loggedUnpausedAbort;
@@ -1443,6 +1451,8 @@ namespace Smash4Online::Detail
 	void PopStageSelectSceneToCssGuest(PoyoBridge::GuestHookContext& ctx, uint32_t seqThis) noexcept;
 	void BeginSssReturnToCssRetry() noexcept;
 	void ResetSssAbortReturnTracker() noexcept;
+	void HandleSssPeerLeftToCss(PoyoBridge::GuestHookContext& ctx) noexcept;
+	void FailOpenStalledSssEnterToCss(PoyoBridge::GuestHookContext& ctx) noexcept;
 	PoyoBridge::GuestHookAction HookStageSelectCtor(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookStageSelectInit(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookStageSelectFinalize(PoyoBridge::GuestHookContext& ctx, void*) noexcept;

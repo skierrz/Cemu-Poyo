@@ -152,7 +152,41 @@ namespace Smash4Online::Detail
 		ctx.gpr[5] = sr5;
 	}
 
-	static void HandleSssPeerLeftToCss(PoyoBridge::GuestHookContext& ctx) noexcept
+	static bool RecoverLiveCssDirectlyIfStillOnTop(PoyoBridge::GuestHookContext& ctx, uint32_t seqThis, uint32_t cssThis) noexcept
+	{
+		if (cssThis < 0x10000000u || seqThis < 0x10000000u || !memory_isAddressRangeAccessible(seqThis, 4u))
+			return false;
+		const uint32_t seqMgr = ReadBE32(seqThis);
+		if (!IsValidGuestSceneManagerVa(seqMgr) || !memory_isAddressRangeAccessible(seqMgr + 0x44u, 4u))
+			return false;
+		const uint32_t curScene = ReadBE32(seqMgr + 0x44u);
+		if (curScene != cssThis)
+			return false;
+		const uint8_t curIsExiting = memory_isAddressRangeAccessible(cssThis + 0x51u, 1u)
+			? ReadU8(cssThis + 0x51u)
+			: 1u;
+		const uint32_t cssNextState = memory_isAddressRangeAccessible(cssThis + 336u, 4u)
+			? ReadBE32(cssThis + 336u)
+			: 0u;
+		if (curIsExiting != 0u || cssNextState != 3u)
+			return false;
+		if (IsGuestWritable(cssThis + 464u, 1u))
+			WriteU8(cssThis + 464u, 0u);
+		ClearStuckFadeOutIfNeeded(ctx);
+		g_sssLifecycle.store(SssSceneLifecycle::Inactive, std::memory_order_release);
+		g_sssUpdateFrames.store(0u, std::memory_order_release);
+		s_sssAbortReturn.Reset();
+		{
+			std::lock_guard lk(g_mtx);
+			g_onCssLive = true;
+			g_onlineCssLock = false;
+		}
+		TransitionPhase(MatchLifecyclePhase::CssInteractive);
+		BumpFilterSnapEpoch();
+		return true;
+	}
+
+	void HandleSssPeerLeftToCss(PoyoBridge::GuestHookContext& ctx) noexcept
 	{
 		s_sssPeerTimeout.Reset();
 		CloseS4ssSocket();
@@ -168,15 +202,18 @@ namespace Smash4Online::Detail
 		g_s4ssLocalCursorPage.store(0xFFu, std::memory_order_relaxed);
 		g_postStrikeCharPick.popSssToCss.store(false, std::memory_order_release);
 		uint32_t seqThis = 0u;
+		uint32_t cssThis = 0u;
 		bool wasInRoom = false;
 		bool wasRanked = false;
 		BrawlOnlineCore::SearchMode searchMode = BrawlOnlineCore::SearchMode::Unranked;
 		{
 			std::lock_guard lk(g_mtx);
 			seqThis = g_seqSceneThis;
+			cssThis = g_cssSceneThis;
 			wasInRoom = g_inRoomSessionMode;
 			wasRanked = g_activeSetup.rankedMode;
 			searchMode = g_activeSearchMode;
+			g_sssEnterTransition.Reset();
 			g_sssAnyonePicksCoord.Clear();
 			g_sssTurnDecidedAck.Reset();
 			g_sssPageSyncCrdt.Clear();
@@ -256,6 +293,93 @@ namespace Smash4Online::Detail
 				BrawlOnlineCore::StageSetupEnd();
 			DisconnectPairedPeerStayOnCss(/*remoteInitiated=*/true);
 		}
+		if (RecoverLiveCssDirectlyIfStillOnTop(ctx, seqThis, cssThis))
+			return;
+		s_sssAbortReturn.Begin();
+		PopStageSelectSceneToCssGuest(ctx, seqThis);
+	}
+
+	void FailOpenStalledSssEnterToCss(PoyoBridge::GuestHookContext& ctx) noexcept
+	{
+		s_sssPeerTimeout.Reset();
+		CloseS4ssSocket();
+		g_inOnlineStageStrike.store(false, std::memory_order_release);
+		g_pendingEnterStageSelect.store(false, std::memory_order_release);
+		g_sssLocksDirty.store(false, std::memory_order_release);
+		g_sssAnyonePicksActive.store(false, std::memory_order_release);
+		g_sssPendingRandomTrigger.store(false, std::memory_order_release);
+		g_sssPeerLeftRemote.store(false, std::memory_order_release);
+		g_s4ssLocalCursorValid.store(false, std::memory_order_release);
+		g_s4ssLocalCursorX.store(-1, std::memory_order_relaxed);
+		g_s4ssLocalCursorY.store(-1, std::memory_order_relaxed);
+		g_s4ssLocalCursorPage.store(0xFFu, std::memory_order_relaxed);
+		g_postStrikeCharPick.popSssToCss.store(false, std::memory_order_release);
+		uint32_t seqThis = 0u;
+		uint32_t cssThis = 0u;
+		bool wasInRoom = false;
+		{
+			std::lock_guard lk(g_mtx);
+			seqThis = g_seqSceneThis;
+			cssThis = g_cssSceneThis;
+			wasInRoom = g_inRoomSessionMode;
+			g_sssEnterTransition.Reset();
+			g_pendingReenterStageSelectAfterCss = false;
+			g_pendingBo3NextGame = false;
+			g_bo3LastWinnerSlot = -1;
+			g_postStrikeCharPick.active = false;
+			g_postStrikeCharPick.winnerSlot = -1;
+			g_postStrikeCharPick.game = 0u;
+			g_postStrikeCharPick.handover = {};
+			g_sssAnyonePicksCoord.Clear();
+			g_sssTurnDecidedAck.Reset();
+			g_sssPageSyncCrdt.Clear();
+			g_hasPendingNetHandover = false;
+			g_pendingNetHandover = {};
+			g_hasActiveHandover = false;
+			g_activeHandover = {};
+			g_directPeerConnected = false;
+			g_directOpponentName.clear();
+			g_rankedOpponentName.clear();
+			g_activeConnectCode.clear();
+			g_directRandomStagePoolKey.clear();
+			g_pairedRematchState = PairedRematchState::Idle;
+			g_pairedOpponentName.clear();
+			g_pairedPeerEverHeardOnCss = false;
+			g_pairedLastPeerRxAt = {};
+			g_cssLast1v1HideP2 = -1;
+			g_lastCommittedPanel[1] = {};
+			g_cssMsbtRefreshPending = true;
+			g_roomLocalReady = false;
+			g_onlineCssLock = false;
+			SetTransientCssErrorLocked("Stage Select transition timed out - returned to CSS", 5);
+		}
+		if (!wasInRoom)
+			g_forceClear1v1P2Panel.store(true, std::memory_order_release);
+		ClearMsbtOverride("MmelRule_36");
+		ClearMsbtOverride("MmelStage_55");
+		ClearMsbtOverride("MmelStage_49");
+		ClearMsbtOverride("MmelStage_50");
+		ClearMsbtOverride("MmelStage_51");
+		ClearMsbtOverride("MmenButton_cmn_16");
+		ClearMsbtOverride("MmenButton_cmn_19");
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+		{
+			ForGloryOnline::Extensions::SetRankedSssEngaged(false);
+			ForGloryOnline::Extensions::ConfigureTwoPageFreePickSss(false, {});
+			ForGloryOnline::Extensions::ClearRankedSssSet();
+			ForGloryOnline::CoreBackend::SetLocalHandshakeAppBlob(nullptr, 0u);
+			ForGloryOnline::CoreBackend::Detail::ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/true);
+		}
+#endif
+		if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+		{
+			BrawlOnlineCore::StageSetupEnd();
+			BrawlOnlineCore::NotifyMatchSessionEnded();
+		}
+		if (RecoverLiveCssDirectlyIfStillOnTop(ctx, seqThis, cssThis))
+			return;
+		TransitionPhase(MatchLifecyclePhase::ReturningToCss, ExitDisposition::ReturnToCssClear);
 		s_sssAbortReturn.Begin();
 		PopStageSelectSceneToCssGuest(ctx, seqThis);
 	}
@@ -283,6 +407,7 @@ namespace Smash4Online::Detail
 			seqThis = g_seqSceneThis;
 			wasRanked = g_activeSetup.rankedMode;
 			wasInRoom = g_inRoomSessionMode;
+			g_sssEnterTransition.Reset();
 			g_sssAnyonePicksCoord.Clear();
 			g_sssTurnDecidedAck.Reset();
 			g_sssPageSyncCrdt.Clear();
@@ -1182,6 +1307,7 @@ namespace Smash4Online::Detail
 			std::lock_guard lk(g_mtx);
 			g_cssSceneThis = 0u;
 			g_onCssLive = false;
+			g_sssEnterTransition.MarkEnterState2Seen(Smash4MonotonicNowMs());
 		}
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (prevLc == SssSceneLifecycle::AwaitingState2ReengageRanked && IsForGloryMode())
@@ -1732,6 +1858,7 @@ namespace Smash4Online::Detail
 		{
 			std::lock_guard lk(g_mtx);
 			g_sssSceneThis = sssThis;
+			g_sssEnterTransition.Reset();
 			iconGridReady = (g_sssIconGridPtr != 0u);
 		}
 		if (iconGridReady)
@@ -2780,6 +2907,7 @@ namespace Smash4Online
 			g_sssLoggedUtf16Texts.clear();
 			g_sssIllegalClickRejects = 0;
 			g_onCssLive = false;
+			g_sssEnterTransition.Reset();
 		}
 		g_inOnlineStageStrike.store(true, std::memory_order_release);
 		g_sssLocksDirty.store(true, std::memory_order_release);

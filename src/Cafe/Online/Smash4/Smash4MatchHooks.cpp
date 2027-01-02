@@ -814,9 +814,44 @@ namespace Smash4Online::Detail
 				: 0u;
 			const bool readyBannerAccessible = (readyBannerPtr >= 0x10000000u && memory_isAddressRangeAccessible(readyBannerPtr, 0x30u));
 			const bool sssLive = (g_sssLifecycle.load(std::memory_order_acquire) == SssSceneLifecycle::Live);
-			const SssTransitionAction action = ResolveSssTransitionAction(
+			SssTransitionAction action = ResolveSssTransitionAction(
 				sceneThis, seqMgr, cssThis, readyBannerAccessible ? readyBannerPtr : 0u,
 				sssLive, g_hasBuildMatchFromCss, g_hasStateStackReplaceTop, g_hasPopScene);
+			if (action == SssTransitionAction::TriggerNativeCssExit)
+			{
+				// Verify retail USA v304 CharacterSelectBaseScene::update (0x020532A4) exit
+				// preconditions before relying on TriggerNativeCssExit. If CSS is not in state 3
+				// or any modal/busy flag blocks 0x02051D90, fall straight to PopTopSceneAndState2.
+				const uint32_t cssNextState = memory_isAddressRangeAccessible(cssThis + 336u, 4u)
+					? ReadBE32(cssThis + 336u)
+					: 0u;
+				const uint8_t cssFlag473 = memory_isAddressRangeAccessible(cssThis + 473u, 1u)
+					? ReadU8(cssThis + 473u)
+					: 1u;
+				const uint8_t cssFlag503 = memory_isAddressRangeAccessible(cssThis + 503u, 1u)
+					? ReadU8(cssThis + 503u)
+					: 1u;
+				const uint8_t cssFlag916 = memory_isAddressRangeAccessible(cssThis + 916u, 1u)
+					? ReadU8(cssThis + 916u)
+					: 1u;
+				bool subDialogBusy = false;
+				if (memory_isAddressRangeAccessible(0x102F72D8u, 4u))
+				{
+					const uint32_t dlgObj = ReadBE32(0x102F72D8u);
+					if (dlgObj >= 0x10000000u && memory_isAddressRangeAccessible(dlgObj + 24u, 1u))
+						subDialogBusy = (ReadU8(dlgObj + 24u) != 0u);
+				}
+				if (!CanTriggerNativeCssReadyExit(cssNextState, subDialogBusy, cssFlag503, cssFlag473, cssFlag916))
+				{
+					if (IsValidGuestSceneManagerVa(seqMgr) && g_hasPopScene)
+					{
+						cemuLog_log(LogType::Force,
+							"[Smash4Online] CSS exit preconditions blocked (nextState={} dlg={} f503={} f473={} f916={}) -> escalating straight to PopTopSceneAndState2",
+							cssNextState, subDialogBusy ? 1 : 0, cssFlag503, cssFlag473, cssFlag916);
+						action = SssTransitionAction::PopTopSceneAndState2;
+					}
+				}
+			}
 			if (action != SssTransitionAction::None)
 			{
 				cemuLog_log(LogType::Force, "[Smash4Online] MainLoopSeam: entering native StageSelectScene (seqThis=0x{:08x} seqMgr=0x{:08x} cssThis=0x{:08x} banner=0x{:08x} sssLive={} action={} hasES2={})",
@@ -832,12 +867,23 @@ namespace Smash4Online::Detail
 					g_onlineMenuTransitionState.sssPreBuildSetup.store(false, std::memory_order_release);
 					InjectPreBuildMatchSetup(setupCopy);
 				}
+				{
+					std::lock_guard lk(g_mtx);
+					g_sssEnterTransition.Begin(Smash4MonotonicNowMs(), action);
+				}
 				const uint32_t savedR3 = ctx.gpr[3];
 				const uint32_t savedR4 = ctx.gpr[4];
 				if (action == SssTransitionAction::TriggerNativeCssExit)
 				{
-					// Use Smash 4's native CSS Ready-To-Fight exit (cssThis+464=1 + banner decide anim) so CSS
-					// cleanly tears down & MeleeLocalSequenceScene transitions into StageSelectScene in full color.
+					// Stabilize readyBanner state before calling 0x028AE254 ("press") so
+					// readyBanner::updateDisplay (0x028AED58) / update (0x028AEAA4) cannot
+					// overwrite mc44 when HookCssIsReadyToFight transitions 1 -> 0.
+					if (IsGuestWritable(readyBannerPtr + 24u, 9u))
+					{
+						WriteBE32(readyBannerPtr + 24u, 2u);
+						WriteBE32(readyBannerPtr + 28u, 0xFFFFFFFFu);
+						WriteU8(readyBannerPtr + 32u, 0u);
+					}
 					WriteU8(cssThis + 464u, 1u);
 					PoyoBridge::CallGuest(ctx, 0x028AE254u, readyBannerPtr);
 					cemuLog_log(LogType::Force, "[Smash4Online] Triggered vanilla CSS exit (cssThis+464=1)");
@@ -856,17 +902,20 @@ namespace Smash4Online::Detail
 						nextLifecycle = SssSceneLifecycle::AwaitingState2ReengageRanked;
 					}
 #endif
+					ClearStuckFadeOutIfNeeded(ctx);
 					PoyoBridge::CallGuest(ctx, kVaBuildMatchFromCss, sceneThis);
 					if (g_hasStateQueueClear)
 						PoyoBridge::CallGuest(ctx, kVaStateQueueClear, sceneThis + 0x8Cu);
 					g_sssLifecycle.store(nextLifecycle, std::memory_order_release);
-					PoyoBridge::CallGuest(ctx, kVaSceneManagerPopScene, seqMgr);
+					if (curScene != 0u && curIsExiting == 0u)
+						PoyoBridge::CallGuest(ctx, kVaSceneManagerPopScene, seqMgr);
 					PoyoBridge::CallGuest(ctx, kVaStateMachineRequestState, sceneThis + 0xA0u, 2u);
 					cemuLog_log(LogType::Force, "[Smash4Online] Popped top scene via seqMgr=0x{:08x} & requested State 2 (sssLive={})",
 						seqMgr, sssLive ? 1 : 0);
 				}
 				else // RequestState2Direct
 				{
+					ClearStuckFadeOutIfNeeded(ctx);
 					PoyoBridge::CallGuest(ctx, kVaBuildMatchFromCss, sceneThis);
 					if (g_hasStateQueueClear)
 						PoyoBridge::CallGuest(ctx, kVaStateQueueClear, sceneThis + 0x8Cu);
@@ -877,6 +926,78 @@ namespace Smash4Online::Detail
 				}
 				ctx.gpr[3] = savedR3;
 				ctx.gpr[4] = savedR4;
+				return;
+			}
+		}
+
+		// Watchdog for in-flight CSS -> StageSelectScene transition before StageSelectScene mounts:
+		// (1) Always pump S4SS and handle g_sssPeerLeftRemote even if StageSelectScene has not mounted yet.
+		// (2) Escalate stalled TriggerNativeCssExit -> PopTopSceneAndState2 after 1.5s, retry State 2,
+		//     and fail-open cleanly to CSS if StageSelectScene still cannot mount (zero permanent black screen).
+		if (g_inOnlineStageStrike.load(std::memory_order_acquire) &&
+		    g_sssLifecycle.load(std::memory_order_acquire) != SssSceneLifecycle::Live)
+		{
+			(void)PumpS4ssSocket();
+			if (g_sssPeerLeftRemote.exchange(false, std::memory_order_acq_rel))
+			{
+				cemuLog_log(LogType::Force,
+					"[Smash4Online] Peer left S4SS while StageSelectScene was still mounting -> recovering cleanly to CSS");
+				HandleSssPeerLeftToCss(ctx);
+				return;
+			}
+			SssEnterEscalationAction escAction = SssEnterEscalationAction::None;
+			uint32_t escRetries = 0u;
+			uint32_t sceneThis = 0u;
+			MatchSetup setupCopy{};
+			{
+				std::lock_guard lk(g_mtx);
+				escAction = g_sssEnterTransition.Tick(Smash4MonotonicNowMs());
+				escRetries = g_sssEnterTransition.state2Retries;
+				if (escAction != SssEnterEscalationAction::None)
+				{
+					sceneThis = g_seqSceneThis;
+					setupCopy = g_activeSetup;
+				}
+			}
+			if (escAction == SssEnterEscalationAction::EscalatePopToState2 ||
+			    escAction == SssEnterEscalationAction::RetryState2Direct)
+			{
+				const uint32_t seqMgr = (sceneThis >= 0x10000000u && memory_isAddressRangeAccessible(sceneThis, 4u))
+					? ReadBE32(sceneThis)
+					: 0u;
+				const bool seqMgrOk = IsValidGuestSceneManagerVa(seqMgr) &&
+				                      memory_isAddressRangeAccessible(seqMgr + 0x44u, 4u);
+				const uint32_t curScene = seqMgrOk ? ReadBE32(seqMgr + 0x44u) : 0u;
+				const uint8_t curIsExiting = (curScene >= 0x10000000u && memory_isAddressRangeAccessible(curScene + 0x51u, 1u))
+					? ReadU8(curScene + 0x51u)
+					: 0u;
+				if (sceneThis >= 0x10000000u && g_hasBuildMatchFromCss && g_hasStateStackReplaceTop)
+				{
+					cemuLog_log(LogType::Force,
+						"[Smash4Online] SssEnterTransition watchdog action={} retry={} (seqThis=0x{:08x} seqMgr=0x{:08x} cur=0x{:08x} exit={})",
+						static_cast<unsigned>(escAction), escRetries, sceneThis, seqMgr, curScene, curIsExiting);
+					if (g_onlineMenuTransitionState.sssPreBuildSetup.exchange(false, std::memory_order_acq_rel))
+						InjectPreBuildMatchSetup(setupCopy);
+					const uint32_t savedR3 = ctx.gpr[3];
+					const uint32_t savedR4 = ctx.gpr[4];
+					ClearStuckFadeOutIfNeeded(ctx);
+					PoyoBridge::CallGuest(ctx, kVaBuildMatchFromCss, sceneThis);
+					if (g_hasStateQueueClear)
+						PoyoBridge::CallGuest(ctx, kVaStateQueueClear, sceneThis + 0x8Cu);
+					g_sssLifecycle.store(SssSceneLifecycle::AwaitingState2, std::memory_order_release);
+					if (seqMgrOk && g_hasPopScene && curScene != 0u && curIsExiting == 0u)
+						PoyoBridge::CallGuest(ctx, kVaSceneManagerPopScene, seqMgr);
+					PoyoBridge::CallGuest(ctx, kVaStateMachineRequestState, sceneThis + 0xA0u, 2u);
+					ctx.gpr[3] = savedR3;
+					ctx.gpr[4] = savedR4;
+					return;
+				}
+			}
+			else if (escAction == SssEnterEscalationAction::FailOpenToCss)
+			{
+				cemuLog_log(LogType::Force,
+					"[Smash4Online] SssEnterTransition watchdog exhausted without StageSelectScene mounting -> failing open cleanly to CSS");
+				FailOpenStalledSssEnterToCss(ctx);
 				return;
 			}
 		}
