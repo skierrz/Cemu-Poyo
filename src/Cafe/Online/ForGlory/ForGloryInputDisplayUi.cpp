@@ -530,7 +530,7 @@ namespace ForGloryOnline::InputDisplayUi
 						clamp_stick_to_gate(sx, sy);
 
 						const float dotR = std::max((isC ? 4.67f : 5.82f) * k, 2.2f);
-						const float travel = std::max(0.0f, (r - rim) - dotR);
+						const float travel = std::max(0.0f, r - dotR);
 						const ImVec2 dotPos(c.x + sx * travel, c.y - sy * travel);
 						if (std::fabs(sx) > 0.005f || std::fabs(sy) > 0.005f)
 						{

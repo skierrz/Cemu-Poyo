@@ -363,6 +363,198 @@ namespace
 
 		ImGui::DestroyContext(ctx);
 	}
+
+	void TestFullStickRangeLiveReplayAndSpectate()
+	{
+		ImGuiContext* ctx = ImGui::CreateContext();
+		ImGui::SetCurrentContext(ctx);
+		ImGuiIO& io = ImGui::GetIO();
+		io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+		io.DeltaTime = 1.0f / 60.0f;
+		unsigned char* texPixels = nullptr;
+		int texW = 0, texH = 0;
+		io.Fonts->GetTexDataAsRGBA32(&texPixels, &texW, &texH);
+
+		// Helper: locate the rendered stick cap outline centroid inside a gate region.
+		// Main stick gate on 200x100 canvas: (31.45, 56.56), r=23.29, dotR=5.82
+		// C-stick gate on 200x100 canvas:    (95.90, 74.60), r=16.73, dotR=4.67
+		auto findCapMaxCenterInRegion = [](const ImDrawList* dl, float minX, float maxX, float minY, float maxY, float& outAvgX, float& outAvgY) -> int {
+			double sumX = 0.0;
+			double sumY = 0.0;
+			int count = 0;
+			for (int i = 0; i < dl->VtxBuffer.Size; ++i)
+			{
+				const ImDrawVert& v = dl->VtxBuffer[i];
+				const uint8_t r = static_cast<uint8_t>((v.col >> IM_COL32_R_SHIFT) & 0xFFu);
+				const uint8_t g = static_cast<uint8_t>((v.col >> IM_COL32_G_SHIFT) & 0xFFu);
+				const uint8_t b = static_cast<uint8_t>((v.col >> IM_COL32_B_SHIFT) & 0xFFu);
+				const uint8_t a = static_cast<uint8_t>((v.col >> IM_COL32_A_SHIFT) & 0xFFu);
+				// Unique stick cap outline color kPplusCapOutline = (8, 8, 8, 232)
+				if (r == 8u && g == 8u && b == 8u && a >= 180u &&
+				    v.pos.x >= minX && v.pos.x <= maxX && v.pos.y >= minY && v.pos.y <= maxY)
+				{
+					sumX += static_cast<double>(v.pos.x);
+					sumY += static_cast<double>(v.pos.y);
+					++count;
+				}
+			}
+			if (count > 0)
+			{
+				outAvgX = static_cast<float>(sumX / static_cast<double>(count));
+				outAvgY = static_cast<float>(sumY / static_cast<double>(count));
+			}
+			return count;
+		};
+
+		// 1. Live Play / Training Mode with real recorded unclamped GC bytes (sx=+71 -> 199, cx=+59 -> 187, tl=180)
+		{
+			ForGloryOnline::InputDisplayUi::Reset();
+			InputDisplayConfig cfg{};
+			cfg.enabled = true;
+			cfg.opacity = 1.0f;
+			cfg.x_permille = 16;
+			cfg.y_permille = 818;
+			cfg.width_permille = 165;
+			ForGloryOnline::InputDisplayUi::ApplyConfig(cfg);
+
+			GameCube::PadStatus gc = GameCube::PadStatus::Neutral();
+			gc.stickX = 199u;  // 128 + 71 (full cardinal main stick in online/replay/spectate/mapped GC)
+			gc.stickY = 128u;
+			gc.cStickX = 187u; // 128 + 59 (full cardinal C-stick in online/replay/spectate/mapped GC)
+			gc.cStickY = 128u;
+			gc.triggerL = 180u; // 30 + 150 (full analog trigger in online/replay/spectate/mapped GC)
+			ForGloryOnline::InputDisplayUi::ObserveLocalGcPad(0u, gc);
+
+			ImGui::NewFrame();
+			ImDrawList* dl = ImGui::GetBackgroundDrawList();
+			CHECK(ForGloryOnline::InputDisplayUi::RenderToDrawList(
+				dl, io.Fonts->Fonts[0], 0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f, false, true) == 1u);
+			VerifyDrawListVerticesInRect(dl, 0.0f, 0.0f, 1920.0f, 1080.0f);
+
+			const std::string status = ForGloryOnline::InputDisplayUi::GetStatusJson();
+			CHECK(status.find("\"stick\":[1.000,0.000]") != std::string::npos);
+			CHECK(status.find("\"sub\":[1.000,0.000]") != std::string::npos);
+			CHECK(status.find("\"triggers\":[1.000,0.000]") != std::string::npos);
+
+			// Verify rendered stick cap centers reach full octagon travel (r - dotR), not shrunken travel.
+			const float boxX = 1920.0f * (16.0f / 1000.0f);
+			const float boxY = 1080.0f * (818.0f / 1000.0f);
+			const float k = (1920.0f * (165.0f / 1000.0f)) / kCanvasWidth;
+			const float mainCx = boxX + 31.45f * k;
+			const float mainCy = boxY + 56.56f * k;
+			const float mainTravel = (23.29f - 5.82f) * k;
+			const float cCx = boxX + 95.90f * k;
+			const float cCy = boxY + 74.60f * k;
+			const float cTravel = (16.73f - 4.67f) * k;
+
+			float capMainX = 0.0f, capMainY = 0.0f;
+			CHECK(findCapMaxCenterInRegion(dl, mainCx - 30.0f * k, mainCx + 35.0f * k,
+			                               mainCy - 35.0f * k, mainCy + 35.0f * k, capMainX, capMainY) > 0);
+			CHECK(std::fabs((capMainX - mainCx) - mainTravel) < 1.5f);
+			CHECK(std::fabs(capMainY - mainCy) < 1.5f);
+
+			float capCX = 0.0f, capCY = 0.0f;
+			CHECK(findCapMaxCenterInRegion(dl, cCx - 25.0f * k, cCx + 28.0f * k,
+			                               cCy - 28.0f * k, cCy + 28.0f * k, capCX, capCY) > 0);
+			CHECK(std::fabs((capCX - cCx) - cTravel) < 1.5f);
+			CHECK(std::fabs(capCY - cCy) < 1.5f);
+			ImGui::EndFrame();
+		}
+
+		// 2. Replay & Live Spectate multi-slot observation with real .sm4rep 45-deg diagonals + OEM GC + Pro pad
+		{
+			ForGloryOnline::InputDisplayUi::Reset();
+			InputDisplayConfig cfg{};
+			cfg.enabled = false;
+			cfg.has_explicit_replays = true;
+			cfg.show_in_replays = true;
+			cfg.opacity = 1.0f;
+			ForGloryOnline::InputDisplayUi::ApplyConfig(cfg);
+
+			std::array<Rollback::PadInput, 8> vpPads{};
+			std::array<GameCube::PadStatus, 8> gcPads{};
+			// Slot 0: GC replay frame with recorded 45-deg diagonal (+55,+55) main & (+46,+46) C-stick, tl=180
+			gcPads[0] = GameCube::PadStatus::Neutral();
+			gcPads[0].stickX = 183u;
+			gcPads[0].stickY = 183u;
+			gcPads[0].cStickX = 174u;
+			gcPads[0].cStickY = 174u;
+			gcPads[0].triggerL = 180u;
+			// Slot 1: Rollback::PadInput carrying rawGC (online crossplay mapped controller) full left/down
+			vpPads[1].hasRawGC = true;
+			vpPads[1].rawGC = GameCube::PadStatus::Neutral();
+			vpPads[1].rawGC.stickX = 57u;  // -71
+			vpPads[1].rawGC.stickY = 128u;
+			vpPads[1].rawGC.cStickX = 128u;
+			vpPads[1].rawGC.cStickY = 69u; // -59
+			vpPads[1].rawGC.triggerR = 180u;
+			// Slot 2: Pure mapped VPAD/Pro controller full deflection
+			vpPads[2].lx = 0.0f;
+			vpPads[2].ly = -1.0f;
+			vpPads[2].rx = -1.0f;
+			vpPads[2].ry = 0.0f;
+
+			ForGloryOnline::InputDisplayUi::ObserveSessionFrame(0x07u, 0x01u, vpPads.data(), gcPads.data(), true);
+
+			ImGui::NewFrame();
+			ImDrawList* dl = ImGui::GetBackgroundDrawList();
+			CHECK(ForGloryOnline::InputDisplayUi::RenderToDrawList(
+				dl, io.Fonts->Fonts[0], 0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f, true, true) == 3u);
+			VerifyDrawListVerticesInRect(dl, 0.0f, 0.0f, 1920.0f, 1080.0f);
+			ImGui::EndFrame();
+
+			const std::string status = ForGloryOnline::InputDisplayUi::GetStatusJson();
+			CHECK(status.find("\"stick\":[0.707,0.707]") != std::string::npos);
+			CHECK(status.find("\"sub\":[0.705,0.705]") != std::string::npos);
+			CHECK(status.find("\"stick\":[-1.000,0.000]") != std::string::npos);
+			CHECK(status.find("\"sub\":[0.000,-1.000]") != std::string::npos);
+			CHECK(status.find("\"stick\":[0.000,-1.000]") != std::string::npos);
+			CHECK(status.find("\"sub\":[-1.000,0.000]") != std::string::npos);
+		}
+
+		// 3. Offline/Training native OEM WUP-028 GC pad (physical gate +90, rest drift +-6) & mapped VPAD in GC style
+		{
+			ForGloryOnline::InputDisplayUi::Reset();
+			InputDisplayConfig cfg{};
+			cfg.enabled = true;
+			cfg.style = LayoutStyle::GameCube;
+			ForGloryOnline::InputDisplayUi::ApplyConfig(cfg);
+
+			GameCube::PadStatus oem = GameCube::PadStatus::Neutral();
+			oem.stickX = 218u; // +90 physical OEM right gate
+			oem.stickY = 128u;
+			oem.cStickX = 128u;
+			oem.cStickY = 48u; // -80 physical OEM down C-stick gate
+			oem.triggerL = 220u;
+			ForGloryOnline::InputDisplayUi::ObserveLocalGcPad(0u, oem);
+
+			ImGui::NewFrame();
+			ImDrawList* dl = ImGui::GetBackgroundDrawList();
+			CHECK(ForGloryOnline::InputDisplayUi::RenderToDrawList(
+				dl, io.Fonts->Fonts[0], 0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f, false, true) == 1u);
+			ImGui::EndFrame();
+			const std::string stOem = ForGloryOnline::InputDisplayUi::GetStatusJson();
+			CHECK(stOem.find("\"stick\":[1.000,0.000]") != std::string::npos);
+			CHECK(stOem.find("\"sub\":[0.000,-1.000]") != std::string::npos);
+			CHECK(stOem.find("\"triggers\":[1.000,0.000]") != std::string::npos);
+
+			// Mapped VPAD full right rendered in GameCube style reaches full octagon gate too
+			ForGloryOnline::InputDisplayUi::Reset();
+			ForGloryOnline::InputDisplayUi::ApplyConfig(cfg);
+			ForGloryOnline::InputDisplayUi::ObserveLocalVpad(0, 0u, 1.0f, 0.0f, 0.0f, 1.0f);
+			ImGui::NewFrame();
+			dl = ImGui::GetBackgroundDrawList();
+			CHECK(ForGloryOnline::InputDisplayUi::RenderToDrawList(
+				dl, io.Fonts->Fonts[0], 0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f, false, false) == 1u);
+			ImGui::EndFrame();
+			const std::string stVpad = ForGloryOnline::InputDisplayUi::GetStatusJson();
+			CHECK(stVpad.find("\"type\":\"gc\"") != std::string::npos);
+			CHECK(stVpad.find("\"stick\":[1.000,0.000]") != std::string::npos);
+			CHECK(stVpad.find("\"sub\":[0.000,1.000]") != std::string::npos);
+		}
+
+		ImGui::DestroyContext(ctx);
+	}
 } // namespace
 
 int main()
@@ -370,6 +562,7 @@ int main()
 	TestEnvParsingAndToggle();
 	TestZeroMutationOnPadObservation();
 	TestImGuiRenderBoundsAcrossResolutions();
+	TestFullStickRangeLiveReplayAndSpectate();
 	std::printf("CemuForGloryInputDisplayTest: ALL PASSED\n");
 	return 0;
 }
