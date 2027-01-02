@@ -175,10 +175,15 @@ if (MACOS_BUNDLE)
   endif()
   
 	if (ENABLE_LIBUSB)
-		if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-		    set(LIBUSB_PATH "${CMAKE_BINARY_DIR}/vcpkg_installed/${VCPKG_TARGET_TRIPLET}/debug/lib/libusb-1.0.0.dylib")
+		if(DEFINED VCPKG_INSTALLED_DIR AND NOT "${VCPKG_INSTALLED_DIR}" STREQUAL "")
+			set(_cemu_vcpkg_installed "${VCPKG_INSTALLED_DIR}")
 		else()
-		    set(LIBUSB_PATH "${CMAKE_BINARY_DIR}/vcpkg_installed/${VCPKG_TARGET_TRIPLET}/lib/libusb-1.0.0.dylib")
+			set(_cemu_vcpkg_installed "${CMAKE_BINARY_DIR}/vcpkg_installed")
+		endif()
+		if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+		    set(LIBUSB_PATH "${_cemu_vcpkg_installed}/${VCPKG_TARGET_TRIPLET}/debug/lib/libusb-1.0.0.dylib")
+		else()
+		    set(LIBUSB_PATH "${_cemu_vcpkg_installed}/${VCPKG_TARGET_TRIPLET}/lib/libusb-1.0.0.dylib")
 		endif()
 	endif()
 
@@ -187,17 +192,21 @@ if (MACOS_BUNDLE)
 
 	if (ENABLE_VULKAN)
 		add_custom_command(TARGET CemuBin POST_BUILD
+			COMMAND ${CMAKE_COMMAND} -E make_directory "${FRAMEWORKS_DIR}"
 			COMMAND ${CMAKE_COMMAND} -E copy 
 				"${MOLTENVK_PATH}"
 				"${FRAMEWORKS_DIR}/libMoltenVK.dylib"
+			COMMAND install_name_tool -id @rpath/libMoltenVK.dylib "${FRAMEWORKS_DIR}/libMoltenVK.dylib"
 		)
 	endif()
 
 	if (ENABLE_LIBUSB)
 		add_custom_command(TARGET CemuBin POST_BUILD
+			COMMAND ${CMAKE_COMMAND} -E make_directory "${FRAMEWORKS_DIR}"
 			COMMAND ${CMAKE_COMMAND} -E copy
 				"${LIBUSB_PATH}"
 				"${FRAMEWORKS_DIR}/libusb-1.0.0.dylib"
+			COMMAND install_name_tool -id @rpath/libusb-1.0.0.dylib "${FRAMEWORKS_DIR}/libusb-1.0.0.dylib"
 		)
 	endif()
 
@@ -257,7 +266,23 @@ target_link_libraries(CemuBin PRIVATE
 	CemuUtil
 )
 
+if(APPLE)
+	target_link_libraries(CemuBin PRIVATE
+		"-framework CoreFoundation"
+		"-framework Foundation"
+		"-framework IOKit"
+		objc
+	)
+endif()
+
 if(UNIX AND NOT APPLE)
+	# Relocatable DT_RPATH (--disable-new-dtags) so bundled helper libraries in $ORIGIN/lib
+	# take precedence over Steam/AppImage LD_LIBRARY_PATH and apply transitively.
+	set_target_properties(CemuBin PROPERTIES
+		BUILD_WITH_INSTALL_RPATH TRUE
+		INSTALL_RPATH "\$ORIGIN/lib"
+	)
+	target_link_options(CemuBin PRIVATE "LINKER:--disable-new-dtags")
 	# due to nasm output some linkers will make stack executable
 	# cemu does not require this so we explicity disable it
 	target_link_options(CemuBin PRIVATE -z noexecstack)

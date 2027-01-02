@@ -1,4 +1,5 @@
 #include "Cafe/Online/ForGlory/CoreBackendReplay.h"
+#include "smash4_online/platform_util.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "smash4_online/clip_hotkey_watcher.h"
@@ -1229,11 +1230,7 @@ namespace ForGloryOnline::CoreBackend
 
 				const std::time_t tt = std::time(nullptr);
 				std::tm tmBuf{};
-#if defined(_WIN32)
-				localtime_s(&tmBuf, &tt);
-#else
-				localtime_r(&tt, &tmBuf);
-#endif
+				(void)smash4_online::platform::local_time_safe(tt, tmBuf);
 				char monthDir[16]{};
 				std::snprintf(monthDir, sizeof(monthDir), "%04d-%02d", tmBuf.tm_year + 1900, tmBuf.tm_mon + 1);
 				std::string safeMatch;

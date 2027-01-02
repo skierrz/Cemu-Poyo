@@ -54,6 +54,11 @@ else()
     else()
         vcpkg_list(APPEND MAKE_OPTIONS "--disable-udev")
     endif()
+    if(VCPKG_TARGET_IS_OSX)
+        # Prevent newer macOS SDKs (e.g. macOS 27 SDK) from weak-linking pipe2() and
+        # crashing libusb_init with SIGSEGV on older macOS versions (BrawlOnline bug #366).
+        vcpkg_list(APPEND MAKE_OPTIONS "ac_cv_func_pipe2=no")
+    endif()
     vcpkg_configure_make(
         SOURCE_PATH "${SOURCE_PATH}"
         AUTOCONFIG

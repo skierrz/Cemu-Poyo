@@ -1,5 +1,6 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
 #include "Cafe/Online/ForGlory/CoreBackendSpectate.h"
+#include "Cafe/Online/ForGlory/CurlHttp.h"
 #include "Cafe/Online/ForGlory/ForGloryChatClient.h"
 #include "smash4_online/mii_sync.h"
 #include "smash4_online/spectate_stream.h"
@@ -21,17 +22,6 @@
 #include <iterator>
 #include <sstream>
 #include <thread>
-
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <winhttp.h>
-#endif
 
 namespace ForGloryOnline::CoreBackend
 {
@@ -169,13 +159,9 @@ namespace ForGloryOnline::CoreBackend
 			std::atomic<bool> g_httpStoppingFast{ false };
 			std::thread g_httpWorker;
 			std::vector<uint32_t> g_rankedResultBackoffOverrideMs;
-#if defined(_WIN32)
 			std::mutex g_httpHandleMtx;
-			HINTERNET g_activeHttpSession = nullptr;
-			HINTERNET g_activeHttpConnect = nullptr;
-			HINTERNET g_activeHttpRequest = nullptr;
+			CurlHttp::Transfer* g_activeHttpTransfer = nullptr;
 			bool g_activeHttpAllowCancelOnStop = true;
-#endif
 			std::mutex g_telemetryTestSinkMtx;
 			MatchTelemetryTestSinkFn g_telemetryTestSink;
 			std::mutex g_publicCasualReportTestSinkMtx;
@@ -264,189 +250,65 @@ namespace ForGloryOnline::CoreBackend
 			{
 				HttpRespEx out{};
 				auto& resp = out.base;
-#if defined(_WIN32)
-				auto utf8ToWide = [](const std::string& s) -> std::wstring {
-					if (s.empty())
-						return {};
-					const int n = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-					if (n <= 0)
-						return {};
-					std::wstring w(static_cast<size_t>(n), L'\0');
-					::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-					return w;
-				};
-				auto wideToUtf8 = [](const std::wstring& w) -> std::string {
-					if (w.empty())
-						return {};
-					const int n = ::WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-					if (n <= 0)
-						return {};
-					std::string s(static_cast<size_t>(n), '\0');
-					::WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-					return s;
-				};
-
 				if (!smash4_online::is_allowed_https_endpoint(job.url))
 				{
 					EmitLog("[ForGlory:Ranked] HTTP blocked (non-https non-loopback url): " + job.url);
 					resp.error = "disallowed non-https ranked url";
 					return out;
 				}
-				const std::wstring wUrl = utf8ToWide(job.url);
-				URL_COMPONENTSW uc{};
-				uc.dwStructSize = sizeof(uc);
-				wchar_t hostBuf[256]{};
-				wchar_t pathBuf[2048]{};
-				wchar_t extraBuf[1024]{};
-				uc.lpszHostName = hostBuf;
-				uc.dwHostNameLength = static_cast<DWORD>(std::size(hostBuf));
-				uc.lpszUrlPath = pathBuf;
-				uc.dwUrlPathLength = static_cast<DWORD>(std::size(pathBuf));
-				uc.lpszExtraInfo = extraBuf;
-				uc.dwExtraInfoLength = static_cast<DWORD>(std::size(extraBuf));
-				if (!::WinHttpCrackUrl(wUrl.c_str(), static_cast<DWORD>(wUrl.size()), 0, &uc) ||
-				    (uc.nScheme != INTERNET_SCHEME_HTTP && uc.nScheme != INTERNET_SCHEME_HTTPS))
+				const std::string method = job.method.empty() ? std::string("POST") : job.method;
+				const bool isFlushPost = (method == "POST" && job.timeoutMs <= 2500u);
+				if (g_httpStoppingFast.load(std::memory_order_acquire) && !isFlushPost)
 				{
-					resp.error = "invalid ranked http url";
+					resp.error = "http worker stopping";
 					return out;
 				}
-				const std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
-				std::wstring target(uc.lpszUrlPath, uc.dwUrlPathLength);
-				if (target.empty())
-					target = L"/";
-				if (uc.dwExtraInfoLength > 0u)
-					target.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
 
-				const std::wstring ua = BuildHttpUserAgentWide();
-				HINTERNET hSession = ::WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-					WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-				if (!hSession)
-				{
-					resp.error = "WinHttpOpen failed";
-					return out;
-				}
-				HINTERNET hConnect = ::WinHttpConnect(hSession, host.c_str(), uc.nPort, 0);
-				if (!hConnect)
-				{
-					::WinHttpCloseHandle(hSession);
-					resp.error = "WinHttpConnect failed";
-					return out;
-				}
-				const std::wstring wMethod = utf8ToWide(job.method.empty() ? std::string("POST") : job.method);
-				const DWORD reqFlags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0u;
-				HINTERNET hReq = ::WinHttpOpenRequest(hConnect, wMethod.c_str(), target.c_str(),
-					nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags);
-				if (!hReq)
-				{
-					::WinHttpCloseHandle(hConnect);
-					::WinHttpCloseHandle(hSession);
-					resp.error = "WinHttpOpenRequest failed";
-					return out;
-				}
-				const bool isFlushPost = (job.method == "POST" && job.timeoutMs <= 2500u);
-				const DWORD reqTimeoutMs = static_cast<DWORD>(std::clamp<uint32_t>(job.timeoutMs, 500u, 15000u));
-				const DWORD connTimeoutMs = std::min<DWORD>(
-					reqTimeoutMs,
+				CurlHttp::Request req{};
+				req.method = method;
+				req.url = job.url;
+				req.body = job.bodyJson;
+				req.headers = &job.headers;
+				req.userAgent = BuildHttpUserAgent();
+				req.totalTimeoutMs = std::clamp<uint32_t>(job.timeoutMs, 500u, 15000u);
+				req.connectTimeoutMs = std::min<uint32_t>(
+					req.totalTimeoutMs,
 					g_httpStoppingFast.load(std::memory_order_acquire) ? 800u : 3000u);
-				(void)::WinHttpSetTimeouts(hReq, connTimeoutMs, connTimeoutMs, reqTimeoutMs, reqTimeoutMs);
-				for (const auto& [k, v] : job.headers)
-				{
-					const std::wstring line = utf8ToWide(k + ": " + v + "\r\n");
-					(void)::WinHttpAddRequestHeaders(hReq, line.c_str(), static_cast<DWORD>(line.size()),
-						WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
-				}
+				req.maxBodyBytes = 262144u;
+				// StopHttpWorker() drops non-flush requests immediately while letting short
+				// flush POSTs (match-end telemetry, report-leave) finish cleanly.
+				if (!isFlushPost)
+					req.shouldAbort = []() { return g_httpStoppingFast.load(std::memory_order_acquire); };
 
+				CurlHttp::Transfer transfer;
 				{
 					std::lock_guard hlk(g_httpHandleMtx);
 					if (g_httpStoppingFast.load(std::memory_order_acquire) && !isFlushPost)
 					{
-						::WinHttpCloseHandle(hReq);
-						::WinHttpCloseHandle(hConnect);
-						::WinHttpCloseHandle(hSession);
 						resp.error = "http worker stopping";
 						return out;
 					}
-					g_activeHttpSession = hSession;
-					g_activeHttpConnect = hConnect;
-					g_activeHttpRequest = hReq;
+					g_activeHttpTransfer = &transfer;
 					g_activeHttpAllowCancelOnStop = !isFlushPost;
 				}
-
-				const DWORD bodyLen = static_cast<DWORD>(job.bodyJson.size());
-				LPVOID bodyPtr = bodyLen > 0u
-					? const_cast<char*>(job.bodyJson.data())
-					: WINHTTP_NO_REQUEST_DATA;
-				BOOL ok = ::WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-					bodyPtr, bodyLen, bodyLen, 0);
-				if (ok)
-					ok = ::WinHttpReceiveResponse(hReq, nullptr);
-				if (!ok)
-				{
-					resp.error = "WinHttp request failed (" + std::to_string(::GetLastError()) + ")";
-				}
-				else
-				{
-					DWORD statusCode = 0u;
-					DWORD statusSize = sizeof(statusCode);
-					if (::WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-						WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX))
-					{
-						resp.transport_ok = true;
-						resp.http_status = static_cast<int>(statusCode);
-					}
-					wchar_t etagBuf[256]{};
-					DWORD etagBytes = sizeof(etagBuf);
-					if (::WinHttpQueryHeaders(hReq, WINHTTP_QUERY_ETAG, WINHTTP_HEADER_NAME_BY_INDEX,
-						etagBuf, &etagBytes, WINHTTP_NO_HEADER_INDEX) && etagBytes > 0u)
-					{
-						out.etag = TrimAscii(wideToUtf8(std::wstring(etagBuf, etagBytes / sizeof(wchar_t))));
-					}
-					constexpr size_t kMaxRespBytes = 262144u;
-					for (;;)
-					{
-						if (g_httpStoppingFast.load(std::memory_order_acquire) && !isFlushPost)
-							break;
-						DWORD avail = 0u;
-						if (!::WinHttpQueryDataAvailable(hReq, &avail) || avail == 0u)
-							break;
-						if (resp.body.size() >= kMaxRespBytes)
-							break;
-						const DWORD toRead = static_cast<DWORD>(
-							std::min<size_t>(avail, kMaxRespBytes - resp.body.size()));
-						const size_t prev = resp.body.size();
-						resp.body.resize(prev + toRead);
-						DWORD got = 0u;
-						if (!::WinHttpReadData(hReq, resp.body.data() + prev, toRead, &got) || got == 0u)
-						{
-							resp.body.resize(prev);
-							break;
-						}
-						resp.body.resize(prev + got);
-					}
-				}
+				CurlHttp::Response got = transfer.Perform(req);
 				{
 					std::lock_guard hlk(g_httpHandleMtx);
-					if (g_activeHttpRequest)
-					{
-						::WinHttpCloseHandle(g_activeHttpRequest);
-						g_activeHttpRequest = nullptr;
-					}
-					if (g_activeHttpConnect)
-					{
-						::WinHttpCloseHandle(g_activeHttpConnect);
-						g_activeHttpConnect = nullptr;
-					}
-					if (g_activeHttpSession)
-					{
-						::WinHttpCloseHandle(g_activeHttpSession);
-						g_activeHttpSession = nullptr;
-					}
+					g_activeHttpTransfer = nullptr;
 					g_activeHttpAllowCancelOnStop = true;
 				}
-#else
-				(void)job;
-				resp.error = "http worker unsupported on this platform";
-#endif
+				if (!got.error.empty() && !got.cancelled)
+				{
+					// Omit URL from logs because ranked result URLs can carry sensitive tokens.
+					EmitLog("[ForGlory:Ranked] HTTP " + req.method + " failed (http=" +
+						std::to_string(got.status) + ", curlErr=" + got.error + ")");
+				}
+				resp.transport_ok = (got.status != 0 && got.error.empty() && !got.cancelled);
+				resp.http_status = got.status;
+				resp.body = std::move(got.body);
+				out.etag = TrimAscii(got.etag);
+				if (!resp.transport_ok)
+					resp.error = !got.error.empty() ? std::move(got.error) : std::string("http transfer failed");
 				return out;
 			}
 
@@ -1261,31 +1123,13 @@ namespace ForGloryOnline::CoreBackend
 				if (g_httpWorker.joinable())
 					toJoin = std::move(g_httpWorker);
 			}
-#if defined(_WIN32)
 			// Abort any in-flight cancelable background HTTP job (e.g. a 15s ruleset/relay GET)
-			// immediately so shutdown never stalls waiting on a hung TCP read.
+			// immediately via curl_multi_wakeup() so shutdown never stalls waiting on a hung TCP read.
 			{
 				std::lock_guard hlk(g_httpHandleMtx);
-				if (g_activeHttpAllowCancelOnStop)
-				{
-					if (g_activeHttpRequest)
-					{
-						::WinHttpCloseHandle(g_activeHttpRequest);
-						g_activeHttpRequest = nullptr;
-					}
-					if (g_activeHttpConnect)
-					{
-						::WinHttpCloseHandle(g_activeHttpConnect);
-						g_activeHttpConnect = nullptr;
-					}
-					if (g_activeHttpSession)
-					{
-						::WinHttpCloseHandle(g_activeHttpSession);
-						g_activeHttpSession = nullptr;
-					}
-				}
+				if (g_activeHttpAllowCancelOnStop && g_activeHttpTransfer)
+					g_activeHttpTransfer->Cancel();
 			}
-#endif
 			if (toJoin.joinable())
 				toJoin.join();
 			std::lock_guard lk(g_httpMtx);

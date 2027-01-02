@@ -848,14 +848,20 @@ namespace
 		{
 			auto barrier = std::make_shared<VulkanGpl::ActiveCallBarrier>();
 			std::atomic<bool> entered{ false };
+			std::atomic<bool> releaseWorker{ false };
 			std::atomic<bool> finishedWork{ false };
 			std::atomic<uint32_t> slowCallbacks{ 0 };
 
-			std::thread worker([barrier, &entered, &finishedWork]() {
+			std::thread worker([barrier, &entered, &releaseWorker, &finishedWork]() {
 				VulkanGpl::ActiveCallBarrier::Guard guard(barrier.get());
 				GPL_CHECK(guard.IsActive());
 				entered.store(true, std::memory_order_release);
-				std::this_thread::sleep_for(std::chrono::milliseconds(80));
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+				while (!releaseWorker.load(std::memory_order_acquire) &&
+				       std::chrono::steady_clock::now() < deadline)
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
 				finishedWork.store(true, std::memory_order_release);
 			});
 
@@ -864,9 +870,10 @@ namespace
 
 			const bool first = barrier->BeginShutdownAndWait(
 				std::chrono::milliseconds(20),
-				[&slowCallbacks](uint32_t remaining) {
+				[&slowCallbacks, &releaseWorker](uint32_t remaining) {
 					GPL_CHECK(remaining >= 1u);
 					slowCallbacks.fetch_add(1, std::memory_order_relaxed);
+					releaseWorker.store(true, std::memory_order_release);
 				});
 
 			// Must have waited until worker completed and released its Guard.

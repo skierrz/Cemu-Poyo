@@ -58,6 +58,7 @@ namespace nsyshid
 
 		std::mutex g_reportHookMutex;
 		bool g_hpadHookInstalled = false;
+		bool g_providerReportHookActive = false;
 		std::atomic<GameCubeAdapterDevice::NetReportHook> g_netReportHook{nullptr};
 
 		struct MonotonicGcSample
@@ -217,13 +218,14 @@ namespace nsyshid
 		void SyncProviderReportHookLocked()
 		{
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
-			if (IsPhysicalGcUsbDisabledByEnv())
+			const bool want = g_hpadHookInstalled || (g_netReportHook.load(std::memory_order_acquire) != nullptr);
+			if (IsPhysicalGcUsbDisabledByEnv() || (!want && !g_providerReportHookActive))
 				return;
 			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 			{
 				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-				const bool want = g_hpadHookInstalled || (g_netReportHook.load(std::memory_order_acquire) != nullptr);
 				prov->set_report_hook(want ? &GameCubeAdapterDevice::OnHardwareGCReport : nullptr);
+				g_providerReportHookActive = want;
 			}
 #endif
 		}

@@ -13,11 +13,7 @@
 
 #include <zlib.h>
 
-#ifdef _WIN32
-#include <process.h>
-#else
-#include <unistd.h>
-#endif
+#include "smash4_online/platform_util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -982,41 +978,9 @@ namespace
 
 	bool WriteFileAtomic(const std::filesystem::path& dst, const std::vector<uint8_t>& bytes) noexcept
 	{
-		static std::atomic<uint64_t> s_tmpSeq{ 0u };
-#ifdef _WIN32
-		const unsigned long pid = static_cast<unsigned long>(_getpid());
-#else
-		const unsigned long pid = static_cast<unsigned long>(getpid());
-#endif
-		const uint64_t seq = s_tmpSeq.fetch_add(1u, std::memory_order_relaxed);
-		std::error_code ec;
-		std::filesystem::path tmp = dst;
-		tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
-		{
-			std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-			if (!ofs.is_open())
-				return false;
-			ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-			if (!ofs.good())
-			{
-				ofs.close();
-				std::filesystem::remove(tmp, ec);
-				return false;
-			}
-		}
-		std::filesystem::rename(tmp, dst, ec);
-		if (ec)
-		{
-			std::filesystem::remove(dst, ec);
-			ec.clear();
-			std::filesystem::rename(tmp, dst, ec);
-			if (ec)
-			{
-				std::filesystem::remove(tmp, ec);
-				return false;
-			}
-		}
-		return true;
+		return smash4_online::platform::atomic_write_file(
+			dst,
+			std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
 	}
 
 	struct Rf06StockEntry

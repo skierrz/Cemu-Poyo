@@ -9,11 +9,169 @@
 
 #include <vulkan/vulkan_core.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
 namespace VulkanSwapchainFormatPolicy
 {
+	enum class PresentVSyncMode : uint8_t
+	{
+		Immediate = 0,
+		FIFO = 1,
+		MAILBOX = 2,
+		SYNC_AND_LIMIT = 3,
+	};
+
+	struct PresentModeDecision
+	{
+		VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
+		uint64_t maxQueued = 0;
+		bool enableHostDrivenVSync = false;
+		bool gamescopeDowngradedMailboxToFifo = false;
+		bool missingMailbox = false;
+		bool missingImmediate = false;
+	};
+
+	// Returns true when running inside a Gamescope Wayland session (Steam Deck Gaming Mode /
+	// standalone gamescope) and the user has not explicitly opted out via CEMU_VK_ALLOW_GAMESCOPE_MAILBOX=1.
+	// Gamescope advertises VK_PRESENT_MODE_MAILBOX_KHR, but submitting MAILBOX frames under Gamescope
+	// causes frame-pacing stutter, tearing, or stuck/black presents on SteamOS.
+	inline bool IsGamescopePresentWorkaroundActive(
+		const char* gamescopeWaylandDisplay,
+		const char* allowGamescopeMailboxEnv) noexcept
+	{
+		if (!gamescopeWaylandDisplay || gamescopeWaylandDisplay[0] == '\0')
+			return false;
+		if (allowGamescopeMailboxEnv && allowGamescopeMailboxEnv[0] != '\0' && allowGamescopeMailboxEnv[0] != '0')
+			return false;
+		return true;
+	}
+
+	inline PresentModeDecision ChooseSafePresentMode(
+		const std::vector<VkPresentModeKHR>& modes,
+		PresentVSyncMode vsyncState,
+		bool forceFifo,
+		bool rollback,
+		bool telemetry,
+		bool isForGlory,
+		bool gamescopeSafeFifo) noexcept
+	{
+		const auto hasMode = [&](VkPresentModeKHR target) noexcept {
+			return std::find(modes.cbegin(), modes.cend(), target) != modes.cend();
+		};
+
+		PresentModeDecision out{};
+		out.maxQueued = 0;
+
+		if (forceFifo)
+		{
+			out.mode = VK_PRESENT_MODE_FIFO_KHR;
+			out.maxQueued = 1;
+			return out;
+		}
+
+		if (telemetry && !rollback)
+		{
+			if (hasMode(VK_PRESENT_MODE_IMMEDIATE_KHR))
+			{
+				out.mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+				return out;
+			}
+			if (!gamescopeSafeFifo && hasMode(VK_PRESENT_MODE_MAILBOX_KHR))
+			{
+				out.mode = VK_PRESENT_MODE_MAILBOX_KHR;
+				return out;
+			}
+			out.mode = VK_PRESENT_MODE_FIFO_KHR;
+			out.gamescopeDowngradedMailboxToFifo = gamescopeSafeFifo && hasMode(VK_PRESENT_MODE_MAILBOX_KHR);
+			return out;
+		}
+
+		if (rollback)
+		{
+			// Live rollback keeps maxQueued=0 so presentation never stalls simulation.
+			// Under Gamescope, use FIFO instead of MAILBOX/IMMEDIATE to avoid SteamOS pacing glitches and black frames.
+			if (vsyncState == PresentVSyncMode::FIFO)
+			{
+				out.mode = VK_PRESENT_MODE_FIFO_KHR;
+				return out;
+			}
+			if (gamescopeSafeFifo)
+			{
+				out.mode = VK_PRESENT_MODE_FIFO_KHR;
+				out.gamescopeDowngradedMailboxToFifo = hasMode(VK_PRESENT_MODE_MAILBOX_KHR);
+				return out;
+			}
+			if (hasMode(VK_PRESENT_MODE_MAILBOX_KHR))
+			{
+				out.mode = VK_PRESENT_MODE_MAILBOX_KHR;
+				return out;
+			}
+			if (hasMode(VK_PRESENT_MODE_IMMEDIATE_KHR))
+			{
+				out.mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+				return out;
+			}
+			out.mode = VK_PRESENT_MODE_FIFO_KHR;
+			return out;
+		}
+
+		if (vsyncState == PresentVSyncMode::MAILBOX)
+		{
+			if (gamescopeSafeFifo)
+			{
+				out.mode = VK_PRESENT_MODE_FIFO_KHR;
+				out.maxQueued = 1;
+				out.gamescopeDowngradedMailboxToFifo = hasMode(VK_PRESENT_MODE_MAILBOX_KHR);
+				return out;
+			}
+			if (hasMode(VK_PRESENT_MODE_MAILBOX_KHR))
+			{
+				out.mode = VK_PRESENT_MODE_MAILBOX_KHR;
+				return out;
+			}
+			out.missingMailbox = true;
+		}
+		else if (vsyncState == PresentVSyncMode::Immediate || (isForGlory && vsyncState == PresentVSyncMode::SYNC_AND_LIMIT))
+		{
+			if (gamescopeSafeFifo && isForGlory)
+			{
+				out.mode = VK_PRESENT_MODE_FIFO_KHR;
+				out.gamescopeDowngradedMailboxToFifo = hasMode(VK_PRESENT_MODE_MAILBOX_KHR);
+				return out;
+			}
+			if (hasMode(VK_PRESENT_MODE_IMMEDIATE_KHR))
+			{
+				out.mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+				return out;
+			}
+			if (!gamescopeSafeFifo && hasMode(VK_PRESENT_MODE_MAILBOX_KHR))
+			{
+				out.mode = VK_PRESENT_MODE_MAILBOX_KHR;
+				return out;
+			}
+			if (gamescopeSafeFifo && hasMode(VK_PRESENT_MODE_MAILBOX_KHR))
+			{
+				out.mode = VK_PRESENT_MODE_FIFO_KHR;
+				out.maxQueued = 1;
+				out.gamescopeDowngradedMailboxToFifo = true;
+				return out;
+			}
+			out.missingImmediate = true;
+		}
+		else if (vsyncState == PresentVSyncMode::SYNC_AND_LIMIT)
+		{
+			out.enableHostDrivenVSync = true;
+			out.mode = VK_PRESENT_MODE_FIFO_KHR;
+			return out;
+		}
+
+		out.maxQueued = 1;
+		out.mode = VK_PRESENT_MODE_FIFO_KHR;
+		return out;
+	}
+
 	enum class PresentTransferMode : uint8_t
 	{
 		Copy = 0,

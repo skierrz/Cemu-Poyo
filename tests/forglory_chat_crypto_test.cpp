@@ -2,6 +2,7 @@
 // Compiled C++ verification suite for 4Glory invisible E2EE Chat (Monocypher 4),
 // ChatClient protocol state machine, and Direct CSS / Mockup 03 HUD helpers.
 
+#include "TestEnv.h"
 #include "Cafe/Online/ForGlory/ForGloryChatClient.h"
 #include "Cafe/Online/ForGlory/ForGloryChatCrypto.h"
 #include "Cafe/Online/Smash4/Smash4Online.h"
@@ -28,8 +29,6 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
 #include <windows.h>
 #include <aclapi.h>
 #endif

@@ -227,6 +227,9 @@ namespace
 		const std::string swapchainSrc = ReadWholeFile(repoRoot / "src/Cafe/HW/Latte/Renderer/Vulkan/SwapchainInfoVk.cpp");
 		const std::string chooseFmtBody = ExtractFunctionBody(swapchainSrc, "VkSurfaceFormatKHR SwapchainInfoVk::ChooseSurfaceFormat(");
 		ST_CHECK(chooseFmtBody.find("ChoosePreferredSurfaceFormat") != std::string::npos);
+		const std::string choosePresentBody = ExtractFunctionBody(swapchainSrc, "VkPresentModeKHR SwapchainInfoVk::ChoosePresentMode(");
+		ST_CHECK(choosePresentBody.find("GAMESCOPE_WAYLAND_DISPLAY") != std::string::npos);
+		ST_CHECK(choosePresentBody.find("ChooseSafePresentMode") != std::string::npos);
 
 		const std::string presentLoopBody = ExtractFunctionBody(vkRendererSrc, "void VulkanRenderer::DecoupledPresentThreadLoop()");
 		ST_CHECK(presentLoopBody.find("SelectDecoupledPresentTransferMode") != std::string::npos);
@@ -251,12 +254,69 @@ namespace
 		         drainImguiPos < shutdownImguiPos &&
 		         shutdownImguiPos < initImguiPos);
 	}
+	void TestGamescopePresentModeSafety()
+	{
+		using VulkanSwapchainFormatPolicy::ChooseSafePresentMode;
+		using VulkanSwapchainFormatPolicy::IsGamescopePresentWorkaroundActive;
+		using VulkanSwapchainFormatPolicy::PresentVSyncMode;
+
+		ST_CHECK(!IsGamescopePresentWorkaroundActive(nullptr, nullptr));
+		ST_CHECK(!IsGamescopePresentWorkaroundActive("", nullptr));
+		ST_CHECK(IsGamescopePresentWorkaroundActive("gamescope-0", nullptr));
+		ST_CHECK(IsGamescopePresentWorkaroundActive("gamescope-0", "0"));
+		ST_CHECK(!IsGamescopePresentWorkaroundActive("gamescope-0", "1"));
+
+		const std::vector<VkPresentModeKHR> allModes = {
+			VK_PRESENT_MODE_FIFO_KHR,
+			VK_PRESENT_MODE_MAILBOX_KHR,
+			VK_PRESENT_MODE_IMMEDIATE_KHR,
+		};
+
+		// Non-Gamescope rollback still picks MAILBOX with maxQueued=0.
+		{
+			const auto d = ChooseSafePresentMode(allModes, PresentVSyncMode::Immediate, false, true, false, true, false);
+			ST_CHECK(d.mode == VK_PRESENT_MODE_MAILBOX_KHR);
+			ST_CHECK(d.maxQueued == 0);
+			ST_CHECK(!d.gamescopeDowngradedMailboxToFifo);
+		}
+
+		// Gamescope rollback downgrades MAILBOX -> FIFO while keeping maxQueued=0 (never stalls rollback).
+		{
+			const auto d = ChooseSafePresentMode(allModes, PresentVSyncMode::Immediate, false, true, false, true, true);
+			ST_CHECK(d.mode == VK_PRESENT_MODE_FIFO_KHR);
+			ST_CHECK(d.maxQueued == 0);
+			ST_CHECK(d.gamescopeDowngradedMailboxToFifo);
+		}
+
+		// Gamescope explicit VSync::MAILBOX downgrades MAILBOX -> FIFO.
+		{
+			const auto d = ChooseSafePresentMode(allModes, PresentVSyncMode::MAILBOX, false, false, false, false, true);
+			ST_CHECK(d.mode == VK_PRESENT_MODE_FIFO_KHR);
+			ST_CHECK(d.gamescopeDowngradedMailboxToFifo);
+		}
+
+		// Gamescope 4Glory offline/menu (SYNC_AND_LIMIT) avoids MAILBOX/IMMEDIATE tearing and uses FIFO.
+		{
+			const auto d = ChooseSafePresentMode(allModes, PresentVSyncMode::SYNC_AND_LIMIT, false, false, false, true, true);
+			ST_CHECK(d.mode == VK_PRESENT_MODE_FIFO_KHR);
+			ST_CHECK(!d.enableHostDrivenVSync);
+			ST_CHECK(d.gamescopeDowngradedMailboxToFifo);
+		}
+
+		// Explicit CEMU_VK_FORCE_FIFO still forces FIFO with maxQueued=1.
+		{
+			const auto d = ChooseSafePresentMode(allModes, PresentVSyncMode::MAILBOX, true, true, false, true, false);
+			ST_CHECK(d.mode == VK_PRESENT_MODE_FIFO_KHR);
+			ST_CHECK(d.maxQueued == 1);
+		}
+	}
 }
 
 int main()
 {
 	TestSurfaceFormatPriority();
 	TestDecoupledPresentCopyVsBlitGuard();
+	TestGamescopePresentModeSafety();
 	TestDxgiWrapperTeardownOrderInvariants(CEMU_REPO_ROOT_DIR);
 
 	if (g_failures != 0)

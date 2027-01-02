@@ -1,6 +1,7 @@
 // Unit & integration tests for Phase B 8-Player Room Rotation (WinnerStays, LoserStays,
 // RoundRobin, Manual) and Smash 4 8P Room CSS Bench Strip geometry, status lines, and codecs.
 
+#include "TestEnv.h"
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
@@ -402,7 +403,7 @@ namespace
 				static_cast<int>(wire.size()), 0, reinterpret_cast<const sockaddr*>(&clientAddr), sizeof(clientAddr));
 		};
 
-		_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+		TestEnv::Set("FORGLORY_DISABLE_CHAT", "1");
 		std::array<uint8_t, 32> testManifest{};
 		testManifest.fill(0x42u);
 		ForGloryOnline::CoreBackend::SetActive(true);
@@ -568,7 +569,7 @@ namespace
 				static_cast<int>(wire.size()), 0, reinterpret_cast<const sockaddr*>(&clientAddr), sizeof(clientAddr));
 		};
 
-		_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+		TestEnv::Set("FORGLORY_DISABLE_CHAT", "1");
 		std::array<uint8_t, 32> testManifest{};
 		testManifest.fill(0x54u);
 		ForGloryOnline::CoreBackend::SetActive(true);
@@ -768,7 +769,7 @@ namespace
 			}
 		};
 
-		_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+		TestEnv::Set("FORGLORY_DISABLE_CHAT", "1");
 		std::array<uint8_t, 32> testManifest{};
 		testManifest.fill(0x67u);
 		ForGloryOnline::CoreBackend::SetActive(true);

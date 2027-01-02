@@ -33,16 +33,7 @@
 
 #include <picojson.h>
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#endif
+#include "TestEnv.h"
 
 #include <algorithm>
 #include <array>
@@ -1012,6 +1003,7 @@ namespace
 			CHECK(!Smash4Spectate::ValidateSpectateContainedPath("../escape.sm4live", tmpDir, outP));
 			CHECK(!Smash4Spectate::ValidateSpectateContainedPath("sub/../../escape.json", tmpDir, outP));
 			CHECK(!Smash4Spectate::ValidateSpectateContainedPath("C:\\Windows\\System32\\drivers\\etc\\hosts", tmpDir, outP));
+			CHECK(!Smash4Spectate::ValidateSpectateContainedPath("/etc/passwd", tmpDir, outP));
 			CHECK(Smash4Spectate::ValidateSpectateContainedPath("Spectate/s4_1/1.sm4live", tmpDir, outP));
 
 			Smash4Spectate::CommConfig cfg{};
@@ -1880,11 +1872,10 @@ namespace
 	// unrelated non-spectate POSTs, and 100% FIFO delivery of all 50+ chunks + S4SE!
 	void TestP1PostGameDrainAsyncFifo50ChunksNoOverflow()
 	{
-#if defined(_WIN32)
 		std::cout << "[Test] P1 #3: Async postGameDrain (50+ chunks) never overflows 32-item g_httpQueue and preserves FIFO + non-spectate POSTs\n";
-		SOCKET ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-		CHECK(ls != INVALID_SOCKET);
-		if (ls == INVALID_SOCKET)
+		TestNet::Socket ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		CHECK(ls != TestNet::kInvalidSocket);
+		if (ls == TestNet::kInvalidSocket)
 			return;
 		int reuse = 1;
 		::setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
@@ -1895,7 +1886,7 @@ namespace
 		CHECK(::bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
 		CHECK(::listen(ls, 16) == 0);
 		sockaddr_in bound{};
-		int blen = sizeof(bound);
+		TestNet::SockLen blen = sizeof(bound);
 		CHECK(::getsockname(ls, reinterpret_cast<sockaddr*>(&bound), &blen) == 0);
 		const uint16_t port = ntohs(bound.sin_port);
 
@@ -1908,9 +1899,8 @@ namespace
 		std::vector<std::string> chunkBodies;
 		std::atomic<bool> stopSrv{ false };
 
-		auto readHttpReq = [](SOCKET conn) -> std::string {
-			DWORD rto = 1500;
-			::setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+		auto readHttpReq = [](TestNet::Socket conn) -> std::string {
+			TestNet::SetRecvTimeoutMs(conn, 1500);
 			std::string raw;
 			char buf[4096]{};
 			size_t headerEnd = std::string::npos;
@@ -1953,8 +1943,8 @@ namespace
 				timeval tv{ 0, 15'000 };
 				if (::select(static_cast<int>(ls) + 1, &rfds, nullptr, nullptr, &tv) > 0)
 				{
-					SOCKET conn = ::accept(ls, nullptr, nullptr);
-					if (conn != INVALID_SOCKET)
+					TestNet::Socket conn = ::accept(ls, nullptr, nullptr);
+					if (conn != TestNet::kInvalidSocket)
 					{
 						const std::string req = readHttpReq(conn);
 						const size_t bodyPos = req.find("\r\n\r\n");
@@ -1999,11 +1989,11 @@ namespace
 							"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
 							std::to_string(replyBody.size()) + "\r\nConnection: close\r\n\r\n" + replyBody;
 						(void)::send(conn, resp.c_str(), static_cast<int>(resp.size()), 0);
-						::closesocket(conn);
+						TestNet::CloseSocket(conn);
 					}
 				}
 			}
-			::closesocket(ls);
+			TestNet::CloseSocket(ls);
 		});
 
 		const fs::path tmpDir = fs::temp_directory_path() / "cemu_spectate_drain50_test";
@@ -2015,7 +2005,7 @@ namespace
 			std::string(R"({"uid":"u-drain50","playKey":"pk-drain50","connectCode":"DRN#050","displayName":"Drain50","accountsUrl":")") +
 			baseUrl + R"("})");
 
-		_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+		TestEnv::Set("FORGLORY_DISABLE_CHAT", "1");
 		ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(nullptr);
 		ForGloryOnline::CoreBackend::SetActive(true);
 		ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43113u, baseUrl);
@@ -2182,11 +2172,10 @@ namespace
 
 		ForGloryOnline::CoreBackend::Shutdown();
 		ForGloryOnline::CoreBackend::SetActive(false);
-		_putenv_s("FORGLORY_DISABLE_CHAT", "");
+		TestEnv::Set("FORGLORY_DISABLE_CHAT", "");
 		stopSrv.store(true, std::memory_order_release);
 		srv.join();
 		fs::remove_all(tmpDir, ec);
-#endif
 	}
 
 	// P1 #4 (empty/missing 1.sm4live with cut=true, streamOver=true, closeOnEnd=true after
@@ -2358,11 +2347,10 @@ namespace
 	// cleanly stopped after Shutdown().
 	void TestP1PostSetCloseAndSwitchPreserveQueuedStop()
 	{
-#if defined(_WIN32)
 		std::cout << "[Test] P1 #1: Queued /stop in g_spectateDrainQueue survives post-set Shutdown() and stream switch\n";
-		SOCKET ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-		CHECK(ls != INVALID_SOCKET);
-		if (ls == INVALID_SOCKET)
+		TestNet::Socket ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		CHECK(ls != TestNet::kInvalidSocket);
+		if (ls == TestNet::kInvalidSocket)
 			return;
 		int reuse = 1;
 		::setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
@@ -2373,7 +2361,7 @@ namespace
 		CHECK(::bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
 		CHECK(::listen(ls, 16) == 0);
 		sockaddr_in bound{};
-		int blen = sizeof(bound);
+		TestNet::SockLen blen = sizeof(bound);
 		CHECK(::getsockname(ls, reinterpret_cast<sockaddr*>(&bound), &blen) == 0);
 		const uint16_t port = ntohs(bound.sin_port);
 
@@ -2385,9 +2373,8 @@ namespace
 		std::vector<std::string> requestPaths;
 		std::atomic<bool> stopSrv{ false };
 
-		auto readHttpReq = [](SOCKET conn) -> std::string {
-			DWORD rto = 1500;
-			::setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+		auto readHttpReq = [](TestNet::Socket conn) -> std::string {
+			TestNet::SetRecvTimeoutMs(conn, 1500);
 			std::string raw;
 			char buf[4096]{};
 			size_t headerEnd = std::string::npos;
@@ -2441,8 +2428,8 @@ namespace
 				timeval tv{ 0, 15'000 };
 				if (::select(static_cast<int>(ls) + 1, &rfds, nullptr, nullptr, &tv) > 0)
 				{
-					SOCKET conn = ::accept(ls, nullptr, nullptr);
-					if (conn != INVALID_SOCKET)
+					TestNet::Socket conn = ::accept(ls, nullptr, nullptr);
+					if (conn != TestNet::kInvalidSocket)
 					{
 						connThreads.emplace_back([&, conn]() {
 							const std::string req = readHttpReq(conn);
@@ -2488,7 +2475,7 @@ namespace
 								"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
 								std::to_string(replyBody.size()) + "\r\nConnection: close\r\n\r\n" + replyBody;
 							(void)::send(conn, resp.c_str(), static_cast<int>(resp.size()), 0);
-							::closesocket(conn);
+							TestNet::CloseSocket(conn);
 						});
 					}
 				}
@@ -2498,7 +2485,7 @@ namespace
 				if (t.joinable())
 					t.join();
 			}
-			::closesocket(ls);
+			TestNet::CloseSocket(ls);
 		});
 
 		const fs::path tmpDir = fs::temp_directory_path() / "cemu_spectate_queued_stop_test";
@@ -2525,7 +2512,7 @@ namespace
 			}
 		};
 
-		_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+		TestEnv::Set("FORGLORY_DISABLE_CHAT", "1");
 		ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(nullptr);
 
 		// Subtest A: Post-set Shutdown() while /stop is queued behind S4SF + S4SE in g_spectateDrainQueue.
@@ -2665,11 +2652,10 @@ namespace
 			CHECK(!ForGloryOnline::CoreBackend::Detail::IsHttpWorkerJoinableForTest());
 		}
 
-		_putenv_s("FORGLORY_DISABLE_CHAT", "");
+		TestEnv::Set("FORGLORY_DISABLE_CHAT", "");
 		stopSrv.store(true, std::memory_order_release);
 		srv.join();
 		fs::remove_all(tmpDir, ec);
-#endif
 	}
 
 	// P1 #2: Starting Game 2 on the same stream while Game 1 is still draining S4SF + S4SE in
@@ -2678,11 +2664,10 @@ namespace
 	// Also verifies a queued Game 2 /offer is cleanly discarded on stream switch before dispatch.
 	void TestP1SameStreamGame2OfferFifoBehindGame1Drain()
 	{
-#if defined(_WIN32)
 		std::cout << "[Test] P1 #2: Same-stream Game 2 /offer queues strictly behind G1 S4SF/S4SE (zero Frame-0 desync) and discards cleanly on switch\n";
-		SOCKET ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-		CHECK(ls != INVALID_SOCKET);
-		if (ls == INVALID_SOCKET)
+		TestNet::Socket ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		CHECK(ls != TestNet::kInvalidSocket);
+		if (ls == TestNet::kInvalidSocket)
 			return;
 		int reuse = 1;
 		::setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
@@ -2693,7 +2678,7 @@ namespace
 		CHECK(::bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
 		CHECK(::listen(ls, 16) == 0);
 		sockaddr_in bound{};
-		int blen = sizeof(bound);
+		TestNet::SockLen blen = sizeof(bound);
 		CHECK(::getsockname(ls, reinterpret_cast<sockaddr*>(&bound), &blen) == 0);
 		const uint16_t port = ntohs(bound.sin_port);
 
@@ -2747,9 +2732,8 @@ namespace
 		std::vector<WireEvent> wireEvents;
 		std::atomic<bool> stopSrv{ false };
 
-		auto readHttpReq = [](SOCKET conn) -> std::string {
-			DWORD rto = 1500;
-			::setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+		auto readHttpReq = [](TestNet::Socket conn) -> std::string {
+			TestNet::SetRecvTimeoutMs(conn, 1500);
 			std::string raw;
 			char buf[4096]{};
 			size_t headerEnd = std::string::npos;
@@ -2802,8 +2786,8 @@ namespace
 				timeval tv{ 0, 15'000 };
 				if (::select(static_cast<int>(ls) + 1, &rfds, nullptr, nullptr, &tv) > 0)
 				{
-					SOCKET conn = ::accept(ls, nullptr, nullptr);
-					if (conn != INVALID_SOCKET)
+					TestNet::Socket conn = ::accept(ls, nullptr, nullptr);
+					if (conn != TestNet::kInvalidSocket)
 					{
 						const std::string req = readHttpReq(conn);
 						const std::string path = extractPath(req);
@@ -2909,11 +2893,11 @@ namespace
 							"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
 							std::to_string(replyBody.size()) + "\r\nConnection: close\r\n\r\n" + replyBody;
 						(void)::send(conn, resp.c_str(), static_cast<int>(resp.size()), 0);
-						::closesocket(conn);
+						TestNet::CloseSocket(conn);
 					}
 				}
 			}
-			::closesocket(ls);
+			TestNet::CloseSocket(ls);
 		});
 
 		const fs::path tmpDir = fs::temp_directory_path() / "cemu_spectate_g2_offer_fifo_test";
@@ -2940,7 +2924,7 @@ namespace
 			}
 		};
 
-		_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+		TestEnv::Set("FORGLORY_DISABLE_CHAT", "1");
 		ForGloryOnline::CoreBackend::SetSpectateHttpSinkForTest(nullptr);
 
 		// Subtest A: Same-stream Game 2 /offer MUST wait behind G1 S4SF + S4SE in exact wire FIFO.
@@ -3208,11 +3192,10 @@ namespace
 			ForGloryOnline::CoreBackend::SetActive(false);
 		}
 
-		_putenv_s("FORGLORY_DISABLE_CHAT", "");
+		TestEnv::Set("FORGLORY_DISABLE_CHAT", "");
 		stopSrv.store(true, std::memory_order_release);
 		srv.join();
 		fs::remove_all(tmpDir, ec);
-#endif
 	}
 
 	void TestBug348LiveSpectatePacingAndCatchup()

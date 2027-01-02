@@ -29,6 +29,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -1188,6 +1189,22 @@ namespace
 			ForGloryOnline::OnlineChatUi::EnsureClipboardInstalled();
 			CHAT_CHECK(io.GetClipboardTextFn == prevGet);
 			CHAT_CHECK(io.SetClipboardTextFn == prevSet);
+
+			// 1b. Unified clipboard handlers on all platforms: inert without handlers, passed through with them.
+			using ForGloryOnline::OnlineChatUi::SetClipboardHandlers;
+			static std::string s_clipboard;
+			s_clipboard = "untouched";
+			SetClipboardHandlers(nullptr, nullptr);
+			ImGui::SetClipboardText("dropped");
+			CHAT_CHECK(std::string(ImGui::GetClipboardText()).empty());
+			CHAT_CHECK(s_clipboard == "untouched");
+
+			SetClipboardHandlers([]() { return s_clipboard; }, [](std::string_view text) { s_clipboard = text; });
+			CHAT_CHECK(std::string(ImGui::GetClipboardText()) == "untouched");
+			ImGui::SetClipboardText("h\xC3\xA9llo ABCD#123");
+			CHAT_CHECK(s_clipboard == "h\xC3\xA9llo ABCD#123");
+			CHAT_CHECK(std::string(ImGui::GetClipboardText()) == "h\xC3\xA9llo ABCD#123");
+			SetClipboardHandlers(nullptr, nullptr);
 		}
 
 		// 2. DirectConnectCode: whitespace, multiline, optional "4g:" prefix, single '#', fullwidth ASCII, clamp.

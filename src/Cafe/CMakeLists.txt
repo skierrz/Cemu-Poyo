@@ -755,6 +755,8 @@ add_library(CemuBrawlOnlineCore STATIC
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendSpectate.cpp>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendRoomWatch.h>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CoreBackendRoomWatch.cpp>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CurlHttp.h>
+  $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/CurlHttp.cpp>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryChatCrypto.h>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryChatCrypto.cpp>
   $<$<BOOL:${ENABLE_4GLORY_PLUGIN}>:Online/ForGlory/ForGloryChatClient.h>
@@ -777,10 +779,8 @@ if(ENABLE_4GLORY_PLUGIN)
     wiiunet::smash4_compat
     brawlonline::picojson
     brawlonline::monocypher
+    CemuForGloryPlatformDeps
   )
-  if(WIN32)
-    target_link_libraries(CemuBrawlOnlineCore PRIVATE ws2_32 winhttp bcrypt advapi32)
-  endif()
 endif()
 
   target_link_libraries(CemuCafe PRIVATE
@@ -811,6 +811,19 @@ if(ENABLE_4GLORY_PLUGIN)
     wiiunet::transport
     wiiunet::smash4_compat
   )
+endif()
+
+if (ENABLE_VULKAN)
+	# PUBLIC because VulkanAPI.h declares platform-specific WSI function pointers
+	# whenever a downstream target (e.g. shader_harness / unit tests) links CemuCafe.
+	if (APPLE)
+		target_compile_definitions(CemuCafe PUBLIC VK_USE_PLATFORM_MACOS_MVK VK_USE_PLATFORM_METAL_EXT)
+	elseif (UNIX)
+		target_compile_definitions(CemuCafe PUBLIC VK_USE_PLATFORM_XLIB_KHR VK_USE_PLATFORM_XCB_KHR)
+		if (ENABLE_WAYLAND)
+			target_compile_definitions(CemuCafe PUBLIC VK_USE_PLATFORM_WAYLAND_KHR)
+		endif()
+	endif()
 endif()
 
 if (ENABLE_WAYLAND)
