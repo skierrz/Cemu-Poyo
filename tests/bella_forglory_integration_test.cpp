@@ -28010,7 +28010,242 @@ int main()
 
 			std::printf("  [PASS] Suite 123: Room Show Results (showRes=1) Clean-Detach P2 Race Fix\n");
 		}
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 123 SUITES PASSED\n");
+		{
+			std::printf("[124/124] TestTrainingModpackParityAndFailClosedFirewall...\n");
+			using namespace ForGloryOnline::Hygiene;
+			using namespace Smash4Online;
+
+			// 1) SpotPass & Boot Dialog Suppression in Training Mode (1:1 with regular 4Glory)
+			{
+				const auto pol = EvaluatePlaybackColdBootPolicy(
+					/*cliReplayEnabled=*/false,
+					/*spectateEnabled=*/false,
+					/*bootToOnlinePending=*/false,
+					/*suppressBootDialogs=*/true);
+				BFG_CHECK(pol.bypassBootSpotPass);
+				BFG_CHECK(!pol.rewriteTitleToMenuSeq);
+				BFG_CHECK(!pol.wantWifiViewOnMenuBoot);
+				BFG_CHECK(!pol.isPlaybackBoot);
+			}
+
+			// 2) Online Submenu Defense-in-Depth Firewall (MenuViewWifiScene + MenuViewWifiAnyoneScene)
+			BFG_CHECK(ResolveOnlineSubmenuClickGate(0x1010F20Cu, true, true) ==
+				MainMenuOnlineClickGate::BlockTrainingModpack);
+			BFG_CHECK(ResolveOnlineSubmenuClickGate(0x1010F05Cu, true, true) ==
+				MainMenuOnlineClickGate::BlockTrainingModpack);
+			BFG_CHECK(ResolveOnlineSubmenuClickGate(0x1010F20Cu, true, false) ==
+				MainMenuOnlineClickGate::BlockOfflineOnly);
+			BFG_CHECK(ResolveOnlineSubmenuClickGate(0x1010F20Cu, false, false) ==
+				MainMenuOnlineClickGate::AllowNormalFlow);
+			BFG_CHECK(ResolveOnlineSubmenuClickGate(kVtblMenuViewMain, true, true) ==
+				MainMenuOnlineClickGate::AllowNormalFlow);
+
+			// 3) Offline Input Delay & Offline CSS Mii Specials active in Training Mode scenes
+			BFG_CHECK(ForGloryOnline::IsOfflineMatchGameplayScene("TrainingScene"));
+			BFG_CHECK(ForGloryOnline::IsOfflineMatchGameplayScene("MeleeTrainingScene"));
+			for (uint8_t miiFid : { uint8_t{ 1u }, uint8_t{ 2u }, uint8_t{ 3u } })
+			{
+				BFG_CHECK(ShouldShowOfflineCssMiiSpecialsPill(
+					OfflineCssSceneKind::Training,
+					/*slotIdx=*/0,
+					/*onlineCssSession=*/false,
+					/*inMeleeScene=*/false,
+					/*inRuleFlow=*/false,
+					/*nativePopupOpen=*/false,
+					CodePromptKind::None,
+					/*slotKind=*/2u,
+					/*coinPlaced=*/true,
+					/*fighterId=*/miiFid, // Mii Brawler/Swordfighter/Gunner
+					/*subDialogOpen=*/false));
+			}
+
+			// 4) Live CoreBackend in --training-modpack:
+			//    - Reads uid from user.json (for local tag-selection.json & cloud-tags-seed.json)
+			//    - Strips play_key, mmServer, accountsUrl, relays; opens ZERO UDP/HTTP/chat sockets
+			//    - STILL processes live local IPC (input-display.json, input-delay.json, music-off.json)
+			//    - STILL rejects join-room.json, StartSearch, RoomCreate, RoomJoin, TakeCompletedMatch
+			struct ScopedTmParityGuard
+			{
+				bool prevCli = false;
+				std::vector<std::pair<std::string, std::optional<std::string>>> saved;
+				ScopedTmParityGuard()
+				{
+					prevCli = IsTrainingModpackCliFlagSet();
+					const char* keys[] = {
+						"FORGLORY_OFFLINE_TRAINING_MODPACK",
+						"FORGLORY_ONLINE",
+						"FORGLORY_MATCHMAKING",
+						"FORGLORY_BOOT_TO_ONLINE",
+						"FORGLORY_INPUT_DISPLAY",
+						"FORGLORY_OFFLINE_INPUT_DELAY",
+						"FORGLORY_MATCH_OFFLINE_DELAY",
+					};
+					for (const char* k : keys)
+					{
+						const char* cur = std::getenv(k);
+						saved.emplace_back(k, cur ? std::optional<std::string>(cur) : std::nullopt);
+					}
+				}
+				~ScopedTmParityGuard()
+				{
+					SetTrainingModpackCliFlag(prevCli);
+					for (const auto& [k, v] : saved)
+					{
+#if defined(_WIN32)
+						_putenv_s(k.c_str(), v.has_value() ? v->c_str() : "");
+#else
+						if (v.has_value()) setenv(k.c_str(), v->c_str(), 1);
+						else unsetenv(k.c_str());
+#endif
+					}
+				}
+				static void SetEnv(const char* k, const char* v)
+				{
+#if defined(_WIN32)
+					_putenv_s(k, v ? v : "");
+#else
+					if (v && v[0]) setenv(k, v, 1);
+					else unsetenv(k);
+#endif
+				}
+			};
+
+			const fs::path tmParityDir = fs::temp_directory_path() / "forglory_tm_parity_suite124";
+			std::error_code ec;
+			fs::remove_all(tmParityDir, ec);
+			fs::create_directories(tmParityDir, ec);
+			{
+				std::ofstream uf(tmParityDir / "user.json", std::ios::binary);
+				uf << R"({"uid":"uid_training_124","displayName":"Clark","connectCode":"CLRK#124","playKey":"secret_play_key","mmServer":"127.0.0.1:43199","accountsUrl":"http://127.0.0.1:43198"})";
+			}
+
+			{
+				ScopedTmParityGuard guard;
+				SetTrainingModpackCliFlag(true);
+				ScopedTmParityGuard::SetEnv("FORGLORY_OFFLINE_TRAINING_MODPACK", "1");
+				ScopedTmParityGuard::SetEnv("FORGLORY_ONLINE", "0");
+				ScopedTmParityGuard::SetEnv("FORGLORY_MATCHMAKING", "0");
+				ScopedTmParityGuard::SetEnv("FORGLORY_BOOT_TO_ONLINE", "0");
+				ScopedTmParityGuard::SetEnv("FORGLORY_INPUT_DISPLAY", "on");
+				ScopedTmParityGuard::SetEnv("FORGLORY_OFFLINE_INPUT_DELAY", "3");
+				ScopedTmParityGuard::SetEnv("FORGLORY_MATCH_OFFLINE_DELAY", "1");
+
+				static std::atomic<int> s_inputDisplayEvents{ 0 };
+				static std::atomic<bool> s_lastInputDisplayEnabled{ true };
+				static std::atomic<int> s_musicOffEvents{ 0 };
+				static std::atomic<bool> s_lastMusicOff{ false };
+				static std::atomic<int> s_offlineDelayEvents{ 0 };
+				static std::atomic<int> s_lastOfflineDelay{ -1 };
+				s_inputDisplayEvents.store(0);
+				s_lastInputDisplayEnabled.store(true);
+				s_musicOffEvents.store(0);
+				s_lastMusicOff.store(false);
+				s_offlineDelayEvents.store(0);
+				s_lastOfflineDelay.store(-1);
+
+				ForGloryOnline::CoreBackend::SetInputDisplayChangedCallback(
+					[](const smash4_online::input_display::InputDisplayConfig& cfg) noexcept {
+						s_lastInputDisplayEnabled.store(cfg.enabled);
+						s_inputDisplayEvents.fetch_add(1);
+					});
+				ForGloryOnline::CoreBackend::SetMuteMusicChangedCallback(
+					[](bool muted) noexcept {
+						s_lastMusicOff.store(muted);
+						s_musicOffEvents.fetch_add(1);
+					});
+				ForGloryOnline::CoreBackend::SetOfflineDelayChangedCallback(
+					[](const ForGloryOnline::OfflineDelayPolicyConfig& off,
+					   const ForGloryOnline::DelayPolicyConfig&,
+					   std::optional<int>) noexcept {
+						s_lastOfflineDelay.store(off.explicitFrames);
+						s_offlineDelayEvents.fetch_add(1);
+					});
+
+				const uint64_t mmTxBefore = ForGloryOnline::CoreBackend::GetMmPacketsSent();
+				ForGloryOnline::CoreBackend::Init(
+					tmParityDir.string(), "127.0.0.1", 43199u, "http://127.0.0.1:43198");
+				BFG_CHECK(ForGloryOnline::CoreBackend::IsTrainingModpackLaunch());
+				BFG_CHECK(ForGloryOnline::CoreBackend::IsOfflineOnlyLaunch());
+				BFG_CHECK(!ForGloryOnline::CoreBackend::IsMmSocketOpenForTest());
+
+				// Local uid preserved for tag-selection.json / cloud-tags-seed.json lookup
+				const auto acc = ForGloryOnline::CoreBackend::GetAccountInfo();
+				BFG_CHECK(acc.loggedIn);
+				BFG_CHECK(acc.uid == "uid_training_124");
+
+				// Write live local IPC files AND a hostile join-room.json, then pump GameAliveBeat().
+				{
+					std::ofstream idf(tmParityDir / "input-display.json", std::ios::binary);
+					idf << R"({"version":1,"id":"tm-id-1","enabled":false,"corner":"bl","width":150,"opacity":0.85,"replays":false,"everyone":false})";
+				}
+				{
+					std::ofstream mof(tmParityDir / "music-off.json", std::ios::binary);
+					mof << R"({"version":1,"id":"tm-mo-1","musicOff":true})";
+				}
+				{
+					std::ofstream dlf(tmParityDir / "input-delay.json", std::ios::binary);
+					dlf << R"({"version":1,"id":"tm-dl-1","offlineDelay":4})";
+				}
+				{
+					std::ofstream jrf(tmParityDir / "join-room.json", std::ios::binary);
+					jrf << R"({"version":1,"id":"tm-jr-1","kind":"queue","code":"unranked"})";
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(180));
+				ForGloryOnline::CoreBackend::GameAliveBeat();
+				std::this_thread::sleep_for(std::chrono::milliseconds(40));
+				ForGloryOnline::CoreBackend::GameAliveBeat();
+
+				// Live local IPC hot-reload works in Training Mode for Input Display, Mute Music, and Offline Delay!
+				BFG_CHECK(s_inputDisplayEvents.load() >= 1);
+				BFG_CHECK(!s_lastInputDisplayEnabled.load());
+				BFG_CHECK(s_musicOffEvents.load() >= 1);
+				BFG_CHECK(s_lastMusicOff.load());
+				BFG_CHECK(s_offlineDelayEvents.load() >= 1);
+				BFG_CHECK(s_lastOfflineDelay.load() == 4);
+
+				// All online endpoints & sockets remain 100% fail-closed!
+				BrawlOnlineCore::MatchHandover ho{};
+				BFG_CHECK(!ForGloryOnline::CoreBackend::TakeCompletedMatch(ho));
+				BFG_CHECK(!ForGloryOnline::CoreBackend::StartSearch(BrawlOnlineCore::SearchMode::Ranked, ""));
+				BFG_CHECK(!ForGloryOnline::CoreBackend::StartSearch(BrawlOnlineCore::SearchMode::Direct, "CLRK#124"));
+				BFG_CHECK(!ForGloryOnline::CoreBackend::RoomCreate(/*isPublic=*/true, /*teams=*/false));
+				std::string roomErr;
+				BFG_CHECK(!ForGloryOnline::CoreBackend::RoomJoin("ABCD", &roomErr));
+				BFG_CHECK(!ForGloryOnline::CoreBackend::IsMmSocketOpenForTest());
+				BFG_CHECK(ForGloryOnline::CoreBackend::GetMmPacketsSent() == mmTxBefore);
+				BFG_CHECK(!ForGloryOnline::CoreBackend::IsOfficialRulesetsFetchInFlightForTest());
+				ForGloryOnline::CoreBackend::NotifyMatchSessionEnded();
+				ForGloryOnline::CoreBackend::RoomNotifyReturnedToLobby();
+				BFG_CHECK(!ForGloryOnline::CoreBackend::IsMmSocketOpenForTest());
+
+				// Transport fails closed in Training Mode
+				if (auto* tr = ForGloryOnline::CoreBackend::GetTransportAdapter())
+				{
+					BFG_CHECK(!tr->StartSession(0ull, 0ull, 100u));
+				}
+
+				ForGloryOnline::CoreBackend::SetInputDisplayChangedCallback(nullptr);
+				ForGloryOnline::CoreBackend::SetMuteMusicChangedCallback(nullptr);
+				ForGloryOnline::CoreBackend::SetOfflineDelayChangedCallback(nullptr);
+				ForGloryOnline::CoreBackend::Shutdown();
+			}
+
+			// 5) Source audit: HookBootSeqEnterState passes suppressBootDialogs -> SpotPass skipped
+			//    even when bootToOnlinePending is false (Training Mode / Offline Mode).
+			{
+				std::ifstream ifs(fs::path(CEMU_REPO_ROOT_DIR) / "src/Cafe/Online/Smash4/Smash4BootAndMenu.cpp", std::ios::binary);
+				BFG_CHECK(ifs.is_open());
+				std::ostringstream oss;
+				oss << ifs.rdbuf();
+				const std::string bootSrc = oss.str();
+				BFG_CHECK(bootSrc.find("ForGloryOnline::Extensions::IsSkipNotificationsEnabled()") != std::string::npos);
+				BFG_CHECK(bootSrc.find("ResolveOnlineSubmenuClickGate(") != std::string::npos);
+			}
+
+			fs::remove_all(tmParityDir, ec);
+			std::printf("  [PASS] Suite 124: Training Mode Save/Boot/Input/IPC Parity & Fail-Closed Online Firewall\n");
+		}
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 124 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

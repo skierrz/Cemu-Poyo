@@ -318,6 +318,8 @@ namespace ForGloryOnline::CoreBackend
 
 		bool WiiuNetCoreTransport::StartPreMatchAsync(uint64_t timeoutMs)
 		{
+			if (g_trainingModpackLaunch || ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+				return false;
 			if (m_adapter.IsConnected())
 			{
 				m_asyncConnectState.store(Rollback::PreMatchConnectState::Succeeded, std::memory_order_release);
@@ -447,6 +449,11 @@ namespace ForGloryOnline::CoreBackend
 		                                             std::string* errOut,
 		                                             const std::array<uint8_t, 8>* slotPadTypes)
 		{
+			if (g_trainingModpackLaunch || ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+			{
+				if (errOut) *errOut = "Online transport disabled in Training Mode";
+				return false;
+			}
 			StopAsyncConnectForReconfigure();
 			std::lock_guard lk(m_mtx);
 			m_portReservation = portRes;
@@ -1045,6 +1052,11 @@ namespace ForGloryOnline::CoreBackend
 		                                                 std::string* errOut,
 		                                                 const std::array<uint8_t, 8>* slotPadTypes)
 		{
+			if (g_trainingModpackLaunch || ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+			{
+				if (errOut) *errOut = "Online transport disabled in Training Mode";
+				return false;
+			}
 			smash4_online::MatchHandoverPlan plan{};
 			plan.match_id = (ho.relayRoomId != 0u)
 				? ho.relayRoomId
@@ -1238,6 +1250,8 @@ namespace ForGloryOnline::CoreBackend
 
 		bool WiiuNetCoreTransport::ConnectPreMatch(uint64_t timeoutMs)
 		{
+			if (g_trainingModpackLaunch || ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+				return false;
 			if (m_adapter.IsConnected())
 				return true;
 			const bool fromAsync =
@@ -1992,6 +2006,8 @@ namespace ForGloryOnline::CoreBackend
 
 		bool WiiuNetCoreTransport::StartSession(uint64_t /*localRamHash*/, uint64_t /*localThrHash*/, uint64_t timeoutMs)
 		{
+			if (g_trainingModpackLaunch || ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+				return false;
 			// If an async pre-match connect is already in flight, wait for it to finish cleanly
 			// so we reuse the live connected adapter with zero double-bind.
 			JoinAsyncConnectThread();

@@ -1106,6 +1106,8 @@ namespace ForGloryOnline::CoreBackend
 		                             std::function<void(smash4_online::HttpPostResponse)> cb,
 		                             uint32_t timeoutMs)
 		{
+			if (g_trainingModpackLaunch || ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+				return;
 			std::lock_guard lk(g_httpMtx);
 			if (g_httpDrainingStop)
 				return;
@@ -1136,6 +1138,8 @@ namespace ForGloryOnline::CoreBackend
 		                               std::function<void(HttpRespEx)> cbEx,
 		                               uint32_t timeoutMs = 4000u)
 		{
+			if (g_trainingModpackLaunch || ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+				return;
 			std::lock_guard lk(g_httpMtx);
 			if (g_httpDrainingStop)
 				return;

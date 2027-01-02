@@ -2269,8 +2269,17 @@ namespace ForGloryOnline::CoreBackend
 			const std::string prevTag = g_userIdentity.effective_player_tag();
 
 			smash4_online::UserIdentity parsed{};
+			const bool isTrainingIsolated =
+				g_trainingModpackLaunch || ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess();
 			if (smash4_online::parse_user_identity_json(text, parsed))
 			{
+				if (isTrainingIsolated)
+				{
+					// Fail-closed Training Mode isolation: keep ONLY local identity metadata
+					// (uid_str/display_name/connect_code) for local tag-selection.json and
+					// cloud-tags-seed.json lookup; strip all online auth tokens and endpoints.
+					parsed.play_key.clear();
+				}
 				g_userIdentity = std::move(parsed);
 				g_userJsonMtime = mtime;
 				g_userJsonLoaded = true;
@@ -2280,6 +2289,12 @@ namespace ForGloryOnline::CoreBackend
 				g_userIdentity = {};
 				g_userJsonMtime = mtime;
 				g_userJsonLoaded = false;
+			}
+
+			if (isTrainingIsolated)
+			{
+				g_chatConfigDirty = false;
+				return;
 			}
 
 			picojson::value root;
@@ -2437,6 +2452,12 @@ namespace ForGloryOnline::CoreBackend
 				std::lock_guard lk(g_mtx);
 				if (!g_initialized || !g_chatConfigDirty)
 					return;
+				if (g_offlineOnlyLaunch || g_trainingModpackLaunch ||
+				    ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+				{
+					g_chatConfigDirty = false;
+					return;
+				}
 				ConfigureChatClientSnapshotLocked(
 					chatOnlineDir, chatUid, chatPlayKey, chatBaseUrl, clientVer, startChatTransport);
 			}
@@ -4953,6 +4974,14 @@ namespace ForGloryOnline::CoreBackend
 			std::getenv("FORGLORY_OFFLINE_TRAINING_MODPACK"));
 		Detail::g_trainingModpackLaunch = trainingModpackLaunch;
 		Detail::g_offlineOnlyLaunch = offlineOnlyLaunch;
+		if (trainingModpackLaunch)
+		{
+			Detail::g_mmHost.clear();
+			Detail::g_mmPort = 0u;
+			Detail::g_accountsUrl.clear();
+			Detail::g_userIdentity.play_key.clear();
+			Detail::g_chatConfigDirty = false;
+		}
 		if (!offlineOnlyLaunch)
 		{
 			if (Detail::g_manualPort == 0u)
@@ -5451,7 +5480,8 @@ namespace ForGloryOnline::CoreBackend
 	bool TakeCompletedMatch(BrawlOnlineCore::MatchHandover& out)
 	{
 		std::lock_guard lk(Detail::g_mtx);
-		if (!Detail::g_initialized)
+		if (!Detail::g_initialized || Detail::g_offlineOnlyLaunch || Detail::g_trainingModpackLaunch ||
+		    ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
 			return false;
 		Detail::FlushAndPumpMmLocked();
 		if (!Detail::g_hasStoredAssignment || Detail::g_handoverConsumed)
@@ -6412,6 +6442,11 @@ namespace ForGloryOnline::CoreBackend
 	{
 		Detail::ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/false);
 		std::lock_guard lk(Detail::g_mtx);
+		if (Detail::g_offlineOnlyLaunch || Detail::g_trainingModpackLaunch ||
+		    ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess())
+		{
+			return;
+		}
 		// Set/session ended (leave opponent, unpair, final game of set, disconnect, or room match end):
 		// send POST /v1/live/{id}/stop once so ended streams never linger as zombies.
 		Detail::StopSpectateUploaderLocked(Detail::g_replayFramesRecorded, /*completed=*/true, /*sendStop=*/true);
@@ -6569,7 +6604,9 @@ namespace ForGloryOnline::CoreBackend
 	void RoomNotifyReturnedToLobby()
 	{
 		std::lock_guard lk(Detail::g_mtx);
-		if (!Detail::g_initialized || !Detail::g_room.inRoom || Detail::g_room.code.empty())
+		if (!Detail::g_initialized || Detail::g_offlineOnlyLaunch || Detail::g_trainingModpackLaunch ||
+		    ForGloryOnline::Hygiene::IsTrainingModpackActiveFromProcess() ||
+		    !Detail::g_room.inRoom || Detail::g_room.code.empty())
 			return;
 		if (Detail::g_searchMode == BrawlOnlineCore::SearchMode::Direct && !Detail::g_activeDirectCode.empty())
 			return;

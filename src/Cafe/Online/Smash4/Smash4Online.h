@@ -14012,6 +14012,23 @@ namespace Smash4Online
 		return MainMenuOnlineClickGate::AllowNormalFlow;
 	}
 
+	// Defense-in-depth fail-closed guard for Online submenu views (MenuViewWifiScene 0x1010F20C
+	// and MenuViewWifiAnyoneScene 0x1010F05C) if ever reached during Training Modpack or explicit
+	// Offline Mode launches.
+	inline constexpr MainMenuOnlineClickGate ResolveOnlineSubmenuClickGate(
+		uint32_t viewVtbl,
+		bool offlineOnlyLaunch,
+		bool trainingModpackLaunch) noexcept
+	{
+		if (viewVtbl != 0x1010F20Cu && viewVtbl != 0x1010F05Cu)
+			return MainMenuOnlineClickGate::AllowNormalFlow;
+		if (trainingModpackLaunch)
+			return MainMenuOnlineClickGate::BlockTrainingModpack;
+		if (offlineOnlyLaunch)
+			return MainMenuOnlineClickGate::BlockOfflineOnly;
+		return MainMenuOnlineClickGate::AllowNormalFlow;
+	}
+
 	inline constexpr const char* ResolveOfflineMainMenuOnlineNoticeText(
 		bool trainingModpackLaunch) noexcept
 	{
@@ -15678,11 +15695,12 @@ namespace Smash4Online
 	inline PlaybackColdBootPolicy EvaluatePlaybackColdBootPolicy(
 		bool cliReplayEnabled,
 		bool spectateEnabled,
-		bool bootToOnlinePending) noexcept
+		bool bootToOnlinePending,
+		bool suppressBootDialogs = false) noexcept
 	{
 		PlaybackColdBootPolicy p{};
 		p.isPlaybackBoot = cliReplayEnabled || spectateEnabled;
-		p.bypassBootSpotPass = bootToOnlinePending || p.isPlaybackBoot;
+		p.bypassBootSpotPass = bootToOnlinePending || p.isPlaybackBoot || suppressBootDialogs;
 		p.rewriteTitleToMenuSeq = bootToOnlinePending || p.isPlaybackBoot;
 		p.wantWifiViewOnMenuBoot = bootToOnlinePending && !p.isPlaybackBoot;
 		p.treatCssAsOnline = p.isPlaybackBoot;
