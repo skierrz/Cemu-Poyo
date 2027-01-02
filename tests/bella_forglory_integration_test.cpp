@@ -28665,9 +28665,13 @@ int main()
 		{
 			using Smash4Online::CanTriggerNativeCssReadyExit;
 			using Smash4Online::IsInActiveOnlineMatchOrSet;
+			using Smash4Online::NextSssLifecycleForState2Retry;
+			using Smash4Online::ResolveSssFailOpenTeardownPlan;
+			using Smash4Online::ShouldPumpS4ssDuringPreMountWatchdog;
 			using Smash4Online::ShouldShowBo3SssPassThroughCurtain;
 			using Smash4Online::SssEnterEscalationAction;
 			using Smash4Online::SssEnterTransitionTracker;
+			using Smash4Online::SssSceneLifecycle;
 			using Smash4Online::SssTransitionAction;
 			using Smash4Online::State;
 
@@ -28680,26 +28684,60 @@ int main()
 			BFG_CHECK(!CanTriggerNativeCssReadyExit(3u, false, 0u, 1u, 0u)); // cssThis+473 busy
 			BFG_CHECK(!CanTriggerNativeCssReadyExit(3u, false, 0u, 0u, 1u)); // cssThis+916 busy
 
-			// 2) SssEnterTransitionTracker happy path (EnterState2 -> SSS mount -> Reset):
+			// 1b) P1-1: Never downgrade AwaitingState2ReengageRanked on State 2 retry and never pump S4SS while disengaged:
+			BFG_CHECK(NextSssLifecycleForState2Retry(SssSceneLifecycle::AwaitingState2ReengageRanked) ==
+			          SssSceneLifecycle::AwaitingState2ReengageRanked);
+			BFG_CHECK(NextSssLifecycleForState2Retry(SssSceneLifecycle::Inactive) == SssSceneLifecycle::AwaitingState2);
+			BFG_CHECK(NextSssLifecycleForState2Retry(SssSceneLifecycle::Live) == SssSceneLifecycle::AwaitingState2);
+			BFG_CHECK(NextSssLifecycleForState2Retry(SssSceneLifecycle::AwaitingState2) == SssSceneLifecycle::AwaitingState2);
+			BFG_CHECK(!ShouldPumpS4ssDuringPreMountWatchdog(SssSceneLifecycle::AwaitingState2ReengageRanked));
+			BFG_CHECK(ShouldPumpS4ssDuringPreMountWatchdog(SssSceneLifecycle::AwaitingState2));
+			BFG_CHECK(ShouldPumpS4ssDuringPreMountWatchdog(SssSceneLifecycle::Inactive));
+
+			// 1c) P1-2: Fail-open teardown plan notifies peer before closing S4SS, clears sssPreBuildSetup,
+			//     and reports Ranked leave + clears Ranked chat group strictly on Ranked (non-Room) sets:
+			{
+				const auto rankedPlan = ResolveSssFailOpenTeardownPlan(/*wasRanked=*/true, /*wasInRoom=*/false);
+				BFG_CHECK(rankedPlan.sendPeerLeaveBurstBeforeClose);
+				BFG_CHECK(rankedPlan.clearPreBuildSetup);
+				BFG_CHECK(rankedPlan.reportRankedPeerGoneBeforeSessionEnd);
+				BFG_CHECK(rankedPlan.clearPostSetRankedChatAndLeave);
+
+				const auto directPlan = ResolveSssFailOpenTeardownPlan(/*wasRanked=*/false, /*wasInRoom=*/false);
+				BFG_CHECK(directPlan.sendPeerLeaveBurstBeforeClose);
+				BFG_CHECK(directPlan.clearPreBuildSetup);
+				BFG_CHECK(!directPlan.reportRankedPeerGoneBeforeSessionEnd);
+				BFG_CHECK(!directPlan.clearPostSetRankedChatAndLeave);
+
+				const auto roomPlan = ResolveSssFailOpenTeardownPlan(/*wasRanked=*/true, /*wasInRoom=*/true);
+				BFG_CHECK(roomPlan.sendPeerLeaveBurstBeforeClose);
+				BFG_CHECK(roomPlan.clearPreBuildSetup);
+				BFG_CHECK(!roomPlan.reportRankedPeerGoneBeforeSessionEnd);
+				BFG_CHECK(!roomPlan.clearPostSetRankedChatAndLeave);
+			}
+
+			// 2) SssEnterTransitionTracker happy path (2500ms native-exit grace -> EnterState2 -> SSS mount -> Reset):
+			static_assert(SssEnterTransitionTracker::kNativeExitEscalationMs == 2500ull);
 			SssEnterTransitionTracker tr{};
 			BFG_CHECK(!tr.IsActive() && !tr.IsTimedOut());
 			tr.Begin(1000ull, SssTransitionAction::TriggerNativeCssExit);
 			BFG_CHECK(tr.IsActive() && !tr.IsTimedOut());
-			BFG_CHECK(tr.Tick(2499ull) == SssEnterEscalationAction::None);
-			tr.MarkEnterState2Seen(1600ull);
-			BFG_CHECK(tr.Tick(6599ull) == SssEnterEscalationAction::None);
+			BFG_CHECK(tr.Tick(3499ull) == SssEnterEscalationAction::None);
+			tr.MarkEnterState2Seen(2600ull);
+			BFG_CHECK(tr.Tick(7599ull) == SssEnterEscalationAction::None);
 			tr.Reset();
 			BFG_CHECK(!tr.IsActive() && !tr.IsTimedOut());
 
-			// 3) Stalled TriggerNativeCssExit escalates -> PopTopSceneAndState2 -> 2x Retry -> FailOpenToCss:
+			// 3) Stalled TriggerNativeCssExit escalates at 2500ms -> PopTopSceneAndState2 -> 2x Retry -> FailOpenToCss:
 			tr.Begin(1000ull, SssTransitionAction::TriggerNativeCssExit);
-			BFG_CHECK(tr.Tick(2500ull) == SssEnterEscalationAction::EscalatePopToState2);
-			BFG_CHECK(tr.Tick(3999ull) == SssEnterEscalationAction::None);
-			BFG_CHECK(tr.Tick(4000ull) == SssEnterEscalationAction::RetryState2Direct);
+			BFG_CHECK(tr.Tick(3499ull) == SssEnterEscalationAction::None);
+			BFG_CHECK(tr.Tick(3500ull) == SssEnterEscalationAction::EscalatePopToState2);
+			BFG_CHECK(tr.Tick(4999ull) == SssEnterEscalationAction::None);
+			BFG_CHECK(tr.Tick(5000ull) == SssEnterEscalationAction::RetryState2Direct);
 			BFG_CHECK(tr.state2Retries == 1u);
-			BFG_CHECK(tr.Tick(5500ull) == SssEnterEscalationAction::RetryState2Direct);
+			BFG_CHECK(tr.Tick(6500ull) == SssEnterEscalationAction::RetryState2Direct);
 			BFG_CHECK(tr.state2Retries == 2u);
-			BFG_CHECK(tr.Tick(7000ull) == SssEnterEscalationAction::FailOpenToCss);
+			BFG_CHECK(tr.Tick(8000ull) == SssEnterEscalationAction::FailOpenToCss);
 			BFG_CHECK(tr.IsTimedOut());
 			BFG_CHECK(tr.Tick(99999ull) == SssEnterEscalationAction::None);
 

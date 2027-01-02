@@ -362,13 +362,6 @@ namespace Smash4Online::Detail
 	extern std::atomic<bool> g_awaitingPracticeLaunch;
 	extern std::atomic<bool> g_inPracticeQueue;
 	extern std::atomic<bool> g_practiceFighterActivated;
-	enum class SssSceneLifecycle : uint8_t
-	{
-		Inactive = 0,
-		Live = 1,
-		AwaitingState2 = 2,
-		AwaitingState2ReengageRanked = 3,
-	};
 
 	struct PendingOnlineMenuTransitionState
 	{
@@ -1534,6 +1527,7 @@ namespace Smash4Online::Detail
 	bool IsGameplayRollbackEnvSet();
 	bool ResolveDefaultAutoSkipResults() noexcept;
 	void ClearMatchSessionHandoverStateLocked() noexcept;
+	void ClearPostSetRankedChatAndLeave(bool leaveServerGroup = true);
 
 	// ---- Smash4Css.cpp ----
 	ResolvedOnlineModeRules ResolveCurrentOnlineModeRules(BrawlOnlineCore::SearchMode mode) noexcept;

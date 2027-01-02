@@ -190,6 +190,7 @@ namespace Smash4Online::Detail
 	{
 		s_sssPeerTimeout.Reset();
 		CloseS4ssSocket();
+		g_onlineMenuTransitionState.sssPreBuildSetup.store(false, std::memory_order_release);
 		g_inOnlineStageStrike.store(false, std::memory_order_release);
 		g_pendingEnterStageSelect.store(false, std::memory_order_release);
 		g_sssLocksDirty.store(false, std::memory_order_release);
@@ -282,6 +283,8 @@ namespace Smash4Online::Detail
 				BrawlOnlineCore::StageSetupEnd();
 				BrawlOnlineCore::NotifyMatchSessionEnded();
 			}
+			if (wasRanked && !wasInRoom)
+				ClearPostSetRankedChatAndLeave(/*leaveServerGroup=*/true);
 			TransitionPhase(MatchLifecyclePhase::ReturningToCss, ExitDisposition::ReturnToCssClear);
 			cemuLog_log(LogType::Force,
 				"[Smash4Online] Room/Ranked SSS peer-leave cleanup complete (inRoom={}, ranked={}) -> returning to CSS",
@@ -302,7 +305,6 @@ namespace Smash4Online::Detail
 	void FailOpenStalledSssEnterToCss(PoyoBridge::GuestHookContext& ctx) noexcept
 	{
 		s_sssPeerTimeout.Reset();
-		CloseS4ssSocket();
 		g_inOnlineStageStrike.store(false, std::memory_order_release);
 		g_pendingEnterStageSelect.store(false, std::memory_order_release);
 		g_sssLocksDirty.store(false, std::memory_order_release);
@@ -317,11 +319,13 @@ namespace Smash4Online::Detail
 		uint32_t seqThis = 0u;
 		uint32_t cssThis = 0u;
 		bool wasInRoom = false;
+		bool wasRanked = false;
 		{
 			std::lock_guard lk(g_mtx);
 			seqThis = g_seqSceneThis;
 			cssThis = g_cssSceneThis;
 			wasInRoom = g_inRoomSessionMode;
+			wasRanked = g_activeSetup.rankedMode;
 			g_sssEnterTransition.Reset();
 			g_pendingReenterStageSelectAfterCss = false;
 			g_pendingBo3NextGame = false;
@@ -353,6 +357,12 @@ namespace Smash4Online::Detail
 			g_onlineCssLock = false;
 			SetTransientCssErrorLocked("Stage Select transition timed out - returned to CSS", 5);
 		}
+		const SssFailOpenTeardownPlan plan = ResolveSssFailOpenTeardownPlan(wasRanked, wasInRoom);
+		if (plan.sendPeerLeaveBurstBeforeClose)
+			SendS4ssPeerLeaveBurst();
+		CloseS4ssSocket();
+		if (plan.clearPreBuildSetup)
+			g_onlineMenuTransitionState.sssPreBuildSetup.store(false, std::memory_order_release);
 		if (!wasInRoom)
 			g_forceClear1v1P2Panel.store(true, std::memory_order_release);
 		ClearMsbtOverride("MmelRule_36");
@@ -374,9 +384,13 @@ namespace Smash4Online::Detail
 #endif
 		if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 		{
+			if (plan.reportRankedPeerGoneBeforeSessionEnd)
+				BrawlOnlineCore::RankedOnPeerGone(false);
 			BrawlOnlineCore::StageSetupEnd();
 			BrawlOnlineCore::NotifyMatchSessionEnded();
 		}
+		if (plan.clearPostSetRankedChatAndLeave)
+			ClearPostSetRankedChatAndLeave(/*leaveServerGroup=*/true);
 		if (RecoverLiveCssDirectlyIfStillOnTop(ctx, seqThis, cssThis))
 			return;
 		TransitionPhase(MatchLifecyclePhase::ReturningToCss, ExitDisposition::ReturnToCssClear);
@@ -388,6 +402,7 @@ namespace Smash4Online::Detail
 	{
 		s_sssPeerTimeout.Reset();
 		CloseS4ssSocket();
+		g_onlineMenuTransitionState.sssPreBuildSetup.store(false, std::memory_order_release);
 		g_inOnlineStageStrike.store(false, std::memory_order_release);
 		g_pendingEnterStageSelect.store(false, std::memory_order_release);
 		g_sssLocksDirty.store(false, std::memory_order_release);

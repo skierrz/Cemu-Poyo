@@ -8582,6 +8582,52 @@ namespace Smash4Online
 
 	// Bounded wall-clock escalation state machine for CSS -> StageSelectScene entry.
 	// Prevents any stalled TriggerNativeCssExit (readyBanner->mc44 race or blocked
+	enum class SssSceneLifecycle : uint8_t
+	{
+		Inactive = 0,
+		Live = 1,
+		AwaitingState2 = 2,
+		AwaitingState2ReengageRanked = 3,
+	};
+
+	// Preserve AwaitingState2ReengageRanked across watchdog State 2 retries so
+	// HookEnterState2 always re-engages RankedSssPlugin after popping a live SSS.
+	inline constexpr SssSceneLifecycle NextSssLifecycleForState2Retry(SssSceneLifecycle current) noexcept
+	{
+		return (current == SssSceneLifecycle::AwaitingState2ReengageRanked)
+			? SssSceneLifecycle::AwaitingState2ReengageRanked
+			: SssSceneLifecycle::AwaitingState2;
+	}
+
+	// While RankedSssPlugin is temporarily disengaged during a live-SSS pop/re-push,
+	// defer pumping S4SS packets until HookEnterState2 restores engagement so remote
+	// strike actions cannot advance BrawlOnlineCore without RankedSssPlugin.
+	inline constexpr bool ShouldPumpS4ssDuringPreMountWatchdog(SssSceneLifecycle current) noexcept
+	{
+		return current != SssSceneLifecycle::AwaitingState2ReengageRanked;
+	}
+
+	struct SssFailOpenTeardownPlan
+	{
+		bool sendPeerLeaveBurstBeforeClose = true;
+		bool clearPreBuildSetup = true;
+		bool reportRankedPeerGoneBeforeSessionEnd = false;
+		bool clearPostSetRankedChatAndLeave = false;
+	};
+
+	inline constexpr SssFailOpenTeardownPlan ResolveSssFailOpenTeardownPlan(
+		bool wasRanked,
+		bool wasInRoom) noexcept
+	{
+		const bool reportRanked = wasRanked && !wasInRoom;
+		return SssFailOpenTeardownPlan{
+			/*sendPeerLeaveBurstBeforeClose=*/true,
+			/*clearPreBuildSetup=*/true,
+			/*reportRankedPeerGoneBeforeSessionEnd=*/reportRanked,
+			/*clearPostSetRankedChatAndLeave=*/reportRanked,
+		};
+	}
+
 	// CharacterSelectBaseScene::update) or stalled EnterState(2) from trapping players
 	// permanently behind the solid black "Stage Select..." pass-through curtain.
 	enum class SssEnterEscalationAction : uint8_t
@@ -8603,7 +8649,7 @@ namespace Smash4Online
 			TimedOut,
 		};
 
-		static constexpr uint64_t kNativeExitEscalationMs = 1500ull;
+		static constexpr uint64_t kNativeExitEscalationMs = 2500ull;
 		static constexpr uint64_t kState2RetryIntervalMs = 1500ull;
 		static constexpr uint32_t kMaxState2Retries = 2u;
 		static constexpr uint64_t kSssMountTimeoutMs = 5000ull;

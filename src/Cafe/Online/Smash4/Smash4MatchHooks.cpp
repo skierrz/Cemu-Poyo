@@ -931,13 +931,16 @@ namespace Smash4Online::Detail
 		}
 
 		// Watchdog for in-flight CSS -> StageSelectScene transition before StageSelectScene mounts:
-		// (1) Always pump S4SS and handle g_sssPeerLeftRemote even if StageSelectScene has not mounted yet.
-		// (2) Escalate stalled TriggerNativeCssExit -> PopTopSceneAndState2 after 1.5s, retry State 2,
+		// (1) Pump S4SS (except while RankedSssPlugin is temporarily disengaged awaiting EnterState2
+		//     re-engagement) and handle g_sssPeerLeftRemote even if StageSelectScene has not mounted yet.
+		// (2) Escalate stalled TriggerNativeCssExit -> PopTopSceneAndState2 after 2.5s, retry State 2,
 		//     and fail-open cleanly to CSS if StageSelectScene still cannot mount (zero permanent black screen).
 		if (g_inOnlineStageStrike.load(std::memory_order_acquire) &&
 		    g_sssLifecycle.load(std::memory_order_acquire) != SssSceneLifecycle::Live)
 		{
-			(void)PumpS4ssSocket();
+			const SssSceneLifecycle preMountLc = g_sssLifecycle.load(std::memory_order_acquire);
+			if (ShouldPumpS4ssDuringPreMountWatchdog(preMountLc))
+				(void)PumpS4ssSocket();
 			if (g_sssPeerLeftRemote.exchange(false, std::memory_order_acq_rel))
 			{
 				cemuLog_log(LogType::Force,
@@ -984,7 +987,9 @@ namespace Smash4Online::Detail
 					PoyoBridge::CallGuest(ctx, kVaBuildMatchFromCss, sceneThis);
 					if (g_hasStateQueueClear)
 						PoyoBridge::CallGuest(ctx, kVaStateQueueClear, sceneThis + 0x8Cu);
-					g_sssLifecycle.store(SssSceneLifecycle::AwaitingState2, std::memory_order_release);
+					const SssSceneLifecycle retryLc =
+						NextSssLifecycleForState2Retry(g_sssLifecycle.load(std::memory_order_acquire));
+					g_sssLifecycle.store(retryLc, std::memory_order_release);
 					if (seqMgrOk && g_hasPopScene && curScene != 0u && curIsExiting == 0u)
 						PoyoBridge::CallGuest(ctx, kVaSceneManagerPopScene, seqMgr);
 					PoyoBridge::CallGuest(ctx, kVaStateMachineRequestState, sceneThis + 0xA0u, 2u);

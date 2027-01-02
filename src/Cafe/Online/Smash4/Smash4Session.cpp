@@ -1307,27 +1307,32 @@ namespace Smash4Online::Detail
 			return h;
 		}
 
-		void ClearPostSetRankedChatAndLeave(bool leaveServerGroup = true)
+	} // anonymous namespace
+
+	void ClearPostSetRankedChatAndLeave(bool leaveServerGroup)
+	{
+		bool hadGrace = false;
 		{
-			bool hadGrace = false;
+			std::lock_guard lk(g_mtx);
+			hadGrace = g_postSetRankedChat.active;
+			g_postSetRankedChat.Clear();
+		}
+		if (hadGrace || leaveServerGroup)
+		{
+			g_chatCacheDirty.store(true, std::memory_order_release);
+			if (leaveServerGroup && BrawlOnlineCore::IsAvailable() && g_coreInited)
+				BrawlOnlineCore::ChatLeaveMatchGroup();
+			if (hadGrace)
 			{
-				std::lock_guard lk(g_mtx);
-				hadGrace = g_postSetRankedChat.active;
-				g_postSetRankedChat.Clear();
-			}
-			if (hadGrace || leaveServerGroup)
-			{
-				g_chatCacheDirty.store(true, std::memory_order_release);
-				if (leaveServerGroup && BrawlOnlineCore::IsAvailable() && g_coreInited)
-					BrawlOnlineCore::ChatLeaveMatchGroup();
-				if (hadGrace)
-				{
-					g_chatHasLinesOrActive.store(false, std::memory_order_release);
-					if (ForGloryOnline::OnlineChatUi::IsShown())
-						ForGloryOnline::OnlineChatUi::SetForceOpen(false);
-				}
+				g_chatHasLinesOrActive.store(false, std::memory_order_release);
+				if (ForGloryOnline::OnlineChatUi::IsShown())
+					ForGloryOnline::OnlineChatUi::SetForceOpen(false);
 			}
 		}
+	}
+
+	namespace
+	{
 
 		bool EvaluatePostSetRankedChatOpen(uint64_t nowMs, std::string& graceMatchIdOut)
 		{
@@ -6792,7 +6797,8 @@ namespace Smash4Online
 			}
 
 			// StageSelectScene "S4SS" fallback pump if update hook hasn't ticked yet (no blind hover-submitting!)
-			if (g_inOnlineStageStrike.load(std::memory_order_acquire) && g_sssSceneThis == 0)
+			if (g_inOnlineStageStrike.load(std::memory_order_acquire) && g_sssSceneThis == 0 &&
+			    ShouldPumpS4ssDuringPreMountWatchdog(g_sssLifecycle.load(std::memory_order_acquire)))
 			{
 				if (PumpS4ssSocket())
 				{
@@ -7189,45 +7195,48 @@ namespace Smash4Online
 						}
 					}
 				}
-				if (!doReenterStrike && g_pendingReenterStageSelectAfterCss && g_hasActiveHandover &&
-				    curState == State::LocalCssIdle && g_onCssLive &&
-				    g_cssUpdateFrame >= 10u && g_cssSceneThis >= 0x10000000u)
+				if (!doReenterStrike)
 				{
-					// Keep g_pendingReenterStageSelectAfterCss armed and lock CSS until the
-					// successor state (StageStriking / LaunchingMatch / CssInteractive) is committed,
-					// and bump filter snapshot epoch AFTER arming so no concurrent PPC core can slip
-					// START/B/A/Hold-Z through during socket open.
-					g_onlineCssLock = true;
-					ho = g_activeHandover;
-					setup = g_activeSetup;
-					g_hasPendingNetHandover = true;
-					g_pendingNetHandover = ho;
-					doReenterStrike = true;
-				}
-				else if (g_postStrikeCharPick.active &&
-				         curState == State::LocalCssIdle && g_onCssLive &&
-				         g_cssUpdateFrame >= 10u && g_cssSceneThis >= 0x10000000u)
-				{
-					// Keep g_postStrikeCharPick.active armed and lock CSS until StartRankedCharPick
-					// atomically clears it alongside g_charPickActive = true.
-					g_onlineCssLock = true;
-					ho = g_postStrikeCharPick.handover;
-					postStrikeWinnerSlot = g_postStrikeCharPick.winnerSlot;
-					setup = g_activeSetup;
-					g_activeHandover = ho;
-					g_hasActiveHandover = true;
-					doEnterPostStrikeCharPick = true;
-				}
-				else if (g_pairedRematchState == PairedRematchState::PendingCssEntry && g_hasActiveHandover &&
-				         curState == State::LocalCssIdle && g_onCssLive &&
-				         g_cssUpdateFrame >= 10u && g_cssSceneThis >= 0x10000000u)
-				{
-					// Keep g_pairedRematchState == PendingCssEntry and lock CSS across socket open
-					// until StartPairedRematchCss atomically transitions to ActiveOnCss (or Idle on fail).
-					g_onlineCssLock = true;
-					ho = g_activeHandover;
-					setup = g_activeSetup;
-					doEnterPairedRematch = true;
+					if (g_pendingReenterStageSelectAfterCss && g_hasActiveHandover &&
+					    curState == State::LocalCssIdle && g_onCssLive &&
+					    g_cssUpdateFrame >= 10u && g_cssSceneThis >= 0x10000000u)
+					{
+						// Keep g_pendingReenterStageSelectAfterCss armed and lock CSS until the
+						// successor state (StageStriking / LaunchingMatch / CssInteractive) is committed,
+						// and bump filter snapshot epoch AFTER arming so no concurrent PPC core can slip
+						// START/B/A/Hold-Z through during socket open.
+						g_onlineCssLock = true;
+						ho = g_activeHandover;
+						setup = g_activeSetup;
+						g_hasPendingNetHandover = true;
+						g_pendingNetHandover = ho;
+						doReenterStrike = true;
+					}
+					else if (g_postStrikeCharPick.active &&
+					         curState == State::LocalCssIdle && g_onCssLive &&
+					         g_cssUpdateFrame >= 10u && g_cssSceneThis >= 0x10000000u)
+					{
+						// Keep g_postStrikeCharPick.active armed and lock CSS until StartRankedCharPick
+						// atomically clears it alongside g_charPickActive = true.
+						g_onlineCssLock = true;
+						ho = g_postStrikeCharPick.handover;
+						postStrikeWinnerSlot = g_postStrikeCharPick.winnerSlot;
+						setup = g_activeSetup;
+						g_activeHandover = ho;
+						g_hasActiveHandover = true;
+						doEnterPostStrikeCharPick = true;
+					}
+					else if (g_pairedRematchState == PairedRematchState::PendingCssEntry && g_hasActiveHandover &&
+					         curState == State::LocalCssIdle && g_onCssLive &&
+					         g_cssUpdateFrame >= 10u && g_cssSceneThis >= 0x10000000u)
+					{
+						// Keep g_pairedRematchState == PendingCssEntry and lock CSS across socket open
+						// until StartPairedRematchCss atomically transitions to ActiveOnCss (or Idle on fail).
+						g_onlineCssLock = true;
+						ho = g_activeHandover;
+						setup = g_activeSetup;
+						doEnterPairedRematch = true;
+					}
 				}
 			}
 			if (reenterWatchdogExpired && !doReenterStrike)
