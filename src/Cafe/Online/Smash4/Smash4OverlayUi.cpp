@@ -4349,18 +4349,61 @@ namespace
 		}
 		else // PRESETS
 		{
-			const size_t totalRows = std::min<size_t>(6u, 2u + s4.cssLoadoutPresets.size());
+			static size_t s_presetsScrollStart = 0u;
+			static uint8_t s_prevPresetsFighterId = 0xFFu;
+			static uint8_t s_prevPresetsFocusedRow = 0u;
+			if (s_prevPresetsFighterId != s4.cssLoadoutFighterId)
+			{
+				s_prevPresetsFighterId = s4.cssLoadoutFighterId;
+				s_presetsScrollStart = 0u;
+				s_prevPresetsFocusedRow = s4.cssLoadoutFocusedRow;
+			}
+			constexpr size_t kMaxVisiblePresetRows = 6u;
+			const size_t clampedPresets = std::min<size_t>(
+				s4.cssLoadoutPresets.size(), smash4_online::kMaxFighterLoadoutPresetsPerFighter);
+			const size_t totalRows = 2u + clampedPresets;
+			const size_t maxScroll = (totalRows > kMaxVisiblePresetRows)
+				? (totalRows - kMaxVisiblePresetRows)
+				: 0u;
+			if (allowMouse && maxScroll > 0u &&
+			    mp.x >= innerX0 && mp.x <= innerX1 && mp.y >= bodyY0 && mp.y <= bodyY1)
+			{
+				const float wheel = ImGui::GetIO().MouseWheel;
+				if (wheel > 0.0f && s_presetsScrollStart > 0u)
+					--s_presetsScrollStart;
+				else if (wheel < 0.0f && s_presetsScrollStart < maxScroll)
+					++s_presetsScrollStart;
+			}
+			const bool focusChanged = (s4.cssLoadoutFocusedRow != s_prevPresetsFocusedRow);
+			s_prevPresetsFocusedRow = s4.cssLoadoutFocusedRow;
+			const auto vp = focusChanged
+				? Smash4Online::ComputeLoadoutPresetsViewport(
+					clampedPresets, s4.cssLoadoutFocusedRow, s_presetsScrollStart, kMaxVisiblePresetRows)
+				: Smash4Online::LoadoutPresetsViewport{
+					totalRows,
+					std::min(s_presetsScrollStart, maxScroll),
+					std::min(totalRows, kMaxVisiblePresetRows),
+					std::min(s_presetsScrollStart, maxScroll) > 0u,
+					(std::min(s_presetsScrollStart, maxScroll) + std::min(totalRows, kMaxVisiblePresetRows)) < totalRows
+				};
+			s_presetsScrollStart = vp.startRow;
+
+			const bool showScrollTrack = (vp.totalRows > vp.visibleRows);
+			const float scrollTrackW = showScrollTrack ? std::round(4.0f * v.sc) : 0.0f;
+			const float rowX1 = showScrollTrack ? (innerX1 - scrollTrackW - std::round(3.0f * v.sc)) : innerX1;
 			const float gapY = std::round(3.0f * v.sc);
-			const float rowH = std::min(std::round(24.0f * v.sc), std::floor((bodyH - gapY * static_cast<float>(totalRows - 1u)) / static_cast<float>(totalRows)));
+			const float rowH = std::min(std::round(24.0f * v.sc),
+				std::floor((bodyH - gapY * static_cast<float>(vp.visibleRows - 1u)) / static_cast<float>(vp.visibleRows)));
 			const float fSz = std::clamp(rowH * 0.52f, 9.5f, 18.0f);
 			ImFont* const pFont = v.pickGothic(fSz);
-			for (size_t r = 0u; r < totalRows; ++r)
+			for (size_t visIdx = 0u; visIdx < vp.visibleRows; ++visIdx)
 			{
-				const float ry0 = std::round(bodyY0 + static_cast<float>(r) * (rowH + gapY));
+				const size_t r = vp.startRow + visIdx;
+				const float ry0 = std::round(bodyY0 + static_cast<float>(visIdx) * (rowH + gapY));
 				const float ry1 = ry0 + rowH;
 				const float rCy = (ry0 + ry1) * 0.5f;
 				const bool isFoc = (s4.cssLoadoutFocusedRow == r);
-				const bool hov = allowMouse && (mp.x >= innerX0 && mp.x <= innerX1 && mp.y >= ry0 && mp.y <= ry1);
+				const bool hov = allowMouse && (mp.x >= innerX0 && mp.x <= rowX1 && mp.y >= ry0 && mp.y <= ry1);
 				std::string label = (r == 0u) ? "+ Save Current Set"
 					: ((r == 1u) ? "Reset to Default" : s4.cssLoadoutPresets[r - 2u].name);
 				const float delW = (r >= 2u) ? std::round(22.0f * v.sc) : 0.0f;
@@ -4368,23 +4411,38 @@ namespace
 				{
 					if (r == 0u) enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::SavePreset);
 					else if (r == 1u) enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::ResetDefault);
-					else if (mp.x >= innerX1 - delW) enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::DeletePreset, static_cast<uint8_t>(r - 2u));
+					else if (mp.x >= rowX1 - delW) enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::DeletePreset, static_cast<uint8_t>(r - 2u));
 					else enqueueEvent(Smash4Online::CssMiiSpecialsUiEventKind::LoadPreset, static_cast<uint8_t>(r - 2u));
 				}
-				v.dl->AddRectFilled(ImVec2(innerX0, ry0), ImVec2(innerX1, ry1),
+				v.dl->AddRectFilled(ImVec2(innerX0, ry0), ImVec2(rowX1, ry1),
 					isFoc ? IM_COL32(48, 52, 66, 255) : (hov ? IM_COL32(38, 41, 52, 246) : IM_COL32(30, 33, 42, 242)), std::round(4.0f * v.sc));
-				v.dl->AddRect(ImVec2(innerX0, ry0), ImVec2(innerX1, ry1),
+				v.dl->AddRect(ImVec2(innerX0, ry0), ImVec2(rowX1, ry1),
 					isFoc ? kSmashGold : kInkBlack, std::round(4.0f * v.sc), 0, isFoc ? 1.6f : 1.0f);
 				const ImVec2 lsz = pFont->CalcTextSizeA(fSz, FLT_MAX, 0.0f, label.c_str());
+				const float txtClipX1 = (r >= 2u) ? (rowX1 - delW - 2.0f * v.sc) : (rowX1 - 6.0f * v.sc);
+				v.dl->PushClipRect(ImVec2(innerX0 + 4.0f * v.sc, ry0), ImVec2(std::max(innerX0 + 8.0f * v.sc, txtClipX1), ry1), true);
 				AddShadowText(v.dl, pFont, fSz, ImVec2(innerX0 + 8.0f * v.sc, std::round(rCy - lsz.y * 0.5f)),
 					(r == 0u) ? kSmashGold : IM_COL32(240, 244, 252, 255), label.c_str(), nullptr, 210);
+				v.dl->PopClipRect();
 				if (r >= 2u)
 				{
 					const ImVec2 xsz = pFont->CalcTextSizeA(fSz, FLT_MAX, 0.0f, "x");
 					AddShadowText(v.dl, pFont, fSz,
-						ImVec2(std::round(innerX1 - delW * 0.5f - xsz.x * 0.5f), std::round(rCy - xsz.y * 0.5f)),
+						ImVec2(std::round(rowX1 - delW * 0.5f - xsz.x * 0.5f), std::round(rCy - xsz.y * 0.5f)),
 						IM_COL32(255, 130, 130, 235), "x", nullptr, 200);
 				}
+			}
+			if (showScrollTrack)
+			{
+				const float trackX0 = innerX1 - scrollTrackW;
+				const float trackH = static_cast<float>(vp.visibleRows) * rowH + static_cast<float>(vp.visibleRows - 1u) * gapY;
+				const float thumbH = std::max(14.0f * v.sc, trackH * (static_cast<float>(vp.visibleRows) / static_cast<float>(vp.totalRows)));
+				const float thumbT = (maxScroll > 0u) ? (static_cast<float>(vp.startRow) / static_cast<float>(maxScroll)) : 0.0f;
+				const float thumbY0 = std::round(bodyY0 + thumbT * (trackH - thumbH));
+				v.dl->AddRectFilled(ImVec2(trackX0, bodyY0), ImVec2(innerX1, bodyY0 + trackH),
+					IM_COL32(20, 22, 29, 200), scrollTrackW * 0.5f);
+				v.dl->AddRectFilled(ImVec2(trackX0, thumbY0), ImVec2(innerX1, thumbY0 + thumbH),
+					IM_COL32(236, 198, 72, 210), scrollTrackW * 0.5f);
 			}
 		}
 

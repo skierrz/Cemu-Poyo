@@ -497,6 +497,103 @@ namespace
 				CHECK(order[i] != smash4_online::kEquipBonusNone);
 		}
 	}
+
+	void TestRoomPremadeCustomSpecialsLoadoutLatchAndPresetsViewport()
+	{
+		using namespace Smash4Online;
+
+		// Root Cause A: Match setup MUST preserve live non-Mii guest premade custom specials {1,2,1,0}
+		// whenever the 4Glory Loadout Editor was untouched (specials_authoritative == false).
+		{
+			const std::array<uint8_t, 4> livePremade{ 1u, 2u, 1u, 0u };
+			const std::array<uint8_t, 4> untouchedDefault{ 0u, 0u, 0u, 0u };
+			const auto preserved = ResolveRoomLocalNonMiiCustomSpecials(
+				/*customSpecialsEnabled=*/true, /*fighterId=*/4u, livePremade,
+				/*hasLoadout=*/true, /*loadoutSpecialsAuthoritative=*/false, untouchedDefault);
+			CHECK(preserved == livePremade);
+
+			// Also works for modded DLC fighters (e.g. Bayonetta fid=57).
+			const auto preservedDlc = ResolveRoomLocalNonMiiCustomSpecials(
+				true, 57u, livePremade, true, false, untouchedDefault);
+			CHECK(preservedDlc == livePremade);
+
+			// When user actively edited specials in Loadout Editor (specials_authoritative == true),
+			// editor specials (including explicit 1111 reset) DO take precedence cleanly.
+			const std::array<uint8_t, 4> editedSp{ 2u, 0u, 2u, 1u };
+			CHECK(ResolveRoomLocalNonMiiCustomSpecials(true, 4u, livePremade, true, true, editedSp) == editedSp);
+			CHECK(ResolveRoomLocalNonMiiCustomSpecials(true, 4u, livePremade, true, true, untouchedDefault) == untouchedDefault);
+
+			// Mii fighters stay on the dedicated Mii path (never overwritten here).
+			CHECK(ResolveRoomLocalNonMiiCustomSpecials(true, 1u, livePremade, true, true, editedSp) == livePremade);
+		}
+
+		// Root Cause B: IsModdedSmash4Game detects 4xM / non-vanilla slugs & mod names cleanly.
+		{
+			CHECK(!IsModdedSmash4Game("", ""));
+			CHECK(!IsModdedSmash4Game("vanilla", ""));
+			CHECK(!IsModdedSmash4Game("smash4", "default"));
+			CHECK(IsModdedSmash4Game("4xm", ""));
+			CHECK(IsModdedSmash4Game("vanilla", "4xM 1.8.2"));
+			CHECK(IsModdedSmash4Game("custom-mod", "custom-mod"));
+		}
+
+		// Root Cause C.1: TryLoadFighterLoadoutsOnce MUST NOT latch loadedFlag=true when onlineDir is empty;
+		// retrying once onlineDir is populated loads persisted fighter_loadouts.json cleanly.
+		{
+			std::error_code ec;
+			const auto tmpDir = std::filesystem::temp_directory_path(ec) / "cemu_room_loadout_retry_685_test";
+			std::filesystem::remove_all(tmpDir, ec);
+			smash4_online::FighterLoadoutsStore saved{};
+			smash4_online::FighterSavedLoadoutPreset p{};
+			p.name = "Set 1";
+			p.specials = { 2u, 1u, 0u, 2u };
+			p.equipment.attack = 40;
+			CHECK(smash4_online::upsert_fighter_saved_preset(saved, 57u, p));
+			smash4_online::remember_fighter_last_loadout(saved, 57u, p.specials, p.equipment, p.name);
+			CHECK(smash4_online::save_fighter_loadouts_file(tmpDir, saved));
+
+			bool loadedFlag = false;
+			smash4_online::FighterLoadoutsStore runtimeStore{};
+			// Early boot call with empty onlineDir MUST return false and leave loadedFlag == false.
+			CHECK(!TryLoadFighterLoadoutsOnce(loadedFlag, "", runtimeStore));
+			CHECK(!loadedFlag);
+			CHECK(runtimeStore.fighters.empty());
+
+			// Subsequent call after onlineDir is populated MUST succeed and load the saved DLC preset.
+			CHECK(TryLoadFighterLoadoutsOnce(loadedFlag, tmpDir.string(), runtimeStore));
+			CHECK(loadedFlag);
+			const auto* entry = smash4_online::find_fighter_loadouts_entry(runtimeStore, 57u);
+			CHECK(entry != nullptr);
+			CHECK((entry->last_specials == std::array<uint8_t, 4>{ 2u, 1u, 0u, 2u }));
+			CHECK(entry->presets.size() == 1u);
+			std::filesystem::remove_all(tmpDir, ec);
+		}
+
+		// Root Cause C.2: Presets viewport exposes ALL up-to-8 presets (rows 2..9) cleanly without truncation.
+		{
+			// 8 presets -> totalRows == 10 (Save, Reset, Set 1..Set 8).
+			const auto vpTop = ComputeLoadoutPresetsViewport(8u, 0u, 0u, 6u);
+			CHECK(vpTop.totalRows == 10u);
+			CHECK(vpTop.startRow == 0u);
+			CHECK(vpTop.visibleRows == 6u);
+			CHECK(!vpTop.hasMoreAbove);
+			CHECK(vpTop.hasMoreBelow);
+
+			// Navigating focus down through rows 6..9 scrolls viewport smoothly so Set 5..Set 8 are visible!
+			size_t scroll = vpTop.startRow;
+			for (size_t row = 0u; row < 10u; ++row)
+			{
+				const auto vp = ComputeLoadoutPresetsViewport(8u, row, scroll, 6u);
+				CHECK(row >= vp.startRow && row < vp.startRow + vp.visibleRows);
+				scroll = vp.startRow;
+			}
+			const auto vpEnd = ComputeLoadoutPresetsViewport(8u, 9u, scroll, 6u);
+			CHECK(vpEnd.startRow == 4u);
+			CHECK(vpEnd.startRow + vpEnd.visibleRows == 10u);
+			CHECK(vpEnd.hasMoreAbove);
+			CHECK(!vpEnd.hasMoreBelow);
+		}
+	}
 } // namespace
 
 int main()
@@ -507,6 +604,7 @@ int main()
 	TestScratchArenaAndAddressInvariants();
 	TestLiveQaInteractionFixesA1A2A3();
 	TestS4rmCasualPreservationAndS4eqOutOfOrderReResolve();
+	TestRoomPremadeCustomSpecialsLoadoutLatchAndPresetsViewport();
 	std::printf("CemuRoomCasualAndResultsTest: ALL PASS\n");
 	return 0;
 }

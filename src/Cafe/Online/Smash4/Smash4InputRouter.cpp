@@ -2399,12 +2399,13 @@ namespace Smash4Online
 					const uint32_t miiSlotBase = kVaCssSelectionBlock + static_cast<uint32_t>(localSlot) * kCssSlotStride;
 					const uint8_t miiSlotKind = ReadU8(miiSlotBase + 0x1Eu);
 					const uint8_t miiLocalFid = ReadU8(miiSlotBase + 0x18u + 0x02u);
+					const bool isModdedGame = IsActiveSmash4GameModded();
 					bool roomAllowsAllFighterEditor = false;
 					{
 						std::lock_guard lk(g_mtx);
 						roomAllowsAllFighterEditor = inRoom &&
 							smash4_online::CssFighterLoadoutOverride::is_editor_visible(
-								true, g_roomRules.customFighters, g_roomRules.casual, miiLocalFid) &&
+								true, g_roomRules.customFighters, g_roomRules.casual, miiLocalFid, isModdedGame) &&
 							(!IsMiiUiFighter(miiLocalFid) || g_roomRules.casual.equipment_mode != 0u);
 					}
 					const bool eligibleFighter = IsMiiUiFighter(miiLocalFid) || roomAllowsAllFighterEditor;

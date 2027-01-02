@@ -455,6 +455,7 @@ namespace Smash4Online::Detail
 	NativeRuleModalEditTracker g_nativeRuleModalEdits{};
 	bool g_cssMiiSpecialsBaselineLoaded = false;
 	std::string g_cssMiiSpecialsActiveCreateIdHex;
+	std::array<uint8_t, 4> g_cssMiiSpecialsActiveBaseline{ 0u, 0u, 0u, 0u };
 	CssMiiSpecialsPickerState g_cssMiiSpecialsPicker{};
 	bool g_cssMiiSpecialsGuestWritePending = false;
 	std::vector<PendingCssMiiSpecialsUiEvent> g_pendingCssMiiSpecialsEvents;
@@ -1176,6 +1177,23 @@ namespace Smash4Online::Detail
 	void UpdateCharaMakeEditorSyncScene(std::string_view targetScene) noexcept
 	{
 		g_sceneLoadBakeWindow.OnSceneChange(targetScene);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsCharaMakeEditorSyncCompileScene(targetScene))
+		{
+			std::lock_guard lk(g_mtx);
+			g_cssMiiSpecialsBaselineLoaded = false;
+			g_cssMiiSpecialsOverride.clear();
+			g_cssMiiSpecialsActiveCreateIdHex.clear();
+			g_cssMiiSpecialsActiveBaseline = { 0u, 0u, 0u, 0u };
+			for (auto& sl : g_offlineCssMiiSlots)
+			{
+				sl.baselineLoaded = false;
+				sl.override.clear();
+				sl.activeCreateIdHex.clear();
+				sl.activeBaselineSpecials = { 0u, 0u, 0u, 0u };
+			}
+		}
+#endif
 	}
 
 	void ResetCharaMakeEditorSyncScene() noexcept

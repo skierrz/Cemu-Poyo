@@ -22,18 +22,16 @@ namespace Smash4Online::Detail
 
 	bool EnsureFighterLoadoutsLoadedLocked() noexcept
 	{
-		if (g_fighterLoadoutsLoaded)
-			return true;
-		g_fighterLoadoutsLoaded = true;
-		if (g_onlineDir.empty())
+		return TryLoadFighterLoadoutsOnce(g_fighterLoadoutsLoaded, g_onlineDir, g_fighterLoadoutsStore);
+	}
+
+	bool IsActiveSmash4GameModded() noexcept
+	{
+		if (!IsForGloryMode())
 			return false;
-		smash4_online::FighterLoadoutsStore loaded{};
-		if (smash4_online::load_fighter_loadouts_file(std::filesystem::path(g_onlineDir), loaded))
-		{
-			g_fighterLoadoutsStore = std::move(loaded);
-			return true;
-		}
-		return false;
+		const std::string slug = ForGloryOnline::CoreBackend::ResolveActiveOfficialGameSlug();
+		const std::string modName = ForGloryOnline::CoreBackend::GetActiveModName();
+		return IsModdedSmash4Game(slug, modName);
 	}
 
 	void SaveFighterLoadoutsLocked() noexcept
@@ -46,20 +44,28 @@ namespace Smash4Online::Detail
 
 	bool ReadLocalCssFighterLoadout(uint8_t fighterId,
 	                                std::array<uint8_t, 4>& specialsOut,
-	                                smash4_online::EquipmentLoadout& equipOut) noexcept
+	                                smash4_online::EquipmentLoadout& equipOut,
+	                                bool* specialsAuthoritativeOut) noexcept
 	{
+		if (specialsAuthoritativeOut)
+			*specialsAuthoritativeOut = false;
 		std::lock_guard lk(g_mtx);
 		EnsureFighterLoadoutsLoadedLocked();
 		if (g_cssFighterLoadoutOverride.active && g_cssFighterLoadoutOverride.fighter_id == fighterId)
 		{
 			specialsOut = g_cssFighterLoadoutOverride.specials;
 			equipOut = g_cssFighterLoadoutOverride.equipment;
+			if (specialsAuthoritativeOut)
+				*specialsAuthoritativeOut = g_cssFighterLoadoutOverride.specials_authoritative;
 			return true;
 		}
 		if (const auto* entry = smash4_online::find_fighter_loadouts_entry(g_fighterLoadoutsStore, fighterId))
 		{
 			specialsOut = entry->last_specials;
 			equipOut = entry->last_equipment;
+			if (specialsAuthoritativeOut)
+				*specialsAuthoritativeOut =
+					smash4_online::CssFighterLoadoutOverride::has_non_default_specials(entry->last_specials);
 			return true;
 		}
 		specialsOut = { 0u, 0u, 0u, 0u };
@@ -68,10 +74,14 @@ namespace Smash4Online::Detail
 	}
 #else
 	bool EnsureFighterLoadoutsLoadedLocked() noexcept { return false; }
+	bool IsActiveSmash4GameModded() noexcept { return false; }
 	void SaveFighterLoadoutsLocked() noexcept {}
 	bool ReadLocalCssFighterLoadout(uint8_t, std::array<uint8_t, 4>& specialsOut,
-	                                smash4_online::EquipmentLoadout& equipOut) noexcept
+	                                smash4_online::EquipmentLoadout& equipOut,
+	                                bool* specialsAuthoritativeOut) noexcept
 	{
+		if (specialsAuthoritativeOut)
+			*specialsAuthoritativeOut = false;
 		specialsOut = { 0u, 0u, 0u, 0u };
 		equipOut = {};
 		return false;
@@ -101,11 +111,11 @@ namespace Smash4Online::Detail
 				std::lock_guard lk(g_mtx);
 				if (g_miiSpecialsPrefsLoaded)
 					return;
+				if (g_onlineDir.empty())
+					return;
 				g_miiSpecialsPrefsLoaded = true;
 				onlineDirCopy = g_onlineDir;
 			}
-			if (onlineDirCopy.empty())
-				return;
 			smash4_online::MiiSpecialsPrefs loaded{};
 			if (smash4_online::load_mii_specials_prefs_file(std::filesystem::path(onlineDirCopy), loaded))
 			{
@@ -160,6 +170,7 @@ namespace Smash4Online::Detail
 				return;
 			}
 			// Sync All-Fighter Room Loadout Override (Custom Fighters / Equipment) when in a Room.
+			const bool isModdedGame = IsActiveSmash4GameModded();
 			bool isRoomAllFighterActive = false;
 			bool needLoadoutGuestWrite = false;
 			std::array<uint8_t, 4> loadoutWriteSpecials{ 0u, 0u, 0u, 0u };
@@ -168,7 +179,7 @@ namespace Smash4Online::Detail
 				const bool inRoom = g_inRoomSessionMode;
 				const bool showAllFighter = inRoom &&
 					smash4_online::CssFighterLoadoutOverride::is_editor_visible(
-						true, g_roomRules.customFighters, g_roomRules.casual, liveFid);
+						true, g_roomRules.customFighters, g_roomRules.casual, liveFid, isModdedGame);
 				if (showAllFighter)
 				{
 					isRoomAllFighterActive = true;
@@ -180,7 +191,7 @@ namespace Smash4Online::Detail
 					const bool synced = g_cssFighterLoadoutOverride.sync_selection(
 						true, liveFid, &g_fighterLoadoutsStore, effStatCap);
 					const bool canSp = smash4_online::CssFighterLoadoutOverride::can_edit_specials(
-						true, g_roomRules.customFighters, liveFid, false);
+						true, g_roomRules.customFighters, liveFid, isModdedGame);
 					const bool hasEq = smash4_online::CssFighterLoadoutOverride::has_equipment_tab(
 						true, g_roomRules.casual);
 					// Ensure active_tab lands on an enabled tab.
@@ -201,11 +212,33 @@ namespace Smash4Online::Detail
 						g_pendingCssMiiSpecialsEvents.clear();
 						SyncCssMiiSpecialsActiveFlagLocked();
 					}
-					if (!IsMiiUiFighter(liveFid) && canSp && (synced || g_cssLoadoutGuestWritePending))
+					if (!IsMiiUiFighter(liveFid) && canSp)
 					{
-						g_cssLoadoutGuestWritePending = false;
-						needLoadoutGuestWrite = true;
-						loadoutWriteSpecials = g_cssFighterLoadoutOverride.specials;
+						if (g_cssFighterLoadoutOverride.specials_authoritative)
+						{
+							if (synced || g_cssLoadoutGuestWritePending)
+							{
+								g_cssLoadoutGuestWritePending = false;
+								needLoadoutGuestWrite = true;
+								loadoutWriteSpecials = g_cssFighterLoadoutOverride.specials;
+							}
+						}
+						else
+						{
+							g_cssLoadoutGuestWritePending = false;
+							if (localSlotIdx >= 0 && localSlotIdx < 8)
+							{
+								const uint32_t spVa = kVaCssSelectionBlock +
+									static_cast<uint32_t>(localSlotIdx) * kCssSlotStride + 0x18u + 0x0Cu;
+								if (memory_isAddressRangeAccessible(spVa, 4u))
+								{
+									std::array<uint8_t, 4> liveSp{};
+									for (size_t i = 0u; i < 4u; ++i)
+										liveSp[i] = ReadU8(spVa + static_cast<uint32_t>(i));
+									g_cssFighterLoadoutOverride.specials = smash4_online::clamp_mii_specials(liveSp);
+								}
+							}
+						}
 					}
 				}
 				else if (g_cssFighterLoadoutOverride.active)
@@ -228,6 +261,7 @@ namespace Smash4Online::Detail
 					{
 						g_cssMiiSpecialsOverride.clear();
 						g_cssMiiSpecialsActiveCreateIdHex.clear();
+						g_cssMiiSpecialsActiveBaseline = { 0u, 0u, 0u, 0u };
 						g_cssMiiSpecialsPicker.Reset();
 						g_cssMiiSpecialsGuestWritePending = false;
 						g_cssMiiSpecialsBaselineLoaded = false;
@@ -300,10 +334,12 @@ namespace Smash4Online::Detail
 					(g_cssMiiSpecialsOverride.mii_save_slot != normSlot);
 				std::array<uint8_t, 4> savedPref{ 0u, 0u, 0u, 0u };
 				const bool hasPref = !createIdHex.empty() &&
-					smash4_online::find_mii_specials_pref(g_miiSpecialsPrefs, cls, createIdHex, savedPref);
+					smash4_online::find_mii_specials_pref(
+						g_miiSpecialsPrefs, cls, createIdHex, savedPref, normSlot, &baselineSpecials);
 				const bool shouldApply = g_cssMiiSpecialsOverride.sync_selection(
 					true, liveFid, normSlot, baselineSpecials, hasPref ? &savedPref : nullptr);
 				g_cssMiiSpecialsActiveCreateIdHex = std::move(createIdHex);
+				g_cssMiiSpecialsActiveBaseline = baselineSpecials;
 				g_cssMiiSpecialsBaselineLoaded = true;
 				if (selectionChanged || stillSelectionChanged)
 				{
@@ -389,7 +425,8 @@ namespace Smash4Online::Detail
 						const uint8_t cls = smash4_online::mii_class_from_ui_fighter_id(localLiveFid);
 						if (!g_cssMiiSpecialsActiveCreateIdHex.empty() &&
 						    smash4_online::upsert_mii_specials_pref(
-						        g_miiSpecialsPrefs, cls, g_cssMiiSpecialsActiveCreateIdHex, newSpecials) &&
+						        g_miiSpecialsPrefs, cls, g_cssMiiSpecialsActiveCreateIdHex, newSpecials,
+						        g_cssMiiSpecialsOverride.mii_save_slot, &g_cssMiiSpecialsActiveBaseline) &&
 						    !g_onlineDir.empty())
 						{
 							onlineDirCopy = g_onlineDir;
@@ -422,6 +459,7 @@ namespace Smash4Online::Detail
 		{
 			if (localSlot < 0 || localSlot >= 8 || Rollback::IsSessionRunning() || Rollback::IsResimulating())
 				return;
+			const bool isModdedGame = IsActiveSmash4GameModded();
 			bool needGuestWrite = false;
 			std::array<uint8_t, 4> guestSp{ 0u, 0u, 0u, 0u };
 			bool needSave = false;
@@ -436,7 +474,7 @@ namespace Smash4Online::Detail
 				if (!ov.active || ov.fighter_id != localLiveFid)
 					(void)ov.sync_selection(true, localLiveFid, &g_fighterLoadoutsStore, statCap);
 				const bool canSp = smash4_online::CssFighterLoadoutOverride::can_edit_specials(
-					true, g_roomRules.customFighters, localLiveFid, false);
+					true, g_roomRules.customFighters, localLiveFid, isModdedGame);
 				const bool hasEq = smash4_online::CssFighterLoadoutOverride::has_equipment_tab(
 					true, g_roomRules.casual);
 				const bool canEditEq =
@@ -492,8 +530,12 @@ namespace Smash4Online::Detail
 				case CssMiiSpecialsUiEventKind::AdjustStat:
 					if (ov.adjust_stat(ev.rowIdx, delta * 10, statCap, true, false, canEditEq))
 					{
+						const auto* curEntry = smash4_online::find_fighter_loadouts_entry(g_fighterLoadoutsStore, localLiveFid);
+						const std::array<uint8_t, 4> persistedSp = ov.specials_authoritative
+							? ov.specials
+							: (curEntry ? curEntry->last_specials : std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u });
 						smash4_online::remember_fighter_last_loadout(
-							g_fighterLoadoutsStore, localLiveFid, ov.specials, ov.equipment);
+							g_fighterLoadoutsStore, localLiveFid, persistedSp, ov.equipment);
 						needSave = true;
 						sfx = static_cast<int>(kPracticeCancelTickSeCode);
 					}
@@ -505,8 +547,12 @@ namespace Smash4Online::Detail
 				case CssMiiSpecialsUiEventKind::CycleBonus:
 					if (ov.cycle_bonus(ev.rowIdx, delta, true, false, canEditEq))
 					{
+						const auto* curEntry = smash4_online::find_fighter_loadouts_entry(g_fighterLoadoutsStore, localLiveFid);
+						const std::array<uint8_t, 4> persistedSp = ov.specials_authoritative
+							? ov.specials
+							: (curEntry ? curEntry->last_specials : std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u });
 						smash4_online::remember_fighter_last_loadout(
-							g_fighterLoadoutsStore, localLiveFid, ov.specials, ov.equipment);
+							g_fighterLoadoutsStore, localLiveFid, persistedSp, ov.equipment);
 						needSave = true;
 						sfx = static_cast<int>(kPracticeCancelTickSeCode);
 					}
@@ -518,6 +564,9 @@ namespace Smash4Online::Detail
 				case CssMiiSpecialsUiEventKind::SavePreset:
 				{
 					const auto* curEntry = smash4_online::find_fighter_loadouts_entry(g_fighterLoadoutsStore, localLiveFid);
+					const std::array<uint8_t, 4> persistedSp = ov.specials_authoritative
+						? ov.specials
+						: (curEntry ? curEntry->last_specials : std::array<uint8_t, 4>{ 0u, 0u, 0u, 0u });
 					smash4_online::FighterSavedLoadoutPreset p{};
 					p.name = curEntry
 						? PickNextUnusedLoadoutPresetName(curEntry->presets)
@@ -527,7 +576,7 @@ namespace Smash4Online::Detail
 					if (smash4_online::upsert_fighter_saved_preset(g_fighterLoadoutsStore, localLiveFid, p))
 					{
 						smash4_online::remember_fighter_last_loadout(
-							g_fighterLoadoutsStore, localLiveFid, ov.specials, ov.equipment, p.name);
+							g_fighterLoadoutsStore, localLiveFid, persistedSp, ov.equipment, p.name);
 						needSave = true;
 						sfx = 1;
 					}
@@ -613,6 +662,7 @@ namespace Smash4Online::Detail
 			bool roomBarFocused = false;
 			bool useAllFighterEditor = false;
 			CodePromptKind promptNow = CodePromptKind::None;
+			const bool isModdedGame = IsActiveSmash4GameModded();
 			const MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
 			{
 				std::lock_guard lk(g_mtx);
@@ -633,7 +683,7 @@ namespace Smash4Online::Detail
 				promptNow = g_codePrompt;
 				useAllFighterEditor = inRoomMode &&
 					smash4_online::CssFighterLoadoutOverride::is_editor_visible(
-						true, g_roomRules.customFighters, g_roomRules.casual, liveFid) &&
+						true, g_roomRules.customFighters, g_roomRules.casual, liveFid, isModdedGame) &&
 					(!IsMiiUiFighter(liveFid) || g_roomRules.casual.equipment_mode != 0u);
 			}
 
@@ -802,12 +852,13 @@ namespace Smash4Online::Detail
 	{
 #if defined(ENABLE_4GLORY_PLUGIN)
 		CssMiiSpecialsPickerStepResult step{};
+		const bool isModdedGame = IsActiveSmash4GameModded();
 		bool useAllFighterEditor = false;
 		{
 			std::lock_guard lk(g_mtx);
 			useAllFighterEditor = g_inRoomSessionMode &&
 				smash4_online::CssFighterLoadoutOverride::is_editor_visible(
-					true, g_roomRules.customFighters, g_roomRules.casual, localLiveFid) &&
+					true, g_roomRules.customFighters, g_roomRules.casual, localLiveFid, isModdedGame) &&
 				(!IsMiiUiFighter(localLiveFid) || g_roomRules.casual.equipment_mode != 0u);
 		}
 		if (!canEdit || !localCoinPlaced || (!IsMiiUiFighter(localLiveFid) && !useAllFighterEditor) ||
@@ -868,7 +919,7 @@ namespace Smash4Online::Detail
 				{
 					std::lock_guard lk(g_mtx);
 					const bool canSp = smash4_online::CssFighterLoadoutOverride::can_edit_specials(
-						true, g_roomRules.customFighters, localLiveFid, false);
+						true, g_roomRules.customFighters, localLiveFid, isModdedGame);
 					const bool hasEq = smash4_online::CssFighterLoadoutOverride::has_equipment_tab(
 						true, g_roomRules.casual);
 					uint8_t cur = static_cast<uint8_t>(g_cssFighterLoadoutOverride.active_tab);
@@ -3048,10 +3099,12 @@ namespace Smash4Online::Detail
 					(sl.override.mii_save_slot != normSlot);
 				std::array<uint8_t, 4> savedPref{ 0u, 0u, 0u, 0u };
 				const bool hasPref = !createIdHex.empty() &&
-					smash4_online::find_mii_specials_pref(g_miiSpecialsPrefs, cls, createIdHex, savedPref);
+					smash4_online::find_mii_specials_pref(
+						g_miiSpecialsPrefs, cls, createIdHex, savedPref, normSlot, &baselineSpecials);
 				const bool shouldApply = sl.override.sync_selection(
 					true, liveFid, normSlot, baselineSpecials, hasPref ? &savedPref : nullptr);
 				sl.activeCreateIdHex = std::move(createIdHex);
+				sl.activeBaselineSpecials = baselineSpecials;
 				sl.baselineLoaded = true;
 				if (selectionChanged || stillSelectionChanged)
 				{
@@ -3137,7 +3190,8 @@ namespace Smash4Online::Detail
 						const uint8_t cls = smash4_online::mii_class_from_ui_fighter_id(liveFid);
 						if (!sl.activeCreateIdHex.empty() &&
 						    smash4_online::upsert_mii_specials_pref(
-						        g_miiSpecialsPrefs, cls, sl.activeCreateIdHex, newSpecials) &&
+						        g_miiSpecialsPrefs, cls, sl.activeCreateIdHex, newSpecials,
+						        sl.override.mii_save_slot, &sl.activeBaselineSpecials) &&
 						    !g_onlineDir.empty())
 						{
 							onlineDirCopy = g_onlineDir;
@@ -8517,6 +8571,7 @@ namespace Smash4Online
 		{
 			return false;
 		}
+		const bool isModdedGame = IsActiveSmash4GameModded();
 		const MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
 		const bool inRuleFlow = g_inNativeRuleFlow.load(std::memory_order_acquire);
 		const bool inMelee = g_inMeleeScene.load(std::memory_order_acquire);
@@ -8528,7 +8583,7 @@ namespace Smash4Online
 			g_roomLocalReady || g_pairedCssLocalReady || g_charPickMyLocked;
 		const bool roomAllFighterOk = g_inRoomSessionMode &&
 			smash4_online::CssFighterLoadoutOverride::is_editor_visible(
-				true, g_roomRules.customFighters, g_roomRules.casual, g_localLiveFighterId);
+				true, g_roomRules.customFighters, g_roomRules.casual, g_localLiveFighterId, isModdedGame);
 		if (!onOnlineCss || !cssSceneVisible || locked || !g_localCoinPlaced ||
 		    (!IsMiiUiFighter(g_localLiveFighterId) && !roomAllFighterOk) ||
 		    g_codePrompt != CodePromptKind::None ||

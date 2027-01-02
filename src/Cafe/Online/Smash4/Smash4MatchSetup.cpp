@@ -2172,11 +2172,16 @@ namespace Smash4Online::Detail
 				{
 					std::array<uint8_t, 4> loadoutSp{};
 					smash4_online::EquipmentLoadout loadoutEq{};
-					if (ReadLocalCssFighterLoadout(dst.fighterId, loadoutSp, loadoutEq))
+					bool loadoutSpAuth = false;
+					const bool hasLoadout = ReadLocalCssFighterLoadout(
+						dst.fighterId, loadoutSp, loadoutEq, &loadoutSpAuth);
+					if (hasLoadout)
 					{
 						if (s.customSpecialsEnabled && !IsMiiUiFighterId(dst.fighterId))
 						{
-							dst.customSpecials = loadoutSp;
+							dst.customSpecials = ResolveRoomLocalNonMiiCustomSpecials(
+								true, dst.fighterId, dst.customSpecials,
+								true, loadoutSpAuth, loadoutSp);
 							dst.hasCustomSpecials = true;
 						}
 						dst.equipment = s.casual.resolve_slot_equipment(true, loadoutEq);

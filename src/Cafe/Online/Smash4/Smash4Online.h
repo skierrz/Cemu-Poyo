@@ -8416,6 +8416,86 @@ namespace Smash4Online
 		return "Set " + std::to_string(smash4_online::kMaxFighterLoadoutPresetsPerFighter);
 	}
 
+	// Preserves live guest CSS premade custom specials (entry92[0x0C..0x0F]) unless the
+	// 4Glory Loadout Editor holds authoritative specials (loaded from non-default saved
+	// fighter_loadouts.json or actively edited/loaded/reset in the Loadout Editor).
+	inline constexpr std::array<uint8_t, 4> ResolveRoomLocalNonMiiCustomSpecials(
+		bool customSpecialsEnabled,
+		uint8_t fighterId,
+		const std::array<uint8_t, 4>& liveGuestSpecials,
+		bool hasLoadout,
+		bool loadoutSpecialsAuthoritative,
+		const std::array<uint8_t, 4>& loadoutSpecials) noexcept
+	{
+		if (customSpecialsEnabled && !IsMiiUiFighter(fighterId) &&
+		    hasLoadout && loadoutSpecialsAuthoritative)
+		{
+			return smash4_online::clamp_mii_specials(loadoutSpecials);
+		}
+		return liveGuestSpecials;
+	}
+
+	// Loads <Online>/fighter_loadouts.json at most once after onlineDir is populated.
+	// Crucially does NOT latch loadedFlag=true when onlineDir is still empty at early boot.
+	inline bool TryLoadFighterLoadoutsOnce(
+		bool& loadedFlag,
+		std::string_view onlineDir,
+		smash4_online::FighterLoadoutsStore& store) noexcept
+	{
+		if (loadedFlag)
+			return true;
+		if (onlineDir.empty())
+			return false;
+		loadedFlag = true;
+		smash4_online::FighterLoadoutsStore loaded{};
+		if (smash4_online::load_fighter_loadouts_file(std::filesystem::path(onlineDir), loaded))
+		{
+			store = std::move(loaded);
+			return true;
+		}
+		return false;
+	}
+
+	struct LoadoutPresetsViewport
+	{
+		size_t totalRows = 2u;   // 2 + min(presetCount, 8) -> 2..10
+		size_t startRow = 0u;    // first visible row index (0..totalRows-visibleRows)
+		size_t visibleRows = 2u; // min(totalRows, maxVisibleRows)
+		bool hasMoreAbove = false;
+		bool hasMoreBelow = false;
+	};
+
+	inline constexpr LoadoutPresetsViewport ComputeLoadoutPresetsViewport(
+		size_t presetCount,
+		size_t focusedRow,
+		size_t currentScrollStart = 0u,
+		size_t maxVisibleRows = 6u) noexcept
+	{
+		const size_t clampedPresets = (presetCount <= smash4_online::kMaxFighterLoadoutPresetsPerFighter)
+			? presetCount
+			: smash4_online::kMaxFighterLoadoutPresetsPerFighter;
+		const size_t total = 2u + clampedPresets;
+		const size_t vis = (maxVisibleRows == 0u)
+			? total
+			: ((total < maxVisibleRows) ? total : maxVisibleRows);
+		const size_t maxStart = (total > vis) ? (total - vis) : 0u;
+		const size_t foc = (focusedRow < total) ? focusedRow : (total - 1u);
+		size_t start = (currentScrollStart <= maxStart) ? currentScrollStart : maxStart;
+		if (foc < start)
+			start = foc;
+		else if (foc >= start + vis)
+			start = foc - vis + 1u;
+		if (start > maxStart)
+			start = maxStart;
+		return LoadoutPresetsViewport{
+			total,
+			start,
+			vis,
+			start > 0u,
+			(start + vis) < total
+		};
+	}
+
 	// 4xM match-wide 3-frame Input Buffer handicap table (verified against retail 0x100B0258,
 	// 4xM 1.8.2 readme, and 4xM dev 12/27/2026):
 	//   Match-wide 3f buffer: 10% (idx 1), 30% (idx 3), 50% (idx 5), 80% (idx 7),
@@ -14878,6 +14958,13 @@ namespace Smash4Online
 	inline bool IsVanillaOfficialGameSlug(std::string_view slug) noexcept
 	{
 		return slug.empty() || slug == "vanilla" || slug == "smash4" || slug == "default";
+	}
+
+	inline bool IsModdedSmash4Game(std::string_view activeGameSlug,
+	                               std::string_view activeModName) noexcept
+	{
+		return !IsVanillaOfficialGameSlug(activeGameSlug) ||
+		       !IsVanillaOfficialGameSlug(activeModName);
 	}
 
 	inline bool IsVanillaRanked1v1BayoClauseEligible(

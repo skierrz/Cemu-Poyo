@@ -3290,6 +3290,7 @@ namespace Smash4Online
 				(out.roomSnapshot.slots[static_cast<size_t>(localPanelSlot)].sittingOut ||
 				 out.roomSnapshot.slots[static_cast<size_t>(localPanelSlot)].watching);
 			const bool subWidgetOpen = out.onOnlineCss && HasActiveLocalCssSubWidget();
+			const bool isModdedGame = IsActiveSmash4GameModded();
 			bool useAllFighterLoadoutUi = false;
 			if (out.inRoomMode && out.onOnlineCss && out.cssSceneVisible && !out.inPracticeQueue &&
 			    !out.inMatchNet && !out.sssSceneLive && out.codePrompt == CodePromptKind::None &&
@@ -3297,7 +3298,7 @@ namespace Smash4Online
 			{
 				useAllFighterLoadoutUi =
 					smash4_online::CssFighterLoadoutOverride::is_editor_visible(
-						true, out.roomRules.customFighters, out.roomRules.casual, out.localFighterId) &&
+						true, out.roomRules.customFighters, out.roomRules.casual, out.localFighterId, isModdedGame) &&
 					(!IsMiiUiFighter(out.localFighterId) || out.roomRules.casual.equipment_mode != 0u);
 			}
 			if (useAllFighterLoadoutUi)
@@ -3323,7 +3324,7 @@ namespace Smash4Online
 				const bool hasTeamFlagTopLeft = CssHasTopLeftTeamFlag(
 					out.inRoomMode, activeTeamsSnap, out.inTwosPartyMode, sm);
 				const bool canSp = smash4_online::CssFighterLoadoutOverride::can_edit_specials(
-					true, out.roomRules.customFighters, out.localFighterId, false);
+					true, out.roomRules.customFighters, out.localFighterId, isModdedGame);
 				const bool hasEqTab = smash4_online::CssFighterLoadoutOverride::has_equipment_tab(
 					true, out.roomRules.casual);
 				const bool eqReadOnly =
@@ -9459,6 +9460,7 @@ namespace Smash4Online
 #if defined(ENABLE_4GLORY_PLUGIN)
 			g_cssMiiSpecialsOverride.clear();
 			g_cssMiiSpecialsActiveCreateIdHex.clear();
+			g_cssMiiSpecialsActiveBaseline = { 0u, 0u, 0u, 0u };
 			g_cssMiiSpecialsGuestWritePending = false;
 			g_cssMiiSpecialsBaselineLoaded = false;
 			g_miiSpecialsPrefsLoaded = false;

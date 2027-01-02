@@ -508,6 +508,7 @@ namespace Smash4Online::Detail
 	extern NativeRuleModalEditTracker g_nativeRuleModalEdits;
 	extern bool g_cssMiiSpecialsBaselineLoaded;
 	extern std::string g_cssMiiSpecialsActiveCreateIdHex;
+	extern std::array<uint8_t, 4> g_cssMiiSpecialsActiveBaseline;
 	extern CssMiiSpecialsPickerState g_cssMiiSpecialsPicker;
 	extern bool g_cssMiiSpecialsGuestWritePending;
 	extern std::vector<PendingCssMiiSpecialsUiEvent> g_pendingCssMiiSpecialsEvents;
@@ -516,6 +517,7 @@ namespace Smash4Online::Detail
 	{
 		smash4_online::CssMiiSpecialsOverride override{};
 		std::string activeCreateIdHex;
+		std::array<uint8_t, 4> activeBaselineSpecials{ 0u, 0u, 0u, 0u };
 		CssMiiSpecialsPickerState picker{};
 		bool baselineLoaded = false;
 		bool guestWritePending = false;
@@ -1197,7 +1199,11 @@ namespace Smash4Online::Detail
 	void ApplyPostBuildMatchSetup(const MatchSetup& setup, PoyoBridge::GuestHookContext* ctx = nullptr) noexcept;
 	bool EnsureFighterLoadoutsLoadedLocked() noexcept;
 	void SaveFighterLoadoutsLocked() noexcept;
-	bool ReadLocalCssFighterLoadout(uint8_t fighterId, std::array<uint8_t, 4>& specialsOut, smash4_online::EquipmentLoadout& equipOut) noexcept;
+	bool IsActiveSmash4GameModded() noexcept;
+	bool ReadLocalCssFighterLoadout(uint8_t fighterId,
+	                                std::array<uint8_t, 4>& specialsOut,
+	                                smash4_online::EquipmentLoadout& equipOut,
+	                                bool* specialsAuthoritativeOut = nullptr) noexcept;
 	void CanonicalizeGuestKpadStateForMatch(const MatchSetup& setup) noexcept;
 	uint8_t DetectActiveLocalNativeKpadPadType(uint8_t* outNormalizedWpadDevType = nullptr) noexcept;
 	bool ReadLocalCssKeyConfig(std::array<uint8_t, 60>& kcOut, std::string& tagUtf8Out) noexcept;
