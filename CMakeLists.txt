@@ -215,6 +215,7 @@ find_package(CURL REQUIRED)
 add_library(CemuForGloryPlatformDeps INTERFACE)
 target_link_libraries(CemuForGloryPlatformDeps INTERFACE
 	CURL::libcurl
+	${CMAKE_DL_LIBS}
 	$<$<PLATFORM_ID:Windows>:ws2_32;bcrypt;advapi32>
 )
 
@@ -1046,6 +1047,7 @@ if(CEMU_BUILD_TESTS AND ENABLE_4GLORY_PLUGIN)
 	)
 	target_link_libraries(CemuZeroBleedAnd4xmRegressionTest PRIVATE
 		smash4_online::core
+		${CMAKE_DL_LIBS}
 	)
 	if(MSVC)
 		set_property(TARGET CemuZeroBleedAnd4xmRegressionTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
