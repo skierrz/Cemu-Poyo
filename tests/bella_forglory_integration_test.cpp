@@ -7317,8 +7317,11 @@ namespace
 			// Hostile float (NaN / Inf / negative) -> safely defaults to nominal base
 			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, true, std::numeric_limits<double>::quiet_NaN(), 0, 0, false) == kBase);
 			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, true, -2.0, 0, 0, false) == kBase);
-			// HardTimeSync startup stall (2 frames) -> (1 + 2) * base
-			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, false, 1.0, 0, 2, false) == 3ull * kBase);
+			// HardTimeSync startup stall is capped to <= 1 extra frame (<= 2 * base = 33.4 ms)
+			// so multi-frame catch-up spreads smoothly across ticks without 67-84 ms wall freezes.
+			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, false, 1.0, 0, 1, false) == 2ull * kBase);
+			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, false, 1.0, 0, 2, false) == 2ull * kBase);
+			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, false, 1.0, 0, 5, false) == 2ull * kBase);
 			// Discrete catch-up frame -> 0 us wait
 			BFG_CHECK(Rollback::ComputePacedFramePeriodUs(kBase, false, 1.0, 0, 0, true) == 0ull);
 			// Steady-state EMA delta when not following peer

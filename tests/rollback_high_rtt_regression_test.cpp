@@ -778,9 +778,10 @@ namespace
 		std::printf("[OK] TestKpadSuppressionDuringGcRollback\n");
 	}
 
-	// Regression #7 (Fix 2.1): HardTimeSync fires ONLY on frame % 30 == 0 in [1..120],
-	// deduplicates per frame, and flushes AdvantageWindow so stale 1-RTT feedback
-	// cannot trigger back-to-back startup freeze storms.
+	// Regression #7 (Fix 2.1 + smooth startup HardTimeSync): HardTimeSync fires ONLY on
+	// frame % 15 == 0 in [1..120], caps every single tick to <= 1 extra frame (<= 33.4 ms),
+	// deduplicates per frame, and flushes AdvantageWindow so stale 1-RTT feedback cannot
+	// trigger back-to-back startup freeze storms.
 	void TestHardTimeSyncIntervalDedupAndAdvantageFlush()
 	{
 		wiiunet::SessionConfig cfg0{};
@@ -830,6 +831,8 @@ namespace
 
 		int firedNonBoundary = 0;
 		int firedBoundaryCount = 0;
+		int maxStallReturned = 0;
+		bool sawFrame15Fire = false;
 		bool sawFrame30Fire = false;
 		bool sawFrame30DedupZero = false;
 		bool sawFrame30AdvFlushed = false;
@@ -847,35 +850,37 @@ namespace
 
 			const int32_t f = s0.current_frame();
 			const int stall1 = s0.recommended_hard_sync_stall_frames();
-			if (f > 0 && f <= 120 && (f % 30) != 0)
+			maxStallReturned = std::max(maxStallReturned, stall1);
+			if (f > 0 && f <= 120 && (f % 15) != 0)
 			{
 				if (stall1 != 0)
 					++firedNonBoundary;
 				if (f == 31 && stall1 == 0)
 					sawFrame31Zero = true;
 			}
-			else if (f == 30)
+			else if (f > 0 && f <= 120 && (f % 15) == 0)
 			{
-				if (stall1 >= 1 && stall1 <= 5)
+				if (stall1 == 1)
 				{
-					sawFrame30Fire = true;
 					++firedBoundaryCount;
-					// AdvantageWindow must be flushed immediately when HardTimeSync fires!
-					if (s0.frames_ahead() == 0.0f && s0.recommended_pace_delta_us() == 0)
-						sawFrame30AdvFlushed = true;
-					// Per-frame dedup: calling again on the exact same frame must return 0!
-					if (s0.recommended_hard_sync_stall_frames() == 0)
-						sawFrame30DedupZero = true;
-				}
-			}
-			else if (f == 60)
-			{
-				if (stall1 >= 1 && stall1 <= 5)
-				{
-					sawFrame60Fire = true;
-					++firedBoundaryCount;
-					HRTT_CHECK(s0.recommended_hard_sync_stall_frames() == 0);
-					HRTT_CHECK(s0.frames_ahead() == 0.0f);
+					if (f == 15)
+						sawFrame15Fire = true;
+					if (f == 30)
+					{
+						sawFrame30Fire = true;
+						// AdvantageWindow must be flushed immediately when HardTimeSync fires!
+						if (s0.frames_ahead() == 0.0f && s0.recommended_pace_delta_us() == 0)
+							sawFrame30AdvFlushed = true;
+						// Per-frame dedup: calling again on the exact same frame must return 0!
+						if (s0.recommended_hard_sync_stall_frames() == 0)
+							sawFrame30DedupZero = true;
+					}
+					if (f == 60)
+					{
+						sawFrame60Fire = true;
+						HRTT_CHECK(s0.recommended_hard_sync_stall_frames() == 0);
+						HRTT_CHECK(s0.frames_ahead() == 0.0f);
+					}
 				}
 			}
 			else if (f == 150)
@@ -886,15 +891,17 @@ namespace
 		}
 
 		HRTT_CHECK(firedNonBoundary == 0);
+		HRTT_CHECK(maxStallReturned == 1);
+		HRTT_CHECK(sawFrame15Fire);
 		HRTT_CHECK(sawFrame30Fire);
 		HRTT_CHECK(sawFrame30DedupZero);
 		HRTT_CHECK(sawFrame30AdvFlushed);
 		HRTT_CHECK(sawFrame31Zero);
 		HRTT_CHECK(sawFrame60Fire);
 		HRTT_CHECK(sawPost120Zero);
-		HRTT_CHECK(firedBoundaryCount >= 2 && firedBoundaryCount <= 4);
+		HRTT_CHECK(firedBoundaryCount >= 4 && firedBoundaryCount <= 8);
 
-		// Reset must clear last_hard_sync_frame_ so a rematch can sync again at frame 30.
+		// Reset must clear last_hard_sync_frame_ so a rematch can sync again at frame 15.
 		s0.reset(cfg0);
 		s1.reset(cfg1);
 		for (int i = 0; i < 4; ++i)
@@ -903,21 +910,21 @@ namespace
 			stepOne(s0, nowUs);
 			deliver(s0, s1, nowUs);
 		}
-		bool sawRematchFrame30Fire = false;
-		for (int step = 0; step < 30; ++step)
+		bool sawRematchFrame15Fire = false;
+		for (int step = 0; step < 20; ++step)
 		{
 			nowUs += 16683ull;
 			stepOne(s1, nowUs);
 			deliver(s1, s0, nowUs);
 			stepOne(s0, nowUs);
 			deliver(s0, s1, nowUs);
-			if (s0.current_frame() == 30 && s0.recommended_hard_sync_stall_frames() >= 1)
-				sawRematchFrame30Fire = true;
+			if (s0.current_frame() == 15 && s0.recommended_hard_sync_stall_frames() == 1)
+				sawRematchFrame15Fire = true;
 		}
-		HRTT_CHECK(sawRematchFrame30Fire);
+		HRTT_CHECK(sawRematchFrame15Fire);
 
-		std::printf("[OK] TestHardTimeSyncIntervalDedupAndAdvantageFlush (nonBoundary=%d, boundaries=%d)\n",
-		            firedNonBoundary, firedBoundaryCount);
+		std::printf("[OK] TestHardTimeSyncIntervalDedupAndAdvantageFlush (nonBoundary=%d, boundaries=%d, maxStall=%d)\n",
+		            firedNonBoundary, firedBoundaryCount, maxStallReturned);
 	}
 
 	// Regression #8 (Fix 2.2): Split true stalled frames (stallWaits) vs 1ms poll iterations (stallPolls).

@@ -1130,6 +1130,471 @@ namespace
 			finalAhead,
 			finalWindowMaxAhead);
 	}
+
+	// 6. Deterministic 56-60 ms RTT + 1f fixed + 15 rb/sec + 4.5 ms resim + 100 ms peer hitch
+	//    + 5f startup skew pacing simulation:
+	//    (a) 0 single-shot >35 ms HardTimeSync freezes (vs 67-84 ms baseline),
+	//    (b) dramatic reduction in 20ms/13ms sawtooth, <14.5ms short frames, p2p99, h20, and pp99
+	//        at both default OnlinePresentHoldMs=0 and opt-in OnlinePresentHoldMs=4,
+	//    (c) 0 added rollback depth and 0 added latency on clean frames.
+	void TestFixed1fHighRttPacingSawtoothAndStartupHardSync()
+	{
+		using namespace wiiunet;
+		using namespace wiiunet::smash4;
+		using PH = cafe::host::PresentHold;
+
+		constexpr uint64_t kBaseUs = 16'683ull;
+
+		auto percentileMs = [](std::vector<double> vals, double q) -> double {
+			if (vals.empty()) return 0.0;
+			std::sort(vals.begin(), vals.end());
+			const size_t idx = std::min(vals.size() - 1u, static_cast<size_t>(q * static_cast<double>(vals.size() - 1u)));
+			return vals[idx];
+		};
+
+		// Part A: Startup HardTimeSync 2-peer simulation with 5f initial skew + 110 ms early peer hitch.
+		// Verify legacy multi-frame HardTimeSync produces a >= 66 ms freeze while the fixed path
+		// caps every single HardTimeSync frame strictly <= 33.4 ms (< 35 ms) and converges cleanly.
+		{
+			auto runStartup = [&](bool simulateLegacy5fCap) -> std::pair<uint64_t, float> {
+				SessionConfig cfg0{};
+				cfg0.session_id = 0x70010001u;
+				cfg0.num_players = 2;
+				cfg0.local_slot = 0;
+				cfg0.local_delay = 1;
+				cfg0.max_rollback = 8;
+				cfg0.input_size = kSmash4InputSize;
+				cfg0.enable_time_sync = true;
+
+				SessionConfig cfg1 = cfg0;
+				cfg1.local_slot = 1;
+				cfg1.local_delay = 2;
+
+				RollbackSession s0(cfg0);
+				RollbackSession s1(cfg1);
+
+				struct Pkt { uint64_t deliverUs; int dst; size_t len; std::array<uint8_t, kMaxDatagramBytes> data; };
+				std::vector<Pkt> wire;
+				std::array<FixedDatagram, 64> outBuf{};
+				auto flush = [&](RollbackSession& src, int srcIdx, uint64_t nowUs) {
+					const size_t n = src.poll_outgoing(outBuf);
+					for (size_t i = 0; i < n; ++i)
+					{
+						Pkt p{};
+						p.deliverUs = nowUs + 29'000ull; // 58 ms RTT
+						p.dst = 1 - srcIdx;
+						p.len = outBuf[i].len;
+						std::memcpy(p.data.data(), outBuf[i].bytes.data(), p.len);
+						wire.push_back(p);
+					}
+				};
+				auto deliver = [&](int dst, uint64_t nowUs) {
+					RollbackSession& d = (dst == 0) ? s0 : s1;
+					size_t w = 0;
+					for (size_t i = 0; i < wire.size(); ++i)
+					{
+						if (wire[i].dst == dst && wire[i].deliverUs <= nowUs)
+							(void)d.on_packet_received(std::span<const uint8_t>(wire[i].data.data(), wire[i].len), nowUs);
+						else
+						{
+							if (w != i) wire[w] = wire[i];
+							++w;
+						}
+					}
+					wire.resize(w);
+				};
+
+				uint64_t nextDue[2]{ 1'000'000ull, 1'000'000ull + 5ull * kBaseUs };
+				uint64_t maxSingleHardSyncPeriodUs = 0ull;
+				bool injectedEarlyHitch = false;
+				for (int iter = 0; iter < 8000 && s0.current_frame() < 150; ++iter)
+				{
+					const int i = (nextDue[0] <= nextDue[1]) ? 0 : 1;
+					const uint64_t now = nextDue[i];
+					deliver(i, now);
+					RollbackSession& s = (i == 0) ? s0 : s1;
+					s.tick_network(now);
+					flush(s, i, now);
+					Smash4Pad pad{};
+					pad.buttons = ((s.current_frame() % 9) == 0) ? kBtnA : 0u;
+					(void)s.submit_local_input(pack_smash4_blob(pad), now);
+					flush(s, i, now);
+					const StepPlan plan = s.plan_step(now, true);
+					flush(s, i, now);
+					if (plan.stalled)
+					{
+						nextDue[i] = now + 2'000ull;
+						continue;
+					}
+					const float aheadNow = s.frames_ahead();
+					int hardStall = s.recommended_hard_sync_stall_frames();
+					const bool disc = (hardStall <= 0) && s.consume_discrete_catchup_frame();
+					const int32_t dp = s.recommended_pace_delta_us();
+					uint64_t periodUs = Rollback::ComputePacedFramePeriodUs(
+						kBaseUs, s.following_peer(), s.recommended_speed_scale(), dp, hardStall, disc);
+					if (simulateLegacy5fCap && i == 0 && s.current_frame() == 30 && aheadNow > 1.25f)
+					{
+						const int legacyExtra = std::clamp(static_cast<int>(std::floor(aheadNow)), 1, 5);
+						periodUs = kBaseUs * static_cast<uint64_t>(1 + legacyExtra);
+					}
+					if (i == 0 && hardStall > 0)
+						maxSingleHardSyncPeriodUs = std::max(maxSingleHardSyncPeriodUs, periodUs);
+					if (i == 1 && !injectedEarlyHitch && s.current_frame() >= 18)
+					{
+						injectedEarlyHitch = true;
+						nextDue[1] = now + kBaseUs + 110'000ull; // 110 ms peer freeze
+					}
+					else if (periodUs == 0ull)
+					{
+						nextDue[i] = now + 4'000ull;
+					}
+					else
+					{
+						nextDue[i] += periodUs;
+						if (now > nextDue[i] + kBaseUs) nextDue[i] = now;
+					}
+				}
+				return { maxSingleHardSyncPeriodUs, s0.frames_ahead() };
+			};
+
+			const auto [legacyMaxUs, legacyAhead] = runStartup(/*simulateLegacy5fCap=*/true);
+			const auto [fixedMaxUs, fixedAhead] = runStartup(/*simulateLegacy5fCap=*/false);
+			(void)legacyAhead;
+			UX_CHECK(legacyMaxUs >= 66'000ull); // Legacy hit 67-84 ms freeze!
+			UX_CHECK(fixedMaxUs > 0ull && fixedMaxUs <= 34'000ull); // Fixed strictly <= 33.4 ms (< 35 ms)!
+			UX_CHECK(std::abs(fixedAhead) <= 1.0f);
+			std::printf("  [pacing-sim-hardsync] legacyMax=%.1fms fixedMax=%.1fms fixedFinalAhead=%.2f\n",
+				static_cast<double>(legacyMaxUs) / 1000.0,
+				static_cast<double>(fixedMaxUs) / 1000.0,
+				static_cast<double>(fixedAhead));
+		}
+
+		// Part B: Steady 58 ms RTT + 5 ms jitter + 1f fixed + ~15 rb/sec + 4.5 ms resim
+		//         + 100 ms mid-match peer hitch simulation (7200 frames = 2 min).
+		struct SawtoothSimMetrics
+		{
+			double fps = 0.0;
+			double pp01 = 0.0;
+			double pp95 = 0.0;
+			double pp99 = 0.0;
+			double p2p99 = 0.0;
+			uint64_t h20 = 0;
+			uint64_t short145 = 0;
+			uint64_t sawtoothPairs = 0;
+			uint64_t prepaidOverruns = 0;
+			uint64_t nonPrepaidRbs = 0;
+			uint64_t totalRbs = 0;
+			double avgDepth = 0.0;
+			uint64_t negElapsed = 0;
+			double avgHoldMs = 0.0;
+		};
+
+		auto runSawtoothSim = [&](bool useFixedPacing, double presentHoldCapMs, bool cleanNoRollbacks) -> SawtoothSimMetrics {
+			constexpr int kFrames = 7200;
+			constexpr double kOwdMeanUs = 29'000.0; // 58 ms RTT
+			constexpr double kJitterUs = 5'000.0;
+			constexpr double kSimMeanUs = 4'500.0;
+			constexpr double kSimStdUs = 550.0;
+			constexpr double kResim1fUs = 4'200.0;
+			constexpr double kResimExtraUs = 2'200.0;
+			constexpr double kGpuUs = 1'000.0;
+
+			uint64_t rng = 0x00000042ABCDEF01ull;
+			auto rand01 = [&]() -> double {
+				rng ^= rng << 13;
+				rng ^= rng >> 7;
+				rng ^= rng << 17;
+				return static_cast<double>((rng >> 11) & ((1ull << 53) - 1ull)) / static_cast<double>(1ull << 53);
+			};
+			auto randGauss = [&](double mean, double stddev) -> double {
+				double s = 0.0;
+				for (int k = 0; k < 12; ++k) s += rand01();
+				return mean + (s - 6.0) * stddev;
+			};
+
+			std::vector<bool> pktChanged(static_cast<size_t>(kFrames + 16), false);
+			std::vector<uint64_t> pktArrivalUs(static_cast<size_t>(kFrames + 16), 0ull);
+			for (int k = 0; k < kFrames + 16; ++k)
+			{
+				pktChanged[static_cast<size_t>(k)] = !cleanNoRollbacks && (rand01() < 0.28);
+				const double sendT = static_cast<double>(k) * static_cast<double>(kBaseUs);
+				double j = randGauss(0.0, kJitterUs * 0.75);
+				j = std::clamp(j, -kOwdMeanUs * 0.35, kJitterUs * 3.5);
+				const double arr = std::max(0.0, sendT + kOwdMeanUs + j);
+				pktArrivalUs[static_cast<size_t>(k)] = static_cast<uint64_t>(std::llround(arr));
+			}
+
+			uint64_t nextWallUs = 0ull;
+			uint64_t overrunDebtUs = 0ull;
+			uint64_t nonPrepaidLiveStartUs = 0ull;
+			uint64_t prevLiveFinishUs = 0ull;
+			uint64_t prevGpuDoneUs = 0ull;
+			bool hasPrevPresent = false;
+			uint64_t prevPresentUs = 0ull;
+			int confirmed = -1;
+			double emaBurstMs = 4.5;
+
+			PH ph{};
+			const int64_t phCapNs = static_cast<int64_t>(std::llround(presentHoldCapMs * 1'000'000.0));
+			if (phCapNs > 0)
+			{
+				ph.set_online(true);
+				ph.set_max_hold_ns(phCapNs);
+			}
+			int64_t smoothedHoldNs = 0;
+			bool holdPrimed = false;
+
+			std::vector<double> presentIntervalsMs;
+			std::vector<double> p2pJumpsMs;
+			presentIntervalsMs.reserve(static_cast<size_t>(kFrames));
+			p2pJumpsMs.reserve(static_cast<size_t>(kFrames));
+			SawtoothSimMetrics m{};
+			uint64_t totalRbDepth = 0ull;
+			double totalHoldMs = 0.0;
+
+			auto findEarliestMispredUpTo = [&](int curF, uint64_t tUs) -> int {
+				for (int k = confirmed + 1; k < curF; ++k)
+				{
+					if (pktArrivalUs[static_cast<size_t>(k)] <= tUs)
+					{
+						if (pktChanged[static_cast<size_t>(k)])
+							return k;
+					}
+					else
+					{
+						break;
+					}
+				}
+				return -1;
+			};
+			auto advanceConfirmedUpTo = [&](int curF, uint64_t tUs) {
+				while (confirmed + 1 < curF && pktArrivalUs[static_cast<size_t>(confirmed + 1)] <= tUs)
+					++confirmed;
+			};
+
+			for (int f = 0; f < kFrames; ++f)
+			{
+				uint64_t periodUs = kBaseUs;
+				if (useFixedPacing)
+				{
+					if (nonPrepaidLiveStartUs > nextWallUs)
+					{
+						const uint64_t shiftUs = nonPrepaidLiveStartUs - nextWallUs;
+						if (shiftUs <= kBaseUs)
+						{
+							const uint64_t absorbed = Rollback::AbsorbOverrunRecoveryDebtUs(overrunDebtUs, shiftUs, kBaseUs);
+							nextWallUs += absorbed;
+						}
+					}
+					nonPrepaidLiveStartUs = 0ull;
+					if (overrunDebtUs > 0ull)
+						periodUs = Rollback::ApplyOverrunRecoverySlewUs(periodUs, kBaseUs, 0, overrunDebtUs);
+				}
+
+				uint64_t dueUs = nextWallUs + periodUs;
+				if (prevLiveFinishUs > dueUs + kBaseUs)
+				{
+					dueUs = prevLiveFinishUs;
+					overrunDebtUs = 0ull;
+				}
+
+				uint64_t liveStartUs = std::max(dueUs, prevLiveFinishUs);
+				uint64_t effectiveDueUs = dueUs;
+				uint64_t scheduledDueUs = dueUs;
+				bool prepaidRan = false;
+				uint64_t resimUs = 0ull;
+				uint64_t nonPrepaidRbUs = 0ull;
+				const uint64_t simUs = static_cast<uint64_t>(
+					std::llround(std::clamp(randGauss(kSimMeanUs, kSimStdUs), 2500.0, 9000.0)));
+
+				// Discrete high-res polling loop matching PaceAndSampleSubframe
+				uint64_t tPoll = prevLiveFinishUs;
+				uint64_t wakeT = 0ull;
+				int trigDepth = 0;
+				while (tPoll + 500ull < dueUs)
+				{
+					if (tPoll >= prevGpuDoneUs)
+					{
+						const int earliest = findEarliestMispredUpTo(f, tPoll);
+						if (earliest >= 0)
+						{
+							wakeT = tPoll;
+							trigDepth = f - earliest;
+							break;
+						}
+					}
+					const uint64_t rem = dueUs - tPoll;
+					const uint64_t slice = useFixedPacing
+						? Rollback::ResolvePacingPollSliceUs(rem, true, emaBurstMs, /*highResTimer=*/true)
+						: ((rem > 1000ull) ? std::min<uint64_t>(rem - 500ull, 1000ull) : 0ull);
+					if (slice == 0ull)
+						break;
+					tPoll += slice;
+				}
+
+				if (trigDepth > 0 && (dueUs > wakeT + 500ull))
+				{
+					prepaidRan = true;
+					++m.totalRbs;
+					totalRbDepth += static_cast<uint64_t>(trigDepth);
+					advanceConfirmedUpTo(f, wakeT);
+					resimUs = static_cast<uint64_t>(std::llround(std::max(
+						1800.0, randGauss(kResim1fUs + static_cast<double>(trigDepth - 1) * kResimExtraUs, 400.0))));
+					emaBurstMs = std::clamp(emaBurstMs * 0.85 + (static_cast<double>(resimUs) / 1000.0) * 0.15, 2.0, 15.5);
+					const uint64_t resimDoneUs = wakeT + resimUs;
+					if (resimDoneUs > dueUs)
+					{
+						++m.prepaidOverruns;
+						if (useFixedPacing)
+						{
+							const auto rec = Rollback::ResolvePrepaidDeferredDueUs(
+								resimDoneUs, dueUs, kBaseUs, 0, 0, overrunDebtUs);
+							if (rec.severeClamp)
+								overrunDebtUs = 0ull;
+							else
+								overrunDebtUs += rec.addedOverrunDebtUs;
+							effectiveDueUs = rec.nextFrameWallUs;
+							scheduledDueUs = rec.scheduledDueUs;
+						}
+						else
+						{
+							// Legacy hard-anchored behavior
+							effectiveDueUs = ((resimDoneUs - dueUs) > kBaseUs) ? resimDoneUs : dueUs;
+							scheduledDueUs = effectiveDueUs;
+						}
+						liveStartUs = resimDoneUs;
+					}
+					else
+					{
+						effectiveDueUs = dueUs;
+						scheduledDueUs = dueUs;
+						liveStartUs = dueUs;
+					}
+				}
+
+				const int remEarliest = findEarliestMispredUpTo(f, liveStartUs);
+				if (remEarliest >= 0)
+				{
+					const int depth2 = f - remEarliest;
+					++m.nonPrepaidRbs;
+					++m.totalRbs;
+					totalRbDepth += static_cast<uint64_t>(depth2);
+					advanceConfirmedUpTo(f, liveStartUs);
+					nonPrepaidRbUs = static_cast<uint64_t>(std::llround(std::max(
+						1800.0, randGauss(kResim1fUs + static_cast<double>(depth2 - 1) * kResimExtraUs, 400.0))));
+					if (useFixedPacing)
+						nonPrepaidLiveStartUs = liveStartUs + nonPrepaidRbUs;
+				}
+				else
+				{
+					advanceConfirmedUpTo(f, liveStartUs);
+				}
+
+				const uint64_t simStartUs = liveStartUs + nonPrepaidRbUs;
+				const uint64_t liveFinishUs = simStartUs + simUs;
+				const uint64_t gpuDoneUs = liveFinishUs + static_cast<uint64_t>(kGpuUs);
+
+				if (gpuDoneUs < scheduledDueUs)
+					++m.negElapsed;
+
+				uint64_t presentUs = gpuDoneUs;
+				if (phCapNs > 0)
+				{
+					const int64_t dueNs = static_cast<int64_t>(scheduledDueUs) * 1000LL;
+					const int64_t nowNs = static_cast<int64_t>(gpuDoneUs) * 1000LL;
+					const uint64_t rawSlackUs = (dueUs > prevLiveFinishUs + (prepaidRan ? resimUs : 0ull))
+						? (dueUs - prevLiveFinishUs - (prepaidRan ? resimUs : 0ull))
+						: 0ull;
+					const int64_t sleepNs = ph.compute_and_record_present_hold_sleep_ns(
+						dueNs, nowNs, smoothedHoldNs, holdPrimed, /*queue_depth=*/1u, phCapNs,
+						PH::kStallRejectNs, static_cast<int64_t>(rawSlackUs) * 1000LL);
+					presentUs = gpuDoneUs + static_cast<uint64_t>(std::max<int64_t>(0LL, sleepNs) / 1000LL);
+					totalHoldMs += static_cast<double>(std::max<int64_t>(0LL, sleepNs)) / 1'000'000.0;
+				}
+
+				if (hasPrevPresent)
+				{
+					const double dtMs = static_cast<double>(presentUs - prevPresentUs) / 1000.0;
+					presentIntervalsMs.push_back(dtMs);
+					if (dtMs >= 20.0) ++m.h20;
+					if (dtMs <= 14.5) ++m.short145;
+					if (presentIntervalsMs.size() >= 2u)
+					{
+						const double prevDt = presentIntervalsMs[presentIntervalsMs.size() - 2u];
+						p2pJumpsMs.push_back(std::abs(dtMs - prevDt));
+						if ((prevDt >= 18.8 && dtMs <= 14.8) || (prevDt <= 14.8 && dtMs >= 18.8))
+							++m.sawtoothPairs;
+					}
+				}
+				hasPrevPresent = true;
+				prevPresentUs = presentUs;
+				prevLiveFinishUs = liveFinishUs;
+				prevGpuDoneUs = gpuDoneUs;
+				nextWallUs = effectiveDueUs;
+			}
+
+			m.fps = (static_cast<double>(kFrames) * 1'000'000.0) / static_cast<double>(nextWallUs);
+			m.pp01 = percentileMs(presentIntervalsMs, 0.01);
+			m.pp95 = percentileMs(presentIntervalsMs, 0.95);
+			m.pp99 = percentileMs(presentIntervalsMs, 0.99);
+			m.p2p99 = percentileMs(p2pJumpsMs, 0.99);
+			m.avgDepth = (m.totalRbs > 0ull) ? (static_cast<double>(totalRbDepth) / static_cast<double>(m.totalRbs)) : 0.0;
+			m.avgHoldMs = totalHoldMs / static_cast<double>(kFrames);
+			return m;
+		};
+
+		const auto base0 = runSawtoothSim(/*useFixed=*/false, /*phMs=*/0.0, /*clean=*/false);
+		const auto fixed0 = runSawtoothSim(/*useFixed=*/true, /*phMs=*/0.0, /*clean=*/false);
+		const auto fixedPh4 = runSawtoothSim(/*useFixed=*/true, /*phMs=*/4.0, /*clean=*/false);
+		const auto cleanFixed = runSawtoothSim(/*useFixed=*/true, /*phMs=*/0.0, /*clean=*/true);
+
+		std::printf("  [pacing-sim-1f-58ms] BASE(PH=0):  fps=%.3f pp01=%.2f pp95=%.2f pp99=%.2f h20=%llu <14.5=%llu saw=%llu p2p99=%.2f ovr=%llu npre=%llu avgD=%.2f neg=%llu\n",
+			base0.fps, base0.pp01, base0.pp95, base0.pp99,
+			static_cast<unsigned long long>(base0.h20), static_cast<unsigned long long>(base0.short145),
+			static_cast<unsigned long long>(base0.sawtoothPairs), base0.p2p99,
+			static_cast<unsigned long long>(base0.prepaidOverruns), static_cast<unsigned long long>(base0.nonPrepaidRbs),
+			base0.avgDepth, static_cast<unsigned long long>(base0.negElapsed));
+		std::printf("  [pacing-sim-1f-58ms] FIXED(PH=0): fps=%.3f pp01=%.2f pp95=%.2f pp99=%.2f h20=%llu <14.5=%llu saw=%llu p2p99=%.2f ovr=%llu npre=%llu avgD=%.2f neg=%llu\n",
+			fixed0.fps, fixed0.pp01, fixed0.pp95, fixed0.pp99,
+			static_cast<unsigned long long>(fixed0.h20), static_cast<unsigned long long>(fixed0.short145),
+			static_cast<unsigned long long>(fixed0.sawtoothPairs), fixed0.p2p99,
+			static_cast<unsigned long long>(fixed0.prepaidOverruns), static_cast<unsigned long long>(fixed0.nonPrepaidRbs),
+			fixed0.avgDepth, static_cast<unsigned long long>(fixed0.negElapsed));
+		std::printf("  [pacing-sim-1f-58ms] FIXED(PH=4): fps=%.3f pp01=%.2f pp95=%.2f pp99=%.2f h20=%llu <14.5=%llu saw=%llu p2p99=%.2f avgHold=%.2fms neg=%llu\n",
+			fixedPh4.fps, fixedPh4.pp01, fixedPh4.pp95, fixedPh4.pp99,
+			static_cast<unsigned long long>(fixedPh4.h20), static_cast<unsigned long long>(fixedPh4.short145),
+			static_cast<unsigned long long>(fixedPh4.sawtoothPairs), fixedPh4.p2p99,
+			fixedPh4.avgHoldMs, static_cast<unsigned long long>(fixedPh4.negElapsed));
+
+		// (b) Dramatic sawtooth / short-frame / p2p99 / h20 / pp99 reduction at default PH=0 AND opt-in PH=4:
+		UX_CHECK(base0.sawtoothPairs >= 200ull);
+		UX_CHECK(fixed0.sawtoothPairs * 5ull <= base0.sawtoothPairs); // >= 80% sawtooth reduction at PH=0!
+		UX_CHECK(fixed0.short145 * 4ull <= base0.short145);           // >= 75% <14.5ms reduction at PH=0!
+		UX_CHECK(fixed0.pp01 >= base0.pp01 + 1.8);                    // eliminates 12-13ms short-frame cliff!
+		UX_CHECK(fixed0.p2p99 <= base0.p2p99 * 0.72);                 // >= 28% peak-to-peak jump reduction!
+		UX_CHECK(fixed0.h20 * 100ull <= base0.h20 * 88ull);           // >= 12% h20 reduction even at PH=0!
+		UX_CHECK(fixed0.pp99 <= base0.pp99);
+		UX_CHECK(fixed0.fps > 59.93 && fixed0.fps < 59.95);
+		UX_CHECK(fixed0.negElapsed == 0ull);
+
+		// Opt-in PH=4ms composes cleanly with soft-slew (true pre-slew scheduledDueUs -> 0 negElapsed!):
+		UX_CHECK(fixedPh4.sawtoothPairs <= 3ull);
+		UX_CHECK(fixedPh4.short145 <= 3ull);
+		UX_CHECK(fixedPh4.h20 * 5ull <= base0.h20);                   // >= 80% h20 reduction with PH=4ms!
+		UX_CHECK(fixedPh4.pp99 <= base0.pp99 - 1.0);
+		UX_CHECK(fixedPh4.negElapsed == 0ull);
+
+		// (c) Zero added rollback depth and zero added latency on clean frames:
+		UX_CHECK(fixed0.avgDepth <= base0.avgDepth + 0.01);
+		UX_CHECK(cleanFixed.totalRbs == 0ull);
+		UX_CHECK(cleanFixed.prepaidOverruns == 0ull);
+		UX_CHECK(cleanFixed.h20 == 0ull);
+		UX_CHECK(cleanFixed.avgHoldMs == 0.0);
+		UX_CHECK(cleanFixed.fps > 59.93 && cleanFixed.fps < 59.95);
+		UX_CHECK(cleanFixed.negElapsed == 0ull);
+
+		std::printf("[OK] TestFixed1fHighRttPacingSawtoothAndStartupHardSync\n");
+	}
 } // namespace
 
 int main()
@@ -1139,6 +1604,7 @@ int main()
 	TestBrawlOnlineRulesCrossParity();
 	TestAdaptivePresentHoldPacingAndBackoff();
 	TestAsymmetricHitching58FpsPeerWallGuardRecovery();
+	TestFixed1fHighRttPacingSawtoothAndStartupHardSync();
 	if (g_failures > 0)
 	{
 		std::fprintf(stderr, "CemuInputPacingUxTest FAILED with %d failure(s)\n", g_failures);

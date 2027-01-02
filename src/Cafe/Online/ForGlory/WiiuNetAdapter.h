@@ -1128,7 +1128,12 @@ namespace Rollback
 		const uint64_t clampedBase = (baseUs > 0u) ? baseUs : 16683ull;
 		if (hardSyncStallFrames > 0)
 		{
-			const uint64_t extraFrames = static_cast<uint64_t>(std::clamp(hardSyncStallFrames, 1, 5));
+			// Cap single-frame startup HardTimeSync hold to at most 1 extra frame (<= 33.4 ms)
+			// so multi-frame catch-up spreads cleanly across ticks without 67-84 ms wall freezes
+			// or AudioLatencyRing underruns.
+			constexpr uint64_t kMaxSingleHardSyncExtraFrames = 1ull;
+			const uint64_t extraFrames = std::min<uint64_t>(
+				static_cast<uint64_t>(hardSyncStallFrames), kMaxSingleHardSyncExtraFrames);
 			return clampedBase * (1ull + extraFrames);
 		}
 		if (discreteCatchupFrame)
@@ -1317,17 +1322,115 @@ namespace Rollback
 		return pendingLiveDueUs;
 	}
 
-	// #324: Anchored prepaid-rollback recovery calculator.
+	// Soft-slew rollback-overrun phase recovery constants:
+	// - Bleed off minor (< 1 frame) overrun phase shifts smoothly across subsequent frames at
+	//   <= kMaxOverrunSlewPerFrameUs (500 us/f = -3.0%, 16.183 ms/f) instead of snapping back
+	//   all 3-5 ms in a single 12-13 ms crunch frame on Frame N+1 (0 ms added latency on clean
+	//   frames, 0 extra rollback depth, exact long-term 59.941 FPS cadence).
+	// - Cap cumulative deferred overrun debt strictly below 0.5 frame (8000 us) so sustained
+	//   overrun bursts can never slip long-term pacing or drift out of sync with peers.
+	inline constexpr uint64_t kMaxOverrunSlewPerFrameUs = 500ull;
+	inline constexpr uint64_t kMaxOverrunRecoveryDebtUs = 8000ull;
+
+	// Absorbs a minor (< baseUs) rollback overrun into bounded soft-slew recovery debt.
+	// Returns the absorbed phase shift (<= min(overrunUs, remainingDebtHeadroom)).
+	inline uint64_t AbsorbOverrunRecoveryDebtUs(uint64_t& ioOverrunDebtUs,
+	                                            uint64_t overrunUs,
+	                                            uint64_t baseUs = 16683ull,
+	                                            uint64_t maxDebtUs = kMaxOverrunRecoveryDebtUs) noexcept
+	{
+		const uint64_t clampedBase = (baseUs > 0ull) ? baseUs : 16683ull;
+		if (overrunUs == 0ull || overrunUs > clampedBase)
+			return 0ull;
+		const uint64_t capUs = std::min<uint64_t>(maxDebtUs, clampedBase);
+		const uint64_t headroomUs = (ioOverrunDebtUs < capUs) ? (capUs - ioOverrunDebtUs) : 0ull;
+		const uint64_t absorbedUs = std::min<uint64_t>(overrunUs, headroomUs);
+		ioOverrunDebtUs += absorbedUs;
+		return absorbedUs;
+	}
+
+	// Smoothly bleeds off deferred overrun recovery debt across normal paced frames without
+	// stacking on top of negative wiiunet drift speed-up (paceDeltaUs < 0) or fighting positive
+	// slowdown requests (paceDeltaUs > 0).
+	inline uint64_t ApplyOverrunRecoverySlewUs(uint64_t periodUs,
+	                                           uint64_t baseUs,
+	                                           int32_t paceDeltaUs,
+	                                           uint64_t& ioOverrunDebtUs,
+	                                           uint64_t maxSlewPerFrameUs = kMaxOverrunSlewPerFrameUs) noexcept
+	{
+		if (ioOverrunDebtUs == 0ull || maxSlewPerFrameUs == 0ull || periodUs <= 1000ull)
+			return periodUs;
+		const uint64_t clampedBase = (baseUs > 0ull) ? baseUs : 16683ull;
+		if (paceDeltaUs > 0)
+		{
+			// Local is already ahead of the peer and wiiunet wants to slow down: the overrun
+			// phase shift already moved us closer to the peer, so forgive the debt instead of
+			// speeding back up against wiiunet time sync.
+			const uint64_t slowUs = static_cast<uint64_t>(paceDeltaUs);
+			ioOverrunDebtUs = (ioOverrunDebtUs > slowUs) ? (ioOverrunDebtUs - slowUs) : 0ull;
+			return periodUs;
+		}
+		const uint64_t alreadySpeedingUs =
+			(paceDeltaUs < 0) ? static_cast<uint64_t>(-static_cast<int64_t>(paceDeltaUs)) : 0ull;
+		if (alreadySpeedingUs >= ioOverrunDebtUs)
+		{
+			ioOverrunDebtUs = 0ull;
+			return periodUs;
+		}
+		const uint64_t remainingAfterTs = ioOverrunDebtUs - alreadySpeedingUs;
+		const uint64_t extraCap = (maxSlewPerFrameUs > alreadySpeedingUs)
+			? (maxSlewPerFrameUs - alreadySpeedingUs)
+			: 0ull;
+		const uint64_t extraRepay = std::min<uint64_t>(remainingAfterTs, extraCap);
+		ioOverrunDebtUs = remainingAfterTs - extraRepay;
+		const uint64_t minPeriod = std::max<uint64_t>(
+			1000ull, clampedBase - std::min<uint64_t>(maxSlewPerFrameUs, clampedBase / 2ull));
+		const uint64_t target = (periodUs > extraRepay) ? (periodUs - extraRepay) : minPeriod;
+		return std::max<uint64_t>(minPeriod, target);
+	}
+
+	// Selects the CPU-idle wait slice for PaceAndSampleSubframe so packets arriving in the
+	// critical pre-overrun window (<= emaBurstMs + 2.5 ms before due) are picked up within
+	// <= 500 us on high-resolution waitable timers instead of waiting up to 1000 us.
+	// Returns 0 when the caller should enter the final sub-millisecond spin-tail approach.
+	inline uint64_t ResolvePacingPollSliceUs(uint64_t remToWakeUs,
+	                                         bool allowPrepaidRollback,
+	                                         double emaBurstMs,
+	                                         bool highResTimer) noexcept
+	{
+		const uint64_t finalApproachThresholdUs = (highResTimer && allowPrepaidRollback) ? 550ull : 1000ull;
+		if (remToWakeUs <= finalApproachThresholdUs)
+			return 0ull;
+		uint64_t maxSliceUs = 1000ull;
+		if (highResTimer && allowPrepaidRollback)
+		{
+			const double safeBurstMs = (std::isfinite(emaBurstMs) && emaBurstMs > 0.0)
+				? std::clamp(emaBurstMs, 2.0, 12.0)
+				: 5.5;
+			const uint64_t critWindowUs = static_cast<uint64_t>(std::llround(safeBurstMs * 1000.0)) + 2500ull;
+			if (remToWakeUs <= critWindowUs)
+				maxSliceUs = 500ull;
+		}
+		const uint64_t headMarginUs = (highResTimer && allowPrepaidRollback) ? 500ull : 500ull;
+		const uint64_t usableUs = (remToWakeUs > headMarginUs) ? (remToWakeUs - headMarginUs) : 0ull;
+		return std::min<uint64_t>(usableUs, maxSliceUs);
+	}
+
+	// #324 + soft-slew recovery: Prepaid-rollback recovery calculator.
 	// - On time (nowUs <= pendingLiveDueUs): folds only the incremental drift delta that arrived
 	//   during the prepaid rollback burst (never double-applying priorPaceDeltaUs) and caps forward.
-	// - Minor overrun (0 < nowUs - pendingLiveDueUs <= baseUs): keeps `pendingLiveDueUs` anchored
-	//   so the live frame runs immediately (0 wait) and the following frame sleeps slightly less to
-	//   hold steady 59.941 FPS instead of slipping 0.2-0.5 FPS across high-rollback matches.
-	// - Severe overrun (nowUs - pendingLiveDueUs > baseUs): snaps anchor to `nowUs` to avoid a
-	//   multi-frame burst catch-up after an OS/driver stall.
+	// - Minor overrun (0 < nowUs - pendingLiveDueUs <= baseUs): absorbs up to the bounded debt
+	//   headroom (<= kMaxOverrunRecoveryDebtUs) into `nextFrameWallUs` and returns it in
+	//   `addedOverrunDebtUs` so subsequent frames smoothly bleed off the phase shift at
+	//   <= 500 us/f instead of snapping back 3-5 ms in one 12-13 ms crunch frame on Frame N+1.
+	//   Preserves `scheduledDueUs = pendingLiveDueUs` so opt-in PresentHold and subframe audits
+	//   continue to see the true unshifted scheduled frame deadline (strictly monotonic, >= 0 elapsed).
+	// - Severe overrun (nowUs - pendingLiveDueUs > baseUs): snaps anchor to `nowUs` cleanly.
 	struct PrepaidDeferredRecovery
 	{
 		uint64_t nextFrameWallUs = 0ull;
+		uint64_t scheduledDueUs = 0ull;
+		uint64_t addedOverrunDebtUs = 0ull;
 		bool overran = false;
 		bool severeClamp = false;
 	};
@@ -1336,7 +1439,8 @@ namespace Rollback
 	                                                           uint64_t pendingLiveDueUs,
 	                                                           uint64_t baseUs,
 	                                                           int32_t priorPaceDeltaUs = 0,
-	                                                           int32_t livePaceDeltaUs = 0) noexcept
+	                                                           int32_t livePaceDeltaUs = 0,
+	                                                           uint64_t currentOverrunDebtUs = 0ull) noexcept
 	{
 		const uint64_t clampedBase = (baseUs > 0ull) ? baseUs : 16683ull;
 		const uint64_t maxForwardUs = std::max<uint64_t>(clampedBase, 17000ull);
@@ -1344,19 +1448,26 @@ namespace Rollback
 		if (pendingLiveDueUs == 0ull)
 		{
 			out.nextFrameWallUs = nowUs;
+			out.scheduledDueUs = nowUs;
 			return out;
 		}
 		if (nowUs > pendingLiveDueUs)
 		{
 			out.overran = true;
-			if ((nowUs - pendingLiveDueUs) > clampedBase)
+			const uint64_t overrunUs = nowUs - pendingLiveDueUs;
+			if (overrunUs > clampedBase)
 			{
 				out.severeClamp = true;
 				out.nextFrameWallUs = nowUs;
+				out.scheduledDueUs = nowUs;
 			}
 			else
 			{
-				out.nextFrameWallUs = pendingLiveDueUs;
+				uint64_t debtCopy = currentOverrunDebtUs;
+				const uint64_t absorbedUs = AbsorbOverrunRecoveryDebtUs(debtCopy, overrunUs, clampedBase);
+				out.addedOverrunDebtUs = absorbedUs;
+				out.nextFrameWallUs = pendingLiveDueUs + absorbedUs;
+				out.scheduledDueUs = pendingLiveDueUs;
 			}
 			return out;
 		}
@@ -1369,6 +1480,7 @@ namespace Rollback
 			target = static_cast<int64_t>(nowUs);
 		const uint64_t cap = nowUs + maxForwardUs;
 		out.nextFrameWallUs = std::min<uint64_t>(static_cast<uint64_t>(target), cap);
+		out.scheduledDueUs = out.nextFrameWallUs;
 		return out;
 	}
 
@@ -1957,6 +2069,14 @@ namespace Rollback
 		bool IsPrepaidRollbackPending() const noexcept { return m_prepaidRollbackPending.load(std::memory_order_acquire); }
 		bool HasPendingPrepaidLiveWait() const noexcept { return m_prepaidResimActive && m_pendingLiveDueUs > 0u; }
 		int64_t LastPaceThrottleSlackNs() const noexcept { return static_cast<int64_t>(m_lastPaceThrottleSlackUs) * 1000LL; }
+		void NoteNonPrepaidRollbackLiveStart() noexcept
+		{
+			if (m_expectingNonPrepaidLiveStart)
+			{
+				m_expectingNonPrepaidLiveStart = false;
+				m_nonPrepaidLiveStartUs = NowUs();
+			}
+		}
 		void ArmDeferredLocalInput(uint64_t targetFrame, uint64_t dueUs) noexcept;
 		bool IsDeferredLocalInputArmed() const noexcept { return m_deferredLocal.armed; }
 		bool HasCapturedDeferredLocalInput() const noexcept { return m_deferredLocal.armed && m_deferredLocal.captured; }
@@ -2252,6 +2372,9 @@ namespace Rollback
 		uint64_t m_nextFrameWallUs = 0u;
 		uint64_t m_lastLiveFrameStartUs = 0u;
 		uint64_t m_lastPaceThrottleSlackUs = 0u;
+		uint64_t m_overrunRecoveryDebtUs = 0u;
+		uint64_t m_nonPrepaidLiveStartUs = 0u;
+		bool m_expectingNonPrepaidLiveStart = false;
 		uint64_t m_prevFrameNominalPeriodUs = 16683ull;
 		bool m_prevFrameHadSchedule = false;
 		bool m_prevFrameRollbackOrStall = false;

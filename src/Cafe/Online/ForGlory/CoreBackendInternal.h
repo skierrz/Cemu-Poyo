@@ -440,6 +440,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		bool IsPrepaidRollbackPending() const noexcept override;
 		bool HasPendingPrepaidLiveWait() const noexcept override;
 		int64_t LastPaceThrottleSlackNs() const noexcept override;
+		void NoteNonPrepaidRollbackLiveStart() noexcept override;
 		bool ShouldCaptureDeferredLocalInputNow(uint64_t* outTargetFrame = nullptr) const noexcept override;
 		bool CaptureDeferredLocalInput(const Rollback::PadInput& input) noexcept override;
 		bool TakeDeferredLocalInput(uint64_t expectedFrame, Rollback::PadInput& outInput, uint64_t* outCapturedDueUs = nullptr) noexcept override;

@@ -3423,8 +3423,9 @@ int32_t RollbackSession::recommended_pace_delta_us() const noexcept {
 }
 
 int RollbackSession::recommended_hard_sync_stall_frames() noexcept {
-    constexpr int32_t kHardSyncInterval = 30;
+    constexpr int32_t kHardSyncInterval = 15;
     constexpr int32_t kHardSyncUntilFrame = 120;
+    constexpr int kMaxSingleHardSyncStallFrames = 1;
     if (!cfg_.enable_time_sync || current_frame_ <= 0 || current_frame_ > kHardSyncUntilFrame)
         return 0;
     if ((current_frame_ % kHardSyncInterval) != 0)
@@ -3435,7 +3436,12 @@ int RollbackSession::recommended_hard_sync_stall_frames() noexcept {
     const float ahead = frames_ahead();
     if (ahead <= 1.25f)
         return 0;
-    const int stall_frames = std::clamp(static_cast<int>(std::floor(ahead)), 1, 5);
+    // Cap each startup HardTimeSync tick to at most 1 extra frame (<= 33.4 ms) and spread
+    // multi-frame catch-up across 15-frame ticks (frames 15..120, alongside +500 us/f startup
+    // drift) so large initial skew or early peer hitches never trigger 67-84 ms wall freezes
+    // or AudioLatencyRing underruns.
+    const int stall_frames = std::clamp(
+        static_cast<int>(std::floor(ahead)), 1, kMaxSingleHardSyncStallFrames);
     // Flush stale pre-stall advantage samples so 1-RTT delayed remote_adv feedback
     // cannot trigger back-to-back startup freeze storms or overshoot drift slowdown.
     for (int i = 0; i < cfg_.num_players; ++i) {
