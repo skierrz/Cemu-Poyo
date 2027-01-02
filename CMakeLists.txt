@@ -1635,4 +1635,21 @@ if(CEMU_BUILD_TESTS)
 		ZArchive::zarchive
 	)
 	add_test(NAME CemuWuaCliConverter COMMAND CemuWuaCliConverterTest)
+
+	add_executable(CemuFscWudLinkSkipTest
+		tests/fsc_wud_link_skip_test.cpp
+		src/Cafe/Filesystem/fsc.cpp
+		src/Cafe/Filesystem/fscDeviceWud.cpp
+	)
+	if(MSVC)
+		set_property(TARGET CemuFscWudLinkSkipTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	target_precompile_headers(CemuFscWudLinkSkipTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/Common/precompiled.h")
+	target_include_directories(CemuFscWudLinkSkipTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuFscWudLinkSkipTest PRIVATE
+		CemuCommon
+	)
+	add_test(NAME CemuFscWudLinkSkip COMMAND CemuFscWudLinkSkipTest)
 endif()

@@ -204,9 +204,11 @@ namespace WuaCliConverter
 			}
 			if (reason == TitleInfo::InvalidReason::NO_TITLE_TIK)
 			{
-				if (fmt == TitleInfo::TitleDataFormat::NUS || fmt == TitleInfo::TitleDataFormat::WUD)
-					return fmt::format("Decryption failed for '{}': missing title key / title.tik or keys.txt entry.", pathUtf8);
-				return fmt::format("Invalid title '{}': missing required meta/code XML files or title key.", pathUtf8);
+				if (fmt == TitleInfo::TitleDataFormat::NUS)
+					return fmt::format("Decryption failed for '{}': missing title.tik or invalid title ticket in WUP folder.", pathUtf8);
+				if (fmt == TitleInfo::TitleDataFormat::WUD)
+					return fmt::format("Decryption failed for '{}': missing title key or disc key in keys.txt.", pathUtf8);
+				return fmt::format("Invalid title '{}': missing required meta/code XML files.", pathUtf8);
 			}
 			if (reason == TitleInfo::InvalidReason::BAD_PATH_OR_INACCESSIBLE)
 			{
@@ -253,7 +255,10 @@ namespace WuaCliConverter
 			bool isValid = false;
 			bool writeFailed = false;
 			bool readTruncated = false;
+			std::string failedStage;
 			std::string failedFilePath;
+			std::string failedDetail;
+			sint32 failedFscStatus = FSC_STATUS_OK;
 			uint64_t failedExpectedBytes = 0;
 			uint64_t failedCopiedBytes = 0;
 			std::vector<uint8> transferBuffer;
@@ -315,7 +320,12 @@ namespace WuaCliConverter
 				sint32 fscStatus = FSC_STATUS_OK;
 				std::unique_ptr<FSCVirtualFile> vfDir(fsc_openDirIterator(fscPath.c_str(), &fscStatus));
 				if (!vfDir)
+				{
+					failedStage = "open_dir";
+					failedFilePath = fscPath;
+					failedFscStatus = fscStatus;
 					return false;
+				}
 				FSCDirEntry dirEntry{};
 				while (fsc_nextDir(vfDir.get(), &dirEntry))
 				{
@@ -337,7 +347,12 @@ namespace WuaCliConverter
 				sint32 fscStatus = FSC_STATUS_OK;
 				std::unique_ptr<FSCVirtualFile> vfDir(fsc_openDirIterator(fscPath.c_str(), &fscStatus));
 				if (!vfDir)
+				{
+					failedStage = "open_dir";
+					failedFilePath = archivePath;
+					failedFscStatus = fscStatus;
 					return false;
+				}
 				zaWriter->MakeDir(archivePath.c_str(), false);
 				FSCDirEntry dirEntry{};
 				while (fsc_nextDir(vfDir.get(), &dirEntry))
@@ -352,7 +367,9 @@ namespace WuaCliConverter
 							&fscStatus));
 						if (!vFile)
 						{
+							failedStage = "open_file";
 							failedFilePath = fullArchivePath;
+							failedFscStatus = fscStatus;
 							return false;
 						}
 						const uint64_t expectedFileBytes = vFile->fscQueryValueU64(FSC_QUERY_SIZE);
@@ -376,6 +393,7 @@ namespace WuaCliConverter
 						if (copiedFileBytes != expectedFileBytes)
 						{
 							readTruncated = true;
+							failedStage = "short_read";
 							failedFilePath = fullArchivePath;
 							failedExpectedBytes = expectedFileBytes;
 							failedCopiedBytes = copiedFileBytes;
@@ -399,7 +417,11 @@ namespace WuaCliConverter
 			{
 				const std::string mountPath = TitleInfo::GetUniqueTempMountingPath();
 				if (!titleInfo.Mount(mountPath.c_str(), "", FSC_PRIORITY_BASE))
+				{
+					failedStage = "mount";
+					failedDetail = DescribeTitleError(titleInfo.GetPath(), titleInfo);
 					return false;
+				}
 				const bool ok = RecursivelyCountFiles(mountPath);
 				titleInfo.Unmount(mountPath.c_str());
 				return ok;
@@ -409,7 +431,11 @@ namespace WuaCliConverter
 			{
 				const std::string mountPath = TitleInfo::GetUniqueTempMountingPath();
 				if (!titleInfo.Mount(mountPath.c_str(), "", FSC_PRIORITY_BASE))
+				{
+					failedStage = "mount";
+					failedDetail = DescribeTitleError(titleInfo.GetPath(), titleInfo);
 					return false;
+				}
 				const std::string rootFolder = fmt::format("{:016x}_v{}/", titleInfo.GetAppTitleId(), titleInfo.GetAppTitleVersion());
 				const bool ok = RecursivelyAddFiles(rootFolder, mountPath);
 				titleInfo.Unmount(mountPath.c_str());
@@ -485,8 +511,22 @@ namespace WuaCliConverter
 		{
 			if (!ctx.CountTitle(*title))
 			{
-				errorOut = fmt::format("Failed to enumerate files for title {:016x}_v{} (check keys.txt / title key).",
-					title->GetAppTitleId(), title->GetAppTitleVersion());
+				if (ctx.failedStage == "mount" && !ctx.failedDetail.empty())
+				{
+					errorOut = ctx.failedDetail;
+				}
+				else if (ctx.failedStage == "open_dir")
+				{
+					errorOut = fmt::format(
+						"Failed to open directory '{}' while enumerating title {:016x}_v{} (fscStatus={}).",
+						ctx.failedFilePath, title->GetAppTitleId(), title->GetAppTitleVersion(), ctx.failedFscStatus);
+				}
+				else
+				{
+					errorOut = fmt::format(
+						"Failed to enumerate files for title {:016x}_v{} (stage={}, fscStatus={}).",
+						title->GetAppTitleId(), title->GetAppTitleVersion(), ctx.failedStage, ctx.failedFscStatus);
+				}
 				return false;
 			}
 		}
@@ -515,16 +555,33 @@ namespace WuaCliConverter
 				{
 					errorOut = fmt::format("I/O write failure while writing '{}'.", _pathToUtf8(outputPath));
 				}
+				else if (ctx.failedStage == "mount" && !ctx.failedDetail.empty())
+				{
+					errorOut = ctx.failedDetail;
+				}
 				else if (ctx.readTruncated)
 				{
 					errorOut = fmt::format(
 						"Truncated read for '{}' (read {} of {} bytes; check WUP .app files or source media).",
 						ctx.failedFilePath, ctx.failedCopiedBytes, ctx.failedExpectedBytes);
 				}
+				else if (ctx.failedStage == "open_file")
+				{
+					errorOut = fmt::format(
+						"Failed to open file '{}' while packing title {:016x}_v{} (fscStatus={}).",
+						ctx.failedFilePath, title->GetAppTitleId(), title->GetAppTitleVersion(), ctx.failedFscStatus);
+				}
+				else if (ctx.failedStage == "open_dir")
+				{
+					errorOut = fmt::format(
+						"Failed to open directory '{}' while packing title {:016x}_v{} (fscStatus={}).",
+						ctx.failedFilePath, title->GetAppTitleId(), title->GetAppTitleVersion(), ctx.failedFscStatus);
+				}
 				else
 				{
-					errorOut = fmt::format("Failed to read/decrypt files for title {:016x}_v{} (check keys.txt / title key).",
-						title->GetAppTitleId(), title->GetAppTitleVersion());
+					errorOut = fmt::format(
+						"Failed to pack files for title {:016x}_v{} (stage={}, fscStatus={}).",
+						title->GetAppTitleId(), title->GetAppTitleVersion(), ctx.failedStage, ctx.failedFscStatus);
 				}
 				break;
 			}

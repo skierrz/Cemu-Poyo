@@ -88,8 +88,20 @@ public:
 		if (m_fscType != FSC_TYPE_DIRECTORY)
 			return false;
 		FSTFileHandle entryItr;
-		if (!m_volume->Next(m_dirIterator, entryItr))
-			return false;
+		std::string_view entryName;
+		while (true)
+		{
+			if (!m_volume->Next(m_dirIterator, entryItr))
+				return false;
+			// Skip FST FLAG_LINK entries (deleted/base-linked tombstones common in Wii U Updates)
+			// so directory enumeration matches fscDeviceOpenByPath, which rejects FLAG_LINK handles.
+			if (m_volume->HasLinkFlag(entryItr))
+				continue;
+			entryName = m_volume->GetName(entryItr);
+			if (entryName.empty() || entryName == "." || entryName == "..")
+				continue;
+			break;
+		}
 		if (m_volume->IsDirectory(entryItr))
 		{
 			dirEntry->isDirectory = true;
@@ -102,9 +114,8 @@ public:
 			dirEntry->isFile = true;
 			dirEntry->fileSize = m_volume->GetFileSize(entryItr);
 		}
-		auto path = m_volume->GetName(entryItr);
 		std::memset(dirEntry->path, 0, sizeof(dirEntry->path));
-		std::strncpy(dirEntry->path, path.data(), std::min(sizeof(dirEntry->path) - 1, path.size()));
+		std::strncpy(dirEntry->path, entryName.data(), std::min(sizeof(dirEntry->path) - 1, entryName.size()));
 		return true;
 	}
 
