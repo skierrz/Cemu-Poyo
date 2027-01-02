@@ -18,17 +18,17 @@ GameCubeController::GameCubeController(uint32 adapter, uint32 index)
 
 bool GameCubeController::is_connected()
 {
-	return m_provider->device_connected(m_adapter, m_index);
+	return m_provider && m_provider->device_connected(m_adapter, m_index);
 }
 
 bool GameCubeController::has_rumble()
 {
-	return m_provider->has_rumble_connected(m_adapter);
+	return m_provider && m_provider->has_rumble_connected(m_adapter);
 }
 
 void GameCubeController::start_rumble()
 {
-	if (m_settings.rumble <= 0)
+	if (!m_provider || m_settings.rumble <= 0)
 		return;
 
 	m_provider->set_rumble_state(m_adapter, m_index, true);
@@ -36,6 +36,9 @@ void GameCubeController::start_rumble()
 
 void GameCubeController::stop_rumble()
 {
+	if (!m_provider)
+		return;
+
 	m_provider->set_rumble_state(m_adapter, m_index, false);
 }
 
@@ -66,7 +69,7 @@ std::string GameCubeController::get_button_name(uint64 button) const
 ControllerState GameCubeController::raw_state()
 {
 	ControllerState result{};
-	if (!is_connected())
+	if (!m_provider || !is_connected())
 		return result;
 
 	const auto state = m_provider->get_state(m_adapter, m_index);

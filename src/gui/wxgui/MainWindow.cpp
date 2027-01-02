@@ -325,6 +325,7 @@ MainWindow::MainWindow()
 		snap.connected = stats.connected;
 		snap.pollRateHz = stats.pollRateHz;
 		snap.reducedRate = stats.reducedRate;
+		snap.errorCode = stats.errorCode;
 		return snap;
 	});
 	ForGloryOnline::CoreBackend::RegisterWindowFocusProvider([]() {

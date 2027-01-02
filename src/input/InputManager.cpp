@@ -1,4 +1,5 @@
 #include "input/InputManager.h"
+#include "input/GcUsbIsolationPolicy.h"
 #include "input/InputPollPacer.h"
 
 #if BOOST_OS_WINDOWS
@@ -72,7 +73,14 @@ InputManager::InputManager()
 	create_provider<DSUControllerProvider>();
 #endif
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
-	create_provider<GameCubeControllerProvider>();
+	if (ShouldDisablePhysicalGcUsbFromEnv())
+	{
+		cemuLog_log(LogType::Force, "[InputManager] Skipping physical GameCubeControllerProvider (USB isolated)");
+	}
+	else
+	{
+		create_provider<GameCubeControllerProvider>();
+	}
 #endif
 #if HAS_WIIMOTE
 	create_provider<WiimoteControllerProvider>();
@@ -173,6 +181,8 @@ bool InputManager::load_internal(size_t player_index, std::string_view filename)
 			try
 			{
 				const auto api = InputAPI::from_string(api_node.child_value());
+				if (api == InputAPI::GameCube && !is_api_available(InputAPI::GameCube))
+					continue;
 				auto controller = ControllerFactory::CreateController(api, uuid_node.child_value(), display_name);
 				emulated_controller->add_controller(controller, false);
 
@@ -670,13 +680,19 @@ ControllerProviderPtr InputManager::get_api_provider(InputAPI::Type api) const
 {
 	if(!m_api_available[api].empty())
 		return *(m_api_available[api].begin());
-	
+
+	if (api == InputAPI::GameCube && ShouldDisablePhysicalGcUsbFromEnv())
+		return {};
+
 	cemu_assert_debug(false);
 	return {};
 }
 
 ControllerProviderPtr InputManager::get_api_provider(InputAPI::Type api, const ControllerProviderSettings& settings)
 {
+	if (api == InputAPI::GameCube && ShouldDisablePhysicalGcUsbFromEnv())
+		return {};
+
 	for(const auto& p : m_api_available[api])
 	{
 		if(*p == settings)

@@ -941,6 +941,11 @@ namespace ForGloryOnline::CoreBackend
 						: picojson::value();
 					if (gcStats.connected && gcStats.reducedRate)
 						gcObj["reducedRate"] = picojson::value(true);
+					if (!gcStats.connected && !gcStats.errorCode.empty())
+					{
+						gcObj["error"] = picojson::value(gcStats.errorCode);
+						root["gcAdapterError"] = picojson::value(gcStats.errorCode);
+					}
 					root["gcAdapter"] = picojson::value(gcObj);
 				}
 			}

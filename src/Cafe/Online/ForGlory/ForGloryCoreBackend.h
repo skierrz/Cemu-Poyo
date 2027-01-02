@@ -675,6 +675,7 @@ namespace ForGloryOnline::CoreBackend
 		bool connected = false;
 		double pollRateHz = 0.0;
 		bool reducedRate = false;
+		std::string errorCode;
 	};
 
 	// Quantizes raw measured WUP-028 USB interrupt poll rate (Hz) for game-status.json so

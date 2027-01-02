@@ -333,6 +333,31 @@ namespace
 			const auto& gc = it->second.get<picojson::object>();
 			UX_CHECK(gc.at("connected").get<bool>() == false);
 			UX_CHECK(gc.at("pollRateHz").is<picojson::null>());
+			UX_CHECK(gc.find("error") == gc.end());
+			UX_CHECK(root.find("gcAdapterError") == root.end());
+		}
+
+		// Case B2: AdapterStatus::Error with access_denied emits gcAdapterError + gcAdapter.error.
+		ForGloryOnline::CoreBackend::RegisterGcAdapterPollStatsProvider([]() {
+			ForGloryOnline::CoreBackend::GcAdapterPollStatsSnapshot s{};
+			s.available = true;
+			s.connected = false;
+			s.pollRateHz = 0.0;
+			s.errorCode = "access_denied";
+			return s;
+		});
+		{
+			std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+			ForGloryOnline::CoreBackend::Detail::WriteGameStatusLocked(true);
+		}
+		{
+			const auto root = readStatusJson();
+			auto it = root.find("gcAdapter");
+			UX_CHECK(it != root.end() && it->second.is<picojson::object>());
+			const auto& gc = it->second.get<picojson::object>();
+			UX_CHECK(gc.at("connected").get<bool>() == false);
+			UX_CHECK(gc.at("error").get<std::string>() == "access_denied");
+			UX_CHECK(root.at("gcAdapterError").get<std::string>() == "access_denied");
 		}
 
 		// Case C: Cleared provider omits gcAdapter cleanly.

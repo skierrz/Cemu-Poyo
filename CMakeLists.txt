@@ -1609,3 +1609,16 @@ if(CEMU_BUILD_TESTS AND ENABLE_SDL)
 	)
 	add_test(NAME CemuSDLGuidMatch COMMAND CemuSDLGuidMatchTest)
 endif()
+
+if(CEMU_BUILD_TESTS)
+	add_executable(CemuGcUsbIsolationPolicyTest
+		tests/gc_usb_isolation_policy_test.cpp
+	)
+	if(MSVC)
+		set_property(TARGET CemuGcUsbIsolationPolicyTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	target_include_directories(CemuGcUsbIsolationPolicyTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	add_test(NAME CemuGcUsbIsolationPolicy COMMAND CemuGcUsbIsolationPolicyTest)
+endif()

@@ -1,4 +1,5 @@
 add_library(CemuInput
+	GcUsbIsolationPolicy.h
 	InputManager.cpp
 	InputManager.h
 	InputPollPacer.h

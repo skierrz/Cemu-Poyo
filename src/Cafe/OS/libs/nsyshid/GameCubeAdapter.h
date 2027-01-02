@@ -106,6 +106,7 @@ namespace nsyshid
 			bool connected = false;
 			double pollRateHz = 0.0;
 			bool reducedRate = false;
+			std::string errorCode;
 		};
 		static bool IsPhysicalAdapterConnected(uint32 adapterIndex);
 		static PhysicalAdapterPollStats GetPhysicalAdapterPollStats(uint32 adapterIndex = 0u);
