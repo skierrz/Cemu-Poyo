@@ -14,17 +14,7 @@
 #include <unordered_set>
 #include <utility>
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <unistd.h>
-#endif
+#include "smash4_online/platform_util.h"
 
 namespace Smash4Persistence
 {
@@ -127,63 +117,7 @@ namespace Smash4Persistence
                     return false;
             }
 
-            static std::atomic<uint64_t> s_tmpSeq{ 0u };
-            const uint64_t seq = s_tmpSeq.fetch_add(1u, std::memory_order_relaxed) + 1u;
-#if defined(_WIN32)
-            const unsigned long pid = static_cast<unsigned long>(::GetCurrentProcessId());
-#else
-            const unsigned long pid = static_cast<unsigned long>(::getpid());
-#endif
-            std::filesystem::path tmpPath = path;
-            tmpPath += ".tmp.";
-            tmpPath += std::to_string(pid);
-            tmpPath += ".";
-            tmpPath += std::to_string(seq);
-
-            if (std::filesystem::is_symlink(tmpPath, ec))
-                return false;
-
-            {
-                std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
-                if (!ofs.is_open())
-                    return false;
-                if (!content.empty())
-                    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
-                ofs.flush();
-                if (!ofs.good())
-                {
-                    ofs.close();
-                    std::error_code rmEc;
-                    std::filesystem::remove(tmpPath, rmEc);
-                    return false;
-                }
-                ofs.close();
-                if (ofs.fail())
-                {
-                    std::error_code rmEc;
-                    std::filesystem::remove(tmpPath, rmEc);
-                    return false;
-                }
-            }
-
-#if defined(_WIN32)
-            if (::MoveFileExW(tmpPath.c_str(), path.c_str(),
-                              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0)
-            {
-                std::error_code rmEc;
-                std::filesystem::remove(tmpPath, rmEc);
-                return false;
-            }
-#else
-            std::filesystem::rename(tmpPath, path, ec);
-            if (ec)
-            {
-                std::error_code rmEc;
-                std::filesystem::remove(tmpPath, rmEc);
-                return false;
-            }
-#endif
-            return true;
+            return smash4_online::platform::atomic_write_file(path, content);
         }
 
         bool ParseByteField(const picojson::object& obj, const char* key, bool required, uint8_t& out)

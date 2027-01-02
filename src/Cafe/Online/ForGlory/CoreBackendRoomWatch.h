@@ -10,8 +10,8 @@
 // Zero gameplay-thread blocking and zero active-fighter rollback overhead:
 //   - Availability polling runs strictly on CoreBackend's async HTTP worker only when a local
 //     sit-out room member observes an active room match.
-//   - SSE reading runs on a dedicated cancellable background thread obeying G8.16 WinHTTP
-//     streaming discipline (WinHttpQueryDataAvailable + clamped reads + redirect-disabled + 45s timeout).
+//   - SSE reading runs on a dedicated cancellable background thread over unified
+//     ForGloryOnline::CurlHttp (CURLM + curl_multi_wakeup, TLS 1.2+, redirects disabled, 45s idle timeout).
 
 #include "smash4_online/host.h"
 #include "smash4_online/spectate_stream.h"

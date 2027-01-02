@@ -1734,11 +1734,13 @@ namespace
 			SEV0_CHECK(afterStallRtt0 < 80.0f);
 
 			// Verify normal mid-match RTT probing continues working cleanly post-drain.
-			for (int i = 0; i < 15; ++i)
+			// Use a 5 ms poll cadence so async loopback delivery (macOS XNU lo0 netisr)
+			// completes ping->pong within a couple of ticks without coalescing past 80 ms.
+			for (int i = 0; i < 60; ++i)
 			{
 				(void)a0.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
 				(void)a1.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
-				std::this_thread::sleep_for(std::chrono::milliseconds(20));
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
 			}
 			SEV0_CHECK(a1.SampleVerifiedPeerRttMs() < 80.0f);
 

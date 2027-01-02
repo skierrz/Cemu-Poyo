@@ -2,6 +2,7 @@
 
 #include "Cafe/Online/ForGlory/CoreBackendRoomWatch.h"
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/CurlHttp.h"
 #include "Cafe/Online/ForGlory/ForGloryChatCrypto.h"
 
 #include <smash4_online/host.h>
@@ -16,14 +17,6 @@
 #include <thread>
 #include <utility>
 #include <vector>
-
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <winhttp.h>
-#endif
 
 namespace ForGloryOnline::CoreBackend
 {
@@ -46,11 +39,7 @@ namespace
 	std::atomic<bool> g_sseStopRequested{ false };
 	uint64_t g_sseGen = 1ull;
 	RoomWatchSseSinkFn g_sseSinkForTest;
-#ifdef _WIN32
-	HINTERNET g_activeSession = nullptr;
-	HINTERNET g_activeConnect = nullptr;
-	HINTERNET g_activeRequest = nullptr;
-#endif
+	CurlHttp::Transfer* g_activeSseTransfer = nullptr;
 
 	bool IsSafeTokenAscii(std::string_view s, size_t maxLen) noexcept
 	{
@@ -71,112 +60,12 @@ namespace
 		return Detail::SpectateUrlEncodeQuery(raw);
 	}
 
-#ifdef _WIN32
-	std::wstring Utf8ToWide(std::string_view s)
+	void CancelActiveSseTransfer() noexcept
 	{
-		if (s.empty())
-			return {};
-		const int n = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-		if (n <= 0)
-			return {};
-		std::wstring w(static_cast<size_t>(n), L'\0');
-		::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-		return w;
+		std::lock_guard hlk(g_sseHandleMtx);
+		if (g_activeSseTransfer)
+			g_activeSseTransfer->Cancel();
 	}
-
-	void WipeWString(std::wstring& s) noexcept
-	{
-		if (!s.empty())
-			ChatCrypto::Wipe(s.data(), s.size() * sizeof(wchar_t));
-		s.clear();
-	}
-
-	struct CrackedRoomWatchUrl
-	{
-		std::wstring host;
-		std::wstring target;
-		INTERNET_PORT port = 443;
-		bool isHttps = true;
-	};
-
-	std::optional<CrackedRoomWatchUrl> CrackAllowedRoomWatchUrl(const std::string& url)
-	{
-		if (!smash4_online::is_allowed_https_endpoint(url))
-			return std::nullopt;
-		const std::wstring wUrl = Utf8ToWide(url);
-		URL_COMPONENTSW uc{};
-		uc.dwStructSize = sizeof(uc);
-		wchar_t hostBuf[256]{};
-		wchar_t pathBuf[2048]{};
-		wchar_t extraBuf[1024]{};
-		uc.lpszHostName = hostBuf;
-		uc.dwHostNameLength = static_cast<DWORD>(std::size(hostBuf));
-		uc.lpszUrlPath = pathBuf;
-		uc.dwUrlPathLength = static_cast<DWORD>(std::size(pathBuf));
-		uc.lpszExtraInfo = extraBuf;
-		uc.dwExtraInfoLength = static_cast<DWORD>(std::size(extraBuf));
-		if (!::WinHttpCrackUrl(wUrl.c_str(), static_cast<DWORD>(wUrl.size()), 0, &uc) ||
-		    (uc.nScheme != INTERNET_SCHEME_HTTP && uc.nScheme != INTERNET_SCHEME_HTTPS))
-		{
-			return std::nullopt;
-		}
-		CrackedRoomWatchUrl out{};
-		out.host.assign(uc.lpszHostName, uc.dwHostNameLength);
-		out.target.assign(uc.lpszUrlPath, uc.dwUrlPathLength);
-		if (out.target.empty())
-			out.target = L"/";
-		if (uc.dwExtraInfoLength > 0u)
-			out.target.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
-		out.port = uc.nPort;
-		out.isHttps = (uc.nScheme == INTERNET_SCHEME_HTTPS);
-		return out;
-	}
-
-	void HardenRoomWatchWinHttpHandles(HINTERNET hSession, HINTERNET hReq, bool isHttps)
-	{
-		if (hSession && isHttps)
-		{
-#ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
-			constexpr DWORD kTls13Flag = 0x00002000u;
-#else
-			constexpr DWORD kTls13Flag = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-#endif
-			DWORD protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | kTls13Flag;
-			if (!::WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos, sizeof(protos)))
-			{
-				protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-				(void)::WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos, sizeof(protos));
-			}
-		}
-		if (hReq)
-		{
-			// Never follow HTTP 3xx redirects so X-Sm4shNet-PlayKey cannot leak to third parties.
-			DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-			(void)::WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
-			DWORD disableFlags = WINHTTP_DISABLE_REDIRECTS;
-			(void)::WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disableFlags, sizeof(disableFlags));
-		}
-	}
-
-	void CloseActiveSseHandles() noexcept
-	{
-		HINTERNET hReq = nullptr;
-		HINTERNET hConn = nullptr;
-		HINTERNET hSess = nullptr;
-		{
-			std::lock_guard hlk(g_sseHandleMtx);
-			hReq = g_activeRequest;
-			hConn = g_activeConnect;
-			hSess = g_activeSession;
-			g_activeRequest = nullptr;
-			g_activeConnect = nullptr;
-			g_activeSession = nullptr;
-		}
-		if (hReq) ::WinHttpCloseHandle(hReq);
-		if (hConn) ::WinHttpCloseHandle(hConn);
-		if (hSess) ::WinHttpCloseHandle(hSess);
-	}
-#endif
 
 	void SleepInterruptibleMs(int ms)
 	{
@@ -360,9 +249,7 @@ void StopRoomWatchStream()
 		toJoin = std::move(g_sseThread);
 	}
 	g_sseStopCv.notify_all();
-#ifdef _WIN32
-	CloseActiveSseHandles();
-#endif
+	CancelActiveSseTransfer();
 	if (toJoin.joinable())
 	{
 		if (toJoin.get_id() == std::this_thread::get_id())
@@ -509,123 +396,57 @@ bool StartRoomWatchStream(const std::string& roomCode,
 				}
 				else
 				{
-#ifdef _WIN32
-					const auto parsed = CrackAllowedRoomWatchUrl(url);
-					if (!parsed)
+					if (!smash4_online::is_allowed_https_endpoint(url))
 					{
 						fatalError = true;
 						if (callbacks.onError)
 							callbacks.onError(0u, "Room Watch endpoint blocked by HTTPS policy.", true);
 						break;
 					}
-					const std::wstring ua = L"4Glory-RoomWatch/1.0";
-					HINTERNET hSession = ::WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-						WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-					HINTERNET hConnect = hSession
-						? ::WinHttpConnect(hSession, parsed->host.c_str(), parsed->port, 0)
-						: nullptr;
-					const DWORD reqFlags = parsed->isHttps ? WINHTTP_FLAG_SECURE : 0u;
-					HINTERNET hReq = hConnect
-						? ::WinHttpOpenRequest(hConnect, L"GET", parsed->target.c_str(),
-							nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags)
-						: nullptr;
+
+					CurlHttp::Request req{};
+					req.method = "GET";
+					req.url = url;
+					req.userAgent = "4Glory-RoomWatch/1.0";
+					req.headers = &sseHeaders;
+					req.connectTimeoutMs = 3000u;
+					// 45s idle receive timeout (3x accounts 15s SSE keepalive) so idle live games
+					// never churn while dead links recover cleanly across all platforms.
+					req.idleTimeoutMs = 45000u;
+					req.shouldAbort = []() { return g_sseStopRequested.load(std::memory_order_acquire); };
+					req.onResponse = [&](int status) {
+						httpStatus = static_cast<uint32_t>(std::max(0, status));
+						if (httpStatus == 200u)
+						{
+							connectedThisPass = true;
+							reconnectAttempt = 0;
+						}
+						return true;
+					};
+					req.onBody = [&](std::string_view chunk) -> bool {
+						if (httpStatus == 200u)
+							return feedBytes(chunk);
+						// Bounded error body read (<= 1 KiB) for clear user-facing error classification.
+						if (statusBody.size() < 1024u)
+						{
+							const size_t room = 1024u - statusBody.size();
+							statusBody.append(chunk.substr(0u, room));
+						}
+						return statusBody.size() < 1024u;
+					};
+
+					CurlHttp::Transfer transfer;
 					{
 						std::lock_guard hlk(g_sseHandleMtx);
 						if (g_sseStopRequested.load(std::memory_order_acquire))
-						{
-							if (hReq) ::WinHttpCloseHandle(hReq);
-							if (hConnect) ::WinHttpCloseHandle(hConnect);
-							if (hSession) ::WinHttpCloseHandle(hSession);
 							break;
-						}
-						g_activeSession = hSession;
-						g_activeConnect = hConnect;
-						g_activeRequest = hReq;
+						g_activeSseTransfer = &transfer;
 					}
-
-					if (hReq)
+					(void)transfer.Perform(req);
 					{
-						HardenRoomWatchWinHttpHandles(hSession, hReq, parsed->isHttps);
-						// 3s resolve/connect, 5s send, 45s receive timeout (3x accounts 15s SSE keepalive)
-						// so idle live games never churn while dead links recover cleanly.
-						(void)::WinHttpSetTimeouts(hReq, 3000, 3000, 5000, 45000);
-
-						std::wstring hdrBlock;
-						for (const auto& kv : sseHeaders)
-						{
-							hdrBlock += Utf8ToWide(kv.first);
-							hdrBlock += L": ";
-							hdrBlock += Utf8ToWide(kv.second);
-							hdrBlock += L"\r\n";
-						}
-						const BOOL sent = ::WinHttpSendRequest(
-							hReq,
-							hdrBlock.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdrBlock.c_str(),
-							hdrBlock.empty() ? 0u : static_cast<DWORD>(hdrBlock.size()),
-							WINHTTP_NO_REQUEST_DATA, 0u, 0u, 0u);
-						WipeWString(hdrBlock);
-
-						if (sent && ::WinHttpReceiveResponse(hReq, nullptr))
-						{
-							DWORD sc = 0u;
-							DWORD scSz = sizeof(sc);
-							if (::WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-								WINHTTP_HEADER_NAME_BY_INDEX, &sc, &scSz, WINHTTP_NO_HEADER_INDEX))
-							{
-								httpStatus = static_cast<uint32_t>(sc);
-								if (httpStatus == 200u)
-								{
-									connectedThisPass = true;
-									reconnectAttempt = 0;
-									char chunk[4096]{};
-									while (!g_sseStopRequested.load(std::memory_order_acquire))
-									{
-										// Strict G8.16 WinHTTP streaming discipline: query available bytes,
-										// break cleanly on avail == 0 EOF, and clamp WinHttpReadData.
-										DWORD avail = 0u;
-										if (!::WinHttpQueryDataAvailable(hReq, &avail))
-											break;
-										if (avail == 0u)
-											break;
-										if (g_sseStopRequested.load(std::memory_order_acquire))
-											break;
-										const DWORD toRead = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(chunk)));
-										DWORD got = 0u;
-										if (!::WinHttpReadData(hReq, chunk, toRead, &got))
-											break;
-										if (got == 0u)
-											break;
-										if (!feedBytes(std::string_view(chunk, static_cast<size_t>(got))))
-											break;
-									}
-								}
-								else
-								{
-									// Bounded error body read (<= 1 KiB) for clear user-facing error classification.
-									char errBuf[1024]{};
-									DWORD avail = 0u;
-									do
-									{
-										if (!::WinHttpQueryDataAvailable(hReq, &avail))
-											break;
-										if (avail == 0u)
-											break;
-										const DWORD toRead = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(errBuf)));
-										DWORD got = 0u;
-										if (::WinHttpReadData(hReq, errBuf, toRead, &got) && got > 0u)
-											statusBody.assign(errBuf, static_cast<size_t>(got));
-									} while (false);
-								}
-							}
-						}
+						std::lock_guard hlk(g_sseHandleMtx);
+						g_activeSseTransfer = nullptr;
 					}
-					CloseActiveSseHandles();
-#else
-					fatalError = true;
-					if (callbacks.onError)
-						callbacks.onError(0u, "In-process Room Watch SSE transport is unavailable on this platform.", true);
-					break;
-#endif
 				}
 
 				if (g_sseStopRequested.load(std::memory_order_acquire) || streamOver || fatalError)

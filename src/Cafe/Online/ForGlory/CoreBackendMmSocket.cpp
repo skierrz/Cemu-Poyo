@@ -2,6 +2,7 @@
 #include "Cafe/Online/ForGlory/CoreBackendNatTraversal.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
+#include "smash4_online/platform_util.h"
 #include "wiiunet/wire_io.h"
 
 #include <algorithm>
@@ -75,22 +76,12 @@ namespace ForGloryOnline::CoreBackend
 				return nullptr;
 			thread_local std::array<std::string, 8> tlsBufs{};
 			thread_local size_t tlsIdx = 0u;
-#if defined(_WIN32)
-			char* raw = nullptr;
-			size_t len = 0u;
-			if (_dupenv_s(&raw, &len, name) != 0 || !raw)
-				return nullptr;
-			std::string val(raw);
-			std::free(raw);
-			if (val.empty())
+			auto val = smash4_online::platform::get_env(name);
+			if (!val || val->empty())
 				return nullptr;
 			std::string& slot = tlsBufs[tlsIdx++ & 7u];
-			slot = std::move(val);
+			slot = std::move(*val);
 			return slot.c_str();
-#else
-			const char* v = std::getenv(name);
-			return (v && v[0]) ? v : nullptr;
-#endif
 		}
 
 		const char* LookupEnv4Glory(const char* suffix) noexcept

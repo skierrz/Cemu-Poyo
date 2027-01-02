@@ -339,70 +339,46 @@ VkExtent2D SwapchainInfoVk::ChooseSwapExtent(const VkSurfaceCapabilitiesKHR& cap
 
 VkPresentModeKHR SwapchainInfoVk::ChoosePresentMode(const std::vector<VkPresentModeKHR>& modes)
 {
-	m_maxQueued = 0;
 	static const bool forceFifo = [] {
 		const char* v = std::getenv("CEMU_VK_FORCE_FIFO");
 		return v && v[0] && v[0] != '0';
 	}();
-	if (forceFifo)
-	{
-		m_maxQueued = 1;
-		return VK_PRESENT_MODE_FIFO_KHR;
-	}
+	static const bool gamescopeSafeFifo = VulkanSwapchainFormatPolicy::IsGamescopePresentWorkaroundActive(
+		std::getenv("GAMESCOPE_WAYLAND_DISPLAY"),
+		std::getenv("CEMU_VK_ALLOW_GAMESCOPE_MAILBOX"));
+
 	const bool rollback = Rollback::IsEnabled();
 	const bool telemetry = FrameTelemetry::Enabled();
-	if (telemetry && !rollback)
-	{
-		// Unlocked benchmarks prefer IMMEDIATE -> MAILBOX -> FIFO (never throttle on VBlank)
-		if (std::find(modes.cbegin(), modes.cend(), VK_PRESENT_MODE_IMMEDIATE_KHR) != modes.cend())
-			return VK_PRESENT_MODE_IMMEDIATE_KHR;
-		if (std::find(modes.cbegin(), modes.cend(), VK_PRESENT_MODE_MAILBOX_KHR) != modes.cend())
-			return VK_PRESENT_MODE_MAILBOX_KHR;
-		return VK_PRESENT_MODE_FIFO_KHR;
-	}
-	const auto vsyncState = (VSync)GetConfig().vsync.GetValue();
+	const auto vsyncState = static_cast<VulkanSwapchainFormatPolicy::PresentVSyncMode>(GetConfig().vsync.GetValue());
 	const bool isForGlory = LaunchSettings::IsForGloryEnabled();
-	if (rollback)
-	{
-		// Live rollback prefers tear-free MAILBOX -> IMMEDIATE -> FIFO, never stalling with m_maxQueued=1.
-		// Never honor SYNC_AND_LIMIT under rollback or 4Glory so LatteTiming_EnableHostDrivenVSync cannot latch.
-		if (vsyncState == VSync::FIFO)
-			return VK_PRESENT_MODE_FIFO_KHR;
-		if (std::find(modes.cbegin(), modes.cend(), VK_PRESENT_MODE_MAILBOX_KHR) != modes.cend())
-			return VK_PRESENT_MODE_MAILBOX_KHR;
-		if (std::find(modes.cbegin(), modes.cend(), VK_PRESENT_MODE_IMMEDIATE_KHR) != modes.cend())
-			return VK_PRESENT_MODE_IMMEDIATE_KHR;
-		return VK_PRESENT_MODE_FIFO_KHR;
-	}
-	if (vsyncState == VSync::MAILBOX)
-	{
-		if (std::find(modes.cbegin(), modes.cend(), VK_PRESENT_MODE_MAILBOX_KHR) != modes.cend())
-			return VK_PRESENT_MODE_MAILBOX_KHR;
 
+	const auto decision = VulkanSwapchainFormatPolicy::ChooseSafePresentMode(
+		modes,
+		vsyncState,
+		forceFifo,
+		rollback,
+		telemetry,
+		isForGlory,
+		gamescopeSafeFifo);
+
+	m_maxQueued = decision.maxQueued;
+	if (decision.gamescopeDowngradedMailboxToFifo)
+	{
+		static bool loggedGamescopeFifo = false;
+		if (!loggedGamescopeFifo)
+		{
+			loggedGamescopeFifo = true;
+			cemuLog_log(LogType::Force, "Vulkan: Gamescope session detected (GAMESCOPE_WAYLAND_DISPLAY); using FIFO instead of MAILBOX for stable frame pacing");
+		}
+	}
+	if (decision.missingMailbox)
 		cemuLog_log(LogType::Force, "Vulkan: Can't find mailbox present mode");
-	}
-	else if (vsyncState == VSync::Immediate || (isForGlory && vsyncState == VSync::SYNC_AND_LIMIT))
-	{
-		if (std::find(modes.cbegin(), modes.cend(), VK_PRESENT_MODE_IMMEDIATE_KHR) != modes.cend())
-			return VK_PRESENT_MODE_IMMEDIATE_KHR;
-		if (std::find(modes.cbegin(), modes.cend(), VK_PRESENT_MODE_MAILBOX_KHR) != modes.cend())
-			return VK_PRESENT_MODE_MAILBOX_KHR;
-
+	if (decision.missingImmediate)
 		cemuLog_log(LogType::Force, "Vulkan: Can't find immediate present mode");
-	}
-	else if (vsyncState == VSync::SYNC_AND_LIMIT)
-	{
+	if (decision.enableHostDrivenVSync)
 		LatteTiming_EnableHostDrivenVSync();
-		// use immediate mode if available, other wise fall back to
-		//if (std::find(modes.cbegin(), modes.cend(), VK_PRESENT_MODE_IMMEDIATE_KHR) != modes.cend())
-		//	return VK_PRESENT_MODE_IMMEDIATE_KHR;
-		//else
-		//	cemuLog_log(LogType::Force, "Vulkan: Present mode 'immediate' not available. Vsync might not behave as intended");
-		return VK_PRESENT_MODE_FIFO_KHR;
-	}
 
-	m_maxQueued = 1;
-	return VK_PRESENT_MODE_FIFO_KHR;
+	return decision.mode;
 }
 
 VkSwapchainCreateInfoKHR SwapchainInfoVk::CreateSwapchainCreateInfo(VkSurfaceKHR surface, const SwapchainSupportDetails& swapchainSupport, const VkSurfaceFormatKHR& surfaceFormat, uint32 imageCount, const VkExtent2D& extent)

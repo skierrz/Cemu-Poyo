@@ -26,6 +26,8 @@
 #include <string_view>
 #include <vector>
 
+#include "smash4_online/platform_util.h"
+
 namespace ForGloryOnline::DesyncReport
 {
 	inline constexpr int kSchemaVersion = 1;
@@ -276,11 +278,7 @@ namespace ForGloryOnline::DesyncReport
 		const auto now = std::chrono::system_clock::now();
 		const std::time_t tt = std::chrono::system_clock::to_time_t(now);
 		std::tm tmUtc{};
-#if defined(_WIN32)
-		(void)gmtime_s(&tmUtc, &tt);
-#else
-		(void)gmtime_r(&tt, &tmUtc);
-#endif
+		(void)smash4_online::platform::gm_time_safe(tt, tmUtc);
 		char buf[32]{};
 		std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
 			tmUtc.tm_year + 1900,

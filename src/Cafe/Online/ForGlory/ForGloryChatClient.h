@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
-// BrawlOnline-parity invisible E2EE chat engine and WinHTTP NDJSON transport client.
+// BrawlOnline-parity invisible E2EE chat engine and unified libcurl NDJSON transport client.
 //
 // Wire contract:
 //   - Stream:  POST {base}/v1/chat/stream  (JSON `hello` with Ed25519 `chatKey`, response NDJSON)
@@ -14,6 +14,7 @@
 // All public methods are thread-safe. Crypto and HTTP run off the CPU/GPU thread.
 
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
+#include "Cafe/Online/ForGlory/CurlHttp.h"
 #include "Cafe/Online/ForGlory/ForGloryChatCrypto.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
 
@@ -316,14 +317,10 @@ namespace ForGloryOnline
 		std::thread m_streamThread;
 		std::thread m_outboxThread;
 		std::mutex m_handleMtx;
-		void* m_activeSession = nullptr;
-		void* m_activeConnect = nullptr;
-		void* m_activeRequest = nullptr;
-		void* m_outboxActiveSession = nullptr;
-		void* m_outboxActiveConnect = nullptr;
-		void* m_outboxActiveRequest = nullptr;
+		CurlHttp::Transfer* m_activeTransfer = nullptr;
+		std::unique_ptr<CurlHttp::Transfer> m_outboxTransfer;
 		std::string m_outboxConnBaseUrl;
-		std::wstring m_outboxConnUa;
+		std::string m_outboxConnUa;
 	};
 
 	ChatClient& GlobalChatClient();

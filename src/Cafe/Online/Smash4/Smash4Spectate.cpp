@@ -1795,6 +1795,17 @@ namespace Smash4Spectate
 			if (c < 0x20u)
 				return false;
 		}
+#if !defined(_WIN32)
+		// On POSIX, backslashes and Windows drive prefixes (e.g. "C:\Windows\...") are not
+		// path separators or roots to std::filesystem::path; reject them fail-closed so
+		// Windows-formatted outside/traversal paths can never pass containment as filenames.
+		if (rawPath.find('\\') != std::string_view::npos)
+			return false;
+		if (rawPath.size() >= 2u &&
+		    ((rawPath[0] >= 'A' && rawPath[0] <= 'Z') || (rawPath[0] >= 'a' && rawPath[0] <= 'z')) &&
+		    rawPath[1] == ':')
+			return false;
+#endif
 		const fs::path rawP{ std::string(rawPath) };
 		for (const auto& part : rawP)
 		{

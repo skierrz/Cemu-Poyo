@@ -1782,6 +1782,9 @@ namespace
 			const std::filesystem::path rel =
 				std::filesystem::path("src") / "Cafe" / "Online" / "Smash4" / "Smash4StageSelect.cpp";
 			for (const auto& candidate : {
+#if defined(CEMU_REPO_ROOT_DIR)
+				     std::filesystem::path(CEMU_REPO_ROOT_DIR) / rel,
+#endif
 				     std::filesystem::path(__FILE__).parent_path().parent_path() / rel,
 				     std::filesystem::current_path() / rel,
 				     std::filesystem::current_path().parent_path() / rel,
@@ -3031,6 +3034,9 @@ namespace
 			const auto resolveRepoRoot = []() -> std::filesystem::path {
 				std::error_code ec;
 				const std::filesystem::path candidates[] = {
+#if defined(CEMU_REPO_ROOT_DIR)
+					std::filesystem::path(CEMU_REPO_ROOT_DIR),
+#endif
 					std::filesystem::path(__FILE__).parent_path().parent_path(),
 					std::filesystem::current_path(ec),
 					std::filesystem::current_path(ec).parent_path(),
@@ -3221,6 +3227,9 @@ namespace
 			std::error_code rbEc;
 			std::filesystem::path rbRepoRoot;
 			for (const auto& cand : {
+#if defined(CEMU_REPO_ROOT_DIR)
+			         std::filesystem::path(CEMU_REPO_ROOT_DIR),
+#endif
 			         std::filesystem::path(__FILE__).parent_path().parent_path(),
 			         std::filesystem::current_path(rbEc),
 			         std::filesystem::current_path(rbEc).parent_path(),
@@ -5523,6 +5532,9 @@ namespace
 			std::error_code ec;
 			std::filesystem::path repoRoot;
 			for (const auto& cand : {
+#if defined(CEMU_REPO_ROOT_DIR)
+			         std::filesystem::path(CEMU_REPO_ROOT_DIR),
+#endif
 			         std::filesystem::current_path(ec),
 			         std::filesystem::current_path(ec).parent_path(),
 			         std::filesystem::path(__FILE__).parent_path().parent_path() })
@@ -5589,6 +5601,9 @@ namespace
 			std::error_code ec;
 			std::filesystem::path repoRoot;
 			for (const auto& cand : {
+#ifdef CEMU_REPO_ROOT_DIR
+			         std::filesystem::path(CEMU_REPO_ROOT_DIR),
+#endif
 			         std::filesystem::current_path(ec),
 			         std::filesystem::current_path(ec).parent_path(),
 			         std::filesystem::path(__FILE__).parent_path().parent_path() })

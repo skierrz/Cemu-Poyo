@@ -4,6 +4,7 @@
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "smash4_online/kpad_codec.h"
+#include "smash4_online/platform_util.h"
 #include "wiiunet/crc32.h"
 
 #include <algorithm>
@@ -135,22 +136,10 @@ namespace Rollback
 
 		bool EnvFlagTruthy(const char* name) noexcept
 		{
-			if (!name || !name[0])
+			auto envVal = smash4_online::platform::get_env(name);
+			if (!envVal)
 				return false;
-			std::string val;
-#if defined(_WIN32)
-			char* raw = nullptr;
-			size_t len = 0u;
-			if (_dupenv_s(&raw, &len, name) != 0 || !raw)
-				return false;
-			val.assign(raw);
-			std::free(raw);
-#else
-			const char* raw = std::getenv(name);
-			if (!raw)
-				return false;
-			val.assign(raw);
-#endif
+			std::string val = std::move(*envVal);
 			size_t b = 0u;
 			size_t e = val.size();
 			while (b < e && (val[b] == ' ' || val[b] == '\t' || val[b] == '\r' || val[b] == '\n'))
@@ -843,21 +832,10 @@ namespace Rollback
 			};
 			for (const char* key : kKeys)
 			{
-				std::string raw;
-#if defined(_WIN32)
-				char* buf = nullptr;
-				size_t len = 0u;
-				if (_dupenv_s(&buf, &len, key) == 0 && buf)
-				{
-					raw.assign(buf);
-					std::free(buf);
-				}
-#else
-				if (const char* v = std::getenv(key); v && v[0])
-					raw.assign(v);
-#endif
-				if (raw.empty())
+				auto envVal = smash4_online::platform::get_env(key);
+				if (!envVal || envVal->empty())
 					continue;
+				std::string raw = std::move(*envVal);
 				size_t b = 0u;
 				size_t e = raw.size();
 				while (b < e && (raw[b] == ' ' || raw[b] == '\t' || raw[b] == '\r' || raw[b] == '\n'))

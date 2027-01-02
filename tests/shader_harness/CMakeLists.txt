@@ -63,6 +63,15 @@ if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
 	endif()
 endif()
 
+if(APPLE)
+	target_link_libraries(CemuShaderOldFE PRIVATE
+		"-framework CoreFoundation"
+		"-framework Foundation"
+		"-framework IOKit"
+		objc
+	)
+endif()
+
 if(UNIX AND NOT APPLE)
 	target_link_options(CemuShaderOldFE PRIVATE -z noexecstack)
 	target_link_options(CemuShaderOldFE PRIVATE "$<$<CONFIG:Release>:-Xlinker;--strip-debug>")
@@ -160,6 +169,20 @@ if(ENABLE_VULKAN)
 	endif()
 	if(WIN32)
 		target_link_libraries(CemuVulkanGplSpirvFixesTest PRIVATE dbghelp)
+	endif()
+	if(APPLE)
+		target_link_libraries(CemuVulkanGplSpirvFixesTest PRIVATE
+			"-framework CoreFoundation"
+			"-framework Foundation"
+			"-framework IOKit"
+			objc
+		)
+	endif()
+	if(UNIX AND NOT APPLE)
+		target_link_options(CemuVulkanGplSpirvFixesTest PRIVATE -z noexecstack)
+	endif()
+	if(BSD)
+		target_link_libraries(CemuVulkanGplSpirvFixesTest PRIVATE execinfo SPIRV-Tools SPIRV-Tools-opt)
 	endif()
 	if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND _shader_harness_clang_rt_res EQUAL 0 AND EXISTS "${_shader_harness_clang_rt_lib}")
 		target_link_libraries(CemuVulkanGplSpirvFixesTest PRIVATE "${_shader_harness_clang_rt_lib}")

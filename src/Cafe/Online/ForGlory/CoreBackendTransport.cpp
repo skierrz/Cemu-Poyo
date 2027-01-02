@@ -14,8 +14,6 @@ namespace ForGloryOnline::CoreBackend
 {
 	namespace Detail
 	{
-		WiiuNetCoreTransport g_transport;
-
 		namespace
 		{
 			NatTraversal::RouteLogTracker g_routeLogTracker;
@@ -298,6 +296,11 @@ namespace ForGloryOnline::CoreBackend
 				return targets.back();
 			}
 		} // namespace
+
+		// Declared AFTER the anonymous-namespace leaf mutexes (g_preMatchRelayMtx, g_routeLogTracker)
+		// so reverse static-destruction order at process exit tears down g_transport BEFORE
+		// g_preMatchRelayMtx is destroyed (prevents macOS libc++ EINVAL SIGABRT on exit).
+		WiiuNetCoreTransport g_transport;
 
 		WiiuNetCoreTransport::~WiiuNetCoreTransport()
 		{

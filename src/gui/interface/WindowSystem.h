@@ -180,6 +180,12 @@ namespace WindowSystem
 	bool IsKeyDown(PlatformKeyCodes key);
 	std::string GetKeyCodeName(uint32 key);
 
+	// Thread-safe clipboard bridge backed by wxTheClipboard on the UI thread across all platforms.
+	// Neither call blocks waiting for the UI thread; CemuApp refreshes the cached copy on paste
+	// shortcuts and right-clicks before queuing ImGui input.
+	std::string GetClipboardText();
+	void SetClipboardText(std::string_view text);
+
 	bool InputConfigWindowHasFocus();
 
 	void NotifyGameLoaded();

@@ -16,6 +16,7 @@
 #include "input/emulated/WiimoteController.h"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -415,11 +416,27 @@ namespace
 		dev->calibrate();
 
 		std::atomic<bool> stop{false};
+		std::atomic<bool> readerStarted{false};
+		std::atomic<uint32_t> readerSamples{0u};
 		std::thread writer([&]() {
-			for (int i = 0; i < 4000; ++i)
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+			while (!readerStarted.load(std::memory_order_acquire) &&
+			       std::chrono::steady_clock::now() < deadline)
+			{
+				std::this_thread::yield();
+			}
+			// Run at least 4000 updates AND keep flipping state until the reader has completed
+			// >= 256 concurrent samples (bounded by a 2s safety deadline). Yielding every 16
+			// iterations prevents non-fair futex barge starvation on Linux Release builds where
+			// a tight uncontended mutex loop can complete all 4000 updates in <200 us before
+			// the reader executes more than a single torn read.
+			for (int i = 0;
+			     (i < 4000 || readerSamples.load(std::memory_order_acquire) < 256u) &&
+			     std::chrono::steady_clock::now() < deadline;
+			     ++i)
 			{
 				RawSnapshot st{};
-				if ((i & 1) != 0)
+				if (((i >> 4) & 1) != 0)
 				{
 					st.pressedButtons = {static_cast<uint32>(kButton0)};
 					st.axis.x = 0.85f;
@@ -430,6 +447,8 @@ namespace
 				}
 				dev->set_live_state(st);
 				dev->update_state();
+				if ((i & 15) == 15)
+					std::this_thread::yield();
 			}
 			stop.store(true, std::memory_order_release);
 		});
@@ -437,16 +456,19 @@ namespace
 		uint32_t sawA = 0u;
 		uint32_t sawRight = 0u;
 		uint32_t sawLeft = 0u;
+		readerStarted.store(true, std::memory_order_release);
 		while (!stop.load(std::memory_order_acquire))
 		{
 			GameCube::PadStatus pad{};
 			CHECK(nsyshid::SampleMappedEmulatedController(
 				pro, /*inputConfigWindowHasFocus=*/false, Rollback::MappedShoulderRouting{}, false, 0u, pad));
+			readerSamples.fetch_add(1u, std::memory_order_release);
 			if ((pad.buttons & GameCube::BTN_A) != 0u) ++sawA;
 			if (pad.stickX > 150u) ++sawRight;
 			if (pad.stickX < 100u) ++sawLeft;
 		}
 		writer.join();
+		CHECK(readerSamples.load(std::memory_order_acquire) >= 256u);
 		CHECK(sawA > 0u);
 		CHECK(sawRight > 0u);
 		CHECK(sawLeft > 0u);

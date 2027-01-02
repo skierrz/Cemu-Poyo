@@ -2,6 +2,7 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
 
 #include "wiiunet/udp_socket.h"
+#include "smash4_online/platform_util.h"
 
 #include <algorithm>
 #include <cctype>
@@ -40,23 +41,11 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		bool LookupEnvString(const char* name, std::string& out) noexcept
 		{
 			out.clear();
-			if (!name || !name[0])
+			auto val = smash4_online::platform::get_env(name);
+			if (!val || val->empty())
 				return false;
-#if defined(_WIN32)
-			char* raw = nullptr;
-			size_t len = 0u;
-			if (_dupenv_s(&raw, &len, name) != 0 || !raw)
-				return false;
-			out.assign(raw);
-			std::free(raw);
-			return !out.empty();
-#else
-			const char* raw = std::getenv(name);
-			if (!raw || !raw[0])
-				return false;
-			out.assign(raw);
+			out = std::move(*val);
 			return true;
-#endif
 		}
 
 		bool EnvFlagTruthy(const char* name) noexcept

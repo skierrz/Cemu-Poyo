@@ -3,6 +3,9 @@
 
 #include "helpers/wxHelpers.h"
 
+#include <wx/clipbrd.h>
+#include <wx/dataobj.h>
+
 #if BOOST_OS_LINUX || BOOST_OS_BSD
 #include <gdk/gdkkeysyms.h>
 #include <gtk/gtk.h>
@@ -315,6 +318,69 @@ std::string WindowSystem::GetKeyCodeName(uint32 button)
 #else
 	return fmt::format("key_{}", button);
 #endif
+}
+
+namespace
+{
+	constexpr size_t kMaxClipboardChars = 4096u;
+	std::mutex s_clipboardMutex;
+	std::string s_clipboardText;
+	bool s_clipboardWritePending = false;
+
+	// Main thread only. Returns true when a pending write was flushed to the OS clipboard.
+	bool WritePendingClipboardText()
+	{
+		std::string text;
+		{
+			std::lock_guard lock(s_clipboardMutex);
+			if (!s_clipboardWritePending)
+				return false;
+			s_clipboardWritePending = false;
+			text = s_clipboardText;
+		}
+		if (!wxTheClipboard->IsOpened() && wxTheClipboard->Open())
+		{
+			wxTheClipboard->SetData(new wxTextDataObject(wxString::FromUTF8(text)));
+			wxTheClipboard->Close();
+		}
+		return true;
+	}
+} // namespace
+
+// Main thread only: refreshes the cached copy returned by WindowSystem::GetClipboardText().
+void RefreshClipboardText()
+{
+	if (WritePendingClipboardText())
+		return;
+	if (wxTheClipboard->IsOpened() || !wxTheClipboard->Open())
+		return;
+	std::string text;
+	wxTextDataObject data;
+	if (wxTheClipboard->IsSupported(wxDF_UNICODETEXT) && wxTheClipboard->GetData(data))
+		text = data.GetText().Left(kMaxClipboardChars).utf8_string();
+	wxTheClipboard->Close();
+
+	std::lock_guard lock(s_clipboardMutex);
+	if (!s_clipboardWritePending)
+		s_clipboardText = std::move(text);
+}
+
+std::string WindowSystem::GetClipboardText()
+{
+	std::lock_guard lock(s_clipboardMutex);
+	return s_clipboardText;
+}
+
+void WindowSystem::SetClipboardText(std::string_view text)
+{
+	{
+		std::lock_guard lock(s_clipboardMutex);
+		s_clipboardText = text;
+		s_clipboardWritePending = true;
+	}
+	std::shared_lock lock(g_mutex);
+	if (g_mainFrame)
+		g_mainFrame->CallAfter([] { WritePendingClipboardText(); });
 }
 
 bool WindowSystem::InputConfigWindowHasFocus()
